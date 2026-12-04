@@ -8,12 +8,9 @@ import threading
 import unittest
 from typing import Any
 
-from rvisor import (
-    Client,
-    FrontendSandboxesSummary,
-    Sandbox,
-    SandboxInfo,
-)
+from rvisor import Client, Sandbox
+from rvisor.admin import FrontendSandboxesSummary
+from rvisor.types import SandboxInfo
 from rvisor.errors import ApiError
 
 

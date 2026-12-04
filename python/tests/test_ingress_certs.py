@@ -9,14 +9,13 @@ import unittest
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from rvisor import (
+from rvisor import NotFoundError
+from rvisor.admin import (
     AcmeChallenge,
+    AdminClient as Client,
     CertificateList,
     CertificateMetadata,
-    Client,
-    NotFoundError,
     StoreCertificateRequest,
-    rvisor,
 )
 
 
@@ -254,8 +253,8 @@ class IngressCertsSdkTests(unittest.TestCase):
         with _MockIngressCertsServer() as srv:
             with Client(url=srv.url, api_key="rvk_admin") as client:
                 # ACME HTTP-01 set + lookup + 404.
-                ch = rvisor.ingress.set_acme_http01(
-                    "py.example.com", "tok_py_1", "tok_py_1.thumb", client=client
+                ch = client.set_acme_http01(
+                    "py.example.com", "tok_py_1", "tok_py_1.thumb"
                 )
                 self.assertIsInstance(ch, AcmeChallenge)
                 self.assertEqual(ch.hostname, "py.example.com")
@@ -263,8 +262,8 @@ class IngressCertsSdkTests(unittest.TestCase):
                 self.assertEqual(ch.key_authorization, "tok_py_1.thumb")
                 self.assertEqual(ch.directory_version, 1)
 
-                looked = rvisor.ingress.lookup_acme_http01(
-                    "py.example.com", "tok_py_1", client=client
+                looked = client.lookup_acme_http01(
+                    "py.example.com", "tok_py_1"
                 )
                 self.assertEqual(looked, ch)
 
@@ -272,13 +271,12 @@ class IngressCertsSdkTests(unittest.TestCase):
                     client.lookup_acme_http01("py.example.com", "missing_tok")
 
                 # Store cert via keyword args and via StoreCertificateRequest.
-                meta1 = rvisor.ingress.store_cert(
+                meta1 = client.store_cert(
                     101,
                     SAMPLE_CERT_PEM,
                     SAMPLE_KEY_PEM,
                     hostname="py.example.com",
                     expires_at_unix_ms=1900000000000,
-                    client=client,
                 )
                 self.assertIsInstance(meta1, CertificateMetadata)
                 self.assertEqual(meta1.cert_id, 101)
@@ -298,7 +296,7 @@ class IngressCertsSdkTests(unittest.TestCase):
                 self.assertEqual(meta2.tenant_id, 7)
 
                 # List and get certs.
-                listed_default = rvisor.ingress.list_certs(client=client)
+                listed_default = client.list_certs()
                 self.assertIsInstance(listed_default, CertificateList)
                 self.assertEqual(listed_default.tenant_id, 1)
                 self.assertEqual([c.cert_id for c in listed_default.certificates], [101])
@@ -307,7 +305,7 @@ class IngressCertsSdkTests(unittest.TestCase):
                 self.assertEqual(listed_t7.tenant_id, 7)
                 self.assertEqual([c.cert_id for c in listed_t7.certificates], [202])
 
-                got = rvisor.ingress.get_cert(101, client=client)
+                got = client.get_cert(101)
                 self.assertEqual(got.cert_id, 101)
                 self.assertEqual(got.hostname, "py.example.com")
 
@@ -325,12 +323,12 @@ class IngressCertsSdkTests(unittest.TestCase):
                 self.assertEqual(meta_wc.tenant_id, 0)
                 self.assertTrue(meta_wc.is_wildcard)
 
-                listed_wc = rvisor.ingress.list_certs(tenant_id=0, client=client)
+                listed_wc = client.list_certs(tenant_id=0)
                 self.assertEqual(listed_wc.tenant_id, 0)
                 self.assertEqual([c.cert_id for c in listed_wc.certificates], [303])
                 self.assertIn(("GET", "/v1/ingress/certs?tenant_id=0"), srv.last_requests)
 
-                got_wc = rvisor.ingress.get_cert(303, tenant_id=0, client=client)
+                got_wc = client.get_cert(303, tenant_id=0)
                 self.assertEqual(got_wc.cert_id, 303)
                 self.assertEqual(got_wc.tenant_id, 0)
                 self.assertTrue(got_wc.is_wildcard)

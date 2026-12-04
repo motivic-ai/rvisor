@@ -8,6 +8,8 @@ import threading
 import time
 
 from harness import CaseResult, _run_case, rvisor
+from rvisor.client import generate_request_id
+from rvisor.errors import UnsupportedOperationError
 
 # Sandbox state progression used to verify HTTP<->RVRP consistency without race flakes.
 # Both protocols map non-terminal creation states (`pending`/`placed`) before `running`,
@@ -68,7 +70,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         rtt_ms = c.ping() * 1000.0
         if not c.health().ok:
             raise AssertionError("RVRP-only health (PING) failed")
-        sb = rvisor.Sandbox(wait_ready=False)
+        sb = rvisor.Sandbox(wait=False)
         try:
             if sb._client.rpc_url != rpc_url:
                 raise AssertionError(f"default client is not routed over RVRP: {sb._client.rpc_url}")
@@ -78,11 +80,11 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
 
     def case_lifecycle_rpc_only() -> str:
         c = rpc_only()
-        req_id = rvisor.generate_request_id()
+        req_id = generate_request_id()
         sb = c.create_sandbox(
             request_id=req_id,
-            tier=rvisor.JobTier.SPOT,
-            preemption_outcome=rvisor.PreemptionOutcome.STOP,
+            tier="spot",
+            preemption_outcome="stop",
             cpu_millis=250,
             memory_mib=128,
         )
@@ -91,20 +93,20 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         finally:
             reap(c, sb.id)
 
-    def lifecycle(c: rvisor.Client, sb: rvisor.SandboxInfo, req_id: str) -> str:
+    def lifecycle(c: rvisor.Client, sb: object, req_id: str) -> str:
         if c.create_sandbox(request_id=req_id).id != sb.id:
             raise AssertionError("idempotent RVRP create returned a different job_id")
         got = c.get_sandbox(sb.id)
-        if got.tier != rvisor.JobTier.SPOT or got.preemption_outcome != rvisor.PreemptionOutcome.STOP:
+        if got.tier.value != "spot" or got.preemption_outcome.value != "stop":
             raise AssertionError(f"RVRP get lost tier/preemption: {got}")
         if sb.id not in {s.id for s in c.list_sandboxes()}:
             raise AssertionError(f"{sb.id} missing from RVRP ListSandboxes")
-        term = c.terminate_sandbox(sb.id, grace_ms=5000)
+        term = c.terminate_sandbox(sb.id, grace=5.0)
         final = c.wait_for_exit(sb.id, timeout=10.0, poll_interval=0.01)
         if final.exit is None or final.exit.exit_code != 0 or final.exit.exit_count != 1:
             raise AssertionError(f"expected exit_code=0 exit_count=1 over RVRP, got {final.exit}")
         again = c.terminate_sandbox(sb.id)
-        if again.status != rvisor.TerminateOutcome.ALREADY_EXITED:
+        if again.status.value != "already_exited":
             raise AssertionError(f"second RVRP terminate expected already_exited, got {again.status}")
         try:
             c.get_sandbox("job-0000000000xsnjfz")
@@ -117,32 +119,32 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
 
     def case_http_rvrp_consistency() -> str:
         if not http_url:
-            raise rvisor.UnsupportedOperationError(501, "RVISOR_API_URL not set")
+            raise UnsupportedOperationError(501, "RVISOR_API_URL not set")
         c = rpc_only()
         h = rvisor.Client(http_url, api_key=api_key)
         clients.append(h)
-        a = c.create_sandbox(tier=rvisor.JobTier.SPOT)
+        a = c.create_sandbox(tier="spot")
         b = None
         try:
-            b = h.create_sandbox(tier=rvisor.JobTier.ON_DEMAND)
+            b = h.create_sandbox(tier="on-demand")
             ha = h.get_sandbox(a.id)
             ra = c.get_sandbox(a.id)
-            if (ha.id, ha.tier) != (a.id, rvisor.JobTier.SPOT):
+            if (ha.id, ha.tier.value) != (a.id, "spot"):
                 raise AssertionError(f"HTTP view of RVRP-created {a.id} differs: {ha}")
-            if (ra.id, ra.tier) != (a.id, rvisor.JobTier.SPOT):
+            if (ra.id, ra.tier.value) != (a.id, "spot"):
                 raise AssertionError(f"RVRP view of RVRP-created {a.id} differs: {ra}")
             _assert_monotonic_state_order(ha.state, ra.state, f"HTTP->RVRP view of {a.id}")
 
             rb = c.get_sandbox(b.id)
             hb = h.get_sandbox(b.id)
-            if (rb.id, rb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
+            if (rb.id, rb.tier.value) != (b.id, "on-demand"):
                 raise AssertionError(f"RVRP view of HTTP-created {b.id} differs: {rb}")
-            if (hb.id, hb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
+            if (hb.id, hb.tier.value) != (b.id, "on-demand"):
                 raise AssertionError(f"HTTP view of HTTP-created {b.id} differs: {hb}")
             _assert_monotonic_state_order(rb.state, hb.state, f"RVRP->HTTP view of {b.id}")
 
             # Verify exact steady-state equality once `a` reaches terminal `exited`.
-            c.terminate_sandbox(a.id, grace_ms=5000)
+            c.terminate_sandbox(a.id, grace=5.0)
             c.wait_for_exit(a.id, timeout=10.0, poll_interval=0.01)
             ha_final = h.get_sandbox(a.id)
             ra_final = c.get_sandbox(a.id)
@@ -161,7 +163,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         c = rpc_only()
         sb = c.create_sandbox()
         try:
-            chunks = c.stream_exec(sb.id, stdin=b"e2e-rvrp", chunk_count=4, chunk_bytes=1024)
+            chunks = c._require_rpc().stream_exec(sb.id, stdin=b"e2e-rvrp", chunk_count=4, chunk_bytes=1024)
         finally:
             c.terminate_sandbox(sb.id)
         data = [ch.data for ch in chunks]

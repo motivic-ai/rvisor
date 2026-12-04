@@ -17,14 +17,8 @@ import unittest
 from typing import Any
 
 import rvisor
-from rvisor import (
-    ApiDeletedSnapshot,
-    Client,
-    CreateMode,
-    NotFoundError,
-    Sandbox,
-    SandboxInfo,
-)
+from rvisor import Client, NotFoundError, Sandbox
+from rvisor.types import ApiDeletedSnapshot, CreateMode, SandboxInfo
 from rvisor.registry import DeleteSnapshotResponse as RegistryDeleteSnapshotResponse
 
 
@@ -87,8 +81,6 @@ class _MockApiServer:
 
 class Phase2ApiSnapshotsTests(unittest.TestCase):
     def test_exports_and_no_registry_name_collision(self) -> None:
-        self.assertIn("ApiDeletedSnapshot", rvisor.__all__)
-        self.assertIs(rvisor.ApiDeletedSnapshot, ApiDeletedSnapshot)
         self.assertIsNot(ApiDeletedSnapshot, RegistryDeleteSnapshotResponse)
 
     def test_last_snapshot_parsing_get_list_and_kv(self) -> None:

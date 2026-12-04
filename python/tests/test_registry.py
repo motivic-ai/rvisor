@@ -14,7 +14,7 @@ import time
 import unittest
 
 import rvisor
-from rvisor import RegistryClient
+from rvisor.admin import RegistryClient
 from rvisor.errors import ApiError, NotFoundError, UnsupportedOperationError
 from rvisor.registry import (
     BuildEntry,
@@ -45,8 +45,8 @@ def _blob_key(fill: int) -> str:
 
 class TestRegistryValidationAndTypes(unittest.TestCase):
     def test_top_level_export(self) -> None:
-        self.assertIs(rvisor.RegistryClient, RegistryClient)
-        self.assertIn("RegistryClient", rvisor.__all__)
+        self.assertIs(rvisor.admin.RegistryClient, RegistryClient)
+        self.assertIn("RegistryClient", rvisor.admin.__all__)
 
     def test_validate_segment(self) -> None:
         for good in ("ubuntu-24.04", "snap_01", "v1.2.3", "a~b"):

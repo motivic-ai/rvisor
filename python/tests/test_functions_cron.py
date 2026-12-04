@@ -16,7 +16,12 @@ from urllib.parse import parse_qs, urlparse
 
 from rvisor import (
     ApiError,
-    Client,
+    NotFoundError,
+    TransportError,
+)
+from rvisor.admin import AdminClient as Client, ScaleFunctionResponse
+from rvisor.errors import RevisionConflictError
+from rvisor.types import (
     CronTrigger,
     CronTriggerList,
     DeleteCronTriggerResponse,
@@ -29,11 +34,7 @@ from rvisor import (
     FunctionStatus,
     JobRuntime,
     JobTier,
-    NotFoundError,
     RetireFunctionRevisionResponse,
-    RevisionConflictError,
-    ScaleFunctionResponse,
-    TransportError,
 )
 
 

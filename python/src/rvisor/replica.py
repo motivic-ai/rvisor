@@ -140,7 +140,7 @@ def run_call(fn: Callable[..., Any], raw: bytes, *, attempts: int, namespace: st
         return True
     except Exception as exc:  # noqa: BLE001 - the caller gets the error
         ok, payload = False, f"{type(exc).__name__}: {exc}".encode("utf-8", "replace")
-    _, control = Future(future, namespace=namespace, codec="bytes", data_client=data_client)
+    control = Future(future, namespace=namespace, codec="bytes", data_client=data_client)
     try:
         control.result(encode_result(ok=ok, payload=payload, job_id=job_id, attempts=attempts))
     except FutureResolvedError:

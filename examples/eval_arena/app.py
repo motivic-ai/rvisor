@@ -39,20 +39,17 @@ if os.path.isdir(_REPO_PY) and _REPO_PY not in sys.path:
     sys.path.insert(0, _REPO_PY)
 
 from rvisor import (  # noqa: E402
-    ABSENT,
-    Client,
     Counter,
     Dict,
-    DictTxPut,
     Future,
-    JobTier,
     Lock,
     Queue,
     Ring,
     Sandbox,
-    SnapshotMode,
-    generate_request_id,
 )
+from rvisor.admin import AdminClient  # noqa: E402
+from rvisor.client import generate_request_id  # noqa: E402
+from rvisor.data import ABSENT, DictTxPut  # noqa: E402
 
 
 def _ms(t0: float) -> float:
@@ -87,14 +84,14 @@ def _run_data_coordination(run_tag: str, branch_results: list[dict[str, Any]]) -
     board = Dict(f"leaderboard-{run_tag}", namespace=ns)
     passed_counter = Counter(f"passed-{run_tag}", namespace=ns)
     audit_ring = Ring(f"events-{run_tag}", namespace=ns)
-    done_handle, done_ctrl = Future(f"done-{run_tag}", namespace=ns)
+    done = Future(f"done-{run_tag}", namespace=ns)
 
     try:
         # 1. Distributed lock + fencing token
         lease = lock.acquire(timeout=5.0, ttl=15.0)
         info = lock.check()
-        assert info.fencing_token == lease.fencing_token, "expected lock fencing token match"
-        summary["lock_fencing_token"] = lease.fencing_token
+        assert info.fence == lease.fence, "expected lock fencing token match"
+        summary["lock_fencing_token"] = lease.fence
 
         # 2. Queue dispatch + consumer ack + stats
         for res in branch_results:
@@ -153,24 +150,24 @@ def _run_data_coordination(run_tag: str, branch_results: list[dict[str, Any]]) -
         # 6. Future barrier resolved asynchronously and awaited by main thread
         def _resolve_barrier() -> None:
             time.sleep(0.02)
-            done_ctrl.result({"run": run_tag, "winner": winner["branch"], "passed": total_passed})
+            done.result({"run": run_tag, "winner": winner["branch"], "passed": total_passed})
 
         resolver = threading.Thread(target=_resolve_barrier, daemon=True)
         resolver.start()
-        barrier_val = done_handle.get(timeout=5.0)
+        barrier_val = done.get(timeout=5.0)
         resolver.join(timeout=2.0)
         assert barrier_val["winner"] == winner["branch"]
         summary["future_resolved"] = barrier_val["winner"]
         summary["data_total_ms"] = _ms(t0)
     finally:
-        for obj in (lock, queue, board, passed_counter, audit_ring):
+        for obj in (lock, queue, board, passed_counter, audit_ring, done):
             try:
                 if obj is lock:
                     lock.release()
             except Exception:
                 pass
             try:
-                obj.delete()
+                obj.destroy()
             except Exception:
                 pass
 
@@ -179,8 +176,9 @@ def _run_data_coordination(run_tag: str, branch_results: list[dict[str, Any]]) -
 
 def run_arena(branches: int, require_data: bool) -> dict[str, Any]:
     run_tag = uuid.uuid4().hex[:8]
-    client = Client()
+    client = AdminClient()
     timings: dict[str, float] = {}
+    sandboxes_lock = threading.Lock()
     sandboxes_to_clean: list[Sandbox] = []
     aliases_to_clean: list[str] = []
     snapshots_to_clean: list[str] = []
@@ -203,12 +201,13 @@ def run_arena(branches: int, require_data: bool) -> dict[str, Any]:
         launch_kwargs = _pick_spec_or_image()
         t0 = time.perf_counter()
         template = Sandbox.create(
-            tier=JobTier.ON_DEMAND,
-            wait_ready=True,
+            tier="on-demand",
+            wait=True,
             client=client,
             **launch_kwargs,
         )
-        sandboxes_to_clean.append(template)
+        with sandboxes_lock:
+            sandboxes_to_clean.append(template)
         timings["template_cold_boot_ms"] = _ms(t0)
         report["template_job_id"] = template.id
 
@@ -229,31 +228,32 @@ def run_arena(branches: int, require_data: bool) -> dict[str, Any]:
         assert f"run={run_tag}" in seed.stdout
 
         # Read console output buffer (non-blocking)
-        out = template.output()
+        out = template.logs()
         report["template_output_bytes"] = len(out.data)
 
         # ── Step 3: Live fork snapshot of warmed workspace ──────────────────
         t0 = time.perf_counter()
-        warm_snap = template.snapshot(mode=SnapshotMode.FORK)
+        warm_snap = template.snapshot(mode="fork")
         timings["fork_snapshot_ms"] = _ms(t0)
-        snapshots_to_clean.append(warm_snap.manifest_digest)
-        report["template_snapshot_digest"] = warm_snap.manifest_digest
+        snapshots_to_clean.append(warm_snap.id)
+        report["template_snapshot_digest"] = warm_snap.id
 
         # ── Step 4: Live fork() with idempotency check (spot tier) ──────────
         fork_req_id = generate_request_id()
         t0 = time.perf_counter()
         forked = template.fork(
-            tier=JobTier.SPOT,
+            tier="spot",
             request_id=fork_req_id,
-            wait_ready=True,
+            wait=True,
         )
-        sandboxes_to_clean.append(forked)
+        with sandboxes_lock:
+            sandboxes_to_clean.append(forked)
         timings["live_fork_ms"] = _ms(t0)
 
         forked_retry = template.fork(
-            tier=JobTier.SPOT,
+            tier="spot",
             request_id=fork_req_id,
-            wait_ready=True,
+            wait=True,
         )
         assert forked_retry.id == forked.id, (
             f"idempotent fork returned different job IDs: {forked.id} vs {forked_retry.id}"
@@ -267,11 +267,12 @@ def run_arena(branches: int, require_data: bool) -> dict[str, Any]:
             if sb is None:
                 sb = Sandbox.clone(
                     warm_snap,
-                    tier=JobTier.SPOT if idx % 2 == 1 else JobTier.ON_DEMAND,
-                    wait_ready=True,
+                    tier="spot" if idx % 2 == 1 else "on-demand",
+                    wait=True,
                     client=client,
                 )
-                sandboxes_to_clean.append(sb)
+                with sandboxes_lock:
+                    sandboxes_to_clean.append(sb)
                 clone_ms = _ms(t_clone)
                 origin = "clone"
             else:
@@ -333,17 +334,17 @@ def run_arena(branches: int, require_data: bool) -> dict[str, Any]:
         t0 = time.perf_counter()
         stop_snap = winner_sb.pause()
         timings["stop_snapshot_ms"] = _ms(t0)
-        snapshots_to_clean.append(stop_snap.manifest_digest)
+        snapshots_to_clean.append(stop_snap.id)
 
         stopped_info = winner_sb.status()
         assert stopped_info.state == "stopped", f"expected stopped, got {stopped_info.state}"
-        assert stopped_info.last_snapshot == stop_snap.manifest_digest
+        assert stopped_info.last_snapshot == stop_snap.id
 
         t0 = time.perf_counter()
         resumed = Sandbox.resume(
             winner_id,
-            tier=JobTier.ON_DEMAND,
-            wait_ready=True,
+            tier="on-demand",
+            wait=True,
             client=client,
         )
         timings["resume_ms"] = _ms(t0)

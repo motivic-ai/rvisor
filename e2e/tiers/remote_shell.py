@@ -31,6 +31,7 @@ from harness import (
     resolve_api_url,
     rvisor,
 )
+from rvisor.client import generate_request_id
 
 _REMOTE_GUEST_OUTPUT = "not readable through the API yet (issue 356): exit status only"
 
@@ -94,21 +95,22 @@ def run_remote_tier(
         return "GET without a key -> 401"
 
     def case_health_and_workers() -> str:
-        if not rvisor.health().ok:
-            raise AssertionError("/healthz not ok")
-        workers = rvisor.workers()
-        if not workers:
-            raise AssertionError("no worker joined the stack")
-        return f"workers={len(workers)}"
+        with rvisor.admin.AdminClient() as adm:
+            if not adm.health().ok:
+                raise AssertionError("/healthz not ok")
+            workers = adm.list_workers()
+            if not workers:
+                raise AssertionError("no worker joined the stack")
+            return f"workers={len(workers)}"
 
     def boot_and_exit(settle_s: float = _GUEST_SIGTERM_SETTLE_S) -> None:
         nonlocal sigterm_retries
         assert guest is not None
-        req_id = rvisor.generate_request_id()
+        req_id = generate_request_id()
         sb: rvisor.Sandbox | None = None
         try:
             t0 = time.perf_counter()
-            sb = rvisor.Sandbox.create(image=guest, request_id=req_id, wait_ready=True)
+            sb = rvisor.Sandbox.create(image=guest, request_id=req_id, wait=True)
             ready = (time.perf_counter() - t0) * 1000.0
             if sb.state != "running":
                 raise AssertionError(f"guest {sb.id} is `{sb.state}` after create, expected `running`")
@@ -125,7 +127,7 @@ def run_remote_tier(
         except BaseException:
             # The request id names the sandbox even when the create call itself failed.
             try:
-                (sb or rvisor.Sandbox.create(image=guest, request_id=req_id, wait_ready=False)).terminate()
+                (sb or rvisor.Sandbox.create(image=guest, request_id=req_id, wait=False)).terminate()
             except rvisor.RvisorError as exc:
                 held = sb.id if sb is not None else f"request_id={req_id}"
                 print(f"[remote] could not terminate sandbox {held}; it may be left behind: {exc}", file=sys.stderr)

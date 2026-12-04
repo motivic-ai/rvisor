@@ -24,16 +24,13 @@ import rvisor
 from rvisor import (
     Client,
     DataClient,
-    DeployedWorkflow,
     Dict,
     Future,
     Queue,
-    WorkflowRunError,
-    WorkflowRunRecordStatus,
-    WorkflowStepStatus,
-    deploy_workflow,
     workflow_runner,
 )
+from rvisor.workflow_deploy import DeployedWorkflow, WorkflowRunError, deploy_workflow
+from rvisor.workflows import WorkflowRunRecordStatus, WorkflowStepStatus
 
 from test_data import _MockRvdtServer
 
@@ -43,6 +40,7 @@ SDK_ROOT = str(Path(rvisor.__file__).resolve().parents[1])
 
 WORKFLOW_MODULE = '''
 import rvisor
+from rvisor.workflow_runner import current_workflow_run_id, workflow_step
 
 NAMESPACE = "tenant-7"
 
@@ -68,13 +66,13 @@ def step_always_fail(x):
 
 
 def two_step_pipeline(x):
-    run_id = rvisor.current_workflow_run_id()
-    doubled = rvisor.workflow_step("double", x, run_id)
-    return rvisor.workflow_step("add-ten", doubled, run_id)
+    run_id = current_workflow_run_id()
+    doubled = workflow_step("double", x, run_id)
+    return workflow_step("add-ten", doubled, run_id)
 
 
 def failing_pipeline(x):
-    return rvisor.workflow_step("boom", x, max_retries=1)
+    return workflow_step("boom", x, max_retries=1)
 
 
 if __name__ == "__main__":
@@ -453,14 +451,14 @@ class DeployedWorkflowTests(unittest.TestCase):
         # replica has even started.
         submitter_code = f"""
 import importlib.util, json, sys
-import rvisor
+from rvisor.workflow_deploy import DeployedWorkflow, deploy_workflow
 
 spec = importlib.util.spec_from_file_location("wf_app", {str(self.mod_path)!r})
 mod = importlib.util.module_from_spec(spec)
 sys.modules["wf_app"] = mod
 spec.loader.exec_module(mod)
 
-rvisor.deploy_workflow(
+deploy_workflow(
     mod.two_step_pipeline,
     steps={{"double": mod.step_double, "add-ten": mod.step_add_ten_flaky}},
     name="two-step-wf",
@@ -468,7 +466,7 @@ rvisor.deploy_workflow(
     python=sys.executable,
     max_retries=2,
 )
-run = rvisor.DeployedWorkflow("two-step-wf").start(21)
+run = DeployedWorkflow("two-step-wf").start(21)
 print(json.dumps({{"run_id": run.run_id}}))
 """
         base_env = {
@@ -499,8 +497,9 @@ print(json.dumps({{"run_id": run.run_id}}))
 
         # Process B: brand-new process with only workflow name and run_id waits for verified output.
         reader_code = f"""
-import json, rvisor
-res = rvisor.DeployedWorkflow("two-step-wf").get_run({run_id!r}).wait(timeout=30.0)
+import json
+from rvisor.workflow_deploy import DeployedWorkflow
+res = DeployedWorkflow("two-step-wf").get_run({run_id!r}).wait(timeout=30.0)
 print(json.dumps({{
     "value": res.value,
     "status": res.record.status.value,
@@ -579,7 +578,9 @@ print(json.dumps({{
 
         # Runner 1 claims attempt 1, executes only step 1, then crashes before acking!
         runner1_job = "job-0000000000000001"
-        self.client.claim_workflow_runner("takeover-wf", run_handle.run_id, job_id=runner1_job, attempt=1)
+        rvisor.admin.AdminClient.claim_workflow_runner(
+            self.client, "takeover-wf", run_handle.run_id, job_id=runner1_job, attempt=1  # type: ignore[arg-type]
+        )
         ctx1 = workflow_runner._DeployedWorkflowContext(
             workflow_name="takeover-wf",
             run_id=run_handle.run_id,
@@ -834,7 +835,7 @@ print(json.dumps({{
 
         # Part B: crash after outputs_dict.put + complete_run, before Future.result.
         run2 = self.client.start_workflow_run("repair-wf")
-        handle2, _ = Future(
+        handle2 = Future(
             workflow_runner.run_output_future_name("repair-wf", run2.run_id),
             namespace=NAMESPACE,
             codec="bytes",
@@ -855,7 +856,8 @@ print(json.dumps({{
             codec="bytes",
             data_client=self.data,
         ).put(run2.run_id, encoded_out)
-        self.client.record_workflow_step(
+        rvisor.admin.AdminClient.record_workflow_step(
+            self.client,  # type: ignore[arg-type]
             "repair-wf",
             run2.run_id,
             "__run__",

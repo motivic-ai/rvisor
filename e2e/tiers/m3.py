@@ -6,22 +6,24 @@ import os
 import secrets
 
 from harness import CaseResult, _http_request, _run_case, resolve_api_key, resolve_api_url, rvisor
+from rvisor.client import generate_request_id
+from rvisor.types import SandboxInfo
 
 def run_m3_tier(
     *, strict: bool, guest: rvisor.Image | None = None, ubuntu: bool = False
 ) -> list[CaseResult]:
     """`ubuntu`: the stack has the Ubuntu image, whose shell lets the fork case read the guest."""
     results: list[CaseResult] = []
-    wait_ready = True if guest is not None else None
+    wait_ready = True
 
     def case_snapshot_and_create_from_snapshot() -> str:
-        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
-            snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
+        with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
+            snap = sb.snapshot(mode="fork")
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid snapshot: {snap}")
             if snap.captured_parts is None:
                 raise AssertionError(f"snapshot missing captured_parts: {snap}")
-            with rvisor.Sandbox(image=snap, wait_ready=wait_ready) as clone:
+            with rvisor.Sandbox(image=snap, wait=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
                 return (
@@ -38,22 +40,22 @@ def run_m3_tier(
             return res.stdout
 
         if ubuntu:
-            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait_ready=True)
+            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait=True)
         else:
-            start = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            start = rvisor.Sandbox(image=guest, wait=wait_ready)
         with start as parent:
             if ubuntu:
                 marker(parent, "before-fork")
-            request_id = rvisor.generate_request_id()
+            request_id = generate_request_id()
             child = parent.fork(
-                tier=rvisor.JobTier.SPOT, request_id=request_id, wait_ready=True if ubuntu else wait_ready
+                tier="spot", request_id=request_id, wait=True if ubuntu else wait_ready
             )
             try:
                 if child.id == parent.id:
                     raise AssertionError("fork returned identical job_id")
-                if child.info.tier != rvisor.JobTier.SPOT:
+                if child.info.tier is None or child.info.tier.value != "spot":
                     raise AssertionError(f"fork asked for spot, child is {child.info.tier}")
-                retried = parent.fork(tier=rvisor.JobTier.SPOT, request_id=request_id)
+                retried = parent.fork(tier="spot", request_id=request_id)
                 if retried.id != child.id:
                     raise AssertionError(f"retried fork made {retried.id}, the first made {child.id}")
                 if not ubuntu:
@@ -72,7 +74,7 @@ def run_m3_tier(
                 child.terminate()
 
     def case_stop_snapshot_and_resume() -> str:
-        sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        sb = rvisor.Sandbox(image=guest, wait=wait_ready)
         job_id = sb.id
 
         def same_job(what: str, got: str) -> None:
@@ -93,12 +95,12 @@ def run_m3_tier(
                 raise AssertionError(
                     f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
                 )
-            if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
+            if sb.resume(wait=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
             same_job("resume by handle", sb.id)
             sb.pause()
             with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
-                resumed = rvisor.Sandbox.resume(job_id, client=client, wait_ready=True)
+                resumed = rvisor.Sandbox.resume(job_id, client=client, wait=True)
                 same_job("resume by id", resumed.id)
                 if resumed.state != "running":
                     raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
@@ -119,12 +121,12 @@ def run_m3_tier(
         expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
 
         def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
-            request_id = rvisor.generate_request_id()
+            request_id = generate_request_id()
             try:
-                sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
+                sb = rvisor.Sandbox(image=image, request_id=request_id, wait=ready)
             except Exception as create_error:
                 try:
-                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False).id)
+                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait=False).id)
                 except Exception as recovery_error:
                     raise AssertionError(
                         f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
@@ -133,7 +135,7 @@ def run_m3_tier(
             started.append(sb.id)
             return sb
 
-        def terminate(job_id: str) -> rvisor.SandboxInfo:
+        def terminate(job_id: str) -> SandboxInfo:
             try:
                 client.terminate_sandbox(job_id, grace_ms=0)
                 final = client.wait_for_exit(job_id, timeout=10.0)
@@ -143,7 +145,7 @@ def run_m3_tier(
                 raise AssertionError(f"expected {job_id} to have exited, got {final}")
             return final
 
-        def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
+        def lifecycle(info: SandboxInfo) -> dict[str, object]:
             return {
                 "job_id": info.job_id,
                 "state": info.state,
@@ -161,14 +163,14 @@ def run_m3_tier(
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
-                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait_ready=wait_ready)),
-                ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
+                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait=wait_ready)),
+                ("by handle", lambda: sb.resume(wait=wait_ready)),
             ]
             if snapshotted:
                 ways.append((
                     "with its snapshot",
                     lambda: rvisor.Sandbox.resume(
-                        job_id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
+                        job_id, manifest_digest=final.last_snapshot, wait=wait_ready
                     ),
                 ))
             refusals = []
@@ -206,7 +208,7 @@ def run_m3_tier(
             refusals = refused(plain, snapshotted=False)
 
             kept = create(guest, wait_ready)
-            snap = kept.snapshot(mode=rvisor.SnapshotMode.FORK)
+            snap = kept.snapshot(mode="fork")
             refusals += refused(kept, snapshotted=True)
             clone = create(snap, True)
             if clone.id in (plain.id, kept.id):
@@ -241,8 +243,8 @@ def run_m3_tier(
                 raise AssertionError(message)
 
     def case_delete_snapshot_lifecycle() -> str:
-        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
-            snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
+        with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
+            snap = sb.snapshot(mode="fork")
             with rvisor.Client.from_env() as client:
                 deleted = client.delete_snapshot(snap.manifest_digest)
                 if not deleted.deleted or deleted.manifest_digest != snap.manifest_digest:

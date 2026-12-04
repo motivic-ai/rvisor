@@ -16,11 +16,12 @@ from harness import (
     _run_case,
     rvisor,
 )
+from rvisor.client import generate_request_id
 
 def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[CaseResult]:
     """`guest` is a seeded cold-boot image (`--worker real`); every create then boots it."""
     results: list[CaseResult] = []
-    wait_ready = True if guest is not None else None
+    wait_ready = True
 
     def settle() -> None:
         if guest is not None:
@@ -40,7 +41,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
             "retrying once with a fresh guest",
             file=sys.stderr,
         )
-        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
+        sb = rvisor.Sandbox.create(image=guest, wait=True)
         time.sleep(_GUEST_SIGTERM_RETRY_SETTLE_S)
         t0 = time.perf_counter()
         term = sb.terminate(grace_ms=grace_ms)
@@ -48,23 +49,24 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
         return sb, term, final, (time.perf_counter() - t0) * 1000.0, True
 
     def case_health_and_workers() -> str:
-        health = rvisor.health()
-        if not health.ok:
-            raise AssertionError(f"expected /healthz ok, got {health!r}")
-        workers = rvisor.workers()
-        return f"health={health.status}, workers={len(workers)}"
+        with rvisor.admin.AdminClient() as adm:
+            health = adm.health()
+            if not health.ok:
+                raise AssertionError(f"expected /healthz ok, got {health!r}")
+            workers = adm.list_workers()
+            return f"health={health.status}, workers={len(workers)}"
 
     def case_create_idempotent_get_list_terminate() -> str:
-        req_id = rvisor.generate_request_id()
+        req_id = generate_request_id()
         image = guest or rvisor.Image.ubuntu_slim()
         sb1 = rvisor.Sandbox.create(
             image=image,
-            tier=rvisor.JobTier.ON_DEMAND,
-            preemption_outcome=rvisor.PreemptionOutcome.MOVE,
+            tier="on-demand",
+            preemption_outcome="move",
             cpu_millis=500,
             memory_mib=256,
             request_id=req_id,
-            wait_ready=wait_ready,
+            wait=wait_ready,
         )
         terminated = False
         try:
@@ -93,7 +95,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
                 raise AssertionError(f"expected exit_count=1, got {final.exit.exit_count}")
 
             term2 = sb1.terminate()
-            if term2.status != rvisor.TerminateOutcome.ALREADY_EXITED:
+            if term2.status.value != "already_exited":
                 raise AssertionError(f"second terminate expected already_exited, got {term2.status}")
 
             return (
@@ -111,19 +113,19 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
         img = guest or rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
         with rvisor.Sandbox(
             image=img,
-            tier=rvisor.JobTier.SPOT,
-            preemption_outcome=rvisor.PreemptionOutcome.STOP,
+            tier="spot",
+            preemption_outcome="stop",
             cpu_millis=250,
             memory_mib=128,
-            wait_ready=wait_ready,
+            wait=wait_ready,
         ) as sb:
             settle()
             info = sb.status()
-            if info.tier is not None and info.tier != rvisor.JobTier.SPOT:
+            if info.tier is not None and info.tier.value != "spot":
                 raise AssertionError(f"expected spot tier, got {info.tier}")
             if (
                 info.preemption_outcome is not None
-                and info.preemption_outcome != rvisor.PreemptionOutcome.STOP
+                and info.preemption_outcome.value != "stop"
             ):
                 raise AssertionError(
                     f"expected preemption_outcome=stop, got {info.preemption_outcome}"
@@ -146,7 +148,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
         with app.run():
-            sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            sb = rvisor.Sandbox(image=guest, wait=wait_ready)
             settle()
             jid = sb.id
         final = rvisor.Sandbox.from_id(jid)
@@ -157,7 +159,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     def case_real_guest_ready_sigterm_exit0() -> str:
         assert guest is not None
         t0 = time.perf_counter()
-        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
+        sb = rvisor.Sandbox.create(image=guest, wait=True)
         create_to_ready_ms = (time.perf_counter() - t0) * 1000.0
         try:
             if sb.status().state != "running":

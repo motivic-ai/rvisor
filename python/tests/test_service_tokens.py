@@ -8,14 +8,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
-from rvisor import (
-    Client,
+from rvisor.admin import (
+    AdminClient as Client,
     IssuedServiceToken,
     RevokedServiceToken,
     ServiceAuthMode,
     ServiceTokenList,
     ServiceTokenMetadata,
-    rvisor,
 )
 
 
@@ -201,28 +200,26 @@ class ServiceTokensTest(unittest.TestCase):
                 self.assertIsInstance(revoked_svc, RevokedServiceToken)
                 self.assertTrue(revoked_svc.revoked)
 
-                # Also exercise via rvisor.tokens namespace
-                issued_ws = rvisor.tokens.issue_workspace_service_token(client=client)
+                issued_ws = client.issue_workspace_service_token()
                 self.assertEqual(issued_ws.scope, "workspace")
                 self.assertIsNone(issued_ws.service_id)
 
-                listed_ws = rvisor.tokens.list_workspace_service_tokens(tenant_id=9, client=client)
+                listed_ws = client.list_workspace_service_tokens(tenant_id=9)
                 self.assertEqual(listed_ws.tenant_id, 9)
                 self.assertEqual(len(listed_ws.tokens), 1)
 
-                revoked_ws = rvisor.tokens.revoke_workspace_service_token(
-                    "t-ws", tenant_id=9, client=client
+                revoked_ws = client.revoke_workspace_service_token(
+                    "t-ws", tenant_id=9
                 )
                 self.assertTrue(revoked_ws.revoked)
                 self.assertEqual(revoked_ws.token_id, "t-ws")
 
                 # Ingress route upsert with auth_mode
-                route = rvisor.ingress.upsert_route(
+                route = client.upsert_ingress_route(
                     "web.apps.rvisor.local",
                     job_id="job-0000000000000005",
                     port=8080,
-                    auth_mode=ServiceAuthMode.BEARER_TOKEN,
-                    client=client,
+                    auth_mode="bearer_token",
                 )
                 self.assertEqual(route.auth_mode, ServiceAuthMode.BEARER_TOKEN)
                 self.assertEqual(

@@ -14,8 +14,8 @@ import threading
 import time
 import unittest
 
-from rvisor import Client, ConsoleExit, ConsoleStart, Sandbox
-from rvisor.console import interact
+from rvisor import Client, Sandbox
+from rvisor.console import ConsoleExit, ConsoleStart, interact
 from rvisor.errors import ApiError, ConfigurationError, NotFoundError, TransportError
 
 API_KEY = "console-test-key"
@@ -264,7 +264,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_output_returns_bytes_and_offsets(self) -> None:
         sb = Sandbox.from_id("job-0000000000000001", client=self.client)
-        out = sb.output(offset=4)
+        out = sb.logs(offset=4)
         self.assertEqual((out.offset, out.next, out.data), (4, 10, b"456789"))
         self.assertEqual(self.stub.requests[-1][0], "/v1/sandboxes/job-0000000000000001/output?offset=4")
 

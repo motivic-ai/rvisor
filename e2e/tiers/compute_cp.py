@@ -18,6 +18,16 @@ from harness import (
     resolve_api_key,
     rvisor,
 )
+from rvisor.admin import AdminClient
+from rvisor.errors import (
+    RevisionConflictError,
+    TunnelConflictError,
+    TunnelGenerationConflictError,
+    TunnelGoneError,
+    TunnelNotTokenAuthError,
+    UnsupportedOperationError,
+)
+from rvisor.types import FunctionQueueSample
 
 _FUNCTION_CLEANUP_TIMEOUT_SECS = 10.0
 
@@ -40,7 +50,7 @@ def run_compute_control_plane_cases(
         fn_name = f"e2e-fn-pool-{tag}"
         queue_id = 1000 + (int(tag, 16) % 100_000)
         spec_digest = "a" * 64
-        with rvisor.Client() as client:
+        with AdminClient() as client:
             created_ok = False
             deleted_ok = False
             try:
@@ -50,7 +60,7 @@ def run_compute_control_plane_cases(
                         queue_id,
                         image=f"registry.local/{fn_name}:v1",
                         spec_digest=spec_digest,
-                        tier=rvisor.JobTier.SPOT,
+                        tier="spot",
                         cpu_millis=500,
                         memory_mib=256,
                         target_concurrency=2,
@@ -59,7 +69,7 @@ def run_compute_control_plane_cases(
                         queue_age_target_ms=250,
                     )
                 except rvisor.NotFoundError as exc:
-                    raise rvisor.UnsupportedOperationError(
+                    raise UnsupportedOperationError(
                         501,
                         f"control plane does not implement /v1/functions (HTTP 404: {exc.message})",
                     ) from exc
@@ -144,7 +154,7 @@ def run_compute_control_plane_cases(
     def case_function_revisions_scale_status_and_conflict() -> str:
         effective_spec = spec_digest or os.environ.get("RVISOR_SPEC_DIGEST")
         if not effective_spec:
-            raise rvisor.UnsupportedOperationError(
+            raise UnsupportedOperationError(
                 501,
                 "no seeded cold-boot spec_digest available for function replica scaling",
             )
@@ -152,22 +162,22 @@ def run_compute_control_plane_cases(
         queue_id = 2000 + (int(tag, 16) % 100_000)
         alt_queue_id = queue_id + 1
         tid = 60000 + secrets.randbelow(30000)
-        with rvisor.Client() as admin_client:
+        with AdminClient() as admin_client:
             try:
                 tenant = admin_client.create_tenant(
                     tid,
                     name=f"e2e-fn-rev-{tag}",
                     issue_key=True,
                 )
-            except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
-                raise rvisor.UnsupportedOperationError(
+            except (rvisor.NotFoundError, UnsupportedOperationError) as exc:
+                raise UnsupportedOperationError(
                     501,
                     f"control plane does not implement /v1/tenants for function revision test: {exc}",
                 ) from exc
             if not tenant.api_key:
                 raise AssertionError(f"create_tenant({tid}, issue_key=True) returned no api_key")
 
-            with rvisor.connect(api_url, api_key=tenant.api_key) as tenant_client:
+            with rvisor.Client(api_url, api_key=tenant.api_key) as tenant_client:
                 created_ok = False
                 deleted_ok = False
                 created_tid = tenant.tenant_id
@@ -178,7 +188,7 @@ def run_compute_control_plane_cases(
                             fn_name,
                             queue_id,
                             spec_digest=effective_spec,
-                            tier=rvisor.JobTier.SPOT,
+                            tier="spot",
                             cpu_millis=500,
                             memory_mib=256,
                             target_concurrency=2,
@@ -187,7 +197,7 @@ def run_compute_control_plane_cases(
                             max_replicas=4,
                         )
                     except rvisor.NotFoundError as exc:
-                        raise rvisor.UnsupportedOperationError(
+                        raise UnsupportedOperationError(
                             501,
                             f"control plane does not implement /v1/functions (HTTP 404: {exc.message})",
                         ) from exc
@@ -204,7 +214,7 @@ def run_compute_control_plane_cases(
                         )
 
                     now_ms = int(time.time() * 1000)
-                    up_sample = rvisor.FunctionQueueSample(
+                    up_sample = FunctionQueueSample(
                         queued=2,
                         in_flight=0,
                         oldest_queued_age_ms=50,
@@ -220,7 +230,7 @@ def run_compute_control_plane_cases(
                         )
                     except rvisor.ApiError as exc:
                         if exc.status in (403, 404, 503):
-                            raise rvisor.UnsupportedOperationError(
+                            raise UnsupportedOperationError(
                                 501,
                                 f"/v1/internal/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
                             ) from exc
@@ -259,7 +269,7 @@ def run_compute_control_plane_cases(
                             queue_object_id=alt_queue_id,
                             expected_revision=99,
                         )
-                    except rvisor.RevisionConflictError as exc:
+                    except RevisionConflictError as exc:
                         if exc.status != 409 or exc.next_revision != 2:
                             raise AssertionError(
                                 f"unexpected RevisionConflictError: status={exc.status}, next={exc.next_revision}"
@@ -269,7 +279,7 @@ def run_compute_control_plane_cases(
                             "expected RevisionConflictError for wrong expected_revision=99"
                         )
 
-                    down_sample = rvisor.FunctionQueueSample(
+                    down_sample = FunctionQueueSample(
                         queued=0,
                         in_flight=0,
                         oldest_queued_age_ms=0,
@@ -331,7 +341,7 @@ def run_compute_control_plane_cases(
                                 fn_name,
                                 1,
                                 0,
-                                rvisor.FunctionQueueSample(
+                                FunctionQueueSample(
                                     queued=0,
                                     in_flight=0,
                                     oldest_queued_age_ms=0,
@@ -368,7 +378,7 @@ def run_compute_control_plane_cases(
     def case_cron_triggers_control_plane_crud() -> str:
         cron_name = f"e2e-cron-{tag}"
         target_fn = f"e2e-fn-target-{tag}"
-        with rvisor.Client() as client:
+        with AdminClient() as client:
             created_ok = False
             deleted_ok = False
             try:
@@ -382,7 +392,7 @@ def run_compute_control_plane_cases(
                         enabled=True,
                     )
                 except rvisor.NotFoundError as exc:
-                    raise rvisor.UnsupportedOperationError(
+                    raise UnsupportedOperationError(
                         501,
                         f"control plane does not implement /v1/triggers/cron (HTTP 404: {exc.message})",
                     ) from exc
@@ -463,7 +473,7 @@ def run_compute_control_plane_cases(
     def case_version_endpoint_and_binary_version_header() -> str:
         status, headers, body = _http_request(api_url, "GET", "/v1/version")
         if status == 404:
-            raise rvisor.UnsupportedOperationError(
+            raise UnsupportedOperationError(
                 501,
                 "control plane does not implement /v1/version (HTTP 404)",
             )
@@ -511,7 +521,7 @@ def run_compute_control_plane_cases(
             json_body=create_payload,
         )
         if status == 404:
-            raise rvisor.UnsupportedOperationError(
+            raise UnsupportedOperationError(
                 501,
                 "control plane does not implement POST /v1/sandboxes (HTTP 404)",
             )
@@ -545,7 +555,7 @@ def run_compute_control_plane_cases(
                 json_body={"kind": "pty"},
             )
             if t_status == 404:
-                raise rvisor.UnsupportedOperationError(
+                raise UnsupportedOperationError(
                     501,
                     "control plane does not implement POST /v1/sandboxes/<id>/attach-ticket (HTTP 404)",
                 )
@@ -599,7 +609,7 @@ def run_compute_control_plane_cases(
 
     def case_workflows_control_plane_crud_and_run() -> str:
         wf_name = f"e2e-wf-{tag}"
-        with rvisor.Client() as client:
+        with AdminClient() as client:
             created_ok = False
             deleted_ok = False
             try:
@@ -613,7 +623,7 @@ def run_compute_control_plane_cases(
                         enabled=True,
                     )
                 except rvisor.NotFoundError as exc:
-                    raise rvisor.UnsupportedOperationError(
+                    raise UnsupportedOperationError(
                         501,
                         f"control plane does not implement /v1/workflows (HTTP 404: {exc.message})",
                     ) from exc
@@ -678,15 +688,15 @@ def run_compute_control_plane_cases(
 
     def case_bare_runtime_admin_only_enforcement() -> str:
         tid = 40000 + secrets.randbelow(50000)
-        with rvisor.Client() as client:
+        with AdminClient() as client:
             try:
                 tenant = client.create_tenant(
                     tid,
                     name=f"e2e-bare-check-{tag}",
                     issue_key=True,
                 )
-            except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
-                raise rvisor.UnsupportedOperationError(
+            except (rvisor.NotFoundError, UnsupportedOperationError) as exc:
+                raise UnsupportedOperationError(
                     501,
                     f"control plane does not implement /v1/tenants for bare-runtime check: {exc}",
                 ) from exc
@@ -710,7 +720,7 @@ def run_compute_control_plane_cases(
                     )
             except Exception:
                 pass
-            raise rvisor.UnsupportedOperationError(
+            raise UnsupportedOperationError(
                 501,
                 "unauthenticated mock server does not enforce bare-runtime restriction",
             )
@@ -737,7 +747,7 @@ def run_compute_control_plane_cases(
                 client.delete_snapshot(missing_digest)
             except rvisor.NotFoundError as exc:
                 if exc.status == 404 and exc.code == "not_found":
-                    raise rvisor.UnsupportedOperationError(
+                    raise UnsupportedOperationError(
                         501,
                         f"control plane does not implement DELETE /v1/snapshots/<hex64>: {exc}",
                     ) from exc
@@ -755,8 +765,8 @@ def run_compute_control_plane_cases(
         with rvisor.Client.from_env() as client:
             try:
                 sb_info = client.create_sandbox(request_id=secrets.token_hex(16))
-            except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
-                raise rvisor.UnsupportedOperationError(
+            except (rvisor.NotFoundError, UnsupportedOperationError) as exc:
+                raise UnsupportedOperationError(
                     501,
                     f"control plane does not implement POST /v1/sandboxes: {exc}",
                 ) from exc
@@ -771,7 +781,7 @@ def run_compute_control_plane_cases(
                     t1 = sb.tunnel(port)
                 except rvisor.ApiError as exc:
                     if exc.status in (404, 405):
-                        raise rvisor.UnsupportedOperationError(
+                        raise UnsupportedOperationError(
                             501,
                             "control plane does not implement /v1/sandboxes/<id>/tunnels",
                         ) from exc
@@ -800,10 +810,10 @@ def run_compute_control_plane_cases(
                 # Conflicting exposure raises TunnelConflictError with current and changes nothing.
                 try:
                     sb.tunnel(port, public=True)
-                except rvisor.TunnelConflictError as exc:
+                except TunnelConflictError as exc:
                     if (
                         exc.current.tunnel_id != t1.tunnel_id
-                        or exc.current.auth != rvisor.TunnelAuth.TOKEN
+                        or exc.current.auth.value != "token"
                     ):
                         raise AssertionError(
                             f"unexpected TunnelConflictError.current: {exc.current!r}"
@@ -829,7 +839,7 @@ def run_compute_control_plane_cases(
                 # Rotating from a mismatched generation raises TunnelGenerationConflictError with current.
                 try:
                     client.rotate_tunnel(sb.id, port, t1.tunnel_id, 99)
-                except rvisor.TunnelGenerationConflictError as exc:
+                except TunnelGenerationConflictError as exc:
                     if (
                         exc.current.tunnel_id != t1.tunnel_id
                         or exc.current.generation != 2
@@ -847,7 +857,7 @@ def run_compute_control_plane_cases(
                 public_tunnel_created = True
                 try:
                     pub_t.rotate()
-                except rvisor.TunnelNotTokenAuthError:
+                except TunnelNotTokenAuthError:
                     pass
                 else:
                     raise AssertionError(
@@ -865,7 +875,7 @@ def run_compute_control_plane_cases(
                     raise AssertionError(f"expected stale t2.stop() == False for {t2!r}")
                 try:
                     t2.refresh()
-                except rvisor.TunnelGoneError:
+                except TunnelGoneError:
                     pass
                 else:
                     raise AssertionError(

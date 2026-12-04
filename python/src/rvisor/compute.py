@@ -58,7 +58,13 @@ from .data import (
 )
 from .data_client import DataClient
 from .errors import FutureError, FutureResolvedError, RvisorError
-from .types import JobRuntime, JobTier
+from .types import (
+    AuthModeLiteral,
+    JobRuntime,
+    JobTier,
+    RuntimeLiteral,
+    TierLiteral,
+)
 
 _T = TypeVar("_T")
 
@@ -68,29 +74,29 @@ _T = TypeVar("_T")
 # ---------------------------------------------------------------------------
 
 
-def validate_schedule(
-    schedule: str | JobTier,
+def validate_tier(
+    tier: str | JobTier,
     *,
     within: float | None = None,
 ) -> tuple[JobTier, float | None]:
-    """Validate scheduling tier (`on-demand`, `spot`, `batch`) and optional `within` start bound."""
-    tier = JobTier.coerce(schedule)
+    """Validate compute tier (`on-demand`, `spot`, `batch`) and optional `within` start bound."""
+    resolved = JobTier.coerce(tier)
     if within is not None:
         if isinstance(within, bool) or not isinstance(within, (int, float)):
             raise ValueError(f"within must be a positive number of seconds, got {type(within).__name__}")
         within_f = float(within)
         if not math.isfinite(within_f) or within_f <= 0.0:
             raise ValueError(f"within must be finite and > 0 seconds, got {within!r}")
-        if tier != JobTier.BATCH:
+        if resolved != JobTier.BATCH:
             raise ValueError(
-                f"within={within!r} is only valid with schedule='batch' (got schedule={tier.value!r})"
+                f"within={within!r} is only valid with tier='batch' (got tier={resolved.value!r})"
             )
-        return tier, within_f
-    return tier, None
+        return resolved, within_f
+    return resolved, None
 
 
 def resolve_effective_tier(
-    schedule: str | JobTier,
+    tier: str | JobTier,
     *,
     within: float | None,
     submitted_at: float,
@@ -99,14 +105,14 @@ def resolve_effective_tier(
 ) -> JobTier:
     """Resolve the active placement tier for a job at `now`.
 
-    Per Issue #210: `within` bounds when a `batch` job starts (not when it ends).
+    `within` bounds when a `batch` job starts (not when it ends).
     If `within` runs out while the fleet is still busy, the batch job starts as `spot`.
     """
-    tier, within_s = validate_schedule(schedule, within=within)
-    if tier == JobTier.BATCH and fleet_busy and within_s is not None:
+    resolved, within_s = validate_tier(tier, within=within)
+    if resolved == JobTier.BATCH and fleet_busy and within_s is not None:
         if (now - submitted_at) >= within_s:
             return JobTier.SPOT
-    return tier
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -456,13 +462,13 @@ class ServiceSpec:
     load_factor_pct: int = 125
     exposure_mode: ExposureMode = ExposureMode.SHARED_PROXY
     per_request_router: bool = True
-    drain_timeout_ms: int = 30_000
+    drain_timeout: float = 30.0
     scale_from_zero: ScaleFromZeroConfig = field(default_factory=ScaleFromZeroConfig)
     auth_mode: AuthMode = AuthMode.PUBLIC
     min_replicas: int = 0
     max_replicas: int = 16
     target_in_flight: int = 32
-    schedule: JobTier = JobTier.ON_DEMAND
+    tier: JobTier = JobTier.ON_DEMAND
     runtime: JobRuntime = JobRuntime.RVISOR
     image: Any = None
     cpu_millis: int = 1000
@@ -477,7 +483,7 @@ class ServiceSpec:
         object.__setattr__(self, "balancing_policy", policy)
         object.__setattr__(self, "exposure_mode", ExposureMode.coerce(self.exposure_mode))
         object.__setattr__(self, "auth_mode", AuthMode.coerce(self.auth_mode))
-        object.__setattr__(self, "schedule", JobTier.coerce(self.schedule))
+        object.__setattr__(self, "tier", JobTier.coerce(self.tier))
         object.__setattr__(self, "runtime", JobRuntime.coerce(self.runtime))
         if policy == BalancingPolicy.BOUNDED_CONSISTENT_HASH:
             if not self.hash_key_source:
@@ -490,8 +496,9 @@ class ServiceSpec:
             object.__setattr__(self, "hash_key_source", _validate_hash_key_source(self.hash_key_source))
         if self.load_factor_pct < 100:
             raise ValueError(f"load_factor_pct must be >= 100, got {self.load_factor_pct}")
-        if self.drain_timeout_ms < 0:
-            raise ValueError(f"drain_timeout_ms must be >= 0, got {self.drain_timeout_ms}")
+        if isinstance(self.drain_timeout, bool) or not math.isfinite(float(self.drain_timeout)) or float(self.drain_timeout) < 0.0:
+            raise ValueError(f"drain_timeout must be finite and >= 0, got {self.drain_timeout!r}")
+        object.__setattr__(self, "drain_timeout", float(self.drain_timeout))
         if self.min_replicas < 0 or self.max_replicas < max(1, self.min_replicas):
             raise ValueError(
                 f"invalid replica bounds: min_replicas={self.min_replicas}, max_replicas={self.max_replicas}"
@@ -513,13 +520,13 @@ class ServiceSpec:
             "balancing": policy_obj,
             "exposure_mode": self.exposure_mode.value,
             "per_request_router": self.per_request_router,
-            "drain_timeout_ms": self.drain_timeout_ms,
+            "drain_timeout_ms": int(round(self.drain_timeout * 1000.0)),
             "scale_from_zero": self.scale_from_zero.to_dict(),
             "auth_mode": self.auth_mode.value,
             "min_replicas": self.min_replicas,
             "max_replicas": self.max_replicas,
             "target_in_flight": self.target_in_flight,
-            "schedule": self.schedule.value,
+            "tier": self.tier.value,
             "runtime": self.runtime.value,
             "cpu_millis": self.cpu_millis,
             "memory_mib": self.memory_mib,
@@ -695,6 +702,57 @@ class FunctionCall:
         return _wait().__await__()
 
 
+class _FunctionOptionsProxy:
+    """Invocation handle returned by `fn.with_options(timeout=..., tier=..., within=...)`."""
+
+    def __init__(
+        self,
+        handle: FunctionHandle,
+        *,
+        timeout: float | None = 30.0,
+        tier: TierLiteral | JobTier | None = None,
+        within: float | None = None,
+        data_client: DataClient | None = None,
+    ) -> None:
+        self._handle = handle
+        self._timeout = timeout
+        self._tier = tier
+        self._within = within
+        self._data_client = data_client
+
+    def with_options(
+        self,
+        *,
+        timeout: float | None = None,
+        tier: TierLiteral | JobTier | None = None,
+        within: float | None = None,
+        data_client: DataClient | None = None,
+    ) -> _FunctionOptionsProxy:
+        return _FunctionOptionsProxy(
+            self._handle,
+            timeout=self._timeout if timeout is None else timeout,
+            tier=self._tier if tier is None else tier,
+            within=self._within if within is None else within,
+            data_client=self._data_client if data_client is None else data_client,
+        )
+
+    def spawn(self, *args: Any, **kwargs: Any) -> FunctionCall:
+        return self._handle._spawn_with_options(
+            args,
+            kwargs,
+            tier=self._tier,
+            within=self._within,
+            data_client=self._data_client,
+        )
+
+    def remote(self, *args: Any, **kwargs: Any) -> Any:
+        return self.spawn(*args, **kwargs).get(timeout=self._timeout)
+
+    def map(self, items: Iterable[Any]) -> list[Any]:
+        calls = [self.spawn(item) for item in items]
+        return [c.get(timeout=self._timeout) for c in calls]
+
+
 class FunctionHandle:
     """Modal-style remote function (`@rvisor.Function()` ephemeral or `@app.function()` deployed).
 
@@ -709,21 +767,21 @@ class FunctionHandle:
         *,
         name: str | None = None,
         app: Any = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
         image: Any = None,
-        trigger: Cron | None = None,
+        schedule: Cron | None = None,
         serialize: str = "pickle",
         cpu_millis: int = 1000,
         memory_mib: int = 512,
         auto_worker: bool = True,
         worker_concurrency: int = 4,
     ) -> None:
-        tier, within_s = validate_schedule(schedule, within=within)
+        resolved_tier, within_s = validate_tier(tier, within=within)
         rt = JobRuntime.coerce(runtime)
-        if trigger is not None and not isinstance(trigger, Cron):
-            raise TypeError(f"trigger must be a Cron instance, got {type(trigger).__name__}")
+        if schedule is not None and not isinstance(schedule, Cron):
+            raise TypeError(f"schedule must be a Cron instance, got {type(schedule).__name__}")
         if worker_concurrency < 1:
             raise ValueError(f"worker_concurrency must be >= 1, got {worker_concurrency}")
 
@@ -732,11 +790,11 @@ class FunctionHandle:
         self.ephemeral = app is None
         self.name = name or getattr(fn, "__name__", "anonymous")
         self.qualified_name = f"{app.name}.{self.name}" if app is not None else self.name
-        self.schedule = tier
+        self.tier = resolved_tier
         self.within = within_s
         self.runtime = rt
         self.image = image
-        self.trigger = trigger
+        self.schedule = schedule
         self.serialize = _validate_serialize(serialize)
         self.cpu_millis = int(cpu_millis)
         self.memory_mib = int(memory_mib)
@@ -921,34 +979,51 @@ class FunctionHandle:
             for t in threads:
                 t.join(timeout=2.0)
 
-    def spawn(
+    def with_options(
         self,
-        *args: Any,
-        _schedule: str | JobTier | None = None,
-        _within: float | None = None,
-        _data_client: DataClient | None = None,
-        **kwargs: Any,
+        *,
+        timeout: float | None = 30.0,
+        tier: TierLiteral | JobTier | None = None,
+        within: float | None = None,
+        data_client: DataClient | None = None,
+    ) -> _FunctionOptionsProxy:
+        """Return a bound handle overriding per-call `timeout`, `tier`, or `within`."""
+        return _FunctionOptionsProxy(
+            self,
+            timeout=timeout,
+            tier=tier,
+            within=within,
+            data_client=data_client,
+        )
+
+    def _spawn_with_options(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        tier: TierLiteral | JobTier | None = None,
+        within: float | None = None,
+        data_client: DataClient | None = None,
     ) -> FunctionCall:
-        """Enqueue an invocation on `rvisor-infra-data` and return a `FunctionCall` immediately."""
-        tier, within_s = validate_schedule(
-            self.schedule if _schedule is None else _schedule,
-            within=self.within if _within is None else _within,
+        resolved_tier, within_s = validate_tier(
+            self.tier if tier is None else tier,
+            within=self.within if within is None else within,
         )
         args_bytes = _encode_call_args(args, kwargs, self.serialize)
-        q, dc, cache_key = self._get_queue(data_client=_data_client)
+        q, dc, cache_key = self._get_queue(data_client=data_client)
         f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": dc}
         if self._app is not None:
             f_kwargs["app"] = self._app
-        handle, control = Future(**f_kwargs)
+        fut = Future(**f_kwargs)
         call_id = f"call-{secrets.token_hex(8)}"
         envelope = pickle.dumps(
             {
                 "call_id": call_id,
                 "function": self.qualified_name,
-                "future_oid": control.object_id,
-                "write_token": control.write_token,
+                "future_oid": fut.object_id,
+                "write_token": fut.write_token,
                 "args_bytes": args_bytes,
-                "schedule": tier.value,
+                "tier": resolved_tier.value,
                 "within_s": within_s,
                 "runtime": self.runtime.value,
                 "submitted_at": time.time(),
@@ -959,50 +1034,26 @@ class FunctionHandle:
         self._ensure_auto_worker(q, dc, cache_key)
         return FunctionCall(
             call_id=call_id,
-            future_handle=handle,
+            future_handle=fut.read_handle(),
             serialize=self.serialize,
             function_name=self.qualified_name,
         )
 
-    def remote(
-        self,
-        *args: Any,
-        _timeout: float | None = 30.0,
-        _schedule: str | JobTier | None = None,
-        _within: float | None = None,
-        _data_client: DataClient | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Invoke remotely and block until the result is returned (or raise `FutureError`)."""
-        call = self.spawn(
-            *args,
-            _schedule=_schedule,
-            _within=_within,
-            _data_client=_data_client,
-            **kwargs,
-        )
-        return call.get(timeout=_timeout)
+    def spawn(self, *args: Any, **kwargs: Any) -> FunctionCall:
+        """Enqueue an invocation on `rvisor-infra-data` and return a `FunctionCall` immediately."""
+        return self._spawn_with_options(args, kwargs)
 
-    def map(
-        self,
-        items: Iterable[Any],
-        *,
-        _timeout: float | None = 30.0,
-        _schedule: str | JobTier | None = None,
-        _within: float | None = None,
-        _data_client: DataClient | None = None,
-    ) -> list[Any]:
+    def remote(self, *args: Any, **kwargs: Any) -> Any:
+        """Invoke remotely and block until the result is returned (or raise `FutureError`).
+
+        Use `fn.with_options(timeout=..., tier=...).remote(...)` to override invocation options.
+        """
+        return self.spawn(*args, **kwargs).get(timeout=30.0)
+
+    def map(self, items: Iterable[Any]) -> list[Any]:
         """Fan out invocations across `items` concurrently and return results in input order."""
-        calls = [
-            self.spawn(
-                item,
-                _schedule=_schedule,
-                _within=_within,
-                _data_client=_data_client,
-            )
-            for item in items
-        ]
-        return [c.get(timeout=_timeout) for c in calls]
+        calls = [self.spawn(item) for item in items]
+        return [c.get(timeout=30.0) for c in calls]
 
     def local(self, *args: Any, **kwargs: Any) -> _T:
         """Execute the underlying Python function directly in-process."""
@@ -1021,13 +1072,13 @@ class FunctionHandle:
             "qualified_name": self.qualified_name,
             "app_name": self._app.name if self._app is not None else None,
             "ephemeral": self.ephemeral,
-            "schedule": self.schedule.value,
+            "tier": self.tier.value,
             "within_s": self.within,
             "runtime": self.runtime.value,
             "serialize": self.serialize,
             "cpu_millis": self.cpu_millis,
             "memory_mib": self.memory_mib,
-            "trigger": self.trigger.to_dict() if self.trigger is not None else None,
+            "schedule": self.schedule.to_dict() if self.schedule is not None else None,
         }
 
 
@@ -1071,7 +1122,7 @@ class WorkflowRunStatus:
     workflow_name: str
     app_name: str | None
     state: str  # "pending" | "running" | "paused" | "completed" | "failed" | "cancelled"
-    schedule: str
+    tier: str
     within_s: float | None
     runtime: str
     attempt: int
@@ -1082,9 +1133,6 @@ class WorkflowRunStatus:
     steps: Mapping[str, StepRecord]
     output_bytes: bytes | None = None
     error: str | None = None
-    future_object_id: int = 0
-    future_read_token: int = 0
-    future_write_token: int = 0
     args_bytes: bytes = b""
     serialize: str = "pickle"
 
@@ -1098,14 +1146,15 @@ class WorkflowRunStatus:
         return tuple(k for k, s in self.steps.items() if s.state == "completed")
 
 
-def _encode_run_status(st: WorkflowRunStatus) -> bytes:
+def _encode_run_envelope(st: WorkflowRunStatus, future_meta: tuple[int, int, int]) -> bytes:
+    f_oid, f_rtok, f_wtok = future_meta
     return pickle.dumps(
         {
             "run_id": st.run_id,
             "workflow_name": st.workflow_name,
             "app_name": st.app_name,
             "state": st.state,
-            "schedule": st.schedule,
+            "tier": st.tier,
             "within_s": st.within_s,
             "runtime": st.runtime,
             "attempt": st.attempt,
@@ -1128,9 +1177,9 @@ def _encode_run_status(st: WorkflowRunStatus) -> bytes:
             },
             "output_bytes": st.output_bytes,
             "error": st.error,
-            "future_object_id": st.future_object_id,
-            "future_read_token": st.future_read_token,
-            "future_write_token": st.future_write_token,
+            "_future_object_id": f_oid,
+            "_future_read_token": f_rtok,
+            "_future_write_token": f_wtok,
             "args_bytes": st.args_bytes,
             "serialize": st.serialize,
         },
@@ -1138,7 +1187,7 @@ def _encode_run_status(st: WorkflowRunStatus) -> bytes:
     )
 
 
-def _decode_run_status(raw: bytes) -> WorkflowRunStatus:
+def _decode_run_envelope(raw: bytes) -> tuple[WorkflowRunStatus, tuple[int, int, int]]:
     d = pickle.loads(raw)
     steps = {
         k: StepRecord(
@@ -1153,12 +1202,12 @@ def _decode_run_status(raw: bytes) -> WorkflowRunStatus:
         )
         for k, v in d["steps"].items()
     }
-    return WorkflowRunStatus(
+    st = WorkflowRunStatus(
         run_id=d["run_id"],
         workflow_name=d["workflow_name"],
         app_name=d["app_name"],
         state=d["state"],
-        schedule=d["schedule"],
+        tier=d["tier"],
         within_s=d["within_s"],
         runtime=d["runtime"],
         attempt=int(d["attempt"]),
@@ -1169,12 +1218,19 @@ def _decode_run_status(raw: bytes) -> WorkflowRunStatus:
         steps=steps,
         output_bytes=d["output_bytes"],
         error=d["error"],
-        future_object_id=int(d["future_object_id"]),
-        future_read_token=int(d.get("future_read_token", 0)),
-        future_write_token=int(d["future_write_token"]),
         args_bytes=d["args_bytes"],
         serialize=d["serialize"],
     )
+    meta = (
+        int(d["_future_object_id"]),
+        int(d["_future_read_token"]),
+        int(d["_future_write_token"]),
+    )
+    return st, meta
+
+
+def _decode_run_status(raw: bytes) -> WorkflowRunStatus:
+    return _decode_run_envelope(raw)[0]
 
 
 _STEP_ERR_PAUSED = 1001
@@ -1260,17 +1316,17 @@ class StepHandle:
         *,
         name: str | None = None,
         app: Any = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
         retry_policy: RetryPolicy | None = None,
         serialize: str = "pickle",
     ) -> None:
-        tier, within_s = validate_schedule(schedule, within=within)
+        resolved_tier, within_s = validate_tier(tier, within=within)
         self._fn = fn
         self._app = app
         self.name = name or getattr(fn, "__name__", "step")
-        self.schedule = tier
+        self.tier = resolved_tier
         self.within = within_s
         self.runtime = JobRuntime.coerce(runtime)
         self.retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
@@ -1372,36 +1428,36 @@ class StepHandle:
         f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": run._data_client}
         if run._workflow._app is not None:
             f_kwargs["app"] = run._workflow._app
-        handle, control = Future(**f_kwargs)
+        fut = Future(**f_kwargs)
 
         def _worker() -> None:
             try:
                 val = self._run_with_journal(ctx, step_key, args, kwargs)
                 try:
-                    control.result(_encode_result_value(val, self.serialize))
+                    fut.result(_encode_result_value(val, self.serialize))
                 except FutureResolvedError:
                     pass
             except _WorkflowPausedSignal:
                 try:
-                    control.err("workflow run paused", error_code=_STEP_ERR_PAUSED)
+                    fut.err("workflow run paused", error_code=_STEP_ERR_PAUSED)
                 except FutureResolvedError:
                     pass
             except _WorkflowCancelledSignal:
                 try:
-                    control.err("workflow run cancelled", error_code=_STEP_ERR_CANCELLED)
+                    fut.err("workflow run cancelled", error_code=_STEP_ERR_CANCELLED)
                 except FutureResolvedError:
                     pass
             except BaseException as exc:
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 try:
-                    control.err(exc)
+                    fut.err(exc)
                 except FutureResolvedError:
                     pass
 
         copied = copy_context()
         run._executor.submit(copied.run, _worker)
-        return StepCall(step_key=step_key, future_handle=handle, serialize=self.serialize)
+        return StepCall(step_key=step_key, future_handle=fut.read_handle(), serialize=self.serialize)
 
 
 class WorkflowRun:
@@ -1439,17 +1495,20 @@ class WorkflowRun:
     def _cas_update(
         self,
         mutator: Callable[[WorkflowRunStatus], tuple[WorkflowRunStatus | None, Any]],
+        *,
+        new_future_meta: Callable[[WorkflowRunStatus, tuple[int, int, int]], tuple[int, int, int]] | None = None,
     ) -> tuple[WorkflowRunStatus, Any]:
         """CAS retry loop on `summary_dict[run_id]` until committed or no-op."""
         for _ in range(64):
             raw = self._summary_dict.get(self.run_id)
             if raw is None:
                 raise KeyError(f"workflow run {self.run_id!r} not found")
-            cur = _decode_run_status(raw)
+            cur, cur_meta = _decode_run_envelope(raw)
             updated, extra = mutator(cur)
             if updated is None:
                 return cur, extra
-            new_raw = _encode_run_status(updated)
+            next_meta = cur_meta if new_future_meta is None else new_future_meta(cur, cur_meta)
+            new_raw = _encode_run_envelope(updated, next_meta)
             cas_res = self._summary_dict.cas(self.run_id, expected=raw, new_value=new_raw)
             if cas_res.swapped:
                 return updated, extra
@@ -1653,11 +1712,19 @@ class WorkflowRun:
             self._runner_threads.append(t)
         t.start()
 
-    def wait(self, *, timeout: float | None = 30.0) -> Any:
-        """Wait for the workflow run to finish and return its decoded output (or raise `FutureError`)."""
+    def get(self, *, timeout: float | None = 30.0) -> Any:
+        """Block until the workflow run finishes and return its decoded output (or raise `FutureError`)."""
         raw = self._future_handle.get(timeout=timeout)
         st = self.status()
         return _decode_result_value(raw, st.serialize)
+
+    def wait(self, *, timeout: float | None = 30.0) -> WorkflowRunStatus:
+        """Block until the workflow run finishes and return its final `WorkflowRunStatus`."""
+        try:
+            self._future_handle.get(timeout=timeout)
+        except FutureError:
+            pass
+        return self.status()
 
     def pause(self) -> WorkflowRunStatus:
         """Pause the workflow run at the next step boundary without losing committed steps."""
@@ -1674,17 +1741,13 @@ class WorkflowRun:
     def resume(self) -> WorkflowRunStatus:
         """Resume a paused (or failed) workflow run, carrying all committed step results forward."""
         now_ms = int(time.time() * 1000)
-        allocated: tuple[FutureHandle, FutureControl] | None = None
+        allocated: Future | None = None
 
-        def mutate(st: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, tuple[bool, tuple[FutureHandle, FutureControl] | None]]:
+        def mutate(st: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, tuple[bool, Future | None]]:
             nonlocal allocated
             if st.state not in ("paused", "failed"):
                 return None, (False, None)
-            # If resuming after a previous failure, allocate a fresh completion Future once.
-            f_oid = st.future_object_id
-            f_rtok = st.future_read_token
-            f_wtok = st.future_write_token
-            used_alloc: tuple[FutureHandle, FutureControl] | None = None
+            used_alloc: Future | None = None
             if st.state == "failed":
                 if allocated is None:
                     f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": self._data_client}
@@ -1692,9 +1755,6 @@ class WorkflowRun:
                         f_kwargs["app"] = self._workflow._app
                     allocated = Future(**f_kwargs)
                 used_alloc = allocated
-                f_oid = used_alloc[1].object_id
-                f_rtok = used_alloc[0].read_token
-                f_wtok = used_alloc[1].write_token
             return (
                 replace(
                     st,
@@ -1703,17 +1763,20 @@ class WorkflowRun:
                     updated_at_unix_ms=now_ms,
                     output_bytes=None,
                     error=None,
-                    future_object_id=f_oid,
-                    future_read_token=f_rtok,
-                    future_write_token=f_wtok,
                 ),
                 (True, used_alloc),
             )
 
-        updated, (restarted, new_fut) = self._cas_update(mutate)
+        def update_meta(cur: WorkflowRunStatus, cur_meta: tuple[int, int, int]) -> tuple[int, int, int]:
+            if cur.state == "failed" and allocated is not None:
+                return (allocated.object_id, allocated.read_token, allocated.write_token)
+            return cur_meta
+
+        updated, (restarted, new_fut) = self._cas_update(mutate, new_future_meta=update_meta)
         if restarted:
             if new_fut is not None:
-                self._future_handle, self._future_control = new_fut
+                self._future_handle = new_fut.read_handle()
+                self._future_control = new_fut._control
             self._launch_body(updated.attempt)
         return updated
 
@@ -1752,7 +1815,7 @@ class WorkflowRun:
         )
         return self._workflow._start_with_initial_steps(
             args_bytes=new_args_bytes,
-            schedule=cur.schedule,
+            tier=cur.tier,
             within=cur.within_s,
             run_id=run_id,
             parent_run_id=self.run_id,
@@ -1807,24 +1870,24 @@ class WorkflowHandle:
         *,
         name: str | None = None,
         app: Any = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
-        trigger: Cron | None = None,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        schedule: Cron | None = None,
         serialize: str = "pickle",
     ) -> None:
-        tier, within_s = validate_schedule(schedule, within=within)
-        if trigger is not None and not isinstance(trigger, Cron):
-            raise TypeError(f"trigger must be a Cron instance, got {type(trigger).__name__}")
+        resolved_tier, within_s = validate_tier(tier, within=within)
+        if schedule is not None and not isinstance(schedule, Cron):
+            raise TypeError(f"schedule must be a Cron instance, got {type(schedule).__name__}")
         self._fn = fn
         self._app = app
         self.ephemeral = app is None
         self.name = name or getattr(fn, "__name__", "workflow")
         self.qualified_name = f"{app.name}.{self.name}" if app is not None else self.name
-        self.schedule = tier
+        self.tier = resolved_tier
         self.within = within_s
         self.runtime = JobRuntime.coerce(runtime)
-        self.trigger = trigger
+        self.schedule = schedule
         self.serialize = _validate_serialize(serialize)
         self.__name__ = getattr(fn, "__name__", self.name)
         self.__doc__ = getattr(fn, "__doc__", None)
@@ -1913,17 +1976,17 @@ class WorkflowHandle:
         raw = summary_dict.get(run_id)
         if raw is None:
             return None
-        st = _decode_run_status(raw)
+        st, (f_oid, f_rtok, f_wtok) = _decode_run_envelope(raw)
         handle = FutureHandle(
-            object_id=st.future_object_id,
-            read_token=st.future_read_token,
+            object_id=f_oid,
+            read_token=f_rtok,
             codec="bytes",
             data_client=dc,
         )
         ctrl = FutureControl(
             client=dc,
-            object_id=st.future_object_id,
-            write_token=st.future_write_token,
+            object_id=f_oid,
+            write_token=f_wtok,
             codec="bytes",
         )
         run = WorkflowRun(
@@ -1942,7 +2005,7 @@ class WorkflowHandle:
         self,
         *,
         args_bytes: bytes,
-        schedule: str | JobTier,
+        tier: str | JobTier,
         within: float | None,
         run_id: str | None,
         parent_run_id: str | None,
@@ -1951,20 +2014,20 @@ class WorkflowHandle:
         initial_state: str,
         data_client: DataClient | None = None,
     ) -> tuple[WorkflowRun, tuple[int, int]]:
-        tier, within_s = validate_schedule(schedule, within=within)
+        resolved_tier, within_s = validate_tier(tier, within=within)
         summary_dict, journal_ring, _, dc, cache_key = self._get_stores(data_client=data_client)
         rid = run_id or f"run-{secrets.token_hex(8)}"
         f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": dc}
         if self._app is not None:
             f_kwargs["app"] = self._app
-        handle, control = Future(**f_kwargs)
+        fut = Future(**f_kwargs)
         now_ms = int(time.time() * 1000)
         init_status = WorkflowRunStatus(
             run_id=rid,
             workflow_name=self.qualified_name,
             app_name=self._app.name if self._app is not None else None,
             state=initial_state,
-            schedule=tier.value,
+            tier=resolved_tier.value,
             within_s=within_s,
             runtime=self.runtime.value,
             attempt=1,
@@ -1975,16 +2038,16 @@ class WorkflowHandle:
             steps=dict(initial_steps),
             output_bytes=None,
             error=None,
-            future_object_id=control.object_id,
-            future_read_token=handle.read_token,
-            future_write_token=control.write_token,
             args_bytes=args_bytes,
             serialize=self.serialize,
         )
-        cas_res = summary_dict.cas(rid, expected=ABSENT, new_value=_encode_run_status(init_status))
+        meta = (fut.object_id, fut.read_token, fut.write_token)
+        cas_res = summary_dict.cas(
+            rid, expected=ABSENT, new_value=_encode_run_envelope(init_status, meta)
+        )
         if not cas_res.swapped:
             try:
-                control.delete()
+                fut.destroy()
             except RvisorError:
                 pass
             raise ValueError(f"workflow run_id {rid!r} already exists")
@@ -1995,8 +2058,8 @@ class WorkflowHandle:
             summary_dict=summary_dict,
             journal_ring=journal_ring,
             data_client=dc,
-            future_handle=handle,
-            future_control=control,
+            future_handle=fut.read_handle(),
+            future_control=fut._control,
         )
         return run, cache_key
 
@@ -2004,7 +2067,7 @@ class WorkflowHandle:
         self,
         *,
         args_bytes: bytes,
-        schedule: str | JobTier,
+        tier: str | JobTier,
         within: float | None,
         run_id: str | None,
         parent_run_id: str | None,
@@ -2015,7 +2078,7 @@ class WorkflowHandle:
     ) -> WorkflowRun:
         run, cache_key = self._create_run_record(
             args_bytes=args_bytes,
-            schedule=schedule,
+            tier=tier,
             within=within,
             run_id=run_id,
             parent_run_id=parent_run_id,
@@ -2032,7 +2095,7 @@ class WorkflowHandle:
     def start(
         self,
         *args: Any,
-        schedule: str | JobTier | None = None,
+        tier: TierLiteral | JobTier | None = None,
         within: float | None = None,
         run_id: str | None = None,
         firing_id: str | None = None,
@@ -2040,11 +2103,11 @@ class WorkflowHandle:
         _data_client: DataClient | None = None,
         **kwargs: Any,
     ) -> WorkflowRun:
-        """Start a new durable `WorkflowRun` (defaults to `schedule='spot'`)."""
+        """Start a new durable `WorkflowRun` (defaults to `tier='spot'`)."""
         args_bytes = _encode_call_args(args, kwargs, self.serialize)
         return self._start_with_initial_steps(
             args_bytes=args_bytes,
-            schedule=self.schedule if schedule is None else schedule,
+            tier=self.tier if tier is None else tier,
             within=self.within if within is None else within,
             run_id=run_id,
             parent_run_id=None,
@@ -2084,39 +2147,30 @@ class WorkflowHandle:
         self,
         scheduled_unix_sec: int,
         *args: Any,
-        schedule: str | JobTier | None = None,
+        tier: TierLiteral | JobTier | None = None,
         within: float | None = None,
         _data_client: DataClient | None = None,
         **kwargs: Any,
     ) -> WorkflowRun:
-        """Fire this workflow's `Cron` trigger for `scheduled_unix_sec`.
-
-        Respects the two orthogonal `Cron` settings independently:
-        - `at_least_once`: deduplicates `(qualified_name, scheduled_unix_sec)` via CAS on
-          `firing_id` (only after persisting the candidate run record so concurrent same-slot
-          callers never observe a missing run or poison the slot on validation errors).
-        - `cancel_existing_run`: if True, cancels any still-running prior cron run tracked in
-          `cron_dict` (working across frames and processes) before starting the new firing;
-          if False, lets prior runs continue concurrently.
-        """
-        if self.trigger is None:
-            raise ValueError(f"workflow {self.qualified_name!r} has no Cron trigger configured")
-        eff_schedule = self.schedule if schedule is None else schedule
+        """Fire this workflow's `Cron` schedule for `scheduled_unix_sec`."""
+        if self.schedule is None:
+            raise ValueError(f"workflow {self.qualified_name!r} has no Cron schedule configured")
+        eff_tier = self.tier if tier is None else tier
         eff_within = self.within if within is None else within
-        validate_schedule(eff_schedule, within=eff_within)
+        validate_tier(eff_tier, within=eff_within)
         args_bytes = _encode_call_args(args, kwargs, self.serialize)
 
         summary_dict, journal_ring, cron_dict, dc, cache_key = self._get_stores(
             data_client=_data_client
         )
-        fid = self.trigger.firing_id(self.qualified_name, int(scheduled_unix_sec))
+        fid = self.schedule.firing_id(self.qualified_name, int(scheduled_unix_sec))
         candidate_run_id = f"run-{secrets.token_hex(8)}"
 
         # Persist the candidate run record in `summary_dict` BEFORE publishing `candidate_run_id`
         # into `cron_dict[fid]` so a concurrent CAS loser can always reattach cleanly.
         candidate_run, cache_key = self._create_run_record(
             args_bytes=args_bytes,
-            schedule=eff_schedule,
+            tier=eff_tier,
             within=eff_within,
             run_id=candidate_run_id,
             parent_run_id=None,
@@ -2126,7 +2180,7 @@ class WorkflowHandle:
             data_client=dc,
         )
 
-        if self.trigger.at_least_once:
+        if self.schedule.at_least_once:
             cas_res = cron_dict.cas(
                 fid,
                 expected=ABSENT,
@@ -2158,7 +2212,7 @@ class WorkflowHandle:
                     raise KeyError(f"workflow run {existing_rid!r} not found")
                 return attached
 
-        if self.trigger.cancel_existing_run:
+        if self.schedule.cancel_existing_run:
             prev_rid_b = cron_dict.get(_CRON_LATEST_KEY)
             if prev_rid_b is not None:
                 prev_rid = prev_rid_b.decode("utf-8")
@@ -2191,9 +2245,9 @@ class WorkflowHandle:
         return candidate_run
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Start and wait for the workflow run synchronously."""
+        """Start and wait for the workflow run synchronously, returning its decoded output."""
         run = self.start(*args, **kwargs)
-        return run.wait()
+        return run.get()
 
 
 # ---------------------------------------------------------------------------
@@ -2218,11 +2272,11 @@ def Function(
     *,
     name: str | None = None,
     app: Any = None,
-    schedule: str | JobTier = JobTier.SPOT,
+    tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: str | JobRuntime = JobRuntime.RVISOR,
+    runtime: RuntimeLiteral | JobRuntime = "rvisor",
     image: Any = None,
-    trigger: Cron | None = None,
+    schedule: Cron | None = None,
     serialize: str = "pickle",
     cpu_millis: int = 1000,
     memory_mib: int = 512,
@@ -2236,11 +2290,11 @@ def Function(
             func,
             name=name,
             app=app,
-            schedule=schedule,
+            tier=tier,
             within=within,
             runtime=runtime,
             image=image,
-            trigger=trigger,
+            schedule=schedule,
             serialize=serialize,
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
@@ -2258,9 +2312,9 @@ def Step(
     *,
     name: str | None = None,
     app: Any = None,
-    schedule: str | JobTier = JobTier.SPOT,
+    tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: str | JobRuntime = JobRuntime.RVISOR,
+    runtime: RuntimeLiteral | JobRuntime = "rvisor",
     retry_policy: RetryPolicy | None = None,
     serialize: str = "pickle",
 ) -> Any:
@@ -2271,7 +2325,7 @@ def Step(
             func,
             name=name,
             app=app,
-            schedule=schedule,
+            tier=tier,
             within=within,
             runtime=runtime,
             retry_policy=retry_policy,
@@ -2288,10 +2342,10 @@ def Workflow(
     *,
     name: str | None = None,
     app: Any = None,
-    schedule: str | JobTier = JobTier.SPOT,
+    tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: str | JobRuntime = JobRuntime.RVISOR,
-    trigger: Cron | None = None,
+    runtime: RuntimeLiteral | JobRuntime = "rvisor",
+    schedule: Cron | None = None,
     serialize: str = "pickle",
 ) -> Any:
     """Define a durable workflow (`@rvisor.Workflow()` = ephemeral; `@app.workflow()` = deployed)."""
@@ -2301,10 +2355,10 @@ def Workflow(
             func,
             name=name,
             app=app,
-            schedule=schedule,
+            tier=tier,
             within=within,
             runtime=runtime,
-            trigger=trigger,
+            schedule=schedule,
             serialize=serialize,
         )
 
@@ -2324,19 +2378,19 @@ def Server(
     load_factor_pct: int = 125,
     exposure: str | ExposureMode = ExposureMode.SHARED_PROXY,
     per_request_router: bool = True,
-    drain_timeout_ms: int = 30_000,
+    drain_timeout: float = 30.0,
     scale_from_zero: ScaleFromZeroConfig | None = None,
-    auth: str | AuthMode = AuthMode.PUBLIC,
+    auth: AuthModeLiteral | AuthMode = "public",
     min_replicas: int = 0,
     max_replicas: int = 16,
     target_in_flight: int = 32,
-    schedule: str | JobTier = JobTier.ON_DEMAND,
-    runtime: str | JobRuntime = JobRuntime.RVISOR,
+    tier: TierLiteral | JobTier = "on-demand",
+    runtime: RuntimeLiteral | JobRuntime = "rvisor",
     image: Any = None,
     cpu_millis: int = 1000,
     memory_mib: int = 512,
 ) -> Any:
-    """Thin SDK spelling for a long-lived service replica pool (Issue #210 / #212)."""
+    """Thin SDK spelling for a long-lived service replica pool."""
 
     def decorator(func: Callable[..., _T]) -> ServiceHandle:
         spec = ServiceSpec(
@@ -2349,13 +2403,13 @@ def Server(
             load_factor_pct=load_factor_pct,
             exposure_mode=ExposureMode.coerce(exposure),
             per_request_router=per_request_router,
-            drain_timeout_ms=drain_timeout_ms,
+            drain_timeout=drain_timeout,
             scale_from_zero=scale_from_zero or ScaleFromZeroConfig(),
             auth_mode=AuthMode.coerce(auth),
             min_replicas=min_replicas,
             max_replicas=max_replicas,
             target_in_flight=target_in_flight,
-            schedule=JobTier.coerce(schedule),
+            tier=JobTier.coerce(tier),
             runtime=JobRuntime.coerce(runtime),
             image=image,
             cpu_millis=cpu_millis,

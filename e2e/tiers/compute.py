@@ -70,10 +70,10 @@ def run_compute_tier(
             c = mul_add.spawn(5, add=0)
             if c.get(timeout=5.0) != 15:
                 raise AssertionError("Function.spawn returned unexpected value")
-            mapped = mul_add.map([1, 2, 3, 4], _timeout=5.0)
+            mapped = mul_add.with_options(timeout=5.0).map([1, 2, 3, 4])
             if mapped != [4, 7, 10, 13]:
                 raise AssertionError(f"Function.map mismatch: {mapped}")
-            if rev_bytes.remote(b"abc123", _timeout=5.0) != b"321cba":
+            if rev_bytes.with_options(timeout=5.0).remote(b"abc123") != b"321cba":
                 raise AssertionError("bytes Function.remote mismatch")
             return f"remote=14, spawn=15, map={mapped}, bytes=ok"
 
@@ -108,19 +108,19 @@ def run_compute_tier(
             return transform(loaded, key="transform")
 
         with app.run():
-            run = etl.start([1, 2, 3], schedule="batch", within=60.0)
-            out = run.wait(timeout=10.0)
+            run = etl.start([1, 2, 3], tier="batch", within=60.0)
+            out = run.get(timeout=10.0)
             if out != 112:
                 raise AssertionError(f"workflow output mismatch: {out}")
             st = run.status()
-            if st.state != "completed" or len(st.steps) != 5 or st.schedule != "batch":
+            if st.state != "completed" or len(st.steps) != 5 or st.tier != "batch":
                 raise AssertionError(f"unexpected O(1) workflow status: {st}")
             # Fork from the deterministic sequential `prepare` prefix step (must NOT re-run `prepare`,
             # while re-running the parallel `load-*` fan-out and `transform` downstream).
             prepares_before = counts["prepare"]
             loads_before = counts["load"]
             forked = run.fork(from_step="prepare")
-            fork_out = forked.wait(timeout=10.0)
+            fork_out = forked.get(timeout=10.0)
             if fork_out != 112 or counts["prepare"] != prepares_before or counts["load"] != loads_before + 3:
                 raise AssertionError(
                     f"fork replay failed: out={fork_out}, prepare={counts['prepare']} vs {prepares_before}, "
@@ -132,7 +132,7 @@ def run_compute_tier(
         app = rvisor.App(f"e2e-cron-{tag}")
         cron = rvisor.Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=False)
 
-        @app.workflow(trigger=cron)
+        @app.workflow(schedule=cron)
         def tick(label: str) -> str:
             return f"tick:{label}"
 
@@ -146,7 +146,7 @@ def run_compute_tier(
             r1_dup = tick.trigger_cron(slot, "a")
             if r1.run_id != r1_dup.run_id:
                 raise AssertionError("Cron at_least_once failed to deduplicate firing slot")
-            if r1.wait(timeout=5.0) != "tick:a":
+            if r1.get(timeout=5.0) != "tick:a":
                 raise AssertionError("Cron workflow output mismatch")
             spec_d = svc.spec.to_dict()
             if spec_d["balancing_policy"] != "least_in_flight" or spec_d["auth_mode"] != "bearer_token":

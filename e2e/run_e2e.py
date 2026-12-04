@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified end-to-end test suite and scoreboard for rvisor, driven via `from rvisor import rvisor`.
+"""Unified end-to-end test suite and scoreboard for rvisor, driven via `import rvisor`.
 
 Runs against any live server selected by `RVISOR_API_URL` (local stack or remote
 control plane), or self-tests against an ephemeral loopback simulator (`--self-test`).
@@ -76,6 +76,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from rvisor.sdk import reset_default_client  # noqa: E402
 from harness import (  # noqa: E402, F401
     _BINARY_VERSION,
     _REPO_ROOT,
@@ -384,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.pop("RVISOR_API_KEY", None)
             if "RVISOR_API_KEY" in client_env:
                 os.environ["RVISOR_API_KEY"] = client_env["RVISOR_API_KEY"]
-        rvisor.reset_default_client()
+        reset_default_client()
         if args.self_test:
             if needs_api:
                 sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
@@ -403,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                     if candidate.url:
                         data_srv = candidate
                         os.environ["RVISOR_DATA_URL"] = candidate.url
-            rvisor.reset_default_client()
+            reset_default_client()
         elif args.local_stack:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ.pop("RVISOR_DATA_URL", None)
@@ -447,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["RVISOR_RPC_URL"] = local_stack.rpc_url
             if local_stack.data_url:
                 os.environ["RVISOR_DATA_URL"] = local_stack.data_url
-            rvisor.reset_default_client()
+            reset_default_client()
 
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
@@ -618,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return 0 if failed == 0 else 1
     finally:
-        rvisor.reset_default_client()
+        reset_default_client()
         if local_stack is not None:
             local_stack.close()
         if mock_srv is not None:

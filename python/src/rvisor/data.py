@@ -15,6 +15,7 @@ Primitives:
 
 from __future__ import annotations
 
+from collections.abc import Mapping as _AbcMapping
 from dataclasses import dataclass
 import math
 import os
@@ -22,7 +23,7 @@ import pickle
 import secrets
 import threading
 import time
-from typing import Any, Callable, Generator, Mapping, Sequence
+from typing import Any, Callable, Generator, Iterator, Mapping, Sequence
 
 from .data_client import (
     BufReader,
@@ -31,19 +32,19 @@ from .data_client import (
     DICT_TX_OP_DELETE,
     DICT_TX_OP_PUT,
     DataClient,
+    DictKeysPage,
     LockMode,
     MAX_LONG_POLL_WAIT_MS,
     OBJ_FLAG_SINGLE_READER,
     ObjectKind,
+    QueuePutResult,
+    QueueStats,
     RING_FROM_CURSOR,
     RING_SEEK_EARLIEST,
     RING_SEEK_TAIL,
-    RawDictKeys,
-    RawQueuePut,
-    RawQueueStats,
-    RawRingAppend,
-    RawRingSeek,
-    RawRingStats,
+    RingAppendResult,
+    RingSeekResult,
+    RingStats,
     _parse_data_endpoint,
     async_future_await,
     resolve_data_url,
@@ -56,7 +57,7 @@ from .errors import (
     LockNotHeldError,
     LockTakenError,
     RvisorError,
-    TimeoutError as RvisorTimeoutError,
+    RvisorTimeoutError,
     TransportError,
     TxConflictError,
 )
@@ -221,6 +222,15 @@ def _encode_key(key: bytes | bytearray | memoryview | str) -> bytes:
     raise TypeError(f"Dict key must be str or bytes-like, got {type(key).__name__}")
 
 
+def _decode_key(raw: bytes | str) -> str | bytes:
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
 def _seconds_to_ms(value: float, *, allow_zero: bool = False, label: str = "duration") -> int:
     if isinstance(value, bool):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
@@ -303,9 +313,13 @@ class _DataObject:
     def _effective_durable(self, durable: bool | None) -> bool:
         return self._durable if durable is None else bool(durable)
 
-    def delete(self) -> bool:
+    def destroy(self) -> bool:
         """Delete this object on the data server."""
         return self._client.delete_object(self._object_id)
+
+    def delete(self) -> bool:
+        """Delete this object on the data server."""
+        return self.destroy()
 
     def __enter__(self) -> Any:
         return self
@@ -314,7 +328,7 @@ class _DataObject:
         if not self._ephemeral:
             return
         try:
-            self.delete()
+            self.destroy()
         except DataError as err:
             # Already reaped (NotFound = 3) is harmless.
             if err.status_code != 3 and exc_type is None:
@@ -336,11 +350,6 @@ class RingEntry:
     seq: int
     value: Any
     raw: bytes
-
-
-RingAppendResult = RawRingAppend
-RingSeekResult = RawRingSeek
-RingStats = RawRingStats
 
 
 class Ring(_DataObject):
@@ -546,10 +555,6 @@ class QueueMessage:
         return self._queue.nack(self.delivery_id)
 
 
-QueuePutResult = RawQueuePut
-QueueStats = RawQueueStats
-
-
 class Queue(_DataObject):
     """High-throughput work queue with single-reader fast path or competing-consumer ack/nack."""
 
@@ -642,20 +647,42 @@ class Queue(_DataObject):
     def get(
         self,
         *,
-        timeout: float | None = 0.0,
+        block: bool = True,
+        timeout: float | None = None,
         visibility_timeout: float | None = None,
         auto_ack: bool | None = None,
         consumer: str | None = None,
     ) -> QueueMessage | None:
-        """Claim a single item from the queue, or return `None` if empty / timed out."""
+        """Claim a single item from the queue.
+
+        Blocks by default (`block=True, timeout=None`). Pass `block=False` (or call
+        `get_nowait()`) for an immediate non-blocking poll, or `timeout=<seconds>` for a
+        bounded wait. Returns `None` if empty (when non-blocking) or timed out.
+        """
+        eff_timeout = 0.0 if not block else timeout
         msgs = self.get_many(
             1,
-            timeout=timeout,
+            timeout=eff_timeout,
             visibility_timeout=visibility_timeout,
             auto_ack=auto_ack,
             consumer=consumer,
         )
         return msgs[0] if msgs else None
+
+    def get_nowait(
+        self,
+        *,
+        visibility_timeout: float | None = None,
+        auto_ack: bool | None = None,
+        consumer: str | None = None,
+    ) -> QueueMessage | None:
+        """Immediately claim a single item from the queue without blocking, or return `None`."""
+        return self.get(
+            block=False,
+            visibility_timeout=visibility_timeout,
+            auto_ack=auto_ack,
+            consumer=consumer,
+        )
 
     def get_many(
         self,
@@ -820,9 +847,6 @@ class DictTxDelete:
     """Explicit delete operation for `Dict.transaction(...)`."""
 
     key: bytes | str
-
-
-DictKeysPage = RawDictKeys
 
 
 class Dict(_DataObject):
@@ -1064,12 +1088,18 @@ class Dict(_DataObject):
         *,
         cursor: int = 0,
     ) -> DictKeysPage:
-        """Fetch one paginated page of keys matching `prefix`."""
-        return self._client.dict_keys(
+        """Fetch one paginated page of keys matching `prefix` (decoding UTF-8 keys to `str`)."""
+        raw = self._client.dict_keys(
             self._object_id,
             prefix=_encode_key(prefix),
             cursor=int(cursor),
             limit=int(limit),
+        )
+        return DictKeysPage(
+            keys=[_decode_key(k) for k in raw.keys],  # type: ignore[arg-type]
+            next_cursor=raw.next_cursor,
+            total_len=raw.total_len,
+            done=raw.done,
         )
 
     def keys(
@@ -1078,9 +1108,90 @@ class Dict(_DataObject):
         limit: int = 1000,
         *,
         cursor: int = 0,
-    ) -> list[bytes]:
-        """List keys matching `prefix` (up to `limit` keys)."""
-        return self.keys_page(prefix=prefix, limit=limit, cursor=cursor).keys
+    ) -> list[str | bytes]:
+        """List keys matching `prefix` (up to `limit` keys), decoding UTF-8 keys to `str`."""
+        return list(self.keys_page(prefix=prefix, limit=limit, cursor=cursor).keys)
+
+    def __iter__(self) -> Iterator[str | bytes]:
+        cursor = 0
+        while True:
+            page = self.keys_page(cursor=cursor, limit=1000)
+            for raw_k in page.keys:
+                yield _decode_key(raw_k)
+            if page.done or not page.keys:
+                break
+            cursor = page.next_cursor
+
+    def items(
+        self,
+        prefix: bytes | str = b"",
+        limit: int = 1000,
+        *,
+        stale_ok: bool = False,
+    ) -> list[tuple[str | bytes, Any]]:
+        """Return `(key, value)` pairs matching `prefix` (up to `limit`)."""
+        ks = self.keys(prefix=prefix, limit=limit)
+        if not ks:
+            return []
+        fetched = self.get_many(ks, stale_ok=stale_ok)
+        return [(k, fetched[k]) for k in ks if k in fetched]
+
+    def values(
+        self,
+        prefix: bytes | str = b"",
+        limit: int = 1000,
+        *,
+        stale_ok: bool = False,
+    ) -> list[Any]:
+        """Return values for keys matching `prefix` (up to `limit`)."""
+        return [v for _, v in self.items(prefix=prefix, limit=limit, stale_ok=stale_ok)]
+
+    def pop(
+        self,
+        key: bytes | str,
+        *default: Any,
+        durable: bool | None = None,
+    ) -> Any:
+        """Remove `key` and return its value; return `default` if absent, else raise `KeyError`."""
+        if len(default) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(default)}")
+        entry = self.get_entry(key)
+        if entry is None:
+            if default:
+                return default[0]
+            raise KeyError(key)
+        self.delete_key(key, durable=durable)
+        return entry.value
+
+    @classmethod
+    def delete(  # type: ignore[override]
+        cls,
+        name: str,
+        *,
+        namespace: str | None = None,
+        app: Any = None,
+        data_client: DataClient | None = None,
+        data_url: str | None = None,
+    ) -> bool:
+        """Delete a named `Dict` store on the data server (`Dict.delete(name)`)."""
+        if not name or not str(name).strip():
+            raise ValueError("Dict.delete requires a non-empty store name")
+        client, ns, wire_name, _ = _resolve_context(
+            name=name,
+            namespace=namespace,
+            app=app,
+            data_client=data_client,
+            data_url=data_url,
+        )
+        desc = client.create_or_open_object(
+            ObjectKind.DICT,
+            namespace=ns,
+            name=wire_name,
+            session_id=0,
+            consistency=Consistency.REGIONAL,
+            durable_default=False,
+        )
+        return client.delete_object(desc.object_id)
 
     def clear(self, *, durable: bool | None = None) -> int:
         """Remove all keys from this `Dict` and return the count cleared."""
@@ -1213,6 +1324,9 @@ class Dict(_DataObject):
         )
 
 
+_AbcMapping.register(Dict)
+
+
 # ---------------------------------------------------------------------------
 # 4. Counter
 # ---------------------------------------------------------------------------
@@ -1337,9 +1451,9 @@ class Counter(_DataObject):
 class LeaseInfo:
     """Lease status returned by `Lock.check()` / `LeaseHandle.check()`."""
 
-    fencing_token: int
+    fence: int
     expires_at_ms: int
-    reentrant_depth: int
+    depth: int
     recall_pending: bool
 
 
@@ -1353,9 +1467,9 @@ class LeaseHandle:
         object_id: int,
         holder_id: str,
         mode: LockMode,
-        fencing_token: int,
+        fence: int,
         expires_at_ms: int,
-        reentrant_depth: int,
+        depth: int,
         default_ttl_ms: int,
         on_release: Callable[[int, int], None] | None = None,
         on_renew: Callable[[int, int, int], None] | None = None,
@@ -1365,18 +1479,18 @@ class LeaseHandle:
         self._object_id = object_id
         self._holder_id = holder_id
         self._mode = mode
-        self._fencing_token = int(fencing_token)
+        self._fence = int(fence)
         self._expires_at_ms = int(expires_at_ms)
-        self._reentrant_depth = int(reentrant_depth)
+        self._depth = int(depth)
         self._default_ttl_ms = int(default_ttl_ms)
         self._on_release = on_release
         self._on_renew = on_renew
         self._released = False
 
     @property
-    def fencing_token(self) -> int:
+    def fence(self) -> int:
         with self._lock:
-            return self._fencing_token
+            return self._fence
 
     @property
     def expires_at_ms(self) -> int:
@@ -1384,9 +1498,9 @@ class LeaseHandle:
             return self._expires_at_ms
 
     @property
-    def reentrant_depth(self) -> int:
+    def depth(self) -> int:
         with self._lock:
-            return self._reentrant_depth
+            return self._depth
 
     @property
     def holder_id(self) -> str:
@@ -1406,19 +1520,19 @@ class LeaseHandle:
         with self._lock:
             if self._released:
                 raise LockNotHeldError("lease handle has already been released")
-            old_token = self._fencing_token
+            old_fence = self._fence
         res = self._client.lock_renew(
             self._object_id,
             self._holder_id,
-            old_token,
+            old_fence,
             ttl_ms=ttl_ms,
         )
         with self._lock:
-            if not self._released and self._fencing_token == old_token:
-                self._fencing_token = res.fencing_token
+            if not self._released and self._fence == old_fence:
+                self._fence = res.fencing_token
                 self._expires_at_ms = res.expires_at_ms
         if self._on_renew is not None:
-            self._on_renew(old_token, res.fencing_token, res.expires_at_ms)
+            self._on_renew(old_fence, res.fencing_token, res.expires_at_ms)
         return self
 
     def check(self) -> LeaseInfo:
@@ -1426,16 +1540,16 @@ class LeaseHandle:
         with self._lock:
             if self._released:
                 raise LockNotHeldError("lease handle has already been released")
-            token = self._fencing_token
+            fence = self._fence
         res = self._client.lock_check(
             self._object_id,
             self._holder_id,
-            token,
+            fence,
         )
         return LeaseInfo(
-            fencing_token=res.fencing_token,
+            fence=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
-            reentrant_depth=res.reentrant_depth,
+            depth=res.reentrant_depth,
             recall_pending=res.recall_pending,
         )
 
@@ -1448,16 +1562,16 @@ class LeaseHandle:
         with self._lock:
             if self._released:
                 raise LockNotHeldError("lease handle has already been released")
-            token = self._fencing_token
+            fence = self._fence
             rem = self._client.lock_release(
                 self._object_id,
                 self._holder_id,
-                token,
+                fence,
             )
-            self._reentrant_depth = rem
+            self._depth = rem
             self._released = True
         if self._on_release is not None:
-            self._on_release(token, rem)
+            self._on_release(fence, rem)
         return rem
 
     def __enter__(self) -> LeaseHandle:
@@ -1478,11 +1592,11 @@ class LeaseHandle:
 
     def __repr__(self) -> str:
         with self._lock:
-            tok = self._fencing_token
-            depth = self._reentrant_depth
+            fence = self._fence
+            depth = self._depth
             exp = self._expires_at_ms
         return (
-            f"LeaseHandle(holder_id={self._holder_id!r}, token={tok}, "
+            f"LeaseHandle(holder_id={self._holder_id!r}, fence={fence}, "
             f"depth={depth}, expires_at_ms={exp})"
         )
 
@@ -1539,11 +1653,11 @@ def _acquire_with_timeout(
 class _LockLeaseState:
     """Mutable holder identity and active lease tracking (per-thread or explicit shared)."""
 
-    __slots__ = ("holder_id", "fencing_token", "expires_at_ms", "depth")
+    __slots__ = ("holder_id", "fence", "expires_at_ms", "depth")
 
     def __init__(self, holder_id: str) -> None:
         self.holder_id: str = holder_id
-        self.fencing_token: int | None = None
+        self.fence: int | None = None
         self.expires_at_ms: int = 0
         self.depth: int = 0
 
@@ -1624,10 +1738,10 @@ class Lock(_DataObject):
         return self._get_state().holder_id
 
     @property
-    def fencing_token(self) -> int | None:
+    def fence(self) -> int | None:
         st = self._get_state()
         with self._state_lock:
-            return st.fencing_token
+            return st.fence
 
     @property
     def expires_at_ms(self) -> int:
@@ -1643,41 +1757,41 @@ class Lock(_DataObject):
 
     def _on_handle_release(
         self,
-        fencing_token: int,
+        fence: int,
         remaining_depth: int,
         *,
         state: _LockLeaseState | None = None,
     ) -> None:
         target = self._get_state() if state is None else state
         with self._state_lock:
-            if target.fencing_token == fencing_token:
+            if target.fence == fence:
                 target.depth = remaining_depth
                 if remaining_depth == 0:
-                    target.fencing_token = None
+                    target.fence = None
 
     def _on_handle_renew(
         self,
-        old_token: int,
-        fencing_token: int,
+        old_fence: int,
+        fence: int,
         expires_at_ms: int,
         *,
         state: _LockLeaseState | None = None,
     ) -> None:
         target = self._get_state() if state is None else state
         with self._state_lock:
-            if target.fencing_token == old_token:
-                target.fencing_token = fencing_token
+            if target.fence == old_fence:
+                target.fence = fence
                 target.expires_at_ms = expires_at_ms
 
     def _make_handle(
         self,
         state: _LockLeaseState,
-        token: int,
+        fence: int,
         expires_at_ms: int,
         depth: int,
     ) -> LeaseHandle:
         with self._state_lock:
-            state.fencing_token = token
+            state.fence = fence
             state.expires_at_ms = expires_at_ms
             state.depth = depth
         return LeaseHandle(
@@ -1685,9 +1799,9 @@ class Lock(_DataObject):
             object_id=self._object_id,
             holder_id=state.holder_id,
             mode=self._LOCK_MODE,
-            fencing_token=token,
+            fence=fence,
             expires_at_ms=expires_at_ms,
-            reentrant_depth=depth,
+            depth=depth,
             default_ttl_ms=self._ttl_ms,
             on_release=lambda tok, rem, st=state: self._on_handle_release(
                 tok, rem, state=st
@@ -1771,23 +1885,23 @@ class Lock(_DataObject):
         """Release the lock and return `remaining_depth`."""
         state = self._get_state()
         with self._state_lock:
-            token = state.fencing_token
-        if token is None:
+            fence = state.fence
+        if fence is None:
             raise LockNotHeldError("lock is not currently held")
         rem = self._client.lock_release(
             self._object_id,
             state.holder_id,
-            token,
+            fence,
         )
-        self._on_handle_release(token, rem, state=state)
+        self._on_handle_release(fence, rem, state=state)
         return rem
 
     def renew(self, ttl: float | None = None) -> LeaseHandle:
         """Renew the active lease TTL."""
         state = self._get_state()
         with self._state_lock:
-            token = state.fencing_token
-        if token is None:
+            fence = state.fence
+        if fence is None:
             raise LockNotHeldError("lock is not currently held")
         ttl_ms = (
             self._ttl_ms
@@ -1797,22 +1911,22 @@ class Lock(_DataObject):
         res = self._client.lock_renew(
             self._object_id,
             state.holder_id,
-            token,
+            fence,
             ttl_ms=ttl_ms,
         )
         with self._state_lock:
             depth = state.depth
-            if state.fencing_token == token:
-                state.fencing_token = res.fencing_token
+            if state.fence == fence:
+                state.fence = res.fencing_token
                 state.expires_at_ms = res.expires_at_ms
         return LeaseHandle(
             client=self._client,
             object_id=self._object_id,
             holder_id=state.holder_id,
             mode=self._LOCK_MODE,
-            fencing_token=res.fencing_token,
+            fence=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
-            reentrant_depth=depth,
+            depth=depth,
             default_ttl_ms=self._ttl_ms,
             on_release=lambda tok, rem, st=state: self._on_handle_release(
                 tok, rem, state=st
@@ -1830,22 +1944,22 @@ class Lock(_DataObject):
         """
         state = self._get_state()
         with self._state_lock:
-            token = state.fencing_token
-        if token is None:
+            fence = state.fence
+        if fence is None:
             raise LockNotHeldError("lock is not currently held")
         res = self._client.lock_check(
             self._object_id,
             state.holder_id,
-            token,
+            fence,
         )
         with self._state_lock:
-            if state.fencing_token == token:
+            if state.fence == fence:
                 state.expires_at_ms = res.expires_at_ms
                 state.depth = res.reentrant_depth
         return LeaseInfo(
-            fencing_token=res.fencing_token,
+            fence=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
-            reentrant_depth=res.reentrant_depth,
+            depth=res.reentrant_depth,
             recall_pending=res.recall_pending,
         )
 
@@ -1854,7 +1968,7 @@ class Lock(_DataObject):
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.fencing_token is None:
+        if self.fence is None:
             return
         try:
             self.release()
@@ -1868,7 +1982,7 @@ class Lock(_DataObject):
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}(object_id={self._object_id}, name={self._name!r}, "
-            f"holder_id={self.holder_id!r}, token={self.fencing_token})"
+            f"holder_id={self.holder_id!r}, fence={self.fence})"
         )
 
 
@@ -1982,14 +2096,30 @@ class RWLock(_DataObject):
             n = self._holder_seq
         return f"{self._holder_prefix}-{tag}-{n}"
 
+    @property
+    def fence(self) -> int | None:
+        """Fencing token of this thread's most recent active lease handle, or `None`."""
+        st = self._get_thread_state()
+        with self._handle_lock:
+            h = st.last_handle
+        return h.fence if h is not None else None
+
+    @property
+    def depth(self) -> int:
+        """Hold depth of this thread's most recent active lease handle, or `0`."""
+        st = self._get_thread_state()
+        with self._handle_lock:
+            h = st.last_handle
+        return h.depth if h is not None else 0
+
     def _make_rw_handle(
         self,
         *,
         holder_id: str,
         mode: LockMode,
-        fencing_token: int,
+        fence: int,
         expires_at_ms: int,
-        reentrant_depth: int,
+        depth: int,
     ) -> LeaseHandle:
         st = self._get_thread_state()
         holder_ref: list[LeaseHandle] = []
@@ -2005,9 +2135,9 @@ class RWLock(_DataObject):
             object_id=self._object_id,
             holder_id=holder_id,
             mode=mode,
-            fencing_token=fencing_token,
+            fence=fence,
             expires_at_ms=expires_at_ms,
-            reentrant_depth=reentrant_depth,
+            depth=depth,
             default_ttl_ms=self._ttl_ms,
             on_release=_clear_on_release,
         )
@@ -2045,9 +2175,9 @@ class RWLock(_DataObject):
         return self._make_rw_handle(
             holder_id=hid,
             mode=mode,
-            fencing_token=token,
+            fence=token,
             expires_at_ms=exp_ms,
-            reentrant_depth=depth,
+            depth=depth,
         )
 
     def _try_acquire_mode(
@@ -2080,9 +2210,9 @@ class RWLock(_DataObject):
         return self._make_rw_handle(
             holder_id=hid,
             mode=mode,
-            fencing_token=res.fencing_token,
+            fence=res.fencing_token,
             expires_at_ms=res.expires_at_ms,
-            reentrant_depth=res.reentrant_depth,
+            depth=res.reentrant_depth,
         )
 
     def acquire_read(
@@ -2637,10 +2767,10 @@ class FutureControl:
 
 
 class Future:
-    """Factory for distributed write-once futures (`handle, control = rvisor.Future()`)."""
+    """Distributed write-once future with read + write methods and `.read_handle()` capability."""
 
-    def __new__(  # type: ignore[misc]
-        cls,
+    def __init__(
+        self,
         name: str | None = None,
         *,
         namespace: str | None = None,
@@ -2651,7 +2781,7 @@ class Future:
         app: Any = None,
         data_client: DataClient | None = None,
         data_url: str | None = None,
-    ) -> tuple[FutureHandle, FutureControl]:
+    ) -> None:
         validated_codec = _validate_codec(codec)
         cons = Consistency.coerce(consistency)
         client, ns, wire_name, session_id = _resolve_context(
@@ -2671,7 +2801,7 @@ class Future:
             home_region=home_region,
         )
         ephemeral = not bool(wire_name)
-        handle = FutureHandle(
+        self._handle = FutureHandle(
             object_id=desc.object_id,
             read_token=desc.read_token,
             codec=validated_codec,
@@ -2682,7 +2812,7 @@ class Future:
             namespace=ns,
             ephemeral=ephemeral,
         )
-        control = FutureControl(
+        self._control = FutureControl(
             client=client,
             object_id=desc.object_id,
             write_token=desc.write_token,
@@ -2691,11 +2821,115 @@ class Future:
             namespace=ns,
             ephemeral=ephemeral,
         )
-        return handle, control
+
+    @property
+    def object_id(self) -> int:
+        return self._handle.object_id
+
+    @property
+    def read_token(self) -> int:
+        return self._handle.read_token
+
+    @property
+    def write_token(self) -> int:
+        return self._control.write_token
+
+    @property
+    def codec(self) -> str:
+        return self._handle.codec
+
+    @property
+    def name(self) -> str | None:
+        return self._handle.name
+
+    @property
+    def namespace(self) -> str:
+        return self._handle.namespace
+
+    @property
+    def ephemeral(self) -> bool:
+        return self._handle.ephemeral
+
+    def read_handle(self) -> FutureHandle:
+        """Return a read-only `FutureHandle` suitable for sharing or serialization."""
+        return self._handle
+
+    def get(self, timeout: float | None = 30.0) -> Any:
+        """Block until the future resolves and return its value (or raise `FutureError`)."""
+        return self._handle.get(timeout=timeout)
+
+    def poll(self) -> Any | None:
+        """Non-blocking poll: return value if resolved, `None` if pending, or raise `FutureError`."""
+        return self._handle.poll()
+
+    def done(self) -> bool:
+        """Non-blocking check returning `True` iff the future has resolved."""
+        return self._handle.done()
+
+    def __await__(self) -> Generator[Any, None, Any]:
+        return self._handle.__await__()
+
+    def subscribe(
+        self,
+        subscriber_id: str,
+        timeout: float | None = 30.0,
+    ) -> FutureNotification | None:
+        """Subscribe for at-least-once fanout notification when this future resolves."""
+        return self._handle.subscribe(subscriber_id, timeout=timeout)
+
+    def ack(self, delivery_id: int | FutureNotification) -> bool:
+        """Acknowledge a fanout notification returned by `subscribe(...)`."""
+        return self._handle.ack(delivery_id)
+
+    def serialize(self) -> bytes:
+        """Encode the read handle into a compact binary capability token."""
+        return self._handle.serialize()
+
+    def result(self, value: Any) -> int:
+        """Resolve the future with `value` and return `resolved_at_ms`."""
+        return self._control.result(value)
+
+    def set_result(self, value: Any) -> int:
+        """Alias for `result(value)`."""
+        return self._control.set_result(value)
+
+    def err(self, error: BaseException | str, *, error_code: int = 1) -> int:
+        """Resolve the future with an error (`Exception` or `str`) and return `resolved_at_ms`."""
+        return self._control.err(error, error_code=error_code)
+
+    def set_exception(self, error: BaseException | str, *, error_code: int = 1) -> int:
+        """Alias for `err(error)`."""
+        return self._control.set_exception(error, error_code=error_code)
+
+    def destroy(self) -> bool:
+        """Delete the underlying future object on the server."""
+        return self._handle.delete()
+
+    def delete(self) -> bool:
+        """Delete the underlying future object on the server."""
+        return self.destroy()
+
+    def __enter__(self) -> Future:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self.ephemeral:
+            return
+        try:
+            self.destroy()
+        except DataError as err:
+            if err.status_code != 3 and exc_type is None:
+                raise
+        except RvisorError:
+            if exc_type is None:
+                raise
+
+    def __repr__(self) -> str:
+        return f"Future(object_id={self.object_id}, name={self.name!r}, codec={self.codec!r})"
 
     @staticmethod
     def from_handle(
-        handle_or_id: FutureHandle | bytes | bytearray | memoryview | int,
+        handle_or_id: Future | FutureHandle | bytes | bytearray | memoryview | int,
         read_token: int | None = None,
         *,
         codec: str = "pickle",
@@ -2704,6 +2938,8 @@ class Future:
         data_url: str | None = None,
     ) -> FutureHandle:
         """Reconstitute a `FutureHandle` from serialized bytes, `(object_id, read_token)`, or a handle."""
+        if isinstance(handle_or_id, Future):
+            handle_or_id = handle_or_id.read_handle()
         if isinstance(handle_or_id, (bytes, bytearray, memoryview)):
             return FutureHandle.deserialize(
                 handle_or_id,
@@ -2737,5 +2973,5 @@ class Future:
                 data_url=data_url,
             )
         raise TypeError(
-            "Future.from_handle expects serialized bytes, (object_id, read_token), or a FutureHandle"
+            "Future.from_handle expects serialized bytes, (object_id, read_token), or a Future/FutureHandle"
         )

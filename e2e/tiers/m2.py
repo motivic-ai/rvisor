@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from harness import CaseResult, _run_case, rvisor
+from rvisor.errors import ExecTimeoutError
 
 def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     results: list[CaseResult] = []
@@ -32,7 +33,7 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
             if not res.snapshot_id:
                 raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
             if ubuntu:
-                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait_ready=True) as clone:
+                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait=True) as clone:
                     restored = clone.exec("/bin/sh", "-c", 'printf "%s:" "$BASE"; cat /tmp/checkpoint', timeout=10)
                     if (restored.exit_code, restored.stdout) != (0, "inherited:saved\n"):
                         raise AssertionError(f"restored exec lost environment or checkpointed file: {restored}")
@@ -58,8 +59,8 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
             short_timeout_ms = 300
             try:
                 sb.exec("/bin/sleep", "10", timeout_ms=short_timeout_ms)
-            except rvisor.ExecTimeoutError as exc:
-                if not isinstance(exc, rvisor.ApiError) or not isinstance(exc, rvisor.TimeoutError):
+            except ExecTimeoutError as exc:
+                if not isinstance(exc, rvisor.ApiError) or not isinstance(exc, rvisor.RvisorTimeoutError):
                     raise AssertionError(f"ExecTimeoutError has wrong base classes: {type(exc).__mro__}")
                 if exc.status != 408 or exc.code != "exec_timeout":
                     raise AssertionError(

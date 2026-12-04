@@ -22,7 +22,29 @@ import time
 from typing import Any
 import unittest
 
-from rvisor import rvisor
+import collections.abc
+import rvisor
+from rvisor.data import ABSENT, DictTxDelete, DictTxPut, FutureHandle
+from rvisor.errors import (
+    BoundViolationError,
+    CasMismatchError,
+    ConfigurationError,
+    DataError,
+    DataTimeoutError,
+    DrainingError,
+    FutureError,
+    FutureResolvedError,
+    LockContendedError,
+    LockExpiredError,
+    LockNotHeldError,
+    LockTakenError,
+    NotLeaderError,
+    RingLaggedError,
+    RvisorTimeoutError,
+    TransportError,
+    TxConflictError,
+)
+from rvisor.sdk import reset_default_client
 from rvisor.data_client import (
     BufReader,
     BufWriter,
@@ -1358,7 +1380,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
     def test_url_resolution_and_validation(self) -> None:
         self.assertEqual(resolve_data_url(None, {"RVISOR_DATA_URL": "127.0.0.1:9000"}), "127.0.0.1:9000")
         self.assertEqual(resolve_data_url("rvdt://127.0.0.1:9001", {}), "rvdt://127.0.0.1:9001")
-        with self.assertRaises(rvisor.ConfigurationError):
+        with self.assertRaises(ConfigurationError):
             resolve_data_url(None, {})
 
         for bad in (
@@ -1375,37 +1397,38 @@ class TestRvdtWireAndTransport(unittest.TestCase):
             "unix://",
             "127.0.0.1:9000\r\n",
         ):
-            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad={bad!r}"):
+            with self.assertRaises(ConfigurationError, msg=f"bad={bad!r}"):
                 DataClient(url=bad)
 
     def test_all_status_codes_0_through_20_decoding(self) -> None:
         # 1..5, 10, 11, 12, 13, 15, 16, 17, 19, 20 carry `msg: str`
         simple_cases = [
-            (1, rvisor.DataError),
-            (2, rvisor.DataError),
-            (3, rvisor.DataError),
-            (4, rvisor.DataError),
-            (5, rvisor.DataError),
-            (10, rvisor.LockNotHeldError),
-            (11, rvisor.FutureResolvedError),
-            (12, rvisor.DataError),
-            (13, rvisor.CasMismatchError),
-            (15, rvisor.TxConflictError),
-            (16, rvisor.DataTimeoutError),
-            (17, rvisor.DataError),
-            (19, rvisor.DataError),
-            (20, rvisor.DataError),
+            (1, DataError),
+            (2, DataError),
+            (3, DataError),
+            (4, DataError),
+            (5, DataError),
+            (10, LockNotHeldError),
+            (11, FutureResolvedError),
+            (12, DataError),
+            (13, CasMismatchError),
+            (15, TxConflictError),
+            (16, DataTimeoutError),
+            (17, DataError),
+            (19, DataError),
+            (20, DataError),
         ]
         for code, expected_cls in simple_cases:
             w = BufWriter()
             w.write_str(f"msg-{code}")
             err = decode_status_error(code, w.to_bytes())
             self.assertIsInstance(err, expected_cls)
-            self.assertIsInstance(err, rvisor.DataError)
+            self.assertIsInstance(err, DataError)
             self.assertEqual(err.status_code, code)
             self.assertEqual(err.message, f"msg-{code}")
             if code == 16:
-                self.assertIsInstance(err, rvisor.TimeoutError)
+                self.assertIsInstance(err, RvisorTimeoutError)
+                self.assertIsInstance(err, TimeoutError)
 
         # 6 RingLagged
         w = BufWriter()
@@ -1414,8 +1437,8 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_u64(100)
         w.write_str("lagged")
         e6 = decode_status_error(6, w.to_bytes())
-        self.assertIsInstance(e6, rvisor.RingLaggedError)
-        assert isinstance(e6, rvisor.RingLaggedError)
+        self.assertIsInstance(e6, RingLaggedError)
+        assert isinstance(e6, RingLaggedError)
         self.assertEqual((e6.requested_seq, e6.earliest_seq, e6.tail_seq, e6.message), (10, 50, 100, "lagged"))
 
         # 7 LockContended
@@ -1424,8 +1447,8 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_u64(99999)
         w.write_str("busy")
         e7 = decode_status_error(7, w.to_bytes())
-        self.assertIsInstance(e7, rvisor.LockContendedError)
-        assert isinstance(e7, rvisor.LockContendedError)
+        self.assertIsInstance(e7, LockContendedError)
+        assert isinstance(e7, LockContendedError)
         self.assertEqual((e7.current_token, e7.expires_at_ms, e7.message), (77, 99999, "busy"))
 
         # 8 LockExpired
@@ -1434,8 +1457,8 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_u64(9)
         w.write_str("expired")
         e8 = decode_status_error(8, w.to_bytes())
-        self.assertIsInstance(e8, rvisor.LockExpiredError)
-        assert isinstance(e8, rvisor.LockExpiredError)
+        self.assertIsInstance(e8, LockExpiredError)
+        assert isinstance(e8, LockExpiredError)
         self.assertEqual((e8.expired_at_ms, e8.last_token, e8.message), (123456, 9, "expired"))
 
         # 9 LockTaken
@@ -1444,8 +1467,8 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_str("holder-b")
         w.write_str("taken")
         e9 = decode_status_error(9, w.to_bytes())
-        self.assertIsInstance(e9, rvisor.LockTakenError)
-        assert isinstance(e9, rvisor.LockTakenError)
+        self.assertIsInstance(e9, LockTakenError)
+        assert isinstance(e9, LockTakenError)
         self.assertEqual((e9.current_token, e9.current_holder, e9.message), (12, "holder-b", "taken"))
 
         # 14 BoundViolated
@@ -1455,8 +1478,8 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_opt_i64(None)
         w.write_str("below min")
         e14 = decode_status_error(14, w.to_bytes())
-        self.assertIsInstance(e14, rvisor.BoundViolationError)
-        assert isinstance(e14, rvisor.BoundViolationError)
+        self.assertIsInstance(e14, BoundViolationError)
+        assert isinstance(e14, BoundViolationError)
         self.assertEqual((e14.current_value, e14.min_value, e14.max_value, e14.message), (-5, 0, None, "below min"))
 
         # 18 NotLeader
@@ -1464,27 +1487,27 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         w.write_str("10.0.0.2:9000")
         w.write_str("redirect")
         e18 = decode_status_error(18, w.to_bytes())
-        self.assertIsInstance(e18, rvisor.NotLeaderError)
-        assert isinstance(e18, rvisor.NotLeaderError)
+        self.assertIsInstance(e18, NotLeaderError)
+        assert isinstance(e18, NotLeaderError)
         self.assertEqual((e18.leader_addr, e18.message), ("10.0.0.2:9000", "redirect"))
 
         # 20 Draining
         w = BufWriter()
         w.write_str("server is shutting down")
         e20 = decode_status_error(20, w.to_bytes())
-        self.assertIsInstance(e20, rvisor.DrainingError)
-        self.assertIsInstance(e20, rvisor.DataError)
-        self.assertNotIsInstance(e20, rvisor.TransportError)
+        self.assertIsInstance(e20, DrainingError)
+        self.assertIsInstance(e20, DataError)
+        self.assertNotIsInstance(e20, TransportError)
         self.assertEqual((e20.status_code, e20.status_name, e20.message), (20, "Draining", "server is shutting down"))
         e20_empty = decode_status_error(20, b"")
-        self.assertIsInstance(e20_empty, rvisor.DrainingError)
+        self.assertIsInstance(e20_empty, DrainingError)
         self.assertEqual(e20_empty.status_code, 20)
 
     def test_hello_version_mismatch_and_frame_corruption_rejected(self) -> None:
         bad_ver_srv = _MockRvdtServer(force_hello_version=1)
         try:
             with DataClient(url=bad_ver_srv.addr) as dc:
-                with self.assertRaises(rvisor.TransportError):
+                with self.assertRaises(TransportError):
                     dc.ping(1)
         finally:
             bad_ver_srv.close()
@@ -1502,7 +1525,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
             srv = _MockRvdtServer(corrupt_next_response=fault)
             try:
                 with DataClient(url=srv.url) as dc:
-                    with self.assertRaises(rvisor.TransportError, msg=f"fault={fault}"):
+                    with self.assertRaises(TransportError, msg=f"fault={fault}"):
                         dc.ping(7)
             finally:
                 srv.close()
@@ -1589,10 +1612,10 @@ class TestDataPrimitives(unittest.TestCase):
         self._old_api_url = os.environ.get("RVISOR_API_URL")
         self.srv = _MockRvdtServer()
         os.environ["RVISOR_DATA_URL"] = self.srv.url
-        rvisor.reset_default_client()
+        reset_default_client()
 
     def tearDown(self) -> None:
-        rvisor.reset_default_client()
+        reset_default_client()
         self.srv.close()
         if self._old_data_url is None:
             os.environ.pop("RVISOR_DATA_URL", None)
@@ -1632,7 +1655,7 @@ class TestDataPrimitives(unittest.TestCase):
             # Independent reader falls behind when ring rolls over capacity=4.
             ring.seek(0, reader="laggy")
             ring.append_many([{"k": 4}, {"k": 5}, {"k": 6}])
-            with self.assertRaises(rvisor.RingLaggedError) as ctx:
+            with self.assertRaises(RingLaggedError) as ctx:
                 ring.read(reader="laggy")
             self.assertEqual(ctx.exception.requested_seq, 0)
             self.assertGreater(ctx.exception.earliest_seq, 0)
@@ -1714,8 +1737,17 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertEqual(woken.value, "late-job")
             self.assertEqual(woken.delivery_id, 0)
 
+            # Empty queue: get_nowait() and get(block=False) return None immediately;
+            # default get(timeout=0.04) blocks briefly and returns None.
+            self.assertIsNone(mq.get_nowait())
+            self.assertIsNone(mq.get(block=False))
+            t0 = time.monotonic()
+            self.assertIsNone(mq.get(timeout=0.04))
+            self.assertGreaterEqual(time.monotonic() - t0, 0.03)
+
     def test_dict_full_surface_flags_cas_tx_pagination_and_bytes_codec(self) -> None:
         with rvisor.Dict("kv-main", consistency="global", durable=True) as d:
+            self.assertIsInstance(d, collections.abc.Mapping)
             self.assertEqual(d.consistency, "global")
             self.assertTrue(d.durable)
 
@@ -1725,6 +1757,11 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertEqual(len(d), 1)
             self.assertEqual(d.get("a", stale_ok=True), [1, 2, 3])
             self.assertEqual(d.get("nope", "def"), "def")
+            self.assertEqual(d.pop("a"), [1, 2, 3])
+            self.assertEqual(d.pop("a", "fallback"), "fallback")
+            with self.assertRaises(KeyError):
+                d.pop("a")
+            d["a"] = [1, 2, 3]
 
             # Verify FLAG_DURABLE and FLAG_STALE_OK on wire.
             self.assertTrue(
@@ -1742,25 +1779,29 @@ class TestDataPrimitives(unittest.TestCase):
 
             d.put_many({"k:1": 10, "k:2": 20, "k:3": 30, "other": 40})
             self.assertEqual(d.get_many(["k:1", "k:3", "missing"]), {"k:1": 10, "k:3": 30})
+            self.assertEqual(sorted(d), ["k:1", "k:2", "k:3", "other"])
+            self.assertEqual(sorted(d.keys()), ["k:1", "k:2", "k:3", "other"])
+            self.assertEqual(sorted(d.values()), [10, 20, 30, 40])
+            self.assertEqual(sorted(d.items()), [("k:1", 10), ("k:2", 20), ("k:3", 30), ("other", 40)])
 
             page1 = d.keys_page(prefix="k:", limit=2)
-            self.assertEqual(page1.keys, [b"k:1", b"k:2"])
+            self.assertEqual(page1.keys, ["k:1", "k:2"])
             self.assertFalse(page1.done)
             self.assertEqual(page1.total_len, 3)
             page2 = d.keys_page(prefix="k:", limit=2, cursor=page1.next_cursor)
-            self.assertEqual(page2.keys, [b"k:3"])
+            self.assertEqual(page2.keys, ["k:3"])
             self.assertTrue(page2.done)
 
             self.assertEqual(d.delete_many(["other"]), 1)
 
             # CAS insert, mismatch, update, delete
-            c1 = d.cas("lockstep", rvisor.ABSENT, "v1")
+            c1 = d.cas("lockstep", ABSENT, "v1")
             self.assertTrue(c1)
             c_bad = d.cas("lockstep", "v0", "v2")
             self.assertFalse(c_bad)
             self.assertEqual(c_bad.current, "v1")
             self.assertTrue(d.cas("lockstep", "v1", "v2"))
-            self.assertTrue(d.cas("lockstep", "v2", rvisor.ABSENT))
+            self.assertTrue(d.cas("lockstep", "v2", ABSENT))
             self.assertNotIn("lockstep", d)
 
             # Optimistic versioned transactions (puts + deletes + TxConflictError)
@@ -1771,7 +1812,7 @@ class TestDataPrimitives(unittest.TestCase):
                 [
                     ("put", "k:1", 11),
                     ("del", "k:2", None),
-                    rvisor.DictTxPut("new-key", "hello"),
+                    DictTxPut("new-key", "hello"),
                 ],
             )
             self.assertGreater(new_v, v1)
@@ -1779,15 +1820,15 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertNotIn("k:2", d)
             self.assertEqual(d["new-key"], "hello")
 
-            with self.assertRaises(rvisor.TxConflictError):
+            with self.assertRaises(TxConflictError):
                 d.transaction({"k:1": v1}, {"k:1": 999})
 
-            # Named object persists across handles until .delete()
+            # Named object persists across handles until .destroy() or Dict.delete(name)
             d_same = rvisor.Dict("kv-main")
             self.assertEqual(d_same["new-key"], "hello")
             self.assertGreaterEqual(d_same.clear(), 2)
             self.assertEqual(len(d_same), 0)
-            self.assertTrue(d_same.delete())
+            self.assertTrue(rvisor.Dict.delete("kv-main"))
 
         # Bytes codec
         with rvisor.Dict(codec="bytes") as bd:
@@ -1801,12 +1842,12 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertEqual(c.get(stale_ok=True), 0)
             self.assertEqual(c.inc(), 1)
             self.assertEqual(c.inc(4), 5)
-            with self.assertRaises(rvisor.BoundViolationError) as hi:
+            with self.assertRaises(BoundViolationError) as hi:
                 c.inc(1)
             self.assertEqual((hi.exception.current_value, hi.exception.min_value, hi.exception.max_value), (5, -5, 5))
 
             self.assertEqual(c.dec(10), -5)
-            with self.assertRaises(rvisor.BoundViolationError) as lo:
+            with self.assertRaises(BoundViolationError) as lo:
                 c.dec(1)
             self.assertEqual(lo.exception.current_value, -5)
 
@@ -1820,19 +1861,20 @@ class TestDataPrimitives(unittest.TestCase):
         lk2 = rvisor.Lock("mutex-1", ttl=5.0)
         try:
             with lk1:
-                t1 = lk1.fencing_token
+                t1 = lk1.fence
                 assert t1 is not None
+                self.assertEqual(lk1.depth, 1)
                 self.assertIsNone(lk2.try_acquire())
                 renewed = lk1.renew(ttl=10.0)
-                self.assertEqual(renewed.fencing_token, t1)
-                self.assertEqual(lk1.check().fencing_token, t1)
+                self.assertEqual(renewed.fence, t1)
+                self.assertEqual(lk1.check().fence, t1)
 
                 # Blocking acquire in second thread waits until lk1 exits.
                 acquired_t2: list[int] = []
 
                 def waiter() -> None:
                     h = lk2.acquire(timeout=2.0)
-                    acquired_t2.append(h.fencing_token)
+                    acquired_t2.append(h.fence)
                     lk2.release()
 
                 th = threading.Thread(target=waiter, daemon=True)
@@ -1843,7 +1885,7 @@ class TestDataPrimitives(unittest.TestCase):
             self.assertEqual(len(acquired_t2), 1)
             self.assertGreater(acquired_t2[0], t1)
 
-            with self.assertRaises(rvisor.LockNotHeldError):
+            with self.assertRaises(LockNotHeldError):
                 lk1.check()
         finally:
             lk1.delete()
@@ -1871,7 +1913,9 @@ class TestDataPrimitives(unittest.TestCase):
             with rw.read_lock() as r1, rw.read_lock() as r2:
                 self.assertNotEqual(r1.holder_id, r2.holder_id)
                 self.assertIsNone(rw.try_acquire_write())
-                self.assertEqual(rw.check(r1).fencing_token, r1.fencing_token)
+                self.assertEqual(rw.check(r1).fence, r1.fence)
+                self.assertEqual(rw.fence, r2.fence)
+                self.assertEqual(rw.depth, 1)
             with rw.write_lock() as w:
                 self.assertIsNone(rw.try_acquire_read())
                 self.assertIsNone(rw.try_acquire_write())
@@ -1885,15 +1929,15 @@ class TestDataPrimitives(unittest.TestCase):
         try:
             h1 = s1.acquire(ttl=0.12)
             time.sleep(0.18)
-            with self.assertRaises(rvisor.LockExpiredError) as exp_ctx:
+            with self.assertRaises(LockExpiredError) as exp_ctx:
                 s1.check()
-            self.assertEqual(exp_ctx.exception.last_token, h1.fencing_token)
+            self.assertEqual(exp_ctx.exception.last_token, h1.fence)
             self.assertGreater(exp_ctx.exception.expired_at_ms, 0)
 
             h2 = s2.acquire(ttl=5.0)
-            with self.assertRaises(rvisor.LockTakenError) as taken_ctx:
+            with self.assertRaises(LockTakenError) as taken_ctx:
                 s1.check()
-            self.assertEqual(taken_ctx.exception.current_token, h2.fencing_token)
+            self.assertEqual(taken_ctx.exception.current_token, h2.fence)
             self.assertEqual(taken_ctx.exception.current_holder, s2.holder_id)
             s2.release()
         finally:
@@ -1901,11 +1945,11 @@ class TestDataPrimitives(unittest.TestCase):
 
     def test_lock_wait_expiry_status_and_sdk_behavior(self) -> None:
         # A wait that runs out is status 7 on the wire and LockContendedError, never a
-        # TimeoutError, from DataClient.lock_acquire(wait_ms=) and from acquire(timeout=) alike.
+        # RvisorTimeoutError, from DataClient.lock_acquire(wait_ms=) and from acquire(timeout=) alike.
         def assert_not_acquired(acquire: Any, holder_token: int | None) -> None:
-            with self.assertRaises(rvisor.LockContendedError) as cm:
+            with self.assertRaises(LockContendedError) as cm:
                 acquire(timeout=0.04)
-            self.assertNotIsInstance(cm.exception, rvisor.TimeoutError)
+            self.assertNotIsInstance(cm.exception, RvisorTimeoutError)
             self.assertEqual(cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
             self.assertEqual(cm.exception.current_token, holder_token)
             self.assertGreater(cm.exception.expires_at_ms, 0)
@@ -1917,9 +1961,9 @@ class TestDataPrimitives(unittest.TestCase):
         rw = rvisor.RWLock("wait-status-rw", ttl=5.0)
         try:
             with lk1:
-                t1 = lk1.fencing_token
+                t1 = lk1.fence
                 assert t1 is not None
-                with self.assertRaises(rvisor.LockContendedError) as raw_cm:
+                with self.assertRaises(LockContendedError) as raw_cm:
                     lk2._client.lock_acquire(
                         lk2.object_id,
                         lk2.holder_id,
@@ -1931,15 +1975,15 @@ class TestDataPrimitives(unittest.TestCase):
                 self.assertEqual(raw_cm.exception.current_token, t1)
                 self.assertGreater(raw_cm.exception.expires_at_ms, 0)
 
-                with self.assertRaises(rvisor.LockContendedError):
+                with self.assertRaises(LockContendedError):
                     lk2.acquire(timeout=0)
                 assert_not_acquired(lk2.acquire, t1)
                 self.assertIsNone(lk2.try_acquire())
 
             with rl1:
-                rt1 = rl1.fencing_token
+                rt1 = rl1.fence
                 assert rt1 is not None
-                with self.assertRaises(rvisor.LockContendedError) as r_raw:
+                with self.assertRaises(LockContendedError) as r_raw:
                     rl2._client.lock_acquire(
                         rl2.object_id,
                         rl2.holder_id,
@@ -1952,7 +1996,7 @@ class TestDataPrimitives(unittest.TestCase):
                 assert_not_acquired(rl2.acquire, rt1)
 
             with rw.read_lock() as rh:
-                with self.assertRaises(rvisor.LockContendedError) as rw_raw:
+                with self.assertRaises(LockContendedError) as rw_raw:
                     rw._client.lock_acquire(
                         rw.object_id,
                         "raw-writer",
@@ -1961,12 +2005,12 @@ class TestDataPrimitives(unittest.TestCase):
                         wait_ms=25,
                     )
                 self.assertEqual(rw_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
-                self.assertEqual(rw_raw.exception.current_token, rh.fencing_token)
-                assert_not_acquired(rw.acquire_write, rh.fencing_token)
+                self.assertEqual(rw_raw.exception.current_token, rh.fence)
+                assert_not_acquired(rw.acquire_write, rh.fence)
                 self.assertIsNone(rw.try_acquire_write())
 
             with rw.write_lock() as wh:
-                with self.assertRaises(rvisor.LockContendedError) as rw_read_raw:
+                with self.assertRaises(LockContendedError) as rw_read_raw:
                     rw._client.lock_acquire(
                         rw.object_id,
                         "raw-reader",
@@ -1975,8 +2019,8 @@ class TestDataPrimitives(unittest.TestCase):
                         wait_ms=25,
                     )
                 self.assertEqual(rw_read_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
-                self.assertEqual(rw_read_raw.exception.current_token, wh.fencing_token)
-                assert_not_acquired(rw.acquire_read, wh.fencing_token)
+                self.assertEqual(rw_read_raw.exception.current_token, wh.fence)
+                assert_not_acquired(rw.acquire_read, wh.fence)
                 self.assertIsNone(rw.try_acquire_read())
 
             # Ambiguous status-16 DataTimeoutError (e.g., Raft proposal timeout) must NEVER
@@ -1986,7 +2030,7 @@ class TestDataPrimitives(unittest.TestCase):
             def _raise_proposal_timeout(*args: Any, **kwargs: Any) -> Any:
                 nonlocal calls
                 calls += 1
-                raise rvisor.DataTimeoutError("raft proposal timed out")
+                raise DataTimeoutError("raft proposal timed out")
 
             self.assertIs(lk2._client, rw._client)
             orig_acquire = lk2._client.lock_acquire
@@ -2003,7 +2047,7 @@ class TestDataPrimitives(unittest.TestCase):
                     rw.try_acquire_write,
                 ]
                 for n, attempt in enumerate(attempts, start=1):
-                    with self.assertRaises(rvisor.DataTimeoutError):
+                    with self.assertRaises(DataTimeoutError):
                         attempt()
                     self.assertEqual(calls, n)
 
@@ -2014,11 +2058,11 @@ class TestDataPrimitives(unittest.TestCase):
                 def _contended_at_once(*args: Any, **kwargs: Any) -> Any:
                     nonlocal calls
                     calls += 1
-                    raise rvisor.LockContendedError(7, 0, "held")
+                    raise LockContendedError(7, 0, "held")
 
                 lk2._client.lock_acquire = _contended_at_once  # type: ignore[method-assign]
                 t0 = time.monotonic()
-                with self.assertRaises(rvisor.LockContendedError):
+                with self.assertRaises(LockContendedError):
                     lk2.acquire(timeout=0.03)
                 self.assertGreaterEqual(time.monotonic() - t0, 0.03)
                 self.assertTrue(2 <= calls <= 12, msg=f"calls={calls}")
@@ -2038,9 +2082,9 @@ class TestDataPrimitives(unittest.TestCase):
                 rl.object_id, rl.holder_id, LockMode.REENTRANT, ttl_ms=5_000, wait_ms=0
             )
             handle = rl.acquire(timeout=0)
-            self.assertEqual(handle.reentrant_depth, 2)
+            self.assertEqual(handle.depth, 2)
             self.assertEqual(handle.release(), 1)
-            with self.assertRaises(rvisor.LockNotHeldError):
+            with self.assertRaises(LockNotHeldError):
                 handle.release()
             self.assertEqual(rl.release(), 0)
             other = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
@@ -2078,7 +2122,7 @@ class TestDataPrimitives(unittest.TestCase):
             def lock_acquire(self, *args: Any, wait_ms: int, **kwargs: Any) -> Any:
                 self.calls.append((round(self.clock.now, 6), wait_ms))
                 self.clock.now += wait_ms / 1000.0 if self.honours_wait else 0.001
-                raise rvisor.LockContendedError(7, 0, "held")
+                raise LockContendedError(7, 0, "held")
 
         # timeout, how far the clock jumps between setting the deadline and the first attempt,
         # whether the service honours the wait, and the attempts expected as (start, wait_ms).
@@ -2094,7 +2138,7 @@ class TestDataPrimitives(unittest.TestCase):
                 **{**vars(time), "monotonic": clock.monotonic, "sleep": clock.sleep}
             )
             with mock.patch.object(data_mod, "time", fake):
-                with self.assertRaises(rvisor.LockContendedError):
+                with self.assertRaises(LockContendedError):
                     data_mod._acquire_with_timeout(
                         client, 1, "h", LockMode.EXCLUSIVE, 1_000, timeout  # type: ignore[arg-type]
                     )
@@ -2103,30 +2147,32 @@ class TestDataPrimitives(unittest.TestCase):
                 self.assertLessEqual(clock.now, timeout + 1e-9)
 
     def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
-        handle, control = rvisor.Future()
+        fut = rvisor.Future()
+        self.assertIsInstance(fut, rvisor.Future)
+        handle = fut.read_handle()
         self.assertIsNone(handle.poll())
         self.assertFalse(handle.done())
 
         # Unauthorized read_token fails with DataError status 12.
         bad_handle = rvisor.Future.from_handle(handle.object_id, handle.read_token ^ 1)
-        with self.assertRaises(rvisor.DataError) as unauth:
+        with self.assertRaises(DataError) as unauth:
             bad_handle.poll()
         self.assertEqual(unauth.exception.status_code, int(StatusCode.UNAUTHORIZED))
 
         # Binary serialize/deserialize AND pickle round-trip through a Queue!
         blob = handle.serialize()
-        h_deser = rvisor.FutureHandle.deserialize(blob)
+        h_deser = FutureHandle.deserialize(blob)
         with rvisor.Queue() as q:
             q.put(handle)
             msg = q.get(auto_ack=True)
             assert msg is not None
             h_from_q = msg.value
-            self.assertIsInstance(h_from_q, rvisor.FutureHandle)
+            self.assertIsInstance(h_from_q, FutureHandle)
             self.assertEqual(h_from_q.object_id, handle.object_id)
 
         def resolve_soon() -> None:
             time.sleep(0.03)
-            control.set_result({"status": "ok", "items": [1, 2, 3]})
+            fut.set_result({"status": "ok", "items": [1, 2, 3]})
 
         th = threading.Thread(target=resolve_soon, daemon=True)
         th.start()
@@ -2140,47 +2186,48 @@ class TestDataPrimitives(unittest.TestCase):
         self.assertEqual(res2, res1)
         self.assertTrue(handle.done())
         self.assertEqual(handle.poll(), res1)
+        self.assertEqual(fut.poll(), res1)
 
-        with self.assertRaises(rvisor.FutureResolvedError):
-            control.result("twice")
+        with self.assertRaises(FutureResolvedError):
+            fut.result("twice")
 
         # Error resolution (Exception and str)
-        h_err1, c_err1 = rvisor.Future()
-        c_err1.err(ValueError("bad value"))
-        with self.assertRaises(rvisor.FutureError) as fe1:
-            h_err1.get(timeout=1.0)
+        f_err1 = rvisor.Future()
+        f_err1.err(ValueError("bad value"))
+        with self.assertRaises(FutureError) as fe1:
+            f_err1.get(timeout=1.0)
         self.assertIn("ValueError: bad value", fe1.exception.message)
-        with self.assertRaises(rvisor.FutureResolvedError):
-            c_err1.set_exception("again")
+        with self.assertRaises(FutureResolvedError):
+            f_err1.set_exception("again")
 
-        h_err2, c_err2 = rvisor.Future()
-        c_err2.err("plain string failure", error_code=42)
-        with self.assertRaises(rvisor.FutureError) as fe2:
-            h_err2.poll()
+        f_err2 = rvisor.Future()
+        f_err2.err("plain string failure", error_code=42)
+        with self.assertRaises(FutureError) as fe2:
+            f_err2.poll()
         self.assertEqual(fe2.exception.error_code, 42)
         self.assertEqual(fe2.exception.message, "plain string failure")
 
-        # Timeout on pending future raises rvisor.TimeoutError
-        h_pend, c_pend = rvisor.Future()
-        with self.assertRaises(rvisor.TimeoutError):
-            h_pend.get(timeout=0.05)
+        # Timeout on pending future raises RvisorTimeoutError (a builtin TimeoutError)
+        f_pend = rvisor.Future()
+        with self.assertRaises(RvisorTimeoutError):
+            f_pend.get(timeout=0.05)
 
         # At-least-once fanout subscribe + redelivery before ack + ack stops redelivery
-        h_fan, c_fan = rvisor.Future()
-        c_fan.result("broadcast")
-        n1_a = h_fan.subscribe("sub-alpha", timeout=1.0)
-        n1_b = h_fan.subscribe("sub-alpha", timeout=1.0)  # unacked -> redelivered!
-        n2 = h_fan.subscribe("sub-beta", timeout=1.0)
+        f_fan = rvisor.Future()
+        f_fan.result("broadcast")
+        n1_a = f_fan.subscribe("sub-alpha", timeout=1.0)
+        n1_b = f_fan.subscribe("sub-alpha", timeout=1.0)  # unacked -> redelivered!
+        n2 = f_fan.subscribe("sub-beta", timeout=1.0)
         assert n1_a is not None and n1_b is not None and n2 is not None
         self.assertEqual(n1_a.value, "broadcast")
         self.assertEqual(n1_b.value, "broadcast")
         self.assertEqual(n2.value, "broadcast")
-        self.assertTrue(h_fan.ack(n1_a.delivery_id))
+        self.assertTrue(f_fan.ack(n1_a.delivery_id))
         self.assertTrue(n2.ack())
         # Already acked subscriber gets None on subsequent subscribe.
-        self.assertIsNone(h_fan.subscribe("sub-alpha", timeout=0.0))
+        self.assertIsNone(f_fan.subscribe("sub-alpha", timeout=0.0))
 
-        for ctrl in (control, c_err1, c_err2, c_pend, c_fan):
+        for ctrl in (fut, f_err1, f_err2, f_pend, f_fan):
             ctrl.delete()
 
     def test_app_run_lazy_sessions_ephemeral_cleanup_and_isolation(self) -> None:
@@ -2208,20 +2255,20 @@ class TestDataPrimitives(unittest.TestCase):
 
         reopened = app.dict("persisted-state")
         self.assertEqual(reopened["y"], 2)
-        reopened.delete()
+        reopened.destroy()
 
         # 2. Standalone `with rvisor.Dict() as d:` reaps ephemeral object on __exit__.
         with rvisor.Dict() as standalone:
             standalone["k"] = "v"
             standalone_id = standalone.object_id
         with DataClient(url=self.srv.url) as dc:
-            with self.assertRaises(rvisor.DataError) as nf2:
+            with self.assertRaises(DataError) as nf2:
                 dc.dict_len(standalone_id)
             self.assertEqual(nf2.exception.status_code, int(StatusCode.NOT_FOUND))
 
         # 3. Control-plane-only App.run() works even when RVISOR_DATA_URL is UNSET!
         os.environ.pop("RVISOR_DATA_URL", None)
-        rvisor.reset_default_client()
+        reset_default_client()
         empty_app = rvisor.App("no-data-url-app")
         with empty_app.run():
             # Neither API nor Data client is eagerly opened.
@@ -2260,10 +2307,10 @@ class TestCriticReviewRegressions(unittest.TestCase):
         self._old_api_url = os.environ.get("RVISOR_API_URL")
         self.srv = _MockRvdtServer()
         os.environ["RVISOR_DATA_URL"] = self.srv.url
-        rvisor.reset_default_client()
+        reset_default_client()
 
     def tearDown(self) -> None:
-        rvisor.reset_default_client()
+        reset_default_client()
         self.srv.close()
         if self._old_data_url is None:
             os.environ.pop("RVISOR_DATA_URL", None)
@@ -2275,19 +2322,19 @@ class TestCriticReviewRegressions(unittest.TestCase):
             os.environ["RVISOR_API_URL"] = self._old_api_url
 
     def test_blocking_1_future_subscribe_already_acked_returns_immediately(self) -> None:
-        handle, control = rvisor.Future()
+        fut = rvisor.Future()
         try:
-            control.result("done-payload")
-            notif = handle.subscribe("sub-1", timeout=2.0)
+            fut.result("done-payload")
+            notif = fut.subscribe("sub-1", timeout=2.0)
             self.assertIsNotNone(notif)
             assert notif is not None
             self.assertEqual(notif.value, "done-payload")
-            self.assertTrue(handle.ack(notif))
+            self.assertTrue(fut.ack(notif))
 
             # Bounded timeout MUST return None immediately without spinning.
             rpcs_before = self.srv.rpc_count
             t0 = time.monotonic()
-            res = handle.subscribe("sub-1", timeout=5.0)
+            res = fut.subscribe("sub-1", timeout=5.0)
             elapsed = time.monotonic() - t0
             self.assertIsNone(res)
             self.assertLess(elapsed, 0.5)
@@ -2295,15 +2342,17 @@ class TestCriticReviewRegressions(unittest.TestCase):
 
             # Unbounded timeout=None MUST also return None immediately (no infinite spin).
             t1 = time.monotonic()
-            res_inf = handle.subscribe("sub-1", timeout=None)
+            res_inf = fut.subscribe("sub-1", timeout=None)
             self.assertIsNone(res_inf)
             self.assertLess(time.monotonic() - t1, 0.5)
         finally:
-            control.delete()
+            fut.delete()
 
     def test_blocking_2_future_await_cancels_cleanly_without_hanging_asyncio_run(self) -> None:
-        pending_handle, control = rvisor.Future(timeout=30.0)
-        inf_handle, inf_control = rvisor.Future(timeout=None)
+        pending_fut = rvisor.Future(timeout=30.0)
+        inf_fut = rvisor.Future(timeout=None)
+        pending_handle = pending_fut.read_handle()
+        inf_handle = inf_fut.read_handle()
         try:
             async def wait_and_cancel() -> None:
                 with self.assertRaises(asyncio.TimeoutError):
@@ -2319,24 +2368,25 @@ class TestCriticReviewRegressions(unittest.TestCase):
             # Zero worker threads stranded by native asyncio stream awaiter.
             self.assertLessEqual(threading.active_count(), threads_before + 2)
 
-            # Internal default_timeout raises rvisor.TimeoutError cleanly.
+            # Internal default_timeout raises RvisorTimeoutError cleanly.
             short_handle = rvisor.Future.from_handle(pending_handle, timeout=0.05)
 
             async def wait_internal_timeout() -> Any:
                 return await short_handle
 
-            with self.assertRaises(rvisor.TimeoutError):
+            with self.assertRaises(RvisorTimeoutError):
                 asyncio.run(wait_internal_timeout())
         finally:
-            control.delete()
-            inf_control.delete()
+            pending_fut.delete()
+            inf_fut.delete()
 
         # Also verify native asyncio await & cancellation over Unix domain socket.
         with tempfile.TemporaryDirectory(prefix="rvisor-rvdt-async-unix-") as tmpdir:
             sock_path = os.path.join(tmpdir, "data.sock")
             usock_srv = _MockRvdtServer(unix_path=sock_path)
             try:
-                uh, uc = rvisor.Future(data_url=f"unix://{sock_path}", timeout=30.0)
+                uf = rvisor.Future(data_url=f"unix://{sock_path}", timeout=30.0)
+                uh = uf.read_handle()
                 t0 = time.monotonic()
 
                 async def cancel_unix() -> None:
@@ -2348,7 +2398,7 @@ class TestCriticReviewRegressions(unittest.TestCase):
 
                 def resolve_unix() -> None:
                     time.sleep(0.02)
-                    uc.result("unix-ok")
+                    uf.result("unix-ok")
 
                 th = threading.Thread(target=resolve_unix, daemon=True)
                 th.start()
@@ -2358,7 +2408,7 @@ class TestCriticReviewRegressions(unittest.TestCase):
 
                 self.assertEqual(asyncio.run(await_unix()), "unix-ok")
                 th.join(timeout=2.0)
-                uc.delete()
+                uf.delete()
             finally:
                 usock_srv.close()
 
@@ -2428,11 +2478,11 @@ class TestCriticReviewRegressions(unittest.TestCase):
                     barrier.wait(timeout=2.0)
                     for _ in range(12):
                         with lk:
-                            tok = lk.fencing_token
+                            tok = lk.fence
                             self.assertIsNotNone(tok)
                             assert tok is not None
                             info = lk.check()
-                            self.assertEqual(info.fencing_token, tok)
+                            self.assertEqual(info.fence, tok)
                             with active_lock:
                                 holder_ids.add(lk.holder_id)
                                 seen_tokens.append(tok)
@@ -2476,12 +2526,12 @@ class TestCriticReviewRegressions(unittest.TestCase):
                     self.assertEqual(rl.depth, 2)
                     self.assertEqual(h2.release(), 1)
                     # Second explicit release on same LeaseHandle MUST fail (no double-release).
-                    with self.assertRaises(rvisor.LockNotHeldError):
+                    with self.assertRaises(LockNotHeldError):
                         h2.release()
                 # Exiting inner `with rl.acquire() as h2:` MUST NOT release h1's hold!
                 self.assertEqual(rl.depth, 1)
                 self.assertIsNone(other.try_acquire())
-                self.assertEqual(h1.check().reentrant_depth, 1)
+                self.assertEqual(h1.check().depth, 1)
             self.assertEqual(rl.depth, 0)
             h_other = other.try_acquire()
             self.assertIsNotNone(h_other)
@@ -2494,11 +2544,11 @@ class TestCriticReviewRegressions(unittest.TestCase):
         exp_lk = rvisor.Lock("explicit-tok-guard", ttl=5.0, holder_id="fixed-holder")
         try:
             h = exp_lk.acquire()
-            exp_lk._on_handle_release(h.fencing_token + 999, 0)
-            self.assertEqual(exp_lk.fencing_token, h.fencing_token)
+            exp_lk._on_handle_release(h.fence + 999, 0)
+            self.assertEqual(exp_lk.fence, h.fence)
             self.assertEqual(exp_lk.depth, 1)
             h.release()
-            self.assertIsNone(exp_lk.fencing_token)
+            self.assertIsNone(exp_lk.fence)
         finally:
             exp_lk.delete()
 
@@ -2511,7 +2561,7 @@ class TestCriticReviewRegressions(unittest.TestCase):
         d["after"] = 2
         self.assertEqual(d["before"], 1)
         self.assertEqual(d["after"], 2)
-        d.delete()
+        d.destroy()
 
         # (b) `cleanup_on_exit=False` stops & joins heartbeat threads without calling CloseSession.
         before_hb = {
@@ -2533,7 +2583,7 @@ class TestCriticReviewRegressions(unittest.TestCase):
         # Heartbeat thread stopped cleanly on exit, and ephemeral object was NOT reaped early.
         self.assertFalse(hb_threads[0].is_alive())
         self.assertTrue(eph["alive"])
-        eph.delete()
+        eph.destroy()
 
     def test_major_1_socket_eof_check_uses_poll_and_fallback(self) -> None:
         import select as real_select
@@ -2675,8 +2725,8 @@ class TestCriticReviewRegressions(unittest.TestCase):
                     ("delete", "keep-me"),
                     (DICT_TX_OP_DELETE, "to-del-1"),
                     ("del", "to-del-2", None),
-                    ("delete", "to-del-3", rvisor.ABSENT),
-                    rvisor.DictTxDelete("to-del-4"),
+                    ("delete", "to-del-3", ABSENT),
+                    DictTxDelete("to-del-4"),
                 ],
             )
             self.assertEqual(d["my-value"], "keep")
@@ -2686,16 +2736,16 @@ class TestCriticReviewRegressions(unittest.TestCase):
                 self.assertNotIn(removed, d)
 
             # Minor 2: `ABSENT` vs pickled `None` in Dict.cas().
-            self.assertTrue(d.cas("nullable", rvisor.ABSENT, None))
+            self.assertTrue(d.cas("nullable", ABSENT, None))
             self.assertIn("nullable", d)
             self.assertIsNone(d["nullable"])
             # Key is present (with None), so expecting ABSENT must fail.
-            self.assertFalse(d.cas("nullable", rvisor.ABSENT, "nope"))
+            self.assertFalse(d.cas("nullable", ABSENT, "nope"))
             # Expecting None matches pickled None!
             self.assertTrue(d.cas("nullable", None, "v1"))
             self.assertEqual(d["nullable"], "v1")
             # Deleting via ABSENT removes the key.
-            self.assertTrue(d.cas("nullable", "v1", rvisor.ABSENT))
+            self.assertTrue(d.cas("nullable", "v1", ABSENT))
             self.assertNotIn("nullable", d)
 
             # Minor 3: `get_many` normalizes bytearray/memoryview keys to bytes & checks length.
@@ -2703,7 +2753,7 @@ class TestCriticReviewRegressions(unittest.TestCase):
             got = d.get_many([bytearray(b"ba"), memoryview(b"mv"), "missing"])
             self.assertEqual(got, {b"ba": 10, b"mv": 20})
             with mock.patch.object(d._client, "dict_get", return_value=[]):
-                with self.assertRaises(rvisor.TransportError):
+                with self.assertRaises(TransportError):
                     d.get_many(["a", "b"])
 
         # Bytes codec accepts both ABSENT and None for absent/delete in CAS.
@@ -2724,10 +2774,10 @@ class TestCriticReviewRegressions(unittest.TestCase):
                     h = rw.acquire_read()
                     barrier.wait(timeout=2.0)
                     info = rw.check()
-                    self.assertEqual(info.fencing_token, h.fencing_token)
+                    self.assertEqual(info.fence, h.fence)
                     barrier.wait(timeout=2.0)
                     rw.release()
-                    with self.assertRaises(rvisor.LockNotHeldError):
+                    with self.assertRaises(LockNotHeldError):
                         rw.check()
                 except BaseException as exc:
                     errors.append(exc)
@@ -2806,18 +2856,19 @@ class TestCriticReviewRegressions(unittest.TestCase):
             self.assertEqual(msg.value, "woke-queue")
 
         # 4. FutureHandle.deserialize rejects truncated and trailing bytes with ValueError.
-        fh, fc = rvisor.Future(timeout=None)
+        ff = rvisor.Future(timeout=None)
+        fh = ff.read_handle()
         try:
             blob = fh.serialize()
             with self.assertRaises(ValueError):
-                rvisor.FutureHandle.deserialize(blob[:-3])
+                FutureHandle.deserialize(blob[:-3])
             with self.assertRaises(ValueError):
-                rvisor.FutureHandle.deserialize(blob + b"\x00")
+                FutureHandle.deserialize(blob + b"\x00")
             # Round-trip with timeout=None succeeds.
-            rebuilt = rvisor.FutureHandle.deserialize(blob, timeout=None)
+            rebuilt = FutureHandle.deserialize(blob, timeout=None)
             self.assertEqual(rebuilt.object_id, fh.object_id)
         finally:
-            fc.delete()
+            ff.delete()
 
         # 5. DataSession._heartbeat_loop stops permanently on NotFound (status 3).
         with DataClient(url=self.srv.url) as dc:
@@ -2964,13 +3015,13 @@ class TestDataClientDraining(unittest.TestCase):
 
         srv = _RawRvdtScriptServer(handler)
         try:
-            with DataClient(url=srv.url) as dc:
-                with self.assertRaises(rvisor.DrainingError) as ctx:
+            with DataClient(url=srv.url, max_retries=0) as dc:
+                with self.assertRaises(DrainingError) as ctx:
                     dc.counter_add(1, 5)
                 self.assertEqual(ctx.exception.status_code, int(StatusCode.DRAINING))
                 self.assertEqual(ctx.exception.status_name, "Draining")
                 self.assertIn("server shutting down", ctx.exception.message)
-                self.assertNotIsInstance(ctx.exception, rvisor.TransportError)
+                self.assertNotIsInstance(ctx.exception, TransportError)
                 # Socket was closed, not returned to the pool.
                 self.assertEqual(len(dc._pool), 0)
         finally:
@@ -3018,12 +3069,12 @@ class TestDataClientDraining(unittest.TestCase):
 
         srv = _RawRvdtScriptServer(handler)
         try:
-            with DataClient(url=srv.url) as dc:
-                with self.assertRaises(rvisor.DrainingError) as ctx:
+            with DataClient(url=srv.url, max_retries=0) as dc:
+                with self.assertRaises(DrainingError) as ctx:
                     dc.counter_add(7, 1)
                 self.assertEqual(ctx.exception.status_code, int(StatusCode.DRAINING))
                 self.assertIn("server is shutting down", ctx.exception.message)
-                self.assertNotIsInstance(ctx.exception, rvisor.TransportError)
+                self.assertNotIsInstance(ctx.exception, TransportError)
                 self.assertEqual(len(dc._pool), 0)
                 self.assertTrue(client_closed.wait(timeout=2.0))
                 # A retry opens a fresh connection (does not read the stale frame).
@@ -3067,7 +3118,7 @@ class TestDataClientDraining(unittest.TestCase):
 
         srv = _RawRvdtScriptServer(handler)
         try:
-            with DataClient(url=srv.url) as dc:
+            with DataClient(url=srv.url, max_retries=0) as dc:
                 self.assertEqual(dc.ping(99).nonce, 99)
                 self.assertTrue(pushed_notice.wait(timeout=2.0))
                 # Wait deterministically until the kernel buffer has the notice bytes.
@@ -3077,7 +3128,7 @@ class TestDataClientDraining(unittest.TestCase):
                     rlist, _, _ = select.select([sock], [], [], 0.01)
                     if rlist:
                         break
-                with self.assertRaises(rvisor.DrainingError) as ctx:
+                with self.assertRaises(DrainingError) as ctx:
                     dc.queue_put(1, [b"msg"])
                 self.assertIn("idle drain notice", ctx.exception.message)
                 self.assertEqual(srv.accepted, 1)
@@ -3099,12 +3150,63 @@ class TestDataClientDraining(unittest.TestCase):
 
         srv = _RawRvdtScriptServer(handler)
         try:
-            with DataClient(url=srv.url) as dc:
-                with self.assertRaises(rvisor.DrainingError) as ctx:
+            with DataClient(url=srv.url, max_retries=0) as dc:
+                with self.assertRaises(DrainingError) as ctx:
                     dc.ping(1)
                 self.assertIn("draining during hello", ctx.exception.message)
         finally:
             srv.close()
+
+    def test_default_client_retries_draining_and_not_leader_transparently(self) -> None:
+        # 1. Transient DrainingError on first connection succeeds transparently on retry.
+        def draining_once(conn: socket.socket, idx: int) -> None:
+            _, op, sid, _ = _recv_rvdt_frame(conn)
+            conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+            _, op2, sid2, _ = _recv_rvdt_frame(conn)
+            if idx == 1:
+                conn.sendall(
+                    _pack_rvdt_frame(
+                        op2,
+                        int(StatusCode.DRAINING),
+                        sid2,
+                        _error_str_payload("transient drain"),
+                    )
+                )
+            else:
+                w = BufWriter()
+                w.write_i64(77)
+                conn.sendall(_pack_rvdt_frame(op2, int(StatusCode.OK), sid2, w.to_bytes()))
+
+        drain_srv = _RawRvdtScriptServer(draining_once)
+        try:
+            with DataClient(url=drain_srv.url, retry_backoff=0.005) as dc:
+                self.assertEqual(dc.counter_add(1, 1), 77)
+                self.assertEqual(drain_srv.accepted, 2)
+        finally:
+            drain_srv.close()
+
+        # 2. NotLeaderError redirects transparently to leader_addr.
+        leader_srv = _MockRvdtServer()
+        try:
+            def follower_handler(conn: socket.socket, _idx: int) -> None:
+                _, op, sid, _ = _recv_rvdt_frame(conn)
+                conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+                _, op2, sid2, _ = _recv_rvdt_frame(conn)
+                w = BufWriter()
+                w.write_str(leader_srv.addr)
+                w.write_str("follow the leader")
+                conn.sendall(_pack_rvdt_frame(op2, int(StatusCode.NOT_LEADER), sid2, w.to_bytes()))
+
+            follower_srv = _RawRvdtScriptServer(follower_handler)
+            try:
+                with DataClient(url=follower_srv.url, retry_backoff=0.005) as dc:
+                    pong = dc.ping(555)
+                    self.assertEqual(pong.nonce, 555)
+                    self.assertEqual(dc.url, f"rvdt://{leader_srv.addr}")
+            finally:
+                follower_srv.close()
+        finally:
+            leader_srv.close()
 
     def test_non_draining_stream0_and_wrong_nonzero_stream_id_stay_transport_error(self) -> None:
         cases = [
@@ -3129,7 +3231,7 @@ class TestDataClientDraining(unittest.TestCase):
             srv = _RawRvdtScriptServer(handler)
             try:
                 with DataClient(url=srv.url) as dc:
-                    with self.assertRaisesRegex(rvisor.TransportError, "stream_id mismatch"):
+                    with self.assertRaisesRegex(TransportError, "stream_id mismatch"):
                         dc.ping(1)
             finally:
                 srv.close()
@@ -3154,7 +3256,7 @@ class TestDataClientDraining(unittest.TestCase):
         srv = _RawRvdtScriptServer(handler)
         try:
             endpoint = _parse_data_endpoint(srv.url)
-            with self.assertRaises(rvisor.DrainingError) as ctx:
+            with self.assertRaises(DrainingError) as ctx:
                 asyncio.run(async_future_await(endpoint, 1, 1, timeout=5.0))
             self.assertIn("async draining", ctx.exception.message)
         finally:
@@ -3268,7 +3370,7 @@ class TestQueueStatsAndCharDevTransport(unittest.TestCase):
             "file:///run/rvisor/data?q=1",
             "file:///run/rvisor/data#frag",
         ):
-            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad={bad!r}"):
+            with self.assertRaises(ConfigurationError, msg=f"bad={bad!r}"):
                 _parse_data_endpoint(bad)
 
         # Auto-detection when RVISOR_DATA_URL is unset and /run/rvisor/data is a chardev.
@@ -3290,11 +3392,11 @@ class TestQueueStatsAndCharDevTransport(unittest.TestCase):
 
         for non_chr_stat in (reg_stat, dir_stat):
             with mock.patch.object(data_client_mod.os, "stat", return_value=non_chr_stat):
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     resolve_data_url(None, {})
 
         with mock.patch.object(data_client_mod.os, "stat", side_effect=FileNotFoundError):
-            with self.assertRaises(rvisor.ConfigurationError):
+            with self.assertRaises(ConfigurationError):
                 resolve_data_url(None, {})
 
     def test_fd_transport_timeout_eof_double_close_and_no_socket_only_methods(self) -> None:
@@ -3446,7 +3548,7 @@ class TestQueueStatsAndCharDevTransport(unittest.TestCase):
 
         try:
             with mock.patch.object(data_client_mod, "_open_file_transport", side_effect=fake_open_drain):
-                with DataClient(url="file:///run/rvisor/data") as dc:
+                with DataClient(url="file:///run/rvisor/data", max_retries=0) as dc:
                     self.assertEqual(dc.ping(5).nonce, 5)
                     self.assertTrue(pushed.wait(timeout=2.0))
                     import select
@@ -3457,7 +3559,7 @@ class TestQueueStatsAndCharDevTransport(unittest.TestCase):
                         rlist, _, _ = select.select([sock], [], [], 0.01)
                         if rlist:
                             break
-                    with self.assertRaises(rvisor.DrainingError) as ctx:
+                    with self.assertRaises(DrainingError) as ctx:
                         dc.ping(6)
                     self.assertIn("chardev draining", ctx.exception.message)
                     self.assertEqual(len(dc._pool), 0)

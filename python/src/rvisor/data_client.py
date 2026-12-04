@@ -35,7 +35,7 @@ from .errors import (
     LockTakenError,
     NotLeaderError,
     RingLaggedError,
-    TimeoutError as RvisorTimeoutError,
+    RvisorTimeoutError,
     TransportError,
     TxConflictError,
 )
@@ -701,28 +701,28 @@ class ListedObject:
 
 
 @dataclass(frozen=True)
-class RawRingAppend:
+class RingAppendResult:
     first_seq: int
     last_seq: int
     tail_seq: int
 
 
 @dataclass(frozen=True)
-class RawRingFetch:
+class _RingFetchResult:
     next_seq: int
     tail_seq: int
     entries: list[tuple[int, bytes]]
 
 
 @dataclass(frozen=True)
-class RawRingSeek:
+class RingSeekResult:
     new_cursor: int
     earliest_seq: int
     tail_seq: int
 
 
 @dataclass(frozen=True)
-class RawRingStats:
+class RingStats:
     earliest_seq: int
     tail_seq: int
     length: int
@@ -735,14 +735,14 @@ class RawRingStats:
 
 
 @dataclass(frozen=True)
-class RawQueuePut:
+class QueuePutResult:
     first_seq: int
     last_seq: int
     backlog: int
 
 
 @dataclass(frozen=True)
-class RawQueueDelivery:
+class _QueueDelivery:
     delivery_id: int
     seq: int
     attempts: int
@@ -750,7 +750,7 @@ class RawQueueDelivery:
 
 
 @dataclass(frozen=True)
-class RawQueueStats:
+class QueueStats:
     queued: int
     in_flight: int
     total_enqueued: int
@@ -762,33 +762,33 @@ class RawQueueStats:
 
 
 @dataclass(frozen=True)
-class RawDictEntry:
+class _DictEntryRaw:
     present: bool
     version: int = 0
     value: bytes = b""
 
 
 @dataclass(frozen=True)
-class RawDictPut:
+class _DictPutResult:
     version: int
     written: int
 
 
 @dataclass(frozen=True)
-class RawDictDelete:
+class _DictDeleteResult:
     deleted: int
     version: int
 
 
 @dataclass(frozen=True)
-class RawDictCas:
+class _DictCasResult:
     swapped: bool
     version: int
     current: bytes | None
 
 
 @dataclass(frozen=True)
-class RawDictKeys:
+class DictKeysPage:
     next_cursor: int
     done: bool
     total_len: int
@@ -796,44 +796,44 @@ class RawDictKeys:
 
 
 @dataclass(frozen=True)
-class RawDictTx:
+class _DictTxResult:
     committed: bool
     new_version: int
 
 
 @dataclass(frozen=True)
-class RawDictClear:
+class _DictClearResult:
     cleared: int
     version: int
 
 
 @dataclass(frozen=True)
-class RawCounterSet:
+class _CounterSetResult:
     prev_value: int
     value: int
 
 
 @dataclass(frozen=True)
-class RawCounterCas:
+class _CounterCasResult:
     swapped: bool
     current_value: int
 
 
 @dataclass(frozen=True)
-class RawLockAcquire:
+class _LockAcquireResult:
     fencing_token: int
     expires_at_ms: int
     reentrant_depth: int
 
 
 @dataclass(frozen=True)
-class RawLockRenew:
+class _LockRenewResult:
     fencing_token: int
     expires_at_ms: int
 
 
 @dataclass(frozen=True)
-class RawLockCheck:
+class _LockCheckResult:
     fencing_token: int
     expires_at_ms: int
     reentrant_depth: int
@@ -841,7 +841,7 @@ class RawLockCheck:
 
 
 @dataclass(frozen=True)
-class RawFutureAwait:
+class _FutureAwaitResult:
     resolved: bool
     is_error: bool
     error_code: int
@@ -849,7 +849,7 @@ class RawFutureAwait:
 
 
 @dataclass(frozen=True)
-class RawFutureNotification:
+class _FutureNotificationResult:
     delivered: bool
     delivery_id: int
     is_error: bool
@@ -1251,6 +1251,8 @@ class DataClient:
         timeout: float = 30.0,
         pool_size: int = 32,
         client_name: str = "rvisor-python-sdk/0.1.0",
+        max_retries: int = 3,
+        retry_backoff: float = 0.02,
     ) -> None:
         resolved = resolve_data_url(url)
         self._endpoint = _parse_data_endpoint(resolved)
@@ -1259,6 +1261,10 @@ class DataClient:
             raise ConfigurationError("pool_size must be at least 1")
         self._pool_size = int(pool_size)
         self._client_name = str(client_name)
+        if isinstance(max_retries, bool) or int(max_retries) < 0:
+            raise ConfigurationError("max_retries must be >= 0")
+        self._max_retries = int(max_retries)
+        self._retry_backoff = max(0.0, float(retry_backoff))
 
         self._lock = threading.Lock()
         self._pool: list[_RvdtConnection] = []
@@ -1512,13 +1518,27 @@ class DataClient:
             self._timeout if timeout is None else _validate_timeout(timeout, "timeout")
         )
         sid = self._alloc_stream_id() if stream_id is None else int(stream_id)
-        max_attempts = 2 if idempotent else 1
+        transient_retries = 0
+        io_retries = 0
+        force_fresh = False
 
-        for attempt in range(max_attempts):
-            conn, reused = self._acquire(
-                timeout=req_timeout,
-                force_fresh=(attempt > 0),
-            )
+        while True:
+            try:
+                conn, reused = self._acquire(
+                    timeout=req_timeout,
+                    force_fresh=force_fresh,
+                )
+            except DrainingError:
+                if transient_retries < self._max_retries:
+                    delay = min(self._retry_backoff * (2 ** transient_retries), 0.25)
+                    transient_retries += 1
+                    force_fresh = True
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    continue
+                raise
+
+            force_fresh = False
             try:
                 _, _, status, resp_payload = self._send_and_recv_raw(
                     conn.sock,
@@ -1536,11 +1556,24 @@ class DataClient:
                 EOFError,
             ) as exc:
                 conn.close()
-                if reused and idempotent and attempt == 0:
+                if reused and idempotent and io_retries == 0:
+                    io_retries += 1
+                    force_fresh = True
                     continue
                 raise TransportError(
                     f"RVDT opcode 0x{int(opcode):04x} failed on {self.url}: {exc}"
                 ) from exc
+            except DrainingError:
+                conn.close()
+                self._discard_idle_pool()
+                if transient_retries < self._max_retries:
+                    delay = min(self._retry_backoff * (2 ** transient_retries), 0.25)
+                    transient_retries += 1
+                    force_fresh = True
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    continue
+                raise
             except (TransportError, DataError):
                 conn.close()
                 raise
@@ -1559,16 +1592,43 @@ class DataClient:
                 except BaseException:
                     conn.close()
                     raise
-                if status == StatusCode.DRAINING:
+                if isinstance(err, DrainingError):
                     conn.close()
                     self._discard_idle_pool()
-                else:
+                    if transient_retries < self._max_retries:
+                        delay = min(self._retry_backoff * (2 ** transient_retries), 0.25)
+                        transient_retries += 1
+                        force_fresh = True
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise err
+                if isinstance(err, NotLeaderError):
                     self._release(conn)
+                    if transient_retries < self._max_retries:
+                        redirected = False
+                        if err.leader_addr:
+                            try:
+                                new_ep = _parse_data_endpoint(err.leader_addr)
+                                with self._lock:
+                                    if new_ep.canonical != self._endpoint.canonical:
+                                        self._endpoint = new_ep
+                                        redirected = True
+                                if redirected:
+                                    self._discard_idle_pool()
+                            except ConfigurationError:
+                                pass
+                        delay = 0.0 if redirected else min(self._retry_backoff * (2 ** transient_retries), 0.25)
+                        transient_retries += 1
+                        force_fresh = redirected
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise err
+                self._release(conn)
                 raise err
             self._release(conn)
             return resp_payload
-
-        raise TransportError(f"RVDT opcode 0x{int(opcode):04x} failed on {self.url}")
 
     def _timeout_for_wait_ms(self, wait_ms: int) -> float:
         if wait_ms <= 0:
@@ -1779,7 +1839,7 @@ class DataClient:
         items: Sequence[bytes | bytearray | memoryview],
         *,
         durable: bool = False,
-    ) -> RawRingAppend:
+    ) -> RingAppendResult:
         """`0x0101` RingAppend."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -1792,7 +1852,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawRingAppend(
+        out = RingAppendResult(
             first_seq=r.read_u64(),
             last_seq=r.read_u64(),
             tail_seq=r.read_u64(),
@@ -1809,7 +1869,7 @@ class DataClient:
         max_items: int = 0,
         max_bytes: int = 0,
         wait_ms: int = 0,
-    ) -> RawRingFetch:
+    ) -> _RingFetchResult:
         """`0x0102` RingFetch."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -1833,14 +1893,14 @@ class DataClient:
             payload = r.read_bytes()
             entries.append((seq, payload))
         r.ensure_eof("RingFetch response")
-        return RawRingFetch(next_seq=next_seq, tail_seq=tail_seq, entries=entries)
+        return _RingFetchResult(next_seq=next_seq, tail_seq=tail_seq, entries=entries)
 
     def ring_seek(
         self,
         object_id: int,
         reader_id: str,
         target_seq: int,
-    ) -> RawRingSeek:
+    ) -> RingSeekResult:
         """`0x0103` RingSeek."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -1848,7 +1908,7 @@ class DataClient:
         w.write_u64(target_seq)
         resp = self._call(Opcode.RING_SEEK, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        out = RawRingSeek(
+        out = RingSeekResult(
             new_cursor=r.read_u64(),
             earliest_seq=r.read_u64(),
             tail_seq=r.read_u64(),
@@ -1856,13 +1916,13 @@ class DataClient:
         r.ensure_eof("RingSeek response")
         return out
 
-    def ring_stats(self, object_id: int) -> RawRingStats:
+    def ring_stats(self, object_id: int) -> RingStats:
         """`0x0104` RingStats."""
         w = BufWriter()
         w.write_u64(object_id)
         resp = self._call(Opcode.RING_STATS, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        out = RawRingStats(
+        out = RingStats(
             earliest_seq=r.read_u64(),
             tail_seq=r.read_u64(),
             length=r.read_u64(),
@@ -1883,7 +1943,7 @@ class DataClient:
         *,
         max_wait_ms: int = 0,
         durable: bool = False,
-    ) -> RawQueuePut:
+    ) -> QueuePutResult:
         """`0x0201` QueuePut."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -1897,7 +1957,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawQueuePut(
+        out = QueuePutResult(
             first_seq=r.read_u64(),
             last_seq=r.read_u64(),
             backlog=r.read_u64(),
@@ -1914,7 +1974,7 @@ class DataClient:
         wait_ms: int = 0,
         visibility_timeout_ms: int = 0,
         auto_ack: bool = False,
-    ) -> list[RawQueueDelivery]:
+    ) -> list[_QueueDelivery]:
         """`0x0202` QueueGet."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -1930,10 +1990,10 @@ class DataClient:
         )
         r = BufReader(resp)
         count = r.read_u32()
-        out: list[RawQueueDelivery] = []
+        out: list[_QueueDelivery] = []
         for _ in range(count):
             out.append(
-                RawQueueDelivery(
+                _QueueDelivery(
                     delivery_id=r.read_u64(),
                     seq=r.read_u64(),
                     attempts=r.read_u32(),
@@ -1969,13 +2029,13 @@ class DataClient:
         r.ensure_eof("QueueNack response")
         return requeued
 
-    def queue_stats(self, object_id: int) -> RawQueueStats:
+    def queue_stats(self, object_id: int) -> QueueStats:
         """`0x0206` QueueStats."""
         w = BufWriter()
         w.write_u64(object_id)
         resp = self._call(Opcode.QUEUE_STATS, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        out = RawQueueStats(
+        out = QueueStats(
             queued=r.read_u64(),
             in_flight=r.read_u64(),
             total_enqueued=r.read_u64(),
@@ -1998,7 +2058,7 @@ class DataClient:
         keys: Sequence[bytes | bytearray | memoryview],
         *,
         stale_ok: bool = False,
-    ) -> list[RawDictEntry]:
+    ) -> list[_DictEntryRaw]:
         """`0x0301` DictGet."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2013,15 +2073,15 @@ class DataClient:
         )
         r = BufReader(resp)
         count = r.read_u32()
-        out: list[RawDictEntry] = []
+        out: list[_DictEntryRaw] = []
         for _ in range(count):
             present = r.read_u8()
             if present == 1:
                 ver = r.read_u64()
                 val = r.read_bytes()
-                out.append(RawDictEntry(present=True, version=ver, value=val))
+                out.append(_DictEntryRaw(present=True, version=ver, value=val))
             elif present == 0:
-                out.append(RawDictEntry(present=False))
+                out.append(_DictEntryRaw(present=False))
             else:
                 raise TransportError(f"invalid DictGet present byte {present}")
         r.ensure_eof("DictGet response")
@@ -2033,7 +2093,7 @@ class DataClient:
         items: Sequence[tuple[bytes | bytearray | memoryview, bytes | bytearray | memoryview]],
         *,
         durable: bool = False,
-    ) -> RawDictPut:
+    ) -> _DictPutResult:
         """`0x0302` DictPut."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2047,7 +2107,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawDictPut(version=r.read_u64(), written=r.read_u32())
+        out = _DictPutResult(version=r.read_u64(), written=r.read_u32())
         r.ensure_eof("DictPut response")
         return out
 
@@ -2057,7 +2117,7 @@ class DataClient:
         keys: Sequence[bytes | bytearray | memoryview],
         *,
         durable: bool = False,
-    ) -> RawDictDelete:
+    ) -> _DictDeleteResult:
         """`0x0303` DictDelete."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2070,7 +2130,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawDictDelete(deleted=r.read_u32(), version=r.read_u64())
+        out = _DictDeleteResult(deleted=r.read_u32(), version=r.read_u64())
         r.ensure_eof("DictDelete response")
         return out
 
@@ -2082,7 +2142,7 @@ class DataClient:
         new_value: bytes | bytearray | memoryview | None,
         *,
         durable: bool = False,
-    ) -> RawDictCas:
+    ) -> _DictCasResult:
         """`0x0304` DictCas."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2095,7 +2155,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawDictCas(
+        out = _DictCasResult(
             swapped=r.read_u8() != 0,
             version=r.read_u64(),
             current=r.read_opt_bytes(),
@@ -2110,7 +2170,7 @@ class DataClient:
         prefix: bytes | bytearray | memoryview = b"",
         cursor: int = 0,
         limit: int = 1000,
-    ) -> RawDictKeys:
+    ) -> DictKeysPage:
         """`0x0305` DictKeys."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2125,7 +2185,7 @@ class DataClient:
         count = r.read_u32()
         keys = [r.read_bytes() for _ in range(count)]
         r.ensure_eof("DictKeys response")
-        return RawDictKeys(
+        return DictKeysPage(
             next_cursor=next_cursor,
             done=done,
             total_len=total_len,
@@ -2141,7 +2201,7 @@ class DataClient:
         ],
         *,
         durable: bool = False,
-    ) -> RawDictTx:
+    ) -> _DictTxResult:
         """`0x0306` DictTx."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2168,7 +2228,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawDictTx(committed=r.read_u8() != 0, new_version=r.read_u64())
+        out = _DictTxResult(committed=r.read_u8() != 0, new_version=r.read_u64())
         r.ensure_eof("DictTx response")
         return out
 
@@ -2182,7 +2242,7 @@ class DataClient:
         r.ensure_eof("DictLen response")
         return length
 
-    def dict_clear(self, object_id: int, *, durable: bool = False) -> RawDictClear:
+    def dict_clear(self, object_id: int, *, durable: bool = False) -> _DictClearResult:
         """`0x0308` DictClear."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2192,7 +2252,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawDictClear(cleared=r.read_u64(), version=r.read_u64())
+        out = _DictClearResult(cleared=r.read_u64(), version=r.read_u64())
         r.ensure_eof("DictClear response")
         return out
 
@@ -2242,7 +2302,7 @@ class DataClient:
         value: int,
         *,
         durable: bool = False,
-    ) -> RawCounterSet:
+    ) -> _CounterSetResult:
         """`0x0403` CounterSet."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2253,7 +2313,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawCounterSet(prev_value=r.read_i64(), value=r.read_i64())
+        out = _CounterSetResult(prev_value=r.read_i64(), value=r.read_i64())
         r.ensure_eof("CounterSet response")
         return out
 
@@ -2264,7 +2324,7 @@ class DataClient:
         new_value: int,
         *,
         durable: bool = False,
-    ) -> RawCounterCas:
+    ) -> _CounterCasResult:
         """`0x0404` CounterCas."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2276,7 +2336,7 @@ class DataClient:
             flags=self._build_flags(durable=durable),
         )
         r = BufReader(resp)
-        out = RawCounterCas(swapped=r.read_u8() != 0, current_value=r.read_i64())
+        out = _CounterCasResult(swapped=r.read_u8() != 0, current_value=r.read_i64())
         r.ensure_eof("CounterCas response")
         return out
 
@@ -2292,7 +2352,7 @@ class DataClient:
         *,
         ttl_ms: int = 0,
         wait_ms: int = 0,
-    ) -> RawLockAcquire:
+    ) -> _LockAcquireResult:
         """`0x0501` LockAcquire."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2306,7 +2366,7 @@ class DataClient:
             timeout=self._timeout_for_wait_ms(wait_ms),
         )
         r = BufReader(resp)
-        out = RawLockAcquire(
+        out = _LockAcquireResult(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
             reentrant_depth=r.read_u32(),
@@ -2338,7 +2398,7 @@ class DataClient:
         fencing_token: int,
         *,
         ttl_ms: int = 0,
-    ) -> RawLockRenew:
+    ) -> _LockRenewResult:
         """`0x0503` LockRenew."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2347,7 +2407,7 @@ class DataClient:
         w.write_u64(ttl_ms)
         resp = self._call(Opcode.LOCK_RENEW, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        out = RawLockRenew(
+        out = _LockRenewResult(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
         )
@@ -2359,7 +2419,7 @@ class DataClient:
         object_id: int,
         holder_id: str,
         fencing_token: int,
-    ) -> RawLockCheck:
+    ) -> _LockCheckResult:
         """`0x0504` LockCheck."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2367,7 +2427,7 @@ class DataClient:
         w.write_u64(fencing_token)
         resp = self._call(Opcode.LOCK_CHECK, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
-        out = RawLockCheck(
+        out = _LockCheckResult(
             fencing_token=r.read_u64(),
             expires_at_ms=r.read_u64(),
             reentrant_depth=r.read_u32(),
@@ -2408,7 +2468,7 @@ class DataClient:
         read_token: int,
         *,
         wait_ms: int = 0,
-    ) -> RawFutureAwait:
+    ) -> _FutureAwaitResult:
         """`0x0602` FutureAwait."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2421,7 +2481,7 @@ class DataClient:
             idempotent=True,
         )
         r = BufReader(resp)
-        out = RawFutureAwait(
+        out = _FutureAwaitResult(
             resolved=r.read_u8() != 0,
             is_error=r.read_u8() != 0,
             error_code=r.read_u32(),
@@ -2437,7 +2497,7 @@ class DataClient:
         subscriber_id: str,
         *,
         wait_ms: int = 0,
-    ) -> RawFutureNotification:
+    ) -> _FutureNotificationResult:
         """`0x0603` FutureSubscribe."""
         w = BufWriter()
         w.write_u64(object_id)
@@ -2451,7 +2511,7 @@ class DataClient:
             idempotent=True,
         )
         r = BufReader(resp)
-        out = RawFutureNotification(
+        out = _FutureNotificationResult(
             delivered=r.read_u8() != 0,
             delivery_id=r.read_u64(),
             is_error=r.read_u8() != 0,
@@ -2654,7 +2714,7 @@ async def async_future_await(
     timeout: float | None = 30.0,
     client_name: str = "rvisor-python-sdk/0.1.0",
     io_timeout: float = 30.0,
-) -> RawFutureAwait:
+) -> _FutureAwaitResult:
     """Await an RVDT v2 Future over a native non-blocking `asyncio` stream.
 
     Uses zero worker threads and immediately aborts/closes its socket on
@@ -2784,7 +2844,7 @@ async def async_future_await(
                 if status != StatusCode.OK:
                     raise decode_status_error(status, resp_payload)
                 r = BufReader(resp_payload)
-                res = RawFutureAwait(
+                res = _FutureAwaitResult(
                     resolved=r.read_u8() != 0,
                     is_error=r.read_u8() != 0,
                     error_code=r.read_u32(),
@@ -2801,6 +2861,8 @@ async def async_future_await(
                     )
         except asyncio.CancelledError:
             cancelled = True
+            raise
+        except RvisorTimeoutError:
             raise
         except asyncio.TimeoutError as exc:
             raise TransportError(

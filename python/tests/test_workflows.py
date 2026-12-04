@@ -14,10 +14,15 @@ from typing import Any
 
 from rvisor import (
     ApiError,
-    Client,
+    NotFoundError,
+    TransportError,
+    Workflow,
+)
+from rvisor.admin import AdminClient as Client
+from rvisor.compute import WorkflowRun, WorkflowRunStatus
+from rvisor.types import JobRuntime, JobTier
+from rvisor.workflows import (
     DeleteWorkflowResponse,
-    JobRuntime,
-    JobTier,
     MAX_DESCRIPTION_LEN,
     MAX_ENTRY_FUNCTION_LEN,
     MAX_IDEMPOTENCY_KEY_LEN,
@@ -27,16 +32,11 @@ from rvisor import (
     MAX_WORKFLOW_NAME_LEN,
     MAX_WORKFLOW_RETRIES,
     MAX_WORKFLOW_TIMEOUT_MS,
-    NotFoundError,
-    TransportError,
-    Workflow,
     WorkflowDefinition,
     WorkflowListResponse,
-    WorkflowRun,
     WorkflowRunListResponse,
     WorkflowRunRecord,
     WorkflowRunRecordStatus,
-    WorkflowRunStatus,
     WorkflowStepCheckpointResponse,
     WorkflowStepRecord,
     WorkflowStepStatus,

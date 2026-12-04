@@ -28,7 +28,7 @@ from .client import Client
 from .data import Dict, Future, Queue, Ring, get_default_data_client
 from .data_client import DataClient
 from .deploy import DeployedFunction, _tenant_of
-from .errors import NotFoundError, RvisorError, TimeoutError as RvisorTimeoutError
+from .errors import NotFoundError, RvisorError, RvisorTimeoutError
 from .replica import (
     ENV_ENTRY,
     ENV_FUNCTION,
@@ -366,7 +366,7 @@ class DeployedWorkflowRun:
         )
         raw = outputs.get(self.run_id)
         if raw is None:
-            handle, _ = Future(
+            handle = Future(
                 run_output_future_name(self.workflow_name, self.run_id),
                 namespace=namespace,
                 codec="bytes",

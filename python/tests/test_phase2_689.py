@@ -14,20 +14,18 @@ import unittest
 from typing import Any
 
 import rvisor
-from rvisor import (
+from rvisor import Client, Sandbox, TransportError
+from rvisor.errors import UnsupportedOperationError
+from rvisor.types import (
     AttachTargetKind,
     AttachTicket,
     AttachTicketKind,
     BINARY_VERSION,
     BINARY_VERSION_TAG,
-    Client,
     GpuConstraint,
     GuestArch,
     GuestOs,
-    Sandbox,
     SchedulingConstraints,
-    TransportError,
-    UnsupportedOperationError,
     VERSION_ENDPOINT_PATH,
     VersionInfo,
     X_RVISOR_BINARY_VERSION_HEADER,
@@ -96,7 +94,7 @@ class Phase2VersionTests(unittest.TestCase):
         self.assertEqual(BINARY_VERSION_TAG, "v1")
         self.assertEqual(X_RVISOR_BINARY_VERSION_HEADER, "X-Rvisor-Binary-Version")
         self.assertEqual(VERSION_ENDPOINT_PATH, "/v1/version")
-        self.assertEqual(rvisor.BINARY_VERSION_TAG, "v1")
+        self.assertEqual(BINARY_VERSION_TAG, "v1")
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, dict[str, str], str]:
             if rec["method"] == "GET" and rec["path"] == "/v1/version":
@@ -258,7 +256,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                     ram_mib=512,
                     ram_mib_limit=1024,
                     disk_mib=10240,
-                    wait_ready=False,
+                    wait=False,
                 )
                 self.assertEqual(info.job_id, "job-000000000000000b")
 
@@ -270,7 +268,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                         ram_mib=1024,
                         sensitive=True,
                     ),
-                    wait_ready=False,
+                    wait=False,
                     client=client,
                 )
                 self.assertEqual(sb.id, "job-000000000000000b")
@@ -370,7 +368,7 @@ class Phase2AttachTicketTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     VersionInfo.from_text("v\u00b2")
 
-                sb = Sandbox.create(wait_ready=False, client=client)
+                sb = Sandbox.create(wait=False, client=client)
                 sb_ticket = sb.issue_attach_ticket(kind="pty", offset=0, kill_on_close=False)
                 self.assertEqual(sb_ticket.target_kind, AttachTargetKind.WORKER)
                 self.assertEqual(sb_ticket.ticket, "ed25519.pty.sig")

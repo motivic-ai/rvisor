@@ -17,8 +17,10 @@ from types import SimpleNamespace
 import unittest
 
 import rvisor
-from rvisor import ApiError, Client, DataClient, DeployedFunction, FunctionAdmission, NotFoundError, deploy_function, replica
+from rvisor import ApiError, Client, DataClient, NotFoundError, replica
+from rvisor.deploy import DeployedFunction, FunctionCallError, FunctionDeadlineError, deploy_function
 from rvisor.transport import RawHttpResponse
+from rvisor.types import FunctionAdmission
 
 from test_data import _MockRvdtServer
 
@@ -199,22 +201,23 @@ class DeployedFunctionTests(unittest.TestCase):
     def test_an_exception_reaches_the_caller_with_the_job(self) -> None:
         self.deploy(self.module.boom)
         self.start_replica()
-        with self.assertRaises(rvisor.FunctionCallError) as caught:
+        with self.assertRaises(FunctionCallError) as caught:
             self.function("boom").remote()
         self.assertIn("ValueError: no such thing", str(caught.exception))
         self.assertEqual((caught.exception.job_id, caught.exception.attempts), ("job-replica-one", 1))
-        self.assertNotIsInstance(caught.exception, rvisor.FunctionDeadlineError)
+        self.assertNotIsInstance(caught.exception, FunctionDeadlineError)
 
     def test_a_deadline_is_kept_by_the_caller_and_frees_the_replica(self) -> None:
         self.deploy(self.module.stubborn)
         self.start_replica()
         stubborn = self.function("stubborn")
         start = time.monotonic()
-        with self.assertRaises(rvisor.FunctionDeadlineError) as caught:
+        with self.assertRaises(FunctionDeadlineError) as caught:
             stubborn.remote(30, _deadline=0.6)
         waited = time.monotonic() - start
         self.assertTrue(0.55 <= waited < 3.0, waited)
-        self.assertIsInstance(caught.exception, rvisor.TimeoutError)
+        self.assertIsInstance(caught.exception, rvisor.RvisorTimeoutError)
+        self.assertIsInstance(caught.exception, TimeoutError)
         # The replica dropped the call at the same deadline, although the function catches
         # `Exception`, and takes the next one long before the first would have ended.
         self.assertEqual(stubborn.remote(0, _deadline=10), "done")
@@ -239,9 +242,9 @@ class DeployedFunctionTests(unittest.TestCase):
     def test_a_call_past_its_deadline_is_not_run_and_the_delivery_count_is_passed_on(self) -> None:
         ran: list[int] = []
 
-        def run(deadline_in: float, attempts: int) -> tuple[bool, rvisor.FutureHandle]:
+        def run(deadline_in: float, attempts: int) -> tuple[bool, rvisor.Future]:
             name = f"call-{len(ran)}-{attempts}"
-            handle, _ = rvisor.Future(name, namespace="tenant-7", codec="bytes", data_client=self.data)
+            handle = rvisor.Future(name, namespace="tenant-7", codec="bytes", data_client=self.data)
             raw = replica.encode_call(call_id="c", future=name, args=pickle.dumps(((1,), {})),
                                       deadline_unix_ms=int((time.time() + deadline_in) * 1000))
             done = replica.run_call(lambda x: ran.append(x) or x, raw, attempts=attempts, namespace="tenant-7",
@@ -250,7 +253,7 @@ class DeployedFunctionTests(unittest.TestCase):
 
         done, handle = run(-1.0, 1)
         self.assertEqual((done, ran), (False, []))
-        with self.assertRaises(rvisor.TimeoutError):
+        with self.assertRaises(rvisor.RvisorTimeoutError):
             handle.get(timeout=0.2)
         done, handle = run(10.0, 3)
         answer = replica.decode_result(handle.get(timeout=5))
