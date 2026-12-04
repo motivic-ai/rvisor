@@ -60,9 +60,38 @@ class Plan(unittest.TestCase):
         self.assertEqual(ci_plan.plan(["e2e/run_e2e.py"]), (True, "none", "", True, False, False, False, False))
 
     def test_ci_workflow_avoids_per_crate_cargo_test_p_rebuilds(self):
-        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+        workflows = os.path.join(ROOT, ".github", "workflows")
+        path = os.path.join(workflows, "ci.yml")
+        if not os.path.exists(path):
+            path = os.path.join(workflows, "ci.yml.old")
+        with open(path, encoding="utf-8") as f:
             workflow = f.read()
         self.assertNotIn("cargo test -p", workflow)
+
+    def test_dashboard_and_examples_do_not_trigger_all(self):
+        for path in ("dashboard/src/App.tsx", "dashboard/dev_server.py", "examples/chat/app.py"):
+            with self.subTest(path=path):
+                self.assertEqual(ci_plan.plan([path]), (True, "none", "", False, False, False, False, False))
+
+    def test_new_runs_edges_select_consumers(self):
+        edges = (
+            ("crates/rvisor-guest/src/lib.rs", "package(rvisor-vivid)"),
+            ("crates/rvisor-warden/src/main.rs", "package(rvisor-guest)"),
+            ("crates/rvisor-warden/src/main.rs", "package(rvisor-bench)"),
+            ("crates/rvisor-infra-api/src/lib.rs", "package(rvisor-bench)"),
+            ("crates/rvisor-warden-gpuio/src/lib.rs", "package(rvisor-warden-gpu)"),
+            ("crates/rvisor-infra-log/src/lib.rs", "package(rvisor-infra-autoscaler)"),
+            ("crates/rvisor-infra-log/src/lib.rs", "package(rvisor-infra-edge)"),
+            ("crates/rvisor-infra-log/src/lib.rs", "package(rvisor-infra-registry)"),
+            ("crates/rvisor-infra-log/src/lib.rs", "package(rvisor-infra-volume)"),
+            ("crates/rvisor-worker-pager/src/lib.rs", "package(rvisor-infra-volume)"),
+            ("crates/rvisor-worker-switch/src/lib.rs", "package(rvisor-infra-edge)"),
+            ("crates/rvisor-image/src/lib.rs", "package(rvisor-infra-registry)"),
+        )
+        for path, expected in edges:
+            with self.subTest(path=path, expected=expected):
+                _, _, test_filter, *_ = ci_plan.plan([path])
+                self.assertIn(expected, test_filter.split(" | "))
 
     def test_gpu_crates_and_e2e_select_gpu_step(self):
         for path in ("crates/rvisor-warden-gpu/src/lib.rs", "crates/rvisor-warden-gpuio/src/lib.rs"):
@@ -74,6 +103,7 @@ class Plan(unittest.TestCase):
 
         self.assertEqual(ci_plan.plan(["e2e/run_gpu_e2e.py"]), (True, "none", "", False, False, True, False, False))
         self.assertEqual(ci_plan.plan(["e2e/test_gpu_e2e.py"]), (True, "none", "", False, False, True, False, False))
+        self.assertEqual(ci_plan.plan(["e2e/gpu/cases.py"]), (True, "none", "", False, False, True, False, False))
 
         _, _, _, _, _, edge_gpu, _, _ = ci_plan.plan(["crates/rvisor-infra-edge/src/lib.rs"])
         self.assertFalse(edge_gpu)

@@ -1,43 +1,31 @@
-# `rvisor-bench` — Package N5 (Null Worker and Load Generator) & Join Scoreboard
+# `rvisor-bench` — Scoreboards, Benchmarks, Null Worker, and Load Generator
 
-The step-0 join scoreboard (`cargo xtask bench join [--json] [--ssh <target>]`) already exists in `src/join.rs` and reports all tracked join phases. As `N3`, `N4`, and `R8` land, wire real timing measurements into `join.rs`.
+`rvisor-bench` (`#![forbid(unsafe_code)]`) is the repository's unified benchmark, scoreboard, and control-plane load-generation binary (`cargo xtask bench <name> [args...]`, run in `--release`).
 
-## Package N5: Null Worker and Load Generator
+## Subcommands
 
-### Goal
+- `list` — List available benchmarks and scoreboards.
+- `join` — Worker join latency scoreboard (`--local`, `--ssh`, `--live`, `--json`, `--save`, `--compare`).
+- `drain` — Spot worker drain scoreboard (`--sim`, `--live`, `--worker`, `--jobs`, `--notice-ms`, `--with-gpu`).
+- `runtime` — 3-column (`native | runsc | rvisor`) runtime scoreboard (startup, syscall, page-fault, TCP RTT/bulk, memory footprint).
+- `workloads` — Real-workload rows (`busybox`, `glibc`, `bash` prompt) in the same 3 columns.
+- `snapshot` — 3-column snapshot size-scaling, multi-clone PSS density, `--verify-scan`, and `mincore(2)` pre-restore page-residency scoreboard.
+- `gpu` — 3-column GPU scoreboard (`native | runsc --nvproxy | rvisor-warden`, plus `--self-test`).
+- `gpu-snapshot` — GPU snapshot, UUID-remap clone, UVM refusal, and handover scoreboard.
+- `gpu-parity` — GPU checkpoint pause & verified restore parity scoreboard (`--restore-fault`, `--clone`).
+- `create` — End-to-end control-plane create/terminate scoreboard.
+- `cutover` — Hermetic live-worker upgrade cutover benchmark (`SCM_RIGHTS` vs `execve+memfd`).
+- `null-worker` — Protocol-faithful `WorkerMessage` null worker enforcing `LeaderTerm`, `LeaseTerm`, capacity limits, draining, and `(request_id, attempt)` tombstones.
+- `loadgen` — Concurrent control-plane create/retry/terminate load generator with exact-once duplicate/loss accounting and latency percentiles.
+- `chatter` — Paced, self-describing stdout log stream generator.
 
-Implement two subcommands in `rvisor-bench` to stress-test the control plane independently of the runtime:
+Companion Python comparison harnesses live in subdirectories under `crates/rvisor-bench/` (`context_upload/`, `dashboard_load/`, `idle-footprint/`, `parity/`, `root_lifecycle/`, `runtime_workloads/`, `sdk_lifecycle/`, and `serial_create/`).
 
-1. **`rvisor-bench null-worker`:** A lightweight worker speaking the exact `rvisor_protocol::WorkerMessage` wire protocol over TCP without launching real wardens:
-   - Joins in one round trip (`JoinRequest` -> `JoinResponse`).
-   - Enforces `LeaderTerm`, `LeaseTerm`, draining state, capacity limits, and `(request_id, attempt)` tombstones faithfully.
-   - Answers every `SpawnBatch` item independently with `SpawnAdmitReply` and (after an optional configurable startup delay) `SpawnReadyEvent::Ready`.
-   - Handles `CancelRequest`, `TerminateRequest` (emitting `ExitReport` until `ExitAck`), and `DrainRequest`.
-2. **`rvisor-bench loadgen`:** A concurrent control-plane load generator that submits create/retry/terminate workloads against an API endpoint and emits exact-once accounting plus latency percentiles (`creates_per_sec`, `p50_ms`, `p99_ms`, `duplicates`, `losses`) in human-readable and `--json` formats.
+## Testing & Benchmark Discipline
 
-Keep the crate `#![forbid(unsafe_code)]`.
-
-### CLI Contract (Used by Black-Box Tests)
-
-```sh
-rvisor-bench null-worker --control-plane <host:port> --listen <host:port> [--capacity <n>] [--identity <name>]
-rvisor-bench loadgen --target <http://host:port> --requests <n> --concurrency <c> [--retries <r>] [--json]
-```
-
-### Needs Merged First
-
-- Step 0 only (ready in Wave 1).
-
-### Acceptance Command
-
-```sh
-cargo xtask test rvisor-bench acceptance_n5
-```
-
-`tests/acceptance_n5.rs` is a black-box test driving `rvisor-bench null-worker` and `rvisor-bench loadgen` against local ephemeral mock endpoints. Do not weaken it; remove `#[ignore]` once passing and run `cargo xtask check`.
-
-### Known Hazards
-
-- **Null worker must enforce real fencing:** If `null-worker` ignores `LeaderTerm`, `LeaseTerm`, or `Cancel` tombstones, M5 leader-kill and retry stress runs will miss real control-plane bugs.
-- **Exact-once verification:** `loadgen` must verify duplicate and loss counts (including deliberately injecting retries with repeated `RequestId`s), not just measure request rate.
-- **No fixed ports or `/tmp` paths:** Support ephemeral ports (`127.0.0.1:0`) and clean shutdown on signal/EOF.
+- Run unit and black-box tests (`acceptance_n5` and scoreboard unit suites):
+  ```sh
+  cargo xtask test rvisor-bench
+  ```
+- Follow the `Benchmarks` and `Truthful Reporting` sections in root `AGENTS.md`: record exact command, commit SHA, toolchain/profile, machine hardware (never hostnames), and raw summary tables in `crates/rvisor-bench/BENCHMARKS.md`.
+- Every test must use fresh temporary directories, ephemeral ports (`127.0.0.1:0`), and explicit RAII child process cleanup.
