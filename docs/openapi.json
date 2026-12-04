@@ -1,0 +1,2639 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "rvisor Public HTTP API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "summary": "Check API health",
+        "tags": ["system"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/quotas": {
+      "get": {
+        "operationId": "get_quotas",
+        "summary": "Get tenant resource quotas",
+        "tags": ["system"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QuotasResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes": {
+      "post": {
+        "operationId": "create_sandbox",
+        "summary": "Create a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sandbox" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_sandboxes",
+        "summary": "List sandboxes",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/SandboxState" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SandboxListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}": {
+      "get": {
+        "operationId": "get_sandbox",
+        "summary": "Get a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sandbox" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_sandbox",
+        "summary": "Delete a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/terminate": {
+      "post": {
+        "operationId": "terminate_sandbox",
+        "summary": "Terminate a running sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TerminateSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TerminateSandboxResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/resume": {
+      "post": {
+        "operationId": "resume_sandbox",
+        "summary": "Resume a stopped sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ResumeSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sandbox" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/fork": {
+      "post": {
+        "operationId": "fork_sandbox",
+        "summary": "Fork a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ForkSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sandbox" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/snapshot": {
+      "post": {
+        "operationId": "snapshot_sandbox",
+        "summary": "Snapshot a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SnapshotSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Snapshot" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/logs": {
+      "get": {
+        "operationId": "get_sandbox_logs",
+        "summary": "Fetch sandbox logs",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "since_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SandboxLogsResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/exec": {
+      "post": {
+        "operationId": "exec_sandbox",
+        "summary": "Execute a command in a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ExecSandboxRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecSandboxResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/snapshots/{snapshot_id}/clone": {
+      "post": {
+        "operationId": "clone_snapshot",
+        "summary": "Clone a sandbox from a snapshot",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CloneSnapshotRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sandbox" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/snapshots/{snapshot_id}": {
+      "delete": {
+        "operationId": "delete_snapshot",
+        "summary": "Delete a snapshot",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/tunnels/{port}": {
+      "put": {
+        "operationId": "put_tunnel",
+        "summary": "Create or update a sandbox tunnel",
+        "tags": ["tunnels"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutTunnelRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Tunnel" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "get_tunnel",
+        "summary": "Get a sandbox tunnel",
+        "tags": ["tunnels"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Tunnel" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_tunnel",
+        "summary": "Delete a sandbox tunnel",
+        "tags": ["tunnels"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/tunnels": {
+      "get": {
+        "operationId": "list_tunnels",
+        "summary": "List sandbox tunnels",
+        "tags": ["tunnels"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TunnelListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/tunnels/{port}/rotate": {
+      "post": {
+        "operationId": "rotate_tunnel",
+        "summary": "Rotate a sandbox tunnel token",
+        "tags": ["tunnels"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Tunnel" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions": {
+      "post": {
+        "operationId": "create_function",
+        "summary": "Create a function pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateFunctionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_functions",
+        "summary": "List function pools",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}": {
+      "get": {
+        "operationId": "get_function",
+        "summary": "Get a function pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "update_function",
+        "summary": "Update a function pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateFunctionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_function",
+        "summary": "Delete a function pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}/rollback": {
+      "post": {
+        "operationId": "rollback_function",
+        "summary": "Rollback a function pool to a prior revision",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RollbackFunctionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}/admissions": {
+      "post": {
+        "operationId": "admit_function",
+        "summary": "Report queue demand for function admission",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/FunctionAdmissionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionAdmissionResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workflows": {
+      "post": {
+        "operationId": "create_workflow",
+        "summary": "Create a workflow",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateWorkflowRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Workflow" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_workflows",
+        "summary": "List workflows",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WorkflowListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workflows/{name}": {
+      "get": {
+        "operationId": "get_workflow",
+        "summary": "Get a workflow",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Workflow" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "update_workflow",
+        "summary": "Update a workflow",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateWorkflowRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Workflow" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_workflow",
+        "summary": "Delete a workflow",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workflows/{name}/runs": {
+      "post": {
+        "operationId": "start_workflow_run",
+        "summary": "Start a workflow run",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StartWorkflowRunRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WorkflowRun" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_workflow_runs",
+        "summary": "List workflow runs",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/WorkflowRunState" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WorkflowRunListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workflows/{name}/runs/{run_id}": {
+      "get": {
+        "operationId": "get_workflow_run",
+        "summary": "Get a workflow run",
+        "tags": ["workflows"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WorkflowRun" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/triggers/cron": {
+      "post": {
+        "operationId": "create_cron_trigger",
+        "summary": "Create a cron trigger",
+        "tags": ["cron"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateCronTriggerRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CronTrigger" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_cron_triggers",
+        "summary": "List cron triggers",
+        "tags": ["cron"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CronTriggerListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/triggers/cron/{id}": {
+      "get": {
+        "operationId": "get_cron_trigger",
+        "summary": "Get a cron trigger",
+        "tags": ["cron"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CronTrigger" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "update_cron_trigger",
+        "summary": "Update a cron trigger",
+        "tags": ["cron"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateCronTriggerRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CronTrigger" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_cron_trigger",
+        "summary": "Delete a cron trigger",
+        "tags": ["cron"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/image-builds/contexts": {
+      "post": {
+        "operationId": "create_image_build_context",
+        "summary": "Create an image build context upload slot",
+        "tags": ["image-builds"],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateImageBuildContextRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ImageBuildContext" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/image-builds": {
+      "post": {
+        "operationId": "create_image_build",
+        "summary": "Start an image build",
+        "tags": ["image-builds"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateImageBuildRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ImageBuild" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/image-builds/{id}": {
+      "get": {
+        "operationId": "get_image_build",
+        "summary": "Get an image build",
+        "tags": ["image-builds"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ImageBuild" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/aliases": {
+      "get": {
+        "operationId": "list_aliases",
+        "summary": "List tenant aliases",
+        "tags": ["aliases"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AliasListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/aliases/{alias}": {
+      "put": {
+        "operationId": "put_alias",
+        "summary": "Create or update an alias",
+        "tags": ["aliases"],
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutAliasRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AliasBinding" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_alias",
+        "summary": "Delete an alias",
+        "tags": ["aliases"],
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingress/routes": {
+      "get": {
+        "operationId": "list_ingress_routes",
+        "summary": "List ingress routes",
+        "tags": ["ingress"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngressRouteListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingress/routes/{hostname}": {
+      "put": {
+        "operationId": "put_ingress_route",
+        "summary": "Create or update an ingress route",
+        "tags": ["ingress"],
+        "parameters": [
+          {
+            "name": "hostname",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutIngressRouteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngressRoute" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_ingress_route",
+        "summary": "Delete an ingress route",
+        "tags": ["ingress"],
+        "parameters": [
+          {
+            "name": "hostname",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingress/certs": {
+      "get": {
+        "operationId": "list_ingress_certs",
+        "summary": "List ingress TLS certificates",
+        "tags": ["ingress"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngressCertListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_ingress_cert",
+        "summary": "Upload an ingress TLS certificate",
+        "tags": ["ingress"],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateIngressCertRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngressCert" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingress/certs/{id}": {
+      "get": {
+        "operationId": "get_ingress_cert",
+        "summary": "Get an ingress TLS certificate",
+        "tags": ["ingress"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngressCert" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/service-tokens": {
+      "get": {
+        "operationId": "list_service_tokens",
+        "summary": "List service tokens",
+        "tags": ["tokens"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ServiceTokenListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_service_token",
+        "summary": "Create a service token",
+        "tags": ["tokens"],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateServiceTokenRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IssuedServiceToken" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/service-tokens/{id}": {
+      "delete": {
+        "operationId": "delete_service_token",
+        "summary": "Revoke a service token",
+        "tags": ["tokens"],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "JobTier": {
+        "type": "string",
+        "enum": ["on-demand", "spot", "batch"]
+      },
+      "JobRuntime": {
+        "type": "string",
+        "enum": ["rvisor", "vivid", "bare"]
+      },
+      "PreemptionOutcome": {
+        "type": "string",
+        "enum": ["move", "stop", "terminate"]
+      },
+      "SandboxState": {
+        "type": "string",
+        "enum": ["pending", "running", "stopped", "exited"]
+      },
+      "SandboxExitReason": {
+        "type": "string",
+        "enum": ["none", "exited", "signaled", "moved", "killed", "failed"]
+      },
+      "SnapshotMode": {
+        "type": "string",
+        "enum": ["fork", "stop"]
+      },
+      "TunnelAuth": {
+        "type": "string",
+        "enum": ["token", "public"]
+      },
+      "WorkflowRunState": {
+        "type": "string",
+        "enum": ["pending", "running", "succeeded", "failed", "cancelled"]
+      },
+      "ImageBuildState": {
+        "type": "string",
+        "enum": ["pending", "running", "succeeded", "failed"]
+      },
+      "ServiceTokenScope": {
+        "type": "string",
+        "enum": ["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"]
+      },
+      "ApiErrorEnvelope": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "request_id": { "type": "string" },
+          "retry_after_s": { "type": "integer", "format": "int64" }
+        }
+      },
+      "DeleteResponse": {
+        "type": "object",
+        "required": ["deleted", "id"],
+        "properties": {
+          "deleted": { "type": "boolean" },
+          "id": { "type": "string" }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": { "type": "string" },
+          "version": { "type": "string" }
+        }
+      },
+      "TierQuota": {
+        "type": "object",
+        "required": ["limit", "used"],
+        "properties": {
+          "limit": { "type": "integer", "format": "int32" },
+          "used": { "type": "integer", "format": "int32" }
+        }
+      },
+      "QuotasResponse": {
+        "type": "object",
+        "required": ["tenant_id", "max_vcpus", "used_vcpus", "max_ram_mib", "used_ram_mib", "max_sandboxes", "used_sandboxes"],
+        "properties": {
+          "tenant_id": { "type": "string" },
+          "max_vcpus": { "type": "number", "format": "double" },
+          "used_vcpus": { "type": "number", "format": "double" },
+          "max_ram_mib": { "type": "integer", "format": "int64" },
+          "used_ram_mib": { "type": "integer", "format": "int64" },
+          "max_sandboxes": { "type": "integer", "format": "int32" },
+          "used_sandboxes": { "type": "integer", "format": "int32" },
+          "on_demand": { "$ref": "#/components/schemas/TierQuota" },
+          "spot": { "$ref": "#/components/schemas/TierQuota" },
+          "batch": { "$ref": "#/components/schemas/TierQuota" }
+        }
+      },
+      "CreateSandboxRequest": {
+        "type": "object",
+        "required": ["image"],
+        "properties": {
+          "image": { "type": "string" },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "tier": { "$ref": "#/components/schemas/JobTier" },
+          "runtime": { "$ref": "#/components/schemas/JobRuntime" },
+          "preemption": { "$ref": "#/components/schemas/PreemptionOutcome" },
+          "wait": { "type": "boolean" },
+          "wait_timeout_ms": { "type": "integer", "format": "int64" },
+          "name": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+          "batch_start_deadline_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "Sandbox": {
+        "type": "object",
+        "required": ["id", "state", "image", "vcpus", "ram_mib", "tier", "runtime", "preemption", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/SandboxState" },
+          "image": { "type": "string" },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "tier": { "$ref": "#/components/schemas/JobTier" },
+          "runtime": { "$ref": "#/components/schemas/JobRuntime" },
+          "preemption": { "$ref": "#/components/schemas/PreemptionOutcome" },
+          "name": { "type": "string" },
+          "exit_code": { "type": "integer", "format": "int32" },
+          "exit_reason": { "$ref": "#/components/schemas/SandboxExitReason" },
+          "last_snapshot_id": { "type": "string" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" },
+          "deduplicated": { "type": "boolean" }
+        }
+      },
+      "SandboxListSummary": {
+        "type": "object",
+        "required": ["total", "pending", "running", "stopped", "exited"],
+        "properties": {
+          "total": { "type": "integer", "format": "int32" },
+          "pending": { "type": "integer", "format": "int32" },
+          "running": { "type": "integer", "format": "int32" },
+          "stopped": { "type": "integer", "format": "int32" },
+          "exited": { "type": "integer", "format": "int32" }
+        }
+      },
+      "SandboxListResponse": {
+        "type": "object",
+        "required": ["items", "summary"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Sandbox" } },
+          "next_cursor": { "type": "string" },
+          "summary": { "$ref": "#/components/schemas/SandboxListSummary" }
+        }
+      },
+      "TerminateSandboxRequest": {
+        "type": "object",
+        "properties": {
+          "grace_ms": { "type": "integer", "format": "int32" },
+          "wait": { "type": "boolean" }
+        }
+      },
+      "TerminateSandboxResponse": {
+        "type": "object",
+        "required": ["id", "state"],
+        "properties": {
+          "id": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/SandboxState" },
+          "exit_code": { "type": "integer", "format": "int32" }
+        }
+      },
+      "ResumeSandboxRequest": {
+        "type": "object",
+        "properties": {
+          "snapshot_id": { "type": "string" },
+          "wait": { "type": "boolean" },
+          "wait_timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ForkSandboxRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "tier": { "$ref": "#/components/schemas/JobTier" },
+          "wait": { "type": "boolean" },
+          "wait_timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "SnapshotSandboxRequest": {
+        "type": "object",
+        "required": ["mode"],
+        "properties": {
+          "mode": { "$ref": "#/components/schemas/SnapshotMode" },
+          "name": { "type": "string" }
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "required": ["id", "sandbox_id", "mode", "size_bytes", "created_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "sandbox_id": { "type": "string" },
+          "mode": { "$ref": "#/components/schemas/SnapshotMode" },
+          "size_bytes": { "type": "integer", "format": "int64" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "name": { "type": "string" }
+        }
+      },
+      "CloneSnapshotRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "tier": { "$ref": "#/components/schemas/JobTier" },
+          "wait": { "type": "boolean" },
+          "wait_timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "SandboxLogEntry": {
+        "type": "object",
+        "required": ["timestamp_unix_ms", "stream", "line"],
+        "properties": {
+          "timestamp_unix_ms": { "type": "integer", "format": "int64" },
+          "stream": { "type": "string" },
+          "line": { "type": "string" }
+        }
+      },
+      "SandboxLogsResponse": {
+        "type": "object",
+        "required": ["sandbox_id", "entries"],
+        "properties": {
+          "sandbox_id": { "type": "string" },
+          "entries": { "type": "array", "items": { "$ref": "#/components/schemas/SandboxLogEntry" } },
+          "truncated": { "type": "boolean" }
+        }
+      },
+      "ExecSandboxRequest": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "workdir": { "type": "string" },
+          "timeout_ms": { "type": "integer", "format": "int64" },
+          "stdin": { "type": "string" }
+        }
+      },
+      "ExecSandboxResponse": {
+        "type": "object",
+        "required": ["exit_code", "stdout", "stderr", "timed_out", "duration_ms"],
+        "properties": {
+          "exit_code": { "type": "integer", "format": "int32" },
+          "stdout": { "type": "string" },
+          "stderr": { "type": "string" },
+          "timed_out": { "type": "boolean" },
+          "duration_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "PutTunnelRequest": {
+        "type": "object",
+        "required": ["auth"],
+        "properties": {
+          "auth": { "$ref": "#/components/schemas/TunnelAuth" },
+          "protocol": { "type": "string" }
+        }
+      },
+      "Tunnel": {
+        "type": "object",
+        "required": ["id", "sandbox_id", "port", "auth", "url", "generation", "created_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "sandbox_id": { "type": "string" },
+          "port": { "type": "integer", "format": "int32" },
+          "auth": { "$ref": "#/components/schemas/TunnelAuth" },
+          "url": { "type": "string" },
+          "token": { "type": "string" },
+          "generation": { "type": "integer", "format": "int64" },
+          "created_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "TunnelListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Tunnel" } }
+        }
+      },
+      "CreateFunctionRequest": {
+        "type": "object",
+        "required": ["name", "image"],
+        "properties": {
+          "name": { "type": "string" },
+          "image": { "type": "string" },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "min_replicas": { "type": "integer", "format": "int32" },
+          "max_replicas": { "type": "integer", "format": "int32" },
+          "concurrency": { "type": "integer", "format": "int32" },
+          "queue_name": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "UpdateFunctionRequest": {
+        "type": "object",
+        "properties": {
+          "image": { "type": "string" },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "min_replicas": { "type": "integer", "format": "int32" },
+          "max_replicas": { "type": "integer", "format": "int32" },
+          "concurrency": { "type": "integer", "format": "int32" },
+          "queue_name": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "RollbackFunctionRequest": {
+        "type": "object",
+        "required": ["revision"],
+        "properties": {
+          "revision": { "type": "integer", "format": "int64" }
+        }
+      },
+      "FunctionPool": {
+        "type": "object",
+        "required": ["name", "revision", "image", "vcpus", "ram_mib", "min_replicas", "max_replicas", "concurrency", "active_replicas", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "revision": { "type": "integer", "format": "int64" },
+          "image": { "type": "string" },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "min_replicas": { "type": "integer", "format": "int32" },
+          "max_replicas": { "type": "integer", "format": "int32" },
+          "concurrency": { "type": "integer", "format": "int32" },
+          "queue_name": { "type": "string" },
+          "active_replicas": { "type": "integer", "format": "int32" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "FunctionListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/FunctionPool" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "FunctionAdmissionRequest": {
+        "type": "object",
+        "required": ["queue_name", "pending_messages"],
+        "properties": {
+          "queue_name": { "type": "string" },
+          "pending_messages": { "type": "integer", "format": "int64" },
+          "oldest_message_age_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "FunctionAdmissionResponse": {
+        "type": "object",
+        "required": ["function_name", "admitted", "desired_replicas", "queue_name"],
+        "properties": {
+          "function_name": { "type": "string" },
+          "admitted": { "type": "boolean" },
+          "desired_replicas": { "type": "integer", "format": "int32" },
+          "queue_name": { "type": "string" }
+        }
+      },
+      "CreateWorkflowRequest": {
+        "type": "object",
+        "required": ["name", "entry_function"],
+        "properties": {
+          "name": { "type": "string" },
+          "entry_function": { "type": "string" },
+          "description": { "type": "string" },
+          "max_retries": { "type": "integer", "format": "int32" },
+          "timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "UpdateWorkflowRequest": {
+        "type": "object",
+        "properties": {
+          "entry_function": { "type": "string" },
+          "description": { "type": "string" },
+          "max_retries": { "type": "integer", "format": "int32" },
+          "timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "Workflow": {
+        "type": "object",
+        "required": ["name", "entry_function", "max_retries", "timeout_ms", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "entry_function": { "type": "string" },
+          "description": { "type": "string" },
+          "max_retries": { "type": "integer", "format": "int32" },
+          "timeout_ms": { "type": "integer", "format": "int64" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "WorkflowListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Workflow" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "StartWorkflowRunRequest": {
+        "type": "object",
+        "properties": {
+          "input": {},
+          "timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "WorkflowRun": {
+        "type": "object",
+        "required": ["id", "workflow_name", "state", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "workflow_name": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/WorkflowRunState" },
+          "output": {},
+          "error": { "type": "string" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "WorkflowRunListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/WorkflowRun" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "CreateCronTriggerRequest": {
+        "type": "object",
+        "required": ["name", "schedule", "target"],
+        "properties": {
+          "name": { "type": "string" },
+          "schedule": { "type": "string" },
+          "target": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "payload": {}
+        }
+      },
+      "UpdateCronTriggerRequest": {
+        "type": "object",
+        "properties": {
+          "schedule": { "type": "string" },
+          "target": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "payload": {}
+        }
+      },
+      "CronTrigger": {
+        "type": "object",
+        "required": ["id", "name", "schedule", "target", "enabled", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "schedule": { "type": "string" },
+          "target": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" },
+          "next_run_unix_ms": { "type": "integer", "format": "int64" },
+          "last_run_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "CronTriggerListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/CronTrigger" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "CreateImageBuildContextRequest": {
+        "type": "object",
+        "required": ["sha256", "size_bytes"],
+        "properties": {
+          "sha256": { "type": "string" },
+          "size_bytes": { "type": "integer", "format": "int64" },
+          "content_type": { "type": "string" }
+        }
+      },
+      "ImageBuildContext": {
+        "type": "object",
+        "required": ["id", "upload_url", "expires_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "upload_url": { "type": "string" },
+          "expires_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "CreateImageBuildRequest": {
+        "type": "object",
+        "required": ["context_id", "tag"],
+        "properties": {
+          "context_id": { "type": "string" },
+          "tag": { "type": "string" },
+          "dockerfile": { "type": "string" },
+          "build_args": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "ImageBuild": {
+        "type": "object",
+        "required": ["id", "tag", "state", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "tag": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/ImageBuildState" },
+          "image_digest": { "type": "string" },
+          "error": { "type": "string" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "PutAliasRequest": {
+        "type": "object",
+        "required": ["target"],
+        "properties": {
+          "target": { "type": "string" }
+        }
+      },
+      "AliasBinding": {
+        "type": "object",
+        "required": ["alias", "target", "updated_unix_ms"],
+        "properties": {
+          "alias": { "type": "string" },
+          "target": { "type": "string" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "AliasListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/AliasBinding" } }
+        }
+      },
+      "PutIngressRouteRequest": {
+        "type": "object",
+        "required": ["target"],
+        "properties": {
+          "target": { "type": "string" },
+          "auth": { "$ref": "#/components/schemas/TunnelAuth" },
+          "cert_id": { "type": "string" }
+        }
+      },
+      "IngressRoute": {
+        "type": "object",
+        "required": ["hostname", "target", "auth", "updated_unix_ms"],
+        "properties": {
+          "hostname": { "type": "string" },
+          "target": { "type": "string" },
+          "auth": { "$ref": "#/components/schemas/TunnelAuth" },
+          "cert_id": { "type": "string" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "IngressRouteListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/IngressRoute" } }
+        }
+      },
+      "CreateIngressCertRequest": {
+        "type": "object",
+        "required": ["hostname", "certificate_pem", "private_key_pem"],
+        "properties": {
+          "hostname": { "type": "string" },
+          "certificate_pem": { "type": "string" },
+          "private_key_pem": { "type": "string" }
+        }
+      },
+      "IngressCert": {
+        "type": "object",
+        "required": ["id", "hostname", "not_after_unix_ms", "created_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "hostname": { "type": "string" },
+          "not_after_unix_ms": { "type": "integer", "format": "int64" },
+          "created_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "IngressCertListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/IngressCert" } }
+        }
+      },
+      "CreateServiceTokenRequest": {
+        "type": "object",
+        "required": ["name", "scopes"],
+        "properties": {
+          "name": { "type": "string" },
+          "scopes": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceTokenScope" } },
+          "expires_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ServiceToken": {
+        "type": "object",
+        "required": ["id", "name", "scopes", "created_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "scopes": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceTokenScope" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "expires_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "IssuedServiceToken": {
+        "type": "object",
+        "required": ["id", "name", "token", "scopes", "created_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "token": { "type": "string" },
+          "scopes": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceTokenScope" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "expires_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ServiceTokenListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceToken" } }
+        }
+      }
+    }
+  }
+}

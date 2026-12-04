@@ -33,6 +33,7 @@
 
 mod bench;
 mod check;
+mod codegen_check;
 mod dashboard;
 mod e2e;
 mod fixtures;

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::codegen_check::verify_codegen_freshness;
 use crate::policy::verify_repo_policies;
 use crate::util::run_checked;
 
@@ -47,6 +48,9 @@ pub(crate) fn cmd_check(root: &Path) -> Result<(), String> {
         (Err(clippy), Err(lockfile)) => return Err(format!("{clippy}\n{lockfile}")),
         (clippy, lockfile) => clippy.and(lockfile)?,
     }
+
+    println!("==> Checking single-source schema codegen freshness (rvrpc-codegen --check)");
+    verify_codegen_freshness(root)?;
 
     println!("==> All checks passed.");
     Ok(())

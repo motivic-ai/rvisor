@@ -1,0 +1,657 @@
+{
+  "version": 1,
+  "schema": "crates/rvisor-rpc/schema/rvisor_http.toml",
+  "cases": [
+    {
+      "id": "sandbox_create_cold",
+      "operation": "create_sandbox",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-create-sbx-001",
+      "request_body": {
+        "image": "alpine:3.20",
+        "command": ["/bin/sh", "-c", "sleep 60"],
+        "vcpus": 1.5,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "wait": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-create-sbx-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 1.5,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "preemption": "terminate",
+        "created_unix_ms": 1733340000000,
+        "updated_unix_ms": 1733340001000,
+        "deduplicated": false
+      }
+    },
+    {
+      "id": "sandbox_list_cursor_summary",
+      "operation": "list_sandboxes",
+      "path_params": {},
+      "query": {
+        "cursor": "cur-abc",
+        "limit": 25,
+        "after": "sbx-01JABC000000000000000",
+        "state": "running"
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes",
+      "expect_query": {
+        "cursor": "cur-abc",
+        "limit": "25",
+        "after": "sbx-01JABC000000000000000",
+        "state": "running"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "items": [
+          {
+            "id": "sbx-01JABC1234567890XYZ01",
+            "state": "running",
+            "image": "alpine:3.20",
+            "vcpus": 1.5,
+            "ram_mib": 512,
+            "tier": "on-demand",
+            "runtime": "rvisor",
+            "preemption": "terminate",
+            "created_unix_ms": 1733340000000,
+            "updated_unix_ms": 1733340001000
+          }
+        ],
+        "next_cursor": "cur-next-2",
+        "summary": {
+          "total": 4,
+          "pending": 0,
+          "running": 2,
+          "stopped": 1,
+          "exited": 1
+        }
+      }
+    },
+    {
+      "id": "sandbox_resume",
+      "operation": "resume_sandbox",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "idempotency_key": "idem-resume-001",
+      "request_body": {
+        "snapshot_id": "snap-01JSNAP00000000000001",
+        "wait": true,
+        "wait_timeout_ms": 10000
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/resume",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-resume-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 1.5,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "preemption": "stop",
+        "last_snapshot_id": "snap-01JSNAP00000000000001",
+        "created_unix_ms": 1733340000000,
+        "updated_unix_ms": 1733340005000
+      }
+    },
+    {
+      "id": "sandbox_snapshot",
+      "operation": "snapshot_sandbox",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "idempotency_key": "idem-snap-001",
+      "request_body": {
+        "mode": "fork",
+        "name": "checkpoint-1"
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/snapshot",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-snap-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "snap-01JSNAP00000000000002",
+        "sandbox_id": "sbx-01JABC1234567890XYZ01",
+        "mode": "fork",
+        "size_bytes": 67108864,
+        "created_unix_ms": 1733340010000,
+        "name": "checkpoint-1"
+      }
+    },
+    {
+      "id": "snapshot_clone",
+      "operation": "clone_snapshot",
+      "path_params": {
+        "snapshot_id": "snap-01JSNAP00000000000002"
+      },
+      "query": {},
+      "idempotency_key": "idem-clone-001",
+      "request_body": {
+        "name": "clone-a",
+        "vcpus": 2,
+        "ram_mib": 1024,
+        "tier": "spot",
+        "wait": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/snapshots/snap-01JSNAP00000000000002/clone",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-clone-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JCLONE0000000000001",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 2,
+        "ram_mib": 1024,
+        "tier": "spot",
+        "runtime": "rvisor",
+        "preemption": "move",
+        "name": "clone-a",
+        "created_unix_ms": 1733340011000,
+        "updated_unix_ms": 1733340012000
+      }
+    },
+    {
+      "id": "sandbox_fork",
+      "operation": "fork_sandbox",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "idempotency_key": "idem-fork-001",
+      "request_body": {
+        "name": "fork-child",
+        "wait": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fork",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-fork-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JFORK00000000000001",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 1.5,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "preemption": "terminate",
+        "name": "fork-child",
+        "created_unix_ms": 1733340015000,
+        "updated_unix_ms": 1733340016000
+      }
+    },
+    {
+      "id": "sandbox_logs",
+      "operation": "get_sandbox_logs",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {
+        "tail": 50,
+        "follow": false
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/logs",
+      "expect_query": {
+        "tail": "50",
+        "follow": "false"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "sandbox_id": "sbx-01JABC1234567890XYZ01",
+        "entries": [
+          {
+            "timestamp_unix_ms": 1733340002000,
+            "stream": "stdout",
+            "line": "ready"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "id": "sandbox_exec",
+      "operation": "exec_sandbox",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "request_body": {
+        "command": ["uname", "-s"],
+        "timeout_ms": 5000
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "exit_code": 0,
+        "stdout": "Linux\n",
+        "stderr": "",
+        "timed_out": false,
+        "duration_ms": 12
+      }
+    },
+    {
+      "id": "tunnel_put_token",
+      "operation": "put_tunnel",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "port": 8080
+      },
+      "query": {},
+      "request_body": {
+        "auth": "token",
+        "protocol": "http"
+      },
+      "expect_method": "PUT",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "id": "tun-01JTUN000000000000001",
+        "sandbox_id": "sbx-01JABC1234567890XYZ01",
+        "port": 8080,
+        "auth": "token",
+        "url": "https://tun-01jtun.rvisor.local",
+        "token": "rvt_secret_1",
+        "generation": 1,
+        "created_unix_ms": 1733340020000
+      }
+    },
+    {
+      "id": "tunnel_put_public",
+      "operation": "put_tunnel",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "port": 3000
+      },
+      "query": {},
+      "request_body": {
+        "auth": "public"
+      },
+      "expect_method": "PUT",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/3000",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "id": "tun-01JTUN000000000000002",
+        "sandbox_id": "sbx-01JABC1234567890XYZ01",
+        "port": 3000,
+        "auth": "public",
+        "url": "https://tun-02jtun.rvisor.local",
+        "generation": 1,
+        "created_unix_ms": 1733340021000
+      }
+    },
+    {
+      "id": "tunnel_rotate_empty_body",
+      "operation": "rotate_tunnel",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "port": 8080
+      },
+      "query": {},
+      "request_body": null,
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080/rotate",
+      "expect_query": {},
+      "expect_headers": {},
+      "expect_empty_body": true,
+      "mock_status": 200,
+      "mock_response": {
+        "id": "tun-01JTUN000000000000001",
+        "sandbox_id": "sbx-01JABC1234567890XYZ01",
+        "port": 8080,
+        "auth": "token",
+        "url": "https://tun-01jtun.rvisor.local",
+        "token": "rvt_secret_2",
+        "generation": 2,
+        "created_unix_ms": 1733340020000
+      }
+    },
+    {
+      "id": "quotas_get",
+      "operation": "get_quotas",
+      "path_params": {},
+      "query": {},
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/quotas",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "tenant_id": "ten-01JTEN000000000000001",
+        "max_vcpus": 64,
+        "used_vcpus": 4.5,
+        "max_ram_mib": 131072,
+        "used_ram_mib": 4096,
+        "max_sandboxes": 128,
+        "used_sandboxes": 3,
+        "on_demand": {
+          "limit": 64,
+          "used": 2
+        },
+        "spot": {
+          "limit": 64,
+          "used": 1
+        }
+      }
+    },
+    {
+      "id": "function_create",
+      "operation": "create_function",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-fn-001",
+      "request_body": {
+        "name": "img-resize",
+        "image": "rvisor/fn-resize:v1",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "min_replicas": 1,
+        "max_replicas": 8,
+        "concurrency": 4,
+        "queue_name": "resize-jobs"
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/functions",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-fn-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "name": "img-resize",
+        "revision": 1,
+        "image": "rvisor/fn-resize:v1",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "min_replicas": 1,
+        "max_replicas": 8,
+        "concurrency": 4,
+        "queue_name": "resize-jobs",
+        "active_replicas": 1,
+        "created_unix_ms": 1733340030000,
+        "updated_unix_ms": 1733340030000
+      }
+    },
+    {
+      "id": "function_update",
+      "operation": "update_function",
+      "path_params": {
+        "name": "img-resize"
+      },
+      "query": {},
+      "request_body": {
+        "max_replicas": 16,
+        "queue_name": "resize-jobs-v2"
+      },
+      "expect_method": "PATCH",
+      "expect_path": "/v1/functions/img-resize",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "name": "img-resize",
+        "revision": 2,
+        "image": "rvisor/fn-resize:v1",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "min_replicas": 1,
+        "max_replicas": 16,
+        "concurrency": 4,
+        "queue_name": "resize-jobs-v2",
+        "active_replicas": 2,
+        "created_unix_ms": 1733340030000,
+        "updated_unix_ms": 1733340035000
+      }
+    },
+    {
+      "id": "function_admissions",
+      "operation": "admit_function",
+      "path_params": {
+        "name": "img-resize"
+      },
+      "query": {},
+      "request_body": {
+        "queue_name": "resize-jobs-v2",
+        "pending_messages": 42,
+        "oldest_message_age_ms": 1500
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/functions/img-resize/admissions",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "function_name": "img-resize",
+        "admitted": true,
+        "desired_replicas": 6,
+        "queue_name": "resize-jobs-v2"
+      }
+    },
+    {
+      "id": "workflow_create",
+      "operation": "create_workflow",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-wf-001",
+      "request_body": {
+        "name": "nightly-etl",
+        "entry_function": "img-resize",
+        "description": "Nightly batch ETL",
+        "max_retries": 3,
+        "timeout_ms": 60000
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/workflows",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-wf-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "name": "nightly-etl",
+        "entry_function": "img-resize",
+        "description": "Nightly batch ETL",
+        "max_retries": 3,
+        "timeout_ms": 60000,
+        "created_unix_ms": 1733340040000,
+        "updated_unix_ms": 1733340040000
+      }
+    },
+    {
+      "id": "workflow_start_run",
+      "operation": "start_workflow_run",
+      "path_params": {
+        "name": "nightly-etl"
+      },
+      "query": {},
+      "idempotency_key": "idem-run-001",
+      "request_body": {
+        "input": {
+          "batch": "2026-12-04"
+        },
+        "timeout_ms": 30000
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/workflows/nightly-etl/runs",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-run-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "run-01JRUN000000000000001",
+        "workflow_name": "nightly-etl",
+        "state": "running",
+        "created_unix_ms": 1733340045000,
+        "updated_unix_ms": 1733340045000
+      }
+    },
+    {
+      "id": "cron_create",
+      "operation": "create_cron_trigger",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-cron-001",
+      "request_body": {
+        "name": "hourly-sync",
+        "schedule": "0 * * * *",
+        "target": "nightly-etl",
+        "enabled": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/triggers/cron",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-cron-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "cron-01JCRON0000000000001",
+        "name": "hourly-sync",
+        "schedule": "0 * * * *",
+        "target": "nightly-etl",
+        "enabled": true,
+        "created_unix_ms": 1733340050000,
+        "updated_unix_ms": 1733340050000,
+        "next_run_unix_ms": 1733343600000
+      }
+    },
+    {
+      "id": "cron_get",
+      "operation": "get_cron_trigger",
+      "path_params": {
+        "id": "cron-01JCRON0000000000001"
+      },
+      "query": {},
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/triggers/cron/cron-01JCRON0000000000001",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "id": "cron-01JCRON0000000000001",
+        "name": "hourly-sync",
+        "schedule": "0 * * * *",
+        "target": "nightly-etl",
+        "enabled": true,
+        "created_unix_ms": 1733340050000,
+        "updated_unix_ms": 1733340050000,
+        "next_run_unix_ms": 1733343600000,
+        "last_run_unix_ms": 1733340000000
+      }
+    },
+    {
+      "id": "uniform_delete_sandbox",
+      "operation": "delete_sandbox",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "request_body": null,
+      "expect_method": "DELETE",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "deleted": true,
+        "id": "sbx-01JABC1234567890XYZ01"
+      }
+    },
+    {
+      "id": "error_envelope_404",
+      "operation": "get_sandbox",
+      "path_params": {
+        "id": "sbx-01JMISSING00000000000"
+      },
+      "query": {},
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes/sbx-01JMISSING00000000000",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 404,
+      "mock_response": {
+        "error": "not_found",
+        "message": "sandbox sbx-01JMISSING00000000000 not found",
+        "request_id": "req-404-001"
+      },
+      "expect_error": {
+        "status": 404,
+        "code": "not_found"
+      }
+    },
+    {
+      "id": "error_envelope_409",
+      "operation": "put_tunnel",
+      "path_params": {
+        "id": "sbx-01JABC1234567890XYZ01",
+        "port": 8080
+      },
+      "query": {},
+      "request_body": {
+        "auth": "public"
+      },
+      "expect_method": "PUT",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 409,
+      "mock_response": {
+        "error": "tunnel_conflict",
+        "message": "port 8080 already exposed with auth=token",
+        "request_id": "req-409-001"
+      },
+      "expect_error": {
+        "status": 409,
+        "code": "tunnel_conflict"
+      }
+    }
+  ]
+}

@@ -51,6 +51,7 @@ EVERYTHING = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", ".gi
 GPU_E2E_FILES = ("e2e/run_gpu_e2e.py", "e2e/test_gpu_e2e.py")
 GPU_E2E_PREFIXES = ("e2e/gpu/",)
 PYTHON = ("python/", "e2e/")
+SDK_CONFORMANCE = ("sdk/ts/", "conformance/")
 DASHBOARD = ("dashboard/",)
 EXAMPLES = ("examples/",)
 RUNS = {
@@ -105,6 +106,11 @@ def plan(files):
             continue
         if f.startswith(PYTHON):
             python = True
+            continue
+        if f.startswith(SDK_CONFORMANCE):
+            python = True
+            todo.append("rvisor-rpc")
+            todo.append("rvisor-sdk")
             continue
         if f.startswith(DASHBOARD) or f.startswith(EXAMPLES):
             continue
