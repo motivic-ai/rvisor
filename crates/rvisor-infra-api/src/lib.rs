@@ -945,22 +945,6 @@ impl ApiServer {
             None
         };
 
-        let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
-        let tunnel_watch_thread = match tunnels::spawn_tunnel_watcher(
-            Arc::clone(&state),
-            Arc::clone(&tunnel_watch_wake),
-            config.tunnel_watch_interval,
-            config.tunnel_watch_budget,
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                drop(rpc_server);
-                state.functions.shutdown();
-                state.backend.shutdown();
-                return Err(err);
-            }
-        };
-
         enum InternalListenerKind {
             Plain(TcpListener),
             Mtls(Arc<mtls::ApiMtlsListener>),
@@ -1014,6 +998,23 @@ impl ApiServer {
             None => (None, None),
         };
 
+        let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let tunnel_watch_thread = match tunnels::spawn_tunnel_watcher(
+            Arc::clone(&state),
+            Arc::clone(&tunnel_watch_wake),
+            config.tunnel_watch_interval,
+            config.tunnel_watch_budget,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(internal_listener);
+                drop(rpc_server);
+                state.functions.shutdown();
+                state.backend.shutdown();
+                return Err(err);
+            }
+        };
+
         let internal_accept_thread = if let Some(ilistener) = internal_listener {
             let i_stop = Arc::clone(&stop);
             let i_clients = Arc::clone(&active_clients);
@@ -1024,7 +1025,10 @@ impl ApiServer {
                     while !i_stop.load(Ordering::Acquire) {
                         enum AcceptedInternal {
                             Plain(TcpStream),
-                            Mtls(Box<rvisor_infra_svid::MtlsServerStream>),
+                            MtlsPending {
+                                listener: Arc<mtls::ApiMtlsListener>,
+                                stream: TcpStream,
+                            },
                         }
                         let accepted = match &ilistener {
                             InternalListenerKind::Plain(l) => match l.accept() {
@@ -1033,14 +1037,13 @@ impl ApiServer {
                                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                                 Err(_) => Err(()),
                             },
-                            InternalListenerKind::Mtls(ml) => match ml.accept_internal_peer() {
+                            InternalListenerKind::Mtls(ml) => match ml.listener().accept() {
                                 Ok(_) if i_stop.load(Ordering::Acquire) => break,
-                                Ok((stream, _peer)) => Ok(AcceptedInternal::Mtls(Box::new(stream))),
-                                Err(mtls::ApiMtlsError::Io(ref err))
-                                    if err.kind() == ErrorKind::Interrupted =>
-                                {
-                                    continue;
-                                }
+                                Ok((stream, _)) => Ok(AcceptedInternal::MtlsPending {
+                                    listener: Arc::clone(ml),
+                                    stream,
+                                }),
+                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                                 Err(_) => Err(()),
                             },
                         };
@@ -1088,18 +1091,22 @@ impl ApiServer {
                                             },
                                         );
                                     }
-                                    AcceptedInternal::Mtls(s) => {
-                                        http::serve_buffered_connection(
-                                            *s,
-                                            &client_stop,
-                                            request_read_timeout,
-                                            |req| {
-                                                dispatch_internal_listener_request(
-                                                    req,
-                                                    &client_state,
-                                                )
-                                            },
-                                        );
+                                    AcceptedInternal::MtlsPending { listener, stream } => {
+                                        if let Ok((mtls_stream, _peer)) =
+                                            listener.accept_internal_stream(stream)
+                                        {
+                                            http::serve_buffered_connection(
+                                                mtls_stream,
+                                                &client_stop,
+                                                request_read_timeout,
+                                                |req| {
+                                                    dispatch_internal_listener_request(
+                                                        req,
+                                                        &client_state,
+                                                    )
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -1201,6 +1208,12 @@ impl ApiServer {
             Ok(h) => h,
             Err(err) => {
                 stop.store(true, Ordering::Release);
+                if let Some(handle) = internal_accept_thread
+                    && let Some(iaddr) = internal_addr
+                    && wake_accept(iaddr)
+                {
+                    let _ = handle.join();
+                }
                 {
                     let (lock, cv) = &*tunnel_watch_wake;
                     let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());

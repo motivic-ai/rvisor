@@ -954,10 +954,12 @@ fn main() {
         }
         None => None,
     };
+    let plaintext_internal_addr = internal_addr.filter(|_| internal_mtls_config.is_none());
     if api_key.is_none()
         && !cli.allow_unauthenticated
         && let Some(exposed) = std::iter::once(listen_addr)
             .chain(rpc_addr)
+            .chain(plaintext_internal_addr)
             .find(|a| !a.ip().is_loopback())
     {
         eprintln!(

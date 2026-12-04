@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Focused regression tests for API Wave 2A bug fixes, security hygiene,
 //! and `--internal-listen` dual-listener isolation.
 
