@@ -100,11 +100,12 @@ struct Entry {
 
 impl Entry {
     fn paused(&self, now: Instant) -> bool {
-        self.pause.is_some_and(|(since, ttl)| now - since < ttl)
+        self.pause
+            .is_some_and(|(since, ttl)| now.saturating_duration_since(since) < ttl)
     }
 
     fn keep_rank(&self, now: Instant, cfg: &LocationDirectoryConfig) -> u8 {
-        if self.location.is_some() && now - self.observed < cfg.max_stale {
+        if self.location.is_some() && now.saturating_duration_since(self.observed) < cfg.max_stale {
             2
         } else {
             u8::from(self.paused(now))
@@ -321,7 +322,7 @@ impl LocationLookup for ApiLocationDirectory {
         let mut answer = LookupResult::Pending;
         let mut fetch = true;
         if let Some(entry) = state.entries.get(&id) {
-            let age = now - entry.observed;
+            let age = now.saturating_duration_since(entry.observed);
             fetch = !entry.paused(now);
             if let Some(loc) = &entry.location
                 && age < cfg.max_stale
@@ -372,5 +373,58 @@ impl Drop for ApiLocationDirectory {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::PlacementEpoch;
+
+    #[test]
+    fn out_of_order_instant_timestamps_do_not_panic() {
+        let cfg = LocationDirectoryConfig::default();
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_secs(10);
+        let id = JobId::new(1, 7);
+
+        let loc = SandboxLocation {
+            job_id: id,
+            worker_id: 1,
+            worker_addr: "127.0.0.1:4000".parse().unwrap(),
+            epoch: PlacementEpoch(1),
+            network_id: 1,
+            region_id: 1,
+        };
+
+        let positive = Entry {
+            location: Some(loc),
+            observed: later,
+            pause: Some((later, cfg.error_backoff)),
+        };
+        // `earlier < later`: saturating_duration_since returns Duration::ZERO instead of panicking.
+        assert!(positive.paused(earlier));
+        assert_eq!(positive.keep_rank(earlier, &cfg), 2);
+
+        let negative = Entry {
+            location: None,
+            observed: later,
+            pause: Some((later, cfg.negative_ttl)),
+        };
+        assert!(negative.paused(earlier));
+        assert_eq!(negative.keep_rank(earlier, &cfg), 1);
+
+        // Also verify lookup path when clock moves backward relative to a cached entry.
+        let dir = ApiLocationDirectory::with_clock(
+            ApiClientConfig::new("127.0.0.1:1".parse().unwrap()),
+            cfg,
+            move || earlier,
+        )
+        .unwrap();
+        {
+            let mut state = dir.shared.state.lock().unwrap();
+            state.entries.insert(id, positive);
+        }
+        assert!(matches!(dir.lookup_location(id), LookupResult::Found(_)));
     }
 }

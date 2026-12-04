@@ -5,14 +5,11 @@
 - **Host OS / Kernel**: Linux `6.6.87.2-microsoft-standard-WSL2` (`x86_64`)
 - **CPU**: AMD Ryzen 9 9950X3D 16-Core Processor (32 hardware threads, 96 MiB L3)
 - **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0`
-- **Build Profile**: `--release` (`cargo build --release -p rvisor-infra-edge`)
-- **Commands Run**:
+- **Build Profile**: `--release` (`cargo bench -p rvisor-infra-edge`)
+- **Reproduction Commands** (migrated from the former `rvisor-infra-edge bench-router|bench-sni|bench-t10` CLI subcommands to committed Criterion/Cargo bench targets):
   ```bash
-  cargo build --release -p rvisor-infra-edge
-  ./target/release/rvisor-infra-edge bench-router --packets 5000000 --payload 1200
-  ./target/release/rvisor-infra-edge bench-router --packets 5000000 --payload 64
-  ./target/release/rvisor-infra-edge bench-sni --connections 200 --payload 4096
-  ./target/release/rvisor-infra-edge bench-t10 --full
+  cargo bench -p rvisor-infra-edge --bench router_sni_bench
+  cargo bench -p rvisor-infra-edge --bench t10_port_blocks
   ```
 - **What Was Not Measured Here**: Real multi-node WAN/intra-region Raft quorum RTT, kernel/NIC driver PPS limits (AF_XDP/DPDK), and multi-core NUMA scaling. First-flow network consensus wait latencies (`1.5 ms p50`, `6.0 ms p99`) are **explicitly modeled** intra-region consensus commit RTTs added on top of **directly measured** Rust allocator CPU times (`ns/op`).
 
