@@ -330,10 +330,13 @@ fn compare_handles_zero_baseline_and_non_finite_floats() {
     assert!(!cmp_nan.passed());
     assert!(cmp_nan.regressions.iter().any(|r| r.contains("non-finite")));
 
-    // Non-finite JSON literal (1e400 -> f64::INFINITY) must fail parsing.
+    // Non-finite JSON literal (1e400 -> overflows f64) must fail parsing.
     let bad_json = baseline.to_json().replace("0.085", "1e400");
     let parse_err = GpuSnapshotReport::from_json(&bad_json).unwrap_err();
-    assert!(parse_err.contains("non-finite"), "got: {parse_err}");
+    assert!(
+        parse_err.contains("non-finite") || parse_err.contains("number out of range"),
+        "got: {parse_err}"
+    );
 }
 
 #[test]
