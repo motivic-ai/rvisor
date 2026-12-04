@@ -145,7 +145,7 @@ pub struct VerifiedWorkerProfile {
     /// Observed CPU ISA capability bitmask (verified superset of `catalog_entry.cpu_caps_mask`).
     pub observed_cpu_caps_mask: u64,
     /// Observed usable RAM in MiB.
-    pub observed_ram_mib: u64,
+    pub observed_memory_mib: u64,
     /// Observed ephemeral disk capacity in MiB.
     pub observed_disk_mib: u64,
     /// Observed NUMA node count.
@@ -208,7 +208,7 @@ impl VerifiedWorkerProfile {
             sensitive_numa_isolated: sensitive_numa_isolated
                 && self.catalog_entry.sensitive_pool_eligible,
             allocatable_cpu_millis: self.profile.cpu_millis,
-            allocatable_ram_mib: self.observed_ram_mib,
+            allocatable_memory_mib: self.observed_memory_mib,
             allocatable_disk_mib: self.observed_disk_mib,
         })
     }
@@ -385,7 +385,7 @@ impl WorkerJoinAdmissionPolicy {
             profile,
             catalog_entry: verified.entry,
             observed_cpu_caps_mask: verified.observed_cpu_caps_mask,
-            observed_ram_mib: verified.observed_ram_mib,
+            observed_memory_mib: verified.observed_ram_mib,
             observed_disk_mib: verified.observed_disk_mib,
             observed_numa_nodes: verified.observed_numa_nodes,
             binary_version: verified.binary_version,
@@ -655,7 +655,7 @@ pub struct CatalogScoredWorker {
     /// Composite deterministic integer score (higher is better).
     pub score: u64,
     /// Fixed-point normalized CPU performance score in milli-units (`1.5` -> `1500`).
-    pub perf_score_milli: u64,
+    pub cpu_perf_score_milli: u32,
     /// Effective hourly cost in millicents (`100_000` = $1.00/hr).
     pub hourly_cost_millicents: u64,
 }
@@ -669,23 +669,18 @@ pub struct CatalogScoredWorker {
 pub fn compute_catalog_worker_score(
     cpu_perf_score: f32,
     hourly_cost_millicents: u64,
-) -> (u64, u64) {
-    let clamped_perf = if cpu_perf_score.is_finite() && cpu_perf_score > 0.0 {
-        cpu_perf_score
-    } else {
-        0.0
-    };
-    let perf_score_milli = (f64::from(clamped_perf) * 1_000.0).round() as u64;
+) -> (u64, u32) {
+    let cpu_perf_score_milli = crate::constraint_hooks::perf_score_to_milli(cpu_perf_score);
     let denom = u128::from(hourly_cost_millicents.max(1));
 
     // Performance component: 1_000 points per milli-perf unit (1.5x -> 1_500_000).
-    let perf_points = u128::from(perf_score_milli).saturating_mul(1_000);
-    // Cost-efficiency component: perf_score_milli * 100_000_000 / hourly_cost_millicents.
-    let cost_eff_points = u128::from(perf_score_milli).saturating_mul(100_000_000) / denom;
+    let perf_points = u128::from(cpu_perf_score_milli).saturating_mul(1_000);
+    // Cost-efficiency component: cpu_perf_score_milli * 100_000_000 / hourly_cost_millicents.
+    let cost_eff_points = u128::from(cpu_perf_score_milli).saturating_mul(100_000_000) / denom;
 
     let total = perf_points.saturating_add(cost_eff_points);
     let score = u64::try_from(total).unwrap_or(u64::MAX);
-    (score, perf_score_milli)
+    (score, cpu_perf_score_milli)
 }
 
 /// Native Netfilter-style placement [`Hook`] that filters candidate workers
@@ -873,13 +868,13 @@ impl AmiCatalogFilterHook {
             }
 
             let hourly_cost_millicents = verified.hourly_cost_millicents(ctx.constraints.tier);
-            let (score, perf_score_milli) =
+            let (score, cpu_perf_score_milli) =
                 compute_catalog_worker_score(verified.cpu_perf_score, hourly_cost_millicents);
 
             scored.push(CatalogScoredWorker {
                 worker_id: wid,
                 score,
-                perf_score_milli,
+                cpu_perf_score_milli,
                 hourly_cost_millicents,
             });
         }
@@ -888,7 +883,7 @@ impl AmiCatalogFilterHook {
         scored.sort_by_key(|c| {
             (
                 Reverse(c.score),
-                Reverse(c.perf_score_milli),
+                Reverse(c.cpu_perf_score_milli),
                 c.hourly_cost_millicents,
                 c.worker_id,
             )

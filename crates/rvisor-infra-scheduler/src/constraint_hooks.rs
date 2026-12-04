@@ -51,7 +51,7 @@ pub struct WorkerPlacementMeta {
     /// Cloud instance type or bare-metal class name (for example `"c7a.metal"`, `"g6e.xlarge"`).
     pub machine_class: String,
     /// Normalized single-core CPU performance score in milli-units (`1.0` -> `1_000`).
-    pub cpu_perf_score: u32,
+    pub cpu_perf_score_milli: u32,
     /// Optional attached GPU model identifier (for example `"nvidia-h100"`).
     pub gpu_kind: Option<String>,
     /// Available GPU count advertised by this worker metadata sidecar.
@@ -77,7 +77,7 @@ impl WorkerPlacementMeta {
             binary_version,
             region_id,
             machine_class: profile.machine_type.clone(),
-            cpu_perf_score: perf_score_to_milli(profile.cpu_perf_score),
+            cpu_perf_score_milli: perf_score_to_milli(profile.cpu_perf_score),
             gpu_kind: profile.gpu_kind.clone(),
             gpu_free: profile.gpu_count,
             gpu_classes: Vec::new(),
@@ -185,7 +185,7 @@ impl WorkerHardwareIndex {
             hasher.update(meta.binary_version.raw().to_le_bytes());
             hasher.update(meta.region_id.to_le_bytes());
             hash_len_prefixed(&mut hasher, meta.machine_class.as_bytes());
-            hasher.update(meta.cpu_perf_score.to_le_bytes());
+            hasher.update(meta.cpu_perf_score_milli.to_le_bytes());
             match &meta.gpu_kind {
                 Some(kind) => {
                     hasher.update([1u8]);
@@ -242,22 +242,22 @@ fn is_better_fit(
     if !is_bursting {
         // Tightest-fit packing: smallest effective free RAM, then CPU, then WorkerId.
         (
-            cand.effective_free_ram_mib,
+            cand.effective_free_memory_mib,
             cand.effective_free_cpu_millis,
             cand.worker_id,
         ) < (
-            best.effective_free_ram_mib,
+            best.effective_free_memory_mib,
             best.effective_free_cpu_millis,
             best.worker_id,
         )
     } else {
         // Spread bursting jobs across PSI-adjusted headroom; tie-break by smallest WorkerId.
         let cand_headroom = (
-            cand.psi_adjusted_free_ram_mib(),
+            cand.psi_adjusted_free_memory_mib(),
             cand.psi_adjusted_free_cpu_millis(),
         );
         let best_headroom = (
-            best.psi_adjusted_free_ram_mib(),
+            best.psi_adjusted_free_memory_mib(),
             best.psi_adjusted_free_cpu_millis(),
         );
         cand_headroom > best_headroom
@@ -590,12 +590,12 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for GpuAffinityScarcityHook {
                     Some((best_gpu_free, best_snap)) => {
                         (
                             effective_gpu_free,
-                            snap.effective_free_ram_mib,
+                            snap.effective_free_memory_mib,
                             snap.effective_free_cpu_millis,
                             snap.worker_id,
                         ) < (
                             best_gpu_free,
-                            best_snap.effective_free_ram_mib,
+                            best_snap.effective_free_memory_mib,
                             best_snap.effective_free_cpu_millis,
                             best_snap.worker_id,
                         )
@@ -882,7 +882,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for MachinePerfTierHook {
             effective_caps |= class_req.required_cpu_caps_mask;
         }
 
-        // Key: (cpu_perf_score, hourly_cost, effective_free_ram_mib, effective_free_cpu_millis, worker_id)
+        // Key: (cpu_perf_score, hourly_cost, effective_free_memory_mib, effective_free_cpu_millis, worker_id)
         // Minimizing this tuple picks the tightest-fit performance tier, then lowest hourly cost,
         // then tightest resource fit, then deterministic lowest WorkerId.
         let mut best: Option<(u32, u64, u64, u32, WorkerId)> = None;
@@ -891,7 +891,7 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for MachinePerfTierHook {
             let Some(meta) = self.index.get(worker.profile.worker_id) else {
                 continue;
             };
-            if meta.cpu_perf_score < effective_min_perf_milli {
+            if meta.cpu_perf_score_milli < effective_min_perf_milli {
                 continue;
             }
             if (meta.cpu_caps_mask & effective_caps) != effective_caps {
@@ -910,9 +910,9 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for MachinePerfTierHook {
             let hourly_cost =
                 self.hourly_cost_millicents(&meta.machine_class, ctx.constraints.tier);
             let key = (
-                meta.cpu_perf_score,
+                meta.cpu_perf_score_milli,
                 hourly_cost,
-                snap.effective_free_ram_mib,
+                snap.effective_free_memory_mib,
                 snap.effective_free_cpu_millis,
                 snap.worker_id,
             );

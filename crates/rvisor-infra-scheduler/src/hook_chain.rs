@@ -249,17 +249,25 @@ struct ActiveChain<Ctx, Action> {
 /// Concurrency-safe handle supporting lock-free-style snapshot reads and
 /// declarative whole-chain compare-and-swap (`expected_epoch` CAS).
 pub struct HookChainHandle<Ctx, Action> {
-    inner: RwLock<ActiveChain<Ctx, Action>>,
+    inner: Arc<RwLock<ActiveChain<Ctx, Action>>>,
+}
+
+impl<Ctx, Action> Clone for HookChainHandle<Ctx, Action> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<Ctx, Action> HookChainHandle<Ctx, Action> {
     /// Creates a new handle initialized at `epoch = 0`.
     pub fn new(initial_chain: HookChain<Ctx, Action>) -> Self {
         Self {
-            inner: RwLock::new(ActiveChain {
+            inner: Arc::new(RwLock::new(ActiveChain {
                 epoch: 0,
                 chain: Arc::new(initial_chain),
-            }),
+            })),
         }
     }
 
@@ -724,13 +732,13 @@ impl TerminalFallback<BurstPlacementContext, Option<WorkerId>> for BuiltinPlacem
 
         if !ctx.constraints.is_bursting() {
             // Moving-trunk packing: pick the fullest feasible worker
-            // (smallest effective_free_ram_mib, then smallest effective_free_cpu_millis,
+            // (smallest effective_free_memory_mib, then smallest effective_free_cpu_millis,
             // then smallest worker_id).
             feasible
                 .into_iter()
                 .min_by_key(|s| {
                     (
-                        s.effective_free_ram_mib,
+                        s.effective_free_memory_mib,
                         s.effective_free_cpu_millis,
                         s.worker_id,
                     )
@@ -745,14 +753,14 @@ impl TerminalFallback<BurstPlacementContext, Option<WorkerId>> for BuiltinPlacem
             let mut best: Option<crate::bursting::WorkerLedgerSnapshot> = None;
             let mut consider = |cand: crate::bursting::WorkerLedgerSnapshot| {
                 let cand_score = (
-                    cand.psi_adjusted_free_ram_mib(),
+                    cand.psi_adjusted_free_memory_mib(),
                     cand.psi_adjusted_free_cpu_millis(),
                 );
                 let replace = match best {
                     None => true,
                     Some(cur) => {
                         let cur_score = (
-                            cur.psi_adjusted_free_ram_mib(),
+                            cur.psi_adjusted_free_memory_mib(),
                             cur.psi_adjusted_free_cpu_millis(),
                         );
                         cand_score > cur_score

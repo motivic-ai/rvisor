@@ -1,9 +1,8 @@
 //! Synchronous mTLS 1.3 transport wiring for `rvisor-infra-scheduler`.
 //!
-//! Wraps [`rvisor_infra_svid::MtlsTcpAcceptor`], [`rvisor_infra_svid::MtlsTcpConnector`],
-//! [`rvisor_infra_svid::LeafRotationSchedule`], and [`rvisor_infra_svid::SvidRotationWorker`]
-//! to authenticate worker and control-plane peers via canonical SPIFFE X.509-SVIDs before
-//! handing streams off to the scheduler protocol layer.
+//! Thin scheduler-typed adapter over [`rvisor_infra_svid::service::ServiceMtlsListener`] and
+//! [`rvisor_infra_svid::service::ServiceMtlsConnector`], authenticating worker and control-plane
+//! peers via canonical SPIFFE X.509-SVIDs before handing streams to the scheduler protocol layer.
 
 use std::fmt;
 use std::io;
@@ -12,15 +11,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use rvisor_infra_svid::service::{
+    DEFAULT_SERVICE_MTLS_TIMEOUT, ServiceMtlsClientConfig, ServiceMtlsConnector, ServiceMtlsError,
+    ServiceMtlsListener, ServiceMtlsServerConfig, VerifiedPeer,
+};
 use rvisor_infra_svid::{
-    LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor,
-    MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore, SvidError, SvidId,
-    SvidRole, SvidRoleKind, SvidRotationWorker, TrustBundleStore, build_mtls_client_config,
-    build_mtls_server_config, now_unix_secs,
+    LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTransportError,
+    RotatingSvidStore, SvidError, SvidId, SvidRole, SvidRoleKind, SvidRotationWorker,
+    TrustBundleStore,
 };
 
 /// Default TCP connect and TLS 1.3 handshake timeout applied by scheduler mTLS wrappers.
-pub const DEFAULT_SCHEDULER_MTLS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_SCHEDULER_MTLS_TIMEOUT: Duration = DEFAULT_SERVICE_MTLS_TIMEOUT;
 
 /// Errors returned by [`SchedulerMtlsListener`] and [`WorkerMtlsConnector`].
 #[derive(Debug)]
@@ -121,6 +123,34 @@ impl From<MtlsTransportError> for SchedulerMtlsError {
     }
 }
 
+fn map_service_error(err: ServiceMtlsError, allowed_roles: &[SvidRoleKind]) -> SchedulerMtlsError {
+    match err {
+        ServiceMtlsError::Io(e) => SchedulerMtlsError::Io(e),
+        ServiceMtlsError::Svid(e) => SchedulerMtlsError::Svid(e),
+        ServiceMtlsError::Transport(e) => SchedulerMtlsError::Transport(e),
+        ServiceMtlsError::Pem(e) => SchedulerMtlsError::Io(io::Error::other(e.to_string())),
+        ServiceMtlsError::TrustDomainMismatch { expected, actual } => {
+            SchedulerMtlsError::TrustDomainMismatch { expected, actual }
+        }
+        ServiceMtlsError::RegionMismatch { expected, actual } => {
+            SchedulerMtlsError::RegionMismatch { expected, actual }
+        }
+        ServiceMtlsError::InvalidPeerRole(source) => SchedulerMtlsError::InvalidPeerRole {
+            spiffe_uri: String::new(),
+            source,
+        },
+        ServiceMtlsError::UnauthorizedRole { peer, role } => SchedulerMtlsError::UnauthorizedRole {
+            spiffe_uri: peer,
+            actual: role,
+            allowed: allowed_roles.to_vec(),
+        },
+        ServiceMtlsError::PeerRejected(reason) => {
+            SchedulerMtlsError::Io(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+        }
+        ServiceMtlsError::EmptyAllowedRoles => SchedulerMtlsError::EmptyAllowedRoles,
+    }
+}
+
 /// Authenticated peer identity extracted from an accepted mTLS 1.3 connection on
 /// [`SchedulerMtlsListener`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +169,24 @@ pub struct VerifiedWorkerPeer {
     pub role: SvidRoleKind,
 }
 
+impl From<VerifiedPeer> for VerifiedWorkerPeer {
+    fn from(peer: VerifiedPeer) -> Self {
+        let node_id = match &peer.role {
+            SvidRole::Log { shard, node, .. } => format!("{shard}/{node}"),
+            _ => peer.peer_id,
+        };
+        let trust_domain = peer.spiffe_id.trust_domain.clone();
+        Self {
+            spiffe_id: peer.spiffe_id,
+            spiffe_uri: peer.spiffe_uri,
+            node_id,
+            region: peer.region,
+            trust_domain,
+            role: peer.role_kind,
+        }
+    }
+}
+
 /// Authenticated scheduler server identity verified by [`WorkerMtlsConnector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSchedulerPeer {
@@ -152,6 +200,19 @@ pub struct VerifiedSchedulerPeer {
     pub region: String,
     /// Verified SPIFFE trust domain.
     pub trust_domain: String,
+}
+
+impl From<VerifiedPeer> for VerifiedSchedulerPeer {
+    fn from(peer: VerifiedPeer) -> Self {
+        let trust_domain = peer.spiffe_id.trust_domain.clone();
+        Self {
+            spiffe_id: peer.spiffe_id,
+            spiffe_uri: peer.spiffe_uri,
+            scheduler_id: peer.peer_id,
+            region: peer.region,
+            trust_domain,
+        }
+    }
 }
 
 /// Configuration for [`SchedulerMtlsListener`].
@@ -169,7 +230,7 @@ pub struct SchedulerMtlsConfig {
     pub trust_bundle: TrustBundleStore,
     /// Optional read/write timeout applied during the TLS 1.3 handshake.
     pub handshake_timeout: Option<Duration>,
-    /// Loop 2 leaf rotation schedule used by [`SchedulerMtlsListener::spawn_rotation_worker`].
+    /// Leaf rotation schedule used by [`SchedulerMtlsListener::spawn_rotation_worker`].
     pub rotation_schedule: LeafRotationSchedule,
 }
 
@@ -220,50 +281,34 @@ impl SchedulerMtlsConfig {
         self
     }
 
-    /// Builds the [`MtlsTcpAcceptor`] enforcing this configuration's trust bundle and peer policy.
-    pub fn build_acceptor(&self) -> Result<MtlsTcpAcceptor, SchedulerMtlsError> {
-        if self.allowed_roles.is_empty() {
-            return Err(SchedulerMtlsError::EmptyAllowedRoles);
-        }
-        let policy = PeerPolicy::roles_in_region(
+    fn to_service_config(&self) -> ServiceMtlsServerConfig {
+        ServiceMtlsServerConfig::new(
             self.trust_domain.clone(),
             self.region.clone(),
-            self.allowed_roles.iter().copied(),
-        );
-        let server_cfg = build_mtls_server_config(
+            self.allowed_roles.clone(),
             Arc::clone(&self.resolver),
             self.trust_bundle.clone(),
-            policy,
-        )?;
-        let mut acceptor = MtlsTcpAcceptor::new(server_cfg);
-        if let Some(timeout) = self.handshake_timeout {
-            acceptor = acceptor.with_handshake_timeout(timeout);
-        }
-        Ok(acceptor)
+        )
+        .with_handshake_timeout(self.handshake_timeout)
+        .with_rotation_schedule(self.rotation_schedule)
     }
 }
 
-/// Server-side mTLS 1.3 listener for `rvisor-infra-scheduler`.
-///
-/// Wraps a bound [`TcpListener`] and [`MtlsTcpAcceptor`], enforces SPIFFE trust domain,
-/// region, and role authorization on every accepted connection, and supports zero-downtime
-/// hot leaf certificate rotation.
+/// Server-side mTLS 1.3 listener for `rvisor-infra-scheduler`, backed by [`ServiceMtlsListener`].
 pub struct SchedulerMtlsListener {
-    listener: TcpListener,
-    acceptor: MtlsTcpAcceptor,
-    resolver: Arc<RotatingSvidStore>,
-    trust_bundle: TrustBundleStore,
+    inner: ServiceMtlsListener,
+    tcp: TcpListener,
     trust_domain: String,
     region: String,
     allowed_roles: Vec<SvidRoleKind>,
     rotation_schedule: LeafRotationSchedule,
-    leaf_rotations: Arc<AtomicU64>,
+    clock_rotations: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SchedulerMtlsListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SchedulerMtlsListener")
-            .field("local_addr", &self.listener.local_addr().ok())
+            .field("local_addr", &self.inner.local_addr().ok())
             .field("trust_domain", &self.trust_domain)
             .field("region", &self.region)
             .field("allowed_roles", &self.allowed_roles)
@@ -283,43 +328,39 @@ impl SchedulerMtlsListener {
         listener: TcpListener,
         config: SchedulerMtlsConfig,
     ) -> Result<Self, SchedulerMtlsError> {
-        let acceptor = config.build_acceptor()?;
+        let tcp = listener.try_clone()?;
+        let service_cfg = config.to_service_config();
+        let inner = ServiceMtlsListener::from_listener(listener, service_cfg)
+            .map_err(|e| map_service_error(e, &config.allowed_roles))?;
         Ok(Self {
-            listener,
-            acceptor,
-            resolver: config.resolver,
-            trust_bundle: config.trust_bundle,
+            inner,
+            tcp,
             trust_domain: config.trust_domain,
             region: config.region,
             allowed_roles: config.allowed_roles,
             rotation_schedule: config.rotation_schedule,
-            leaf_rotations: Arc::new(AtomicU64::new(0)),
+            clock_rotations: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Returns the local socket address of the underlying [`TcpListener`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.inner.local_addr()
     }
 
     /// Returns a reference to the underlying [`TcpListener`].
     pub fn listener(&self) -> &TcpListener {
-        &self.listener
-    }
-
-    /// Returns a reference to the underlying [`MtlsTcpAcceptor`].
-    pub fn acceptor(&self) -> &MtlsTcpAcceptor {
-        &self.acceptor
+        &self.tcp
     }
 
     /// Returns the shared hot-swappable [`RotatingSvidStore`].
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.resolver
+        self.inner.resolver()
     }
 
     /// Returns the shared live [`TrustBundleStore`].
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Returns the configured SPIFFE trust domain.
@@ -344,14 +385,19 @@ impl SchedulerMtlsListener {
 
     /// Returns the total number of completed leaf SVID rotations applied to this listener.
     pub fn leaf_rotations(&self) -> u64 {
-        self.leaf_rotations.load(Ordering::Acquire)
+        self.inner
+            .leaf_rotations()
+            .saturating_add(self.clock_rotations.load(Ordering::Acquire))
     }
 
     /// Accepts one inbound TCP connection, performs the TLS 1.3 mTLS handshake, and verifies
     /// the peer's SPIFFE identity against trust domain, region, and allowed roles.
     pub fn accept(&self) -> Result<(MtlsServerStream, VerifiedWorkerPeer), SchedulerMtlsError> {
-        let (tcp, _peer_addr) = self.listener.accept()?;
-        self.accept_stream(tcp)
+        let (stream, peer) = self
+            .inner
+            .accept()
+            .map_err(|e| map_service_error(e, &self.allowed_roles))?;
+        Ok((stream, peer.into()))
     }
 
     /// Performs the TLS 1.3 mTLS handshake and peer SPIFFE authorization on an already-accepted
@@ -360,20 +406,14 @@ impl SchedulerMtlsListener {
         &self,
         tcp: TcpStream,
     ) -> Result<(MtlsServerStream, VerifiedWorkerPeer), SchedulerMtlsError> {
-        let stream = self.acceptor.accept(tcp)?;
-        let peer = verify_accepted_peer(
-            stream.peer_svid(),
-            &self.trust_domain,
-            &self.region,
-            &self.allowed_roles,
-        )?;
-        Ok((stream, peer))
+        let (stream, peer) = self
+            .inner
+            .accept_stream(tcp)
+            .map_err(|e| map_service_error(e, &self.allowed_roles))?;
+        Ok((stream, peer.into()))
     }
 
     /// Atomically swaps the server's active leaf X.509-SVID for all future connections.
-    ///
-    /// Already-established [`MtlsServerStream`] connections continue exchanging bytes without
-    /// interruption.
     pub fn rotate_leaf(&self, new_leaf: &LeafSvid) -> Result<(), SchedulerMtlsError> {
         if new_leaf.svid_id.trust_domain != self.trust_domain {
             return Err(SchedulerMtlsError::TrustDomainMismatch {
@@ -381,9 +421,9 @@ impl SchedulerMtlsListener {
                 actual: new_leaf.svid_id.trust_domain.clone(),
             });
         }
-        self.resolver.update(new_leaf)?;
-        self.leaf_rotations.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.inner
+            .install_leaf(new_leaf)
+            .map_err(|e| map_service_error(e, &self.allowed_roles))
     }
 
     /// Spawns a background [`SvidRotationWorker`] that checks [`Self::rotation_schedule`] every
@@ -397,15 +437,9 @@ impl SchedulerMtlsListener {
     where
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        spawn_scheduled_rotation(
-            interval,
-            self.rotation_schedule,
-            initial_leaf,
-            Arc::clone(&self.resolver),
-            Some(Arc::clone(&self.leaf_rotations)),
-            now_unix_secs,
-            issue_fn,
-        )
+        Ok(self
+            .inner
+            .spawn_rotation_worker(initial_leaf, interval, issue_fn)?)
     }
 
     /// Spawns a background [`SvidRotationWorker`] using an explicit clock closure (useful for
@@ -413,38 +447,35 @@ impl SchedulerMtlsListener {
     pub fn spawn_rotation_worker_with_clock<C, F>(
         &self,
         interval: Duration,
-        initial_leaf: LeafSvid,
-        clock_fn: C,
-        issue_fn: F,
+        mut initial_leaf: LeafSvid,
+        mut clock_fn: C,
+        mut issue_fn: F,
     ) -> Result<SvidRotationWorker, SchedulerMtlsError>
     where
         C: FnMut() -> i64 + Send + 'static,
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        spawn_scheduled_rotation(
-            interval,
-            self.rotation_schedule,
-            initial_leaf,
-            Arc::clone(&self.resolver),
-            Some(Arc::clone(&self.leaf_rotations)),
-            clock_fn,
-            issue_fn,
-        )
+        let resolver = Arc::clone(self.inner.resolver());
+        let schedule = self.rotation_schedule;
+        let counter = Arc::clone(&self.clock_rotations);
+        Ok(SvidRotationWorker::spawn(interval, move || {
+            let now = clock_fn();
+            if let Ok(true) =
+                schedule.maybe_rotate_leaf(&mut initial_leaf, &resolver, now, &mut issue_fn)
+            {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+        })?)
     }
 }
 
-/// Client-side mTLS 1.3 connector for a worker dialing `rvisor-infra-scheduler`.
-///
-/// Enforces that the remote server presents a valid [`SvidRoleKind::Scheduler`] X.509-SVID
-/// matching the configured trust domain and region before returning the authenticated stream.
+/// Client-side mTLS 1.3 connector for a worker dialing `rvisor-infra-scheduler`, backed by
+/// [`ServiceMtlsConnector`].
 #[derive(Clone)]
 pub struct WorkerMtlsConnector {
-    connector: MtlsTcpConnector,
-    resolver: Arc<RotatingSvidStore>,
-    trust_bundle: TrustBundleStore,
+    inner: ServiceMtlsConnector,
     trust_domain: String,
     region: String,
-    rotation_schedule: LeafRotationSchedule,
 }
 
 impl fmt::Debug for WorkerMtlsConnector {
@@ -452,7 +483,7 @@ impl fmt::Debug for WorkerMtlsConnector {
         f.debug_struct("WorkerMtlsConnector")
             .field("trust_domain", &self.trust_domain)
             .field("region", &self.region)
-            .field("connector", &self.connector)
+            .field("inner", &self.inner)
             .finish_non_exhaustive()
     }
 }
@@ -467,57 +498,43 @@ impl WorkerMtlsConnector {
     ) -> Result<Self, SchedulerMtlsError> {
         let trust_domain = trust_domain.into();
         let region = region.into();
-        let policy = PeerPolicy::roles_in_region(
+        let cfg = ServiceMtlsClientConfig::new(
             trust_domain.clone(),
-            region.clone(),
-            [SvidRoleKind::Scheduler],
-        );
-        let client_cfg =
-            build_mtls_client_config(Arc::clone(&resolver), trust_bundle.clone(), policy)?;
-        let connector = MtlsTcpConnector::new(client_cfg)
-            .with_connect_timeout(DEFAULT_SCHEDULER_MTLS_TIMEOUT)
-            .with_handshake_timeout(DEFAULT_SCHEDULER_MTLS_TIMEOUT);
-        Ok(Self {
-            connector,
+            Some(region.clone()),
+            vec![SvidRoleKind::Scheduler],
             resolver,
             trust_bundle,
+        )
+        .with_timeout(DEFAULT_SCHEDULER_MTLS_TIMEOUT);
+        let inner = ServiceMtlsConnector::new(cfg)
+            .map_err(|e| map_service_error(e, &[SvidRoleKind::Scheduler]))?;
+        Ok(Self {
+            inner,
             trust_domain,
             region,
-            rotation_schedule: LeafRotationSchedule::default(),
         })
     }
 
     /// Overrides the TCP connect timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_connect_timeout(timeout);
+        self.inner = self.inner.with_timeout(timeout);
         self
     }
 
     /// Overrides the TLS 1.3 handshake timeout.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_handshake_timeout(timeout);
+        self.inner = self.inner.with_timeout(timeout);
         self
-    }
-
-    /// Overrides the [`LeafRotationSchedule`] used for background leaf renewal.
-    pub const fn with_rotation_schedule(mut self, schedule: LeafRotationSchedule) -> Self {
-        self.rotation_schedule = schedule;
-        self
-    }
-
-    /// Returns a reference to the underlying [`MtlsTcpConnector`].
-    pub fn connector(&self) -> &MtlsTcpConnector {
-        &self.connector
     }
 
     /// Returns the shared hot-swappable [`RotatingSvidStore`].
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.resolver
+        self.inner.resolver()
     }
 
     /// Returns the shared live [`TrustBundleStore`].
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Returns the configured SPIFFE trust domain.
@@ -536,9 +553,11 @@ impl WorkerMtlsConnector {
         &self,
         addr: SocketAddr,
     ) -> Result<(MtlsClientStream, VerifiedSchedulerPeer), SchedulerMtlsError> {
-        let stream = self.connector.connect(addr, &self.trust_domain)?;
-        let peer = verify_scheduler_server(stream.peer_svid(), &self.trust_domain, &self.region)?;
-        Ok((stream, peer))
+        let (stream, peer) = self
+            .inner
+            .connect(addr)
+            .map_err(|e| map_service_error(e, &[SvidRoleKind::Scheduler]))?;
+        Ok((stream, peer.into()))
     }
 
     /// Wraps an already-connected [`TcpStream`] in TLS 1.3 mTLS and verifies the scheduler's
@@ -547,9 +566,11 @@ impl WorkerMtlsConnector {
         &self,
         tcp: TcpStream,
     ) -> Result<(MtlsClientStream, VerifiedSchedulerPeer), SchedulerMtlsError> {
-        let stream = self.connector.wrap(tcp, &self.trust_domain)?;
-        let peer = verify_scheduler_server(stream.peer_svid(), &self.trust_domain, &self.region)?;
-        Ok((stream, peer))
+        let (stream, peer) = self
+            .inner
+            .connect_stream(tcp)
+            .map_err(|e| map_service_error(e, &[SvidRoleKind::Scheduler]))?;
+        Ok((stream, peer.into()))
     }
 
     /// Atomically swaps the worker's active leaf X.509-SVID for all future outbound connections.
@@ -560,8 +581,9 @@ impl WorkerMtlsConnector {
                 actual: new_leaf.svid_id.trust_domain.clone(),
             });
         }
-        self.resolver.update(new_leaf)?;
-        Ok(())
+        self.inner
+            .install_leaf(new_leaf)
+            .map_err(|e| map_service_error(e, &[SvidRoleKind::Scheduler]))
     }
 
     /// Spawns a background [`SvidRotationWorker`] renewing the worker's leaf SVID into the
@@ -575,137 +597,8 @@ impl WorkerMtlsConnector {
     where
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        spawn_scheduled_rotation(
-            interval,
-            self.rotation_schedule,
-            initial_leaf,
-            Arc::clone(&self.resolver),
-            None,
-            now_unix_secs,
-            issue_fn,
-        )
-    }
-}
-
-fn spawn_scheduled_rotation<C, F>(
-    interval: Duration,
-    schedule: LeafRotationSchedule,
-    mut current_leaf: LeafSvid,
-    resolver: Arc<RotatingSvidStore>,
-    counter: Option<Arc<AtomicU64>>,
-    mut clock_fn: C,
-    mut issue_fn: F,
-) -> Result<SvidRotationWorker, SchedulerMtlsError>
-where
-    C: FnMut() -> i64 + Send + 'static,
-    F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
-{
-    let worker = SvidRotationWorker::spawn(interval, move || {
-        let now = clock_fn();
-        if let Ok(true) =
-            schedule.maybe_rotate_leaf(&mut current_leaf, &resolver, now, &mut issue_fn)
-            && let Some(ref c) = counter
-        {
-            c.fetch_add(1, Ordering::AcqRel);
-        }
-    })?;
-    Ok(worker)
-}
-
-fn extract_node_id(role: &SvidRole) -> String {
-    match role {
-        SvidRole::Worker { id, .. }
-        | SvidRole::Switch { id, .. }
-        | SvidRole::Edge { id, .. }
-        | SvidRole::Api { id, .. }
-        | SvidRole::Scheduler { id, .. }
-        | SvidRole::Autoscaler { id, .. } => id.clone(),
-        SvidRole::Membership { node, .. } => node.clone(),
-        SvidRole::Log { shard, node, .. } => format!("{shard}/{node}"),
-    }
-}
-
-fn verify_accepted_peer(
-    peer: &SvidId,
-    expected_trust_domain: &str,
-    expected_region: &str,
-    allowed_roles: &[SvidRoleKind],
-) -> Result<VerifiedWorkerPeer, SchedulerMtlsError> {
-    if peer.trust_domain != expected_trust_domain {
-        return Err(SchedulerMtlsError::TrustDomainMismatch {
-            expected: expected_trust_domain.to_owned(),
-            actual: peer.trust_domain.clone(),
-        });
-    }
-    let spiffe_uri = peer.to_spiffe_uri();
-    let role = peer
-        .role()
-        .map_err(|source| SchedulerMtlsError::InvalidPeerRole {
-            spiffe_uri: spiffe_uri.clone(),
-            source,
-        })?;
-    if role.region() != expected_region {
-        return Err(SchedulerMtlsError::RegionMismatch {
-            expected: expected_region.to_owned(),
-            actual: role.region().to_owned(),
-        });
-    }
-    let kind = role.kind();
-    if !allowed_roles.contains(&kind) {
-        return Err(SchedulerMtlsError::UnauthorizedRole {
-            spiffe_uri,
-            actual: kind,
-            allowed: allowed_roles.to_vec(),
-        });
-    }
-    Ok(VerifiedWorkerPeer {
-        spiffe_id: peer.clone(),
-        spiffe_uri,
-        node_id: extract_node_id(&role),
-        region: role.region().to_owned(),
-        trust_domain: peer.trust_domain.clone(),
-        role: kind,
-    })
-}
-
-fn verify_scheduler_server(
-    peer: &SvidId,
-    expected_trust_domain: &str,
-    expected_region: &str,
-) -> Result<VerifiedSchedulerPeer, SchedulerMtlsError> {
-    if peer.trust_domain != expected_trust_domain {
-        return Err(SchedulerMtlsError::TrustDomainMismatch {
-            expected: expected_trust_domain.to_owned(),
-            actual: peer.trust_domain.clone(),
-        });
-    }
-    let spiffe_uri = peer.to_spiffe_uri();
-    let role = peer
-        .role()
-        .map_err(|source| SchedulerMtlsError::InvalidPeerRole {
-            spiffe_uri: spiffe_uri.clone(),
-            source,
-        })?;
-    match role {
-        SvidRole::Scheduler { region, id } => {
-            if region != expected_region {
-                return Err(SchedulerMtlsError::RegionMismatch {
-                    expected: expected_region.to_owned(),
-                    actual: region,
-                });
-            }
-            Ok(VerifiedSchedulerPeer {
-                spiffe_id: peer.clone(),
-                spiffe_uri,
-                scheduler_id: id,
-                region,
-                trust_domain: peer.trust_domain.clone(),
-            })
-        }
-        other => Err(SchedulerMtlsError::UnauthorizedRole {
-            spiffe_uri,
-            actual: other.kind(),
-            allowed: vec![SvidRoleKind::Scheduler],
-        }),
+        Ok(self
+            .inner
+            .spawn_rotation_worker(initial_leaf, interval, issue_fn)?)
     }
 }

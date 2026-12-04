@@ -52,7 +52,7 @@ fn make_worker_profile(worker_id: WorkerId) -> WorkerHardwareProfile {
         draining: false,
         sensitive_numa_isolated: false,
         allocatable_cpu_millis: 16_000,
-        allocatable_ram_mib: 32_768,
+        allocatable_memory_mib: 32_768,
         allocatable_disk_mib: 204_800,
     }
 }
@@ -61,14 +61,14 @@ fn make_meta(
     binary_version: BinaryVersion,
     region_id: u16,
     machine_class: &str,
-    cpu_perf_score: u32,
+    cpu_perf_score_milli: u32,
     cpu_caps_mask: u64,
 ) -> WorkerPlacementMeta {
     WorkerPlacementMeta {
         binary_version,
         region_id,
         machine_class: machine_class.to_string(),
-        cpu_perf_score,
+        cpu_perf_score_milli,
         gpu_kind: None,
         gpu_free: 0,
         gpu_classes: Vec::new(),
@@ -117,7 +117,7 @@ fn worker_placement_meta_from_machine_profile_and_catalog_entry() {
     assert_eq!(from_profile.region_id, 3);
     assert_eq!(from_profile.machine_class, "c7g.8xlarge");
     assert_eq!(
-        from_profile.cpu_perf_score,
+        from_profile.cpu_perf_score_milli,
         perf_score_to_milli(entry.profile.cpu_perf_score)
     );
     assert_eq!(from_profile.cpu_caps_mask, entry.cpu_caps_mask);
@@ -146,7 +146,7 @@ fn sensitive_numa_pool_hook_isolates_and_never_spills_to_shared_hosts() {
     // Worker 3: dedicated sensitive pool, 8 GiB free (tighter fit).
     let mut p3 = make_worker_profile(3);
     p3.sensitive_numa_isolated = true;
-    p3.allocatable_ram_mib = 8_192;
+    p3.allocatable_memory_mib = 8_192;
     let dedicated_tight = WorkerCapacityLedger::new(p3);
 
     let mut index = WorkerHardwareIndex::new();
@@ -246,7 +246,7 @@ fn ami_rollout_version_hook_prefers_vn_falls_back_to_vn_minus_1_and_refuses_vn_m
     // 2. v10 is full (draining or insufficient RAM), v9 is feasible -> hook returns Continue,
     //    fallback picks v9.
     let mut w10_full_profile = make_worker_profile(10);
-    w10_full_profile.allocatable_ram_mib = 512; // job needs 1024 MiB
+    w10_full_profile.allocatable_memory_mib = 512; // job needs 1024 MiB
     let w10_full = WorkerCapacityLedger::new(w10_full_profile);
     let ctx_fallback = make_ctx(JobId::new(1, 2), base_constraints(), vec![w10_full, w9], 7);
     assert_eq!(hook.evaluate(&ctx_fallback), HookVerdict::Continue);

@@ -531,7 +531,7 @@ pub struct WorkerHardwareProfile {
     /// pool reserved exclusively for non-bursting `sensitive` jobs.
     pub sensitive_numa_isolated: bool,
     pub allocatable_cpu_millis: u32,
-    pub allocatable_ram_mib: u64,
+    pub allocatable_memory_mib: u64,
     pub allocatable_disk_mib: u64,
 }
 
@@ -540,9 +540,9 @@ pub struct WorkerHardwareProfile {
 pub struct WorkerLedgerSnapshot {
     pub worker_id: WorkerId,
     pub guaranteed_free_cpu_millis: u32,
-    pub guaranteed_free_ram_mib: u64,
+    pub guaranteed_free_memory_mib: u64,
     pub effective_free_cpu_millis: u32,
-    pub effective_free_ram_mib: u64,
+    pub effective_free_memory_mib: u64,
     pub disk_free_mib: u64,
     pub gpu_free: u16,
     pub active_jobs: usize,
@@ -554,15 +554,17 @@ pub struct WorkerLedgerSnapshot {
 
 impl WorkerLedgerSnapshot {
     /// PSI-penalized effective RAM headroom in MiB:
-    /// `effective_free_ram_mib * (BPS_SCALE - max_psi_mem_some_avg10_bps) / BPS_SCALE`.
+    /// `effective_free_memory_mib * (BPS_SCALE - max_psi_mem_some_avg10_bps) / BPS_SCALE`.
     #[inline]
-    pub const fn psi_adjusted_free_ram_mib(&self) -> u64 {
+    pub const fn psi_adjusted_free_memory_mib(&self) -> u64 {
         let psi = if (self.max_psi_mem_some_avg10_bps as u64) > BPS_SCALE {
             BPS_SCALE
         } else {
             self.max_psi_mem_some_avg10_bps as u64
         };
-        self.effective_free_ram_mib.saturating_mul(BPS_SCALE - psi) / BPS_SCALE
+        self.effective_free_memory_mib
+            .saturating_mul(BPS_SCALE - psi)
+            / BPS_SCALE
     }
 
     /// PSI-penalized effective CPU headroom in milli-vCPUs:
@@ -685,7 +687,7 @@ impl WorkerCapacityLedger {
     }
 
     /// Guaranteed free RAM: `allocatable - sum(on_demand.ram_requested_mib)`.
-    pub fn guaranteed_free_ram_mib(&self) -> u64 {
+    pub fn guaranteed_free_memory_mib(&self) -> u64 {
         let used: u64 = self
             .jobs
             .values()
@@ -693,7 +695,7 @@ impl WorkerCapacityLedger {
             .fold(0u64, |acc, j| {
                 acc.saturating_add(j.constraints.ram_requested_mib)
             });
-        self.profile.allocatable_ram_mib.saturating_sub(used)
+        self.profile.allocatable_memory_mib.saturating_sub(used)
     }
 
     /// Free ephemeral disk in MiB across all placed jobs.
@@ -736,14 +738,14 @@ impl WorkerCapacityLedger {
         WorkerLedgerSnapshot {
             worker_id: self.profile.worker_id,
             guaranteed_free_cpu_millis: self.guaranteed_free_cpu_millis(),
-            guaranteed_free_ram_mib: self.guaranteed_free_ram_mib(),
+            guaranteed_free_memory_mib: self.guaranteed_free_memory_mib(),
             effective_free_cpu_millis: self
                 .profile
                 .allocatable_cpu_millis
                 .saturating_sub(eff_cpu_used),
-            effective_free_ram_mib: self
+            effective_free_memory_mib: self
                 .profile
-                .allocatable_ram_mib
+                .allocatable_memory_mib
                 .saturating_sub(eff_ram_used),
             disk_free_mib: self.disk_free_mib(),
             gpu_free: self.gpu_free(),
@@ -844,10 +846,10 @@ impl WorkerCapacityLedger {
                         free_millis: snap.guaranteed_free_cpu_millis,
                     });
                 }
-                if snap.guaranteed_free_ram_mib < constraints.ram_requested_mib {
+                if snap.guaranteed_free_memory_mib < constraints.ram_requested_mib {
                     return Err(FeasibilityReject::InsufficientGuaranteedRam {
                         required_mib: constraints.ram_requested_mib,
-                        free_mib: snap.guaranteed_free_ram_mib,
+                        free_mib: snap.guaranteed_free_memory_mib,
                     });
                 }
                 if snap.effective_free_cpu_millis < initial.cpu_millis {
@@ -856,10 +858,10 @@ impl WorkerCapacityLedger {
                         free_millis: snap.effective_free_cpu_millis,
                     });
                 }
-                if snap.effective_free_ram_mib < initial.ram_mib {
+                if snap.effective_free_memory_mib < initial.ram_mib {
                     return Err(FeasibilityReject::InsufficientEffectiveRam {
                         required_mib: initial.ram_mib,
-                        free_mib: snap.effective_free_ram_mib,
+                        free_mib: snap.effective_free_memory_mib,
                     });
                 }
             }
@@ -871,10 +873,10 @@ impl WorkerCapacityLedger {
                         free_millis: snap.effective_free_cpu_millis,
                     });
                 }
-                if snap.effective_free_ram_mib < initial.ram_mib {
+                if snap.effective_free_memory_mib < initial.ram_mib {
                     return Err(FeasibilityReject::InsufficientEffectiveRam {
                         required_mib: initial.ram_mib,
-                        free_mib: snap.effective_free_ram_mib,
+                        free_mib: snap.effective_free_memory_mib,
                     });
                 }
             }
