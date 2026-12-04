@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 from typing import Any
 
 from test_functions_cron import _MockFunctionsCronServer
+from test_tunnels import _FakeTunnelApiServer
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RUN_E2E_PATH = _REPO_ROOT / "e2e" / "run_e2e.py"
@@ -243,6 +244,7 @@ class E2EComputeApiTests(unittest.TestCase):
             self.assertEqual(non_strict["sandbox_constraints_and_attach_ticket"].status, "skip")
             self.assertEqual(non_strict["workflows_control_plane_crud_and_run"].status, "skip")
             self.assertEqual(non_strict["bare_runtime_admin_only_enforcement"].status, "skip")
+            self.assertEqual(non_strict["tunnel_get_or_create_stop_and_rotate"].status, "skip")
 
             strict = {
                 r.name: r
@@ -255,6 +257,46 @@ class E2EComputeApiTests(unittest.TestCase):
             self.assertEqual(strict["sandbox_constraints_and_attach_ticket"].status, "fail")
             self.assertEqual(strict["workflows_control_plane_crud_and_run"].status, "fail")
             self.assertEqual(strict["bare_runtime_admin_only_enforcement"].status, "fail")
+            self.assertEqual(strict["tunnel_get_or_create_stop_and_rotate"].status, "fail")
+
+    def test_tunnel_e2e_skip_on_404_and_405_and_cleanup_in_every_outcome(self) -> None:
+        # 1) PUT answers 404 or 405 -> skips with exact stated reason and terminates the sandbox.
+        for status in (404, 405):
+            with _FakeTunnelApiServer() as srv:
+                srv.sandboxes.clear()
+                srv.put_tunnel_override_status = status
+                results = self._run_with_env(api_url=srv.url, data_url=None, strict=False)
+                by_name = {r.name: r for r in results}
+                res = by_name["tunnel_get_or_create_stop_and_rotate"]
+                self.assertEqual(res.status, "skip", res)
+                self.assertIn(
+                    "control plane does not implement /v1/sandboxes/<id>/tunnels",
+                    res.detail,
+                )
+                # Nothing left behind: created sandbox was terminated.
+                self.assertEqual(srv.sandboxes, {})
+                self.assertEqual(srv.tunnels, {})
+
+        # 2) Full fake routes -> passes and leaves nothing behind.
+        with _FakeTunnelApiServer() as srv:
+            srv.sandboxes.clear()
+            results = self._run_with_env(api_url=srv.url, data_url=None, strict=False)
+            by_name = {r.name: r for r in results}
+            res = by_name["tunnel_get_or_create_stop_and_rotate"]
+            self.assertEqual(res.status, "pass", res)
+            self.assertEqual(srv.sandboxes, {})
+            self.assertEqual(srv.tunnels, {})
+
+        # 3) Mid-case failure (rotate returns 500) -> fails cleanly AND cleans up tunnel + sandbox.
+        with _FakeTunnelApiServer() as srv:
+            srv.sandboxes.clear()
+            srv.rotate_override_status = 500
+            results = self._run_with_env(api_url=srv.url, data_url=None, strict=False)
+            by_name = {r.name: r for r in results}
+            res = by_name["tunnel_get_or_create_stop_and_rotate"]
+            self.assertEqual(res.status, "fail", res)
+            self.assertEqual(srv.sandboxes, {})
+            self.assertEqual(srv.tunnels, {})
 
     def test_missing_api_url_reports_availability_case(self) -> None:
         non_strict = {

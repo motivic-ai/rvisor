@@ -13,12 +13,12 @@ use rvisor_sdk::{
     FunctionPool, FunctionStatus, GpuRequirement, GuestArch, GuestOs, JobId,
     JobSchedulingConstraints, JsonObject, JsonValue, PatchWorkflowRequest,
     RecordWorkflowStepRequest, ResourceRange, SandboxInfo, ServiceAuthMode, ServiceTokenScope,
-    SnapshotMode, SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest,
-    UpdateCronTriggerRequest, UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions,
-    WorkerInfo, WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    exit_reason_str, format_worker_id, job_runtime_str, job_tier_str, parse_create_mode,
-    parse_digest, parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
-    parse_request_id, preemption_outcome_str,
+    SnapshotMode, SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest, TunnelAuth,
+    TunnelInfo, UpdateCronTriggerRequest, UpdateFunctionPoolRequest, UpsertIngressRouteRequest,
+    WaitOptions, WorkerInfo, WorkflowDefinition, WorkflowRun, WorkflowRunStatus,
+    WorkflowStepStatus, exit_reason_str, format_worker_id, job_runtime_str, job_tier_str,
+    parse_create_mode, parse_digest, parse_job_id, parse_job_runtime, parse_job_tier,
+    parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
 use crate::dashboard::{
@@ -153,7 +153,7 @@ impl CliExit {
     fn from_sdk(err: Error) -> Self {
         let code = match &err {
             Error::InvalidConfig(_) | Error::InvalidInput(_) => EXIT_USAGE,
-            Error::NotFound { .. } => EXIT_NOT_FOUND,
+            Error::NotFound { .. } | Error::TunnelGone { .. } => EXIT_NOT_FOUND,
             Error::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
             _ => EXIT_ERROR,
         };
@@ -248,6 +248,10 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "shell" => cmd_shell(&mut global, rest),
         "attach" => cmd_attach(&mut global, rest),
         "attach-ticket" => cmd_attach_ticket(&mut global, rest),
+        "tunnel" => cmd_tunnel(&mut global, rest),
+        "tunnels" => cmd_tunnels(&mut global, rest),
+        "untunnel" => cmd_untunnel(&mut global, rest),
+        "tunnel-rotate" => cmd_tunnel_rotate(&mut global, rest),
         "output" => cmd_output(&mut global, rest),
         "snapshot" | "snapshots" => cmd_snapshot(&mut global, rest),
         "clone" => cmd_clone(&mut global, rest),
@@ -1251,6 +1255,263 @@ fn cmd_attach_ticket(global: &mut GlobalOpts, args: &[String]) -> Result<i32, Cl
         println!("{}", format_attach_ticket_json(id, &resp).to_json_string());
     } else {
         println!("{}", format_attach_ticket_human(id, &resp));
+    }
+    Ok(EXIT_OK)
+}
+
+fn parse_tunnel_port_arg(raw: &str) -> Result<u16, CliExit> {
+    let port = raw.parse::<u16>().map_err(|_| {
+        CliExit::usage(format!(
+            "invalid port `{raw}`: expected an integer in 1..=65535"
+        ))
+    })?;
+    if port == 0 {
+        return Err(CliExit::usage(
+            "invalid port `0`: expected an integer in 1..=65535",
+        ));
+    }
+    Ok(port)
+}
+
+fn format_tunnel_human(info: &TunnelInfo) -> String {
+    let mut out = format!(
+        "tunnel_id: {}\nport: {}\nauth: {}\ngeneration: {}\nhostname: {}\nurl: {}",
+        info.tunnel_id, info.port, info.auth, info.generation, info.hostname, info.url
+    );
+    if let Some(ref tok) = info.token {
+        out.push_str("\ntoken: ");
+        out.push_str(tok.expose());
+    }
+    out
+}
+
+fn cmd_tunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut port_arg: Option<String> = None;
+    let mut public = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("tunnel");
+                return Ok(EXIT_OK);
+            }
+            "--public" => public = true,
+            arg if !arg.starts_with('-') => {
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else if port_arg.is_none() {
+                    port_arg = Some(arg.to_owned());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tunnel`: `{arg}`"
+                    )));
+                }
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tunnel`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
+    let port_str = port_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let port = parse_tunnel_port_arg(&port_str)?;
+    let auth = if public {
+        TunnelAuth::Public
+    } else {
+        TunnelAuth::Token
+    };
+
+    let client = global.build_client()?;
+    let info = client
+        .create_tunnel(id, port, auth)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", info.to_json_value().to_json_string());
+    } else {
+        println!("{}", format_tunnel_human(&info));
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_tunnels(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut show_tokens = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("tunnels");
+                return Ok(EXIT_OK);
+            }
+            "--show-tokens" => show_tokens = true,
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tunnels`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnels <job_id> [--show-tokens]"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let listing = client.list_tunnels(id).map_err(CliExit::from_sdk)?;
+    if global.json {
+        let json = if show_tokens {
+            listing.to_json_value()
+        } else {
+            listing.to_json_value_redacted()
+        };
+        println!("{}", json.to_json_string());
+    } else if listing.tunnels.is_empty() {
+        println!("(no tunnels)");
+    } else if show_tokens {
+        println!(
+            "{:<6} {:<32} {:<8} {:<4} {:<40} TOKEN",
+            "PORT", "TUNNEL_ID", "AUTH", "GEN", "URL"
+        );
+        for t in &listing.tunnels {
+            let tok = t.token.as_ref().map_or("-", |tok| tok.expose());
+            println!(
+                "{:<6} {:<32} {:<8} {:<4} {:<40} {}",
+                t.port, t.tunnel_id, t.auth, t.generation, t.url, tok
+            );
+        }
+    } else {
+        println!(
+            "{:<6} {:<32} {:<8} {:<4} URL",
+            "PORT", "TUNNEL_ID", "AUTH", "GEN"
+        );
+        for t in &listing.tunnels {
+            println!(
+                "{:<6} {:<32} {:<8} {:<4} {}",
+                t.port, t.tunnel_id, t.auth, t.generation, t.url
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_untunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut port_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("untunnel");
+                return Ok(EXIT_OK);
+            }
+            arg if !arg.starts_with('-') => {
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else if port_arg.is_none() {
+                    port_arg = Some(arg.to_owned());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `untunnel`: `{arg}`"
+                    )));
+                }
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `untunnel`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str =
+        id_arg.ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <job_id> <port>"))?;
+    let port_str =
+        port_arg.ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <job_id> <port>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let port = parse_tunnel_port_arg(&port_str)?;
+
+    let client = global.build_client()?;
+    let resp = client
+        .delete_tunnel(id, port, None)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!("removed: {}", resp.removed);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_tunnel_rotate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut port_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("tunnel-rotate");
+                return Ok(EXIT_OK);
+            }
+            arg if !arg.starts_with('-') => {
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else if port_arg.is_none() {
+                    port_arg = Some(arg.to_owned());
+                } else {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tunnel-rotate`: `{arg}`"
+                    )));
+                }
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `tunnel-rotate`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel-rotate <job_id> <port>"))?;
+    let port_str = port_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel-rotate <job_id> <port>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let port = parse_tunnel_port_arg(&port_str)?;
+
+    let client = global.build_client()?;
+    let current = client.get_tunnel(id, port).map_err(CliExit::from_sdk)?;
+    let rotated = client
+        .rotate_tunnel(id, port, &current.tunnel_id, current.generation)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", rotated.to_json_value().to_json_string());
+    } else {
+        println!("{}", format_tunnel_human(&rotated));
     }
     Ok(EXIT_OK)
 }
@@ -5631,6 +5892,10 @@ fn print_root_help() {
          \x20 shell                        Start an ephemeral sandbox and attach this terminal to its console\n\
          \x20 attach <ID>                  Attach this terminal to a running sandbox's console\n\
          \x20 attach-ticket <ID>           Mint a direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket)\n\
+         \x20 tunnel <ID> <PORT>           Expose a sandbox port at a public URL (PUT /v1/sandboxes/<id>/tunnels/<port>)\n\
+         \x20 tunnels <ID>                 List active tunnels for a sandbox (GET /v1/sandboxes/<id>/tunnels)\n\
+         \x20 untunnel <ID> <PORT>         Stop a sandbox port tunnel (DELETE /v1/sandboxes/<id>/tunnels/<port>)\n\
+         \x20 tunnel-rotate <ID> <PORT>    Rotate a tunnel's token (POST /v1/sandboxes/<id>/tunnels/<port>/rotate)\n\
          \x20 output <ID>                  Print what a sandbox has written (GET /v1/sandboxes/<id>/output)\n\
          \x20 snapshot <ID> | delete <DIG> Snapshot a sandbox (stop|fork|template|pass) or delete a snapshot manifest\n\
          \x20 clone                        Clone a new sandbox from a snapshot manifest digest\n\
@@ -5747,6 +6012,24 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor sandbox attach-ticket <job_id> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]\n\n\
              Mints a short-lived direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket).\n\
              Prints target_addr, target_kind, session_id, expires_at_unix_ms, fallback_attach_url, and ticket."
+        ),
+        "tunnel" => println!(
+            "Usage: rvisor sandbox tunnel <job_id> <port> [--public] [--json]\n\n\
+             Gets or creates a tunnel exposing <port> (PUT /v1/sandboxes/<id>/tunnels/<port>).\n\
+             Defaults to token auth; pass --public for unauthenticated exposure."
+        ),
+        "tunnels" => println!(
+            "Usage: rvisor sandbox tunnels <job_id> [--show-tokens] [--json]\n\n\
+             Lists active tunnels on a sandbox (GET /v1/sandboxes/<id>/tunnels).\n\
+             Tokens are hidden unless --show-tokens is passed."
+        ),
+        "untunnel" => println!(
+            "Usage: rvisor sandbox untunnel <job_id> <port> [--json]\n\n\
+             Removes whatever tunnel is currently on <port> (DELETE /v1/sandboxes/<id>/tunnels/<port>)."
+        ),
+        "tunnel-rotate" => println!(
+            "Usage: rvisor sandbox tunnel-rotate <job_id> <port> [--json]\n\n\
+             Rotates the token of the active tunnel on <port> (POST /v1/sandboxes/<id>/tunnels/<port>/rotate)."
         ),
         "output" => println!(
             "Usage: rvisor output <job_id> [--offset N] [--json]\n\n\

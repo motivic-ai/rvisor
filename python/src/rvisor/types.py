@@ -2542,3 +2542,217 @@ class DeleteCronTriggerResponse:
 
     def to_dict(self) -> dict[str, Any]:
         return {"deleted": self.deleted, "name": self.name}
+
+
+# ---------------------------------------------------------------------------
+# Sandbox Tunnels (`/v1/sandboxes/<id>/tunnels*`)
+# ---------------------------------------------------------------------------
+
+MAX_TUNNELS_PER_SANDBOX = 16
+_TUNNEL_ID_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def validate_tunnel_port(port: int, label: str = "port") -> int:
+    """Validate a sandbox tunnel port (integer in `1..=65535`, never a bool)."""
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError(f"{label} must be an integer in 1..65535, got {port!r}")
+    return port
+
+
+def validate_tunnel_id(tunnel_id: str, label: str = "tunnel_id") -> str:
+    """Validate a tunnel ID: strictly 32 lowercase hex characters."""
+    if (
+        not isinstance(tunnel_id, str)
+        or len(tunnel_id) != 32
+        or not all(ch in _TUNNEL_ID_HEX_CHARS for ch in tunnel_id)
+    ):
+        raise ValueError(
+            f"{label} must be 32 lowercase hexadecimal characters, got {tunnel_id!r}"
+        )
+    return tunnel_id
+
+
+def _has_ascii_ctrl_or_ws(value: str) -> bool:
+    return any(ord(ch) < 0x21 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _has_ascii_ctrl(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+class TunnelAuth(str, Enum):
+    """Authentication mode for a sandbox tunnel (`"token"` or `"public"`)."""
+
+    TOKEN = "token"
+    PUBLIC = "public"
+
+    @classmethod
+    def coerce(cls, value: str | TunnelAuth) -> TunnelAuth:
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            for member in cls:
+                if member.value == value:
+                    return member
+        raise ValueError(f"invalid TunnelAuth {value!r} (expected 'token' or 'public')")
+
+
+@dataclass(frozen=True)
+class TunnelCurrent:
+    """Existing tunnel summary attached to HTTP `409 tunnel_conflict`."""
+
+    tunnel_id: str
+    auth: TunnelAuth
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TunnelCurrent:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for tunnel conflict 'current'")
+        tunnel_id = validate_tunnel_id(_strict_str(data, "tunnel_id", non_empty=True))
+        auth = TunnelAuth.coerce(_strict_str(data, "auth"))
+        return cls(tunnel_id=tunnel_id, auth=auth)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tunnel_id": self.tunnel_id,
+            "auth": self.auth.value,
+        }
+
+
+@dataclass(frozen=True)
+class TunnelGenerationCurrent:
+    """Current tunnel generation summary attached to HTTP `409 tunnel_generation_conflict`."""
+
+    tunnel_id: str
+    generation: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TunnelGenerationCurrent:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for tunnel generation conflict 'current'")
+        tunnel_id = validate_tunnel_id(_strict_str(data, "tunnel_id", non_empty=True))
+        generation = _strict_u64(data, "generation", non_zero=True)
+        return cls(tunnel_id=tunnel_id, generation=generation)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tunnel_id": self.tunnel_id,
+            "generation": self.generation,
+        }
+
+
+@dataclass(frozen=True)
+class TunnelInfo:
+    """Wire tunnel record returned by `/v1/sandboxes/<id>/tunnels*`.
+
+    `repr()` and `str()` never include the secret `token`.
+    """
+
+    tunnel_id: str
+    port: int
+    url: str
+    hostname: str
+    auth: TunnelAuth
+    token: str | None
+    generation: int
+    created_at_unix_ms: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TunnelInfo:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for tunnel")
+        tunnel_id = validate_tunnel_id(_strict_str(data, "tunnel_id", non_empty=True))
+        raw_port = data.get("port")
+        port = validate_tunnel_port(raw_port, "port")
+        url = _strict_str(data, "url", non_empty=True)
+        if _has_ascii_ctrl_or_ws(url) or not (
+            url.startswith("http://") or url.startswith("https://")
+        ):
+            raise ValueError("invalid tunnel 'url' (expected http:// or https:// URL)")
+        scheme_sep = url.find("://") + 3
+        if scheme_sep >= len(url):
+            raise ValueError("invalid tunnel 'url' (missing authority)")
+        hostname = _strict_str(data, "hostname", non_empty=True)
+        if _has_ascii_ctrl_or_ws(hostname):
+            raise ValueError("invalid tunnel 'hostname'")
+        auth = TunnelAuth.coerce(_strict_str(data, "auth"))
+        raw_token = data.get("token")
+        if auth == TunnelAuth.PUBLIC:
+            if raw_token is not None:
+                raise ValueError("public tunnel must not include 'token'")
+            token: str | None = None
+        else:
+            if not isinstance(raw_token, str) or not raw_token or _has_ascii_ctrl(raw_token):
+                raise ValueError("token tunnel requires non-empty string 'token'")
+            token = raw_token
+        generation = _strict_u64(data, "generation", non_zero=True)
+        created_at_unix_ms = _strict_u64(data, "created_at_unix_ms")
+        return cls(
+            tunnel_id=tunnel_id,
+            port=port,
+            url=url,
+            hostname=hostname,
+            auth=auth,
+            token=token,
+            generation=generation,
+            created_at_unix_ms=created_at_unix_ms,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tunnel_id": self.tunnel_id,
+            "port": self.port,
+            "url": self.url,
+            "hostname": self.hostname,
+            "auth": self.auth.value,
+            "token": self.token,
+            "generation": self.generation,
+            "created_at_unix_ms": self.created_at_unix_ms,
+        }
+
+    def __repr__(self) -> str:
+        tok_label = "'<redacted>'" if self.token is not None else "None"
+        return (
+            f"TunnelInfo(tunnel_id={self.tunnel_id!r}, port={self.port}, "
+            f"url={self.url!r}, hostname={self.hostname!r}, auth={self.auth.value!r}, "
+            f"token={tok_label}, generation={self.generation}, "
+            f"created_at_unix_ms={self.created_at_unix_ms})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+@dataclass(frozen=True)
+class TunnelList:
+    """Response from `GET /v1/sandboxes/<id>/tunnels`."""
+
+    tunnels: tuple[TunnelInfo, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TunnelList:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for tunnel list")
+        raw_items = data.get("tunnels")
+        if not isinstance(raw_items, list):
+            raise ValueError("tunnel list response missing 'tunnels' array")
+        return cls(tunnels=tuple(TunnelInfo.from_dict(item) for item in raw_items))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"tunnels": [t.to_dict() for t in self.tunnels]}
+
+
+@dataclass(frozen=True)
+class DeleteTunnelResponse:
+    """Response from `DELETE /v1/sandboxes/<id>/tunnels/<port>`."""
+
+    removed: bool
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DeleteTunnelResponse:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for delete tunnel response")
+        return cls(removed=_strict_bool(data, "removed"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"removed": self.removed}

@@ -109,6 +109,11 @@ from .errors import (
     SandboxNotRunningError,
     TimeoutError,
     TransportError,
+    TunnelConflictError,
+    TunnelGenerationConflictError,
+    TunnelGoneError,
+    TunnelLimitError,
+    TunnelNotTokenAuthError,
     TxConflictError,
     UnsupportedOperationError,
 )
@@ -126,6 +131,7 @@ from .types import (
     DeleteAliasResponse,
     DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
+    DeleteTunnelResponse,
     ExecResult,
     ExitReason,
     FrontendQuotasResponse,
@@ -172,6 +178,11 @@ from .types import (
     TerminateResponse,
     TierQuotaConfig,
     TierQuotaUsage,
+    TunnelAuth,
+    TunnelCurrent,
+    TunnelGenerationCurrent,
+    TunnelInfo,
+    TunnelList,
     WorkerInfo,
     validate_digest,
     validate_job_id,
@@ -576,6 +587,165 @@ def _resolve_image_args(
     return img_name, m_dig, s_dig, i_dig
 
 
+class Tunnel:
+    """Live handle to a sandbox port tunnel (`/v1/sandboxes/<id>/tunnels/<port>`).
+
+    A handle may be shared between threads; read `.info` to observe several fields consistently.
+    `repr()` and `str()` never include the secret `token`.
+    """
+
+    def __init__(self, client: Client, job_id: str, info: TunnelInfo) -> None:
+        self._client = client
+        self._job_id = validate_job_id(job_id)
+        self._info = info
+        self._stopped = False
+        self._lock = threading.Lock()
+
+    @property
+    def job_id(self) -> str:
+        return self._job_id
+
+    @property
+    def info(self) -> TunnelInfo:
+        with self._lock:
+            return self._info
+
+    @property
+    def url(self) -> str:
+        with self._lock:
+            return self._info.url
+
+    @property
+    def hostname(self) -> str:
+        with self._lock:
+            return self._info.hostname
+
+    @property
+    def token(self) -> str | None:
+        with self._lock:
+            return self._info.token
+
+    @property
+    def port(self) -> int:
+        with self._lock:
+            return self._info.port
+
+    @property
+    def tunnel_id(self) -> str:
+        with self._lock:
+            return self._info.tunnel_id
+
+    @property
+    def auth(self) -> TunnelAuth:
+        with self._lock:
+            return self._info.auth
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._info.generation
+
+    @property
+    def created_at_unix_ms(self) -> int:
+        with self._lock:
+            return self._info.created_at_unix_ms
+
+    def stop(self) -> bool:
+        """Stop this specific tunnel by its own `tunnel_id`.
+
+        Succeeds quietly and returns `False` when this tunnel is no longer live
+        (including when the port now holds a different tunnel or the sandbox is gone).
+        """
+        with self._lock:
+            info = self._info
+        try:
+            resp = self._client.delete_tunnel(
+                self._job_id,
+                info.port,
+                tunnel_id=info.tunnel_id,
+            )
+            removed = resp.removed
+        except NotFoundError:
+            removed = False
+        with self._lock:
+            self._stopped = True
+        return removed
+
+    def rotate(self) -> Tunnel:
+        """Rotate this tunnel's token using its own `tunnel_id` and `generation`,
+        updating this handle in place.
+
+        Raises `TunnelGoneError` when this handle was stopped or the tunnel is no longer live.
+        """
+        with self._lock:
+            info = self._info
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
+        try:
+            updated = self._client.rotate_tunnel(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+                info.generation,
+            )
+        except NotFoundError as exc:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+            ) from exc
+        with self._lock:
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
+            if updated.generation >= self._info.generation:
+                self._info = updated
+        return self
+
+    def refresh(self) -> Tunnel:
+        """Re-read the port and update this handle in place.
+
+        Raises `TunnelGoneError` when this handle was stopped, the port has no tunnel,
+        or the port holds a tunnel with a different `tunnel_id`.
+        """
+        with self._lock:
+            info = self._info
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
+        try:
+            updated = self._client.get_tunnel(self._job_id, info.port)
+        except NotFoundError as exc:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+            ) from exc
+        if updated.tunnel_id != info.tunnel_id:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+                replaced_by=updated.tunnel_id,
+            )
+        with self._lock:
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
+            if updated.generation >= self._info.generation:
+                self._info = updated
+        return self
+
+    def __repr__(self) -> str:
+        with self._lock:
+            info = self._info
+        return (
+            f"Tunnel(job_id={self._job_id!r}, tunnel_id={info.tunnel_id!r}, "
+            f"port={info.port}, auth={info.auth.value!r}, "
+            f"generation={info.generation}, url={info.url!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
 _ResumeOptions = ParamSpec("_ResumeOptions")
 
 
@@ -945,6 +1115,27 @@ class Sandbox:
     def bind_alias(self, alias: str, *, network_id: int | None = None) -> AliasBinding:
         """Bind a tenant-scoped alias (`PUT /v1/aliases/<alias>`) to this sandbox."""
         return self._client.set_alias(alias, self._info.job_id, network_id=network_id)
+
+    def tunnel(self, port: int, *, public: bool = False) -> Tunnel:
+        """Get or create a tunnel exposing `port` (`PUT /v1/sandboxes/<id>/tunnels/<port>`).
+
+        Does not wait for the guest to listen on `port`.
+        """
+        if not isinstance(public, bool):
+            raise TypeError(f"public must be a bool, got {type(public).__name__}")
+        auth = TunnelAuth.PUBLIC if public else TunnelAuth.TOKEN
+        info = self._client.create_tunnel(self._info.job_id, port, auth=auth)
+        return Tunnel(self._client, self._info.job_id, info)
+
+    def tunnels(self) -> list[Tunnel]:
+        """List active tunnels on this sandbox (`GET /v1/sandboxes/<id>/tunnels`)."""
+        listing = self._client.list_tunnels(self._info.job_id)
+        return [Tunnel(self._client, self._info.job_id, info) for info in listing.tunnels]
+
+    def untunnel(self, port: int) -> bool:
+        """Stop whatever tunnel is currently on `port` (`DELETE /v1/sandboxes/<id>/tunnels/<port>`)."""
+        resp = self._client.delete_tunnel(self._info.job_id, port)
+        return resp.removed
 
     def exec(
         self,
@@ -1725,6 +1916,13 @@ class _RvisorNamespace:
 
     App = App
     Sandbox = Sandbox
+    Tunnel = Tunnel
+    TunnelAuth = TunnelAuth
+    TunnelCurrent = TunnelCurrent
+    TunnelGenerationCurrent = TunnelGenerationCurrent
+    TunnelInfo = TunnelInfo
+    TunnelList = TunnelList
+    DeleteTunnelResponse = DeleteTunnelResponse
     Image = Image
     Snapshot = Snapshot
     ExecResult = ExecResult
@@ -1848,6 +2046,11 @@ class _RvisorNamespace:
     ApiError = ApiError
     NotFoundError = NotFoundError
     RevisionConflictError = RevisionConflictError
+    TunnelConflictError = TunnelConflictError
+    TunnelGenerationConflictError = TunnelGenerationConflictError
+    TunnelGoneError = TunnelGoneError
+    TunnelLimitError = TunnelLimitError
+    TunnelNotTokenAuthError = TunnelNotTokenAuthError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
     ExecTimeoutError = ExecTimeoutError

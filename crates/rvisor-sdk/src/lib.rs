@@ -27,6 +27,7 @@ pub mod ingress_certs;
 pub mod json;
 pub mod registry;
 mod rpc;
+pub mod tunnels;
 pub mod types;
 pub mod workflows;
 
@@ -66,6 +67,11 @@ pub use rvisor_protocol::{
     ShapeClassId, WorkerId, WorkerIdText, format_worker_id, parse_worker_id,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
+pub use tunnels::{
+    DeleteTunnelResponse, MAX_TUNNELS_PER_SANDBOX, Tunnel, TunnelAuth, TunnelCurrent,
+    TunnelGenerationCurrent, TunnelInfo, TunnelList, TunnelToken, validate_tunnel_id,
+    validate_tunnel_port,
+};
 pub use types::{
     AliasBinding, AliasListResponse, ApiDeletedSnapshot, ApiKeyMetadata, ApiVersionInfo,
     CreateMode, CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,

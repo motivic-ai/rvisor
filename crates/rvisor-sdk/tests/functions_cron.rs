@@ -648,6 +648,8 @@ fn read_http_request_line(stream: &mut TcpStream) -> Option<String> {
 
 #[test]
 fn conflict_next_revision_parser_enforces_ascii_word_boundary_and_u64_bounds() {
+    let long_nines = format!("next revision is {}", "9".repeat(5000));
+    let long_zeros = format!("next revision is {}2", "0".repeat(20));
     let cases: &[(&str, Option<u64>)] = &[
         ("expected new revision 9, but next revision is 2", Some(2)),
         ("next revision is 42.", Some(42)),
@@ -658,6 +660,8 @@ fn conflict_next_revision_parser_enforces_ascii_word_boundary_and_u64_bounds() {
         ("next revision is 3_0", None),
         ("next revision is 18446744073709551616", None),
         ("next revision is 0", None),
+        (long_zeros.as_str(), None),
+        (long_nines.as_str(), None),
         ("patch does not create a new revision", None),
     ];
 
@@ -689,11 +693,125 @@ fn conflict_next_revision_parser_enforces_ascii_word_boundary_and_u64_bounds() {
         handle.join().unwrap();
         match err {
             Error::RevisionConflict { next_revision, .. } => {
-                assert_eq!(next_revision, expected, "message={msg:?}");
+                assert_eq!(next_revision, expected, "message_len={}", msg.len());
             }
-            other => panic!("expected RevisionConflict for {msg:?}, got {other:?}"),
+            other => panic!("expected RevisionConflict, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn public_and_internal_function_pool_required_fields_enforced() {
+    let base = r#"{
+        "name": "infer",
+        "tenant_id": 1,
+        "revision": 1,
+        "image": "registry.local/infer:v1",
+        "queue_object_id": 77,
+        "shape_class": 0,
+        "cpu_millis": 1000,
+        "memory_mib": 512,
+        "tier": "spot",
+        "runtime": "rvisor",
+        "target_concurrency": 2,
+        "max_concurrency": 4,
+        "min_replicas": 0,
+        "max_replicas": 8,
+        "buffer_replicas": 0,
+        "scaleup_window_ms": 0,
+        "scaledown_window_ms": 60000,
+        "stale_after_ms": 10000,
+        "created_at_unix_ms": 1700000000000,
+        "updated_at_unix_ms": 1700000000000
+    }"#;
+    let base_obj = rvisor_sdk::parse_json(base)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    let rev_val = rvisor_sdk::parse_json(
+        r#"{"revision":1,"queue_object_id":77,"image":"registry.local/infer:v1","created_at_unix_ms":1700000000000,"current":true}"#,
+    )
+    .unwrap();
+
+    let mut missing_next = base_obj.clone();
+    missing_next.insert(
+        "revisions".into(),
+        rvisor_sdk::JsonValue::Array(vec![rev_val]),
+    );
+    let missing_next_str = rvisor_sdk::JsonValue::Object(missing_next).to_json_string();
+
+    let mut missing_revs = base_obj.clone();
+    missing_revs.insert("next_revision".into(), rvisor_sdk::JsonValue::from(2u64));
+    let missing_revs_str = rvisor_sdk::JsonValue::Object(missing_revs).to_json_string();
+
+    let missing_current_str = rvisor_sdk::JsonValue::Object(base_obj).to_json_string();
+
+    let serve_once = |status_line: &'static str,
+                      body: String|
+     -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request_line(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        (format!("http://{addr}"), h)
+    };
+
+    for bad_public in [&missing_next_str, &missing_revs_str] {
+        let (url, h) = serve_once("201 Created", bad_public.clone());
+        let client = Client::connect(url).unwrap();
+        let req = CreateFunctionPoolRequest::new("infer", 77).with_image("registry.local/infer:v1");
+        let err = client.create_function(&req).unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+
+        let (url, h) = serve_once("200 OK", bad_public.clone());
+        let client = Client::connect(url).unwrap();
+        let err = client.get_function("infer", None).unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+
+        let (url, h) = serve_once("200 OK", bad_public.clone());
+        let client = Client::connect(url).unwrap();
+        let err = client
+            .update_function(
+                "infer",
+                &UpdateFunctionPoolRequest::new().with_min_replicas(1),
+                None,
+            )
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+
+        let (url, h) = serve_once("200 OK", bad_public.clone());
+        let client = Client::connect(url).unwrap();
+        let err = client.rollback_function("infer", 1, None).unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+
+        let (url, h) = serve_once("200 OK", format!(r#"{{"functions":[{bad_public}]}}"#));
+        let client = Client::connect(url).unwrap();
+        let err = client.list_functions(None).unwrap_err();
+        h.join().unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    }
+
+    let (url, h) = serve_once(
+        "200 OK",
+        format!(r#"{{"functions":[{missing_current_str}]}}"#),
+    );
+    let client = Client::connect(url).unwrap();
+    let err = client.list_internal_functions().unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 }
 
 #[test]

@@ -3268,6 +3268,163 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
                     raise AssertionError("DELETE /v1/snapshots/<missing> unexpectedly succeeded")
             return f"missing={missing_digest[:12]}... -> 404(snapshot_not_found), bad_digest=ValueError"
 
+        def case_tunnel_get_or_create_stop_and_rotate() -> str:
+            port = 8080
+            public_port = 8081
+            with rvisor.Client.from_env() as client:
+                try:
+                    sb_info = client.create_sandbox(request_id=secrets.token_hex(16))
+                except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
+                    raise rvisor.UnsupportedOperationError(
+                        501,
+                        f"control plane does not implement POST /v1/sandboxes: {exc}",
+                    ) from exc
+
+                sb = rvisor.Sandbox(client=client, _info=sb_info, _track=False)
+                tunnel_created = False
+                tunnel_stopped = False
+                public_tunnel_created = False
+                public_tunnel_stopped = False
+                try:
+                    try:
+                        t1 = sb.tunnel(port)
+                    except rvisor.ApiError as exc:
+                        if exc.status in (404, 405):
+                            raise rvisor.UnsupportedOperationError(
+                                501,
+                                "control plane does not implement /v1/sandboxes/<id>/tunnels",
+                            ) from exc
+                        raise
+                    tunnel_created = True
+
+                    # Get-or-create with the same exposure returns the same tunnel.
+                    t2 = sb.tunnel(port)
+                    if (
+                        t2.tunnel_id != t1.tunnel_id
+                        or t2.url != t1.url
+                        or t2.token != t1.token
+                        or t2.generation != 1
+                    ):
+                        raise AssertionError(
+                            f"get-or-create mismatch: t1={t1!r} vs t2={t2!r}"
+                        )
+
+                    # List includes the live tunnel.
+                    listed = sb.tunnels()
+                    if t1.tunnel_id not in {t.tunnel_id for t in listed}:
+                        raise AssertionError(
+                            f"tunnel {t1.tunnel_id} missing from sb.tunnels(): {listed!r}"
+                        )
+
+                    # Conflicting exposure raises TunnelConflictError with current and changes nothing.
+                    try:
+                        sb.tunnel(port, public=True)
+                    except rvisor.TunnelConflictError as exc:
+                        if (
+                            exc.current.tunnel_id != t1.tunnel_id
+                            or exc.current.auth != rvisor.TunnelAuth.TOKEN
+                        ):
+                            raise AssertionError(
+                                f"unexpected TunnelConflictError.current: {exc.current!r}"
+                            ) from exc
+                    else:
+                        raise AssertionError(
+                            "expected TunnelConflictError on conflicting exposure"
+                        )
+
+                    # Rotate advances generation to 2 and another holder picks it up via refresh().
+                    old_token = t1.token
+                    t1.rotate()
+                    if t1.generation != 2 or not t1.token or t1.token == old_token:
+                        raise AssertionError(
+                            f"rotate did not advance generation/token: {t1!r}"
+                        )
+                    t2.refresh()
+                    if t2.generation != 2 or t2.token != t1.token:
+                        raise AssertionError(
+                            f"refresh did not pick up rotated token: {t2!r}"
+                        )
+
+                    # Rotating from a mismatched generation raises TunnelGenerationConflictError with current.
+                    try:
+                        client.rotate_tunnel(sb.id, port, t1.tunnel_id, 99)
+                    except rvisor.TunnelGenerationConflictError as exc:
+                        if (
+                            exc.current.tunnel_id != t1.tunnel_id
+                            or exc.current.generation != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected TunnelGenerationConflictError.current: {exc.current!r}"
+                            ) from exc
+                    else:
+                        raise AssertionError(
+                            "expected TunnelGenerationConflictError on mismatched generation rotate"
+                        )
+
+                    # Rotating a public tunnel raises TunnelNotTokenAuthError.
+                    pub_t = sb.tunnel(public_port, public=True)
+                    public_tunnel_created = True
+                    try:
+                        pub_t.rotate()
+                    except rvisor.TunnelNotTokenAuthError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "expected TunnelNotTokenAuthError when rotating a public tunnel"
+                        )
+                    if not pub_t.stop():
+                        raise AssertionError(f"expected pub_t.stop() == True for {pub_t!r}")
+                    public_tunnel_stopped = True
+
+                    # Stop removes the tunnel; stale handle stop() is False and refresh() raises TunnelGoneError.
+                    if not t1.stop():
+                        raise AssertionError(f"expected t1.stop() == True for {t1!r}")
+                    tunnel_stopped = True
+                    if t2.stop():
+                        raise AssertionError(f"expected stale t2.stop() == False for {t2!r}")
+                    try:
+                        t2.refresh()
+                    except rvisor.TunnelGoneError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "expected stale t2.refresh() to raise TunnelGoneError"
+                        )
+
+                    remaining = sb.tunnels()
+                    if remaining:
+                        raise AssertionError(
+                            f"expected empty tunnel list after stop, got {remaining!r}"
+                        )
+                    return (
+                        f"job_id={sb.id}, tunnel_id={t1.tunnel_id}, "
+                        f"get_or_create+conflict+rotate+refresh+stop=ok"
+                    )
+                finally:
+                    cleanup_errors: list[str] = []
+                    for created, stopped, p in (
+                        (tunnel_created, tunnel_stopped, port),
+                        (public_tunnel_created, public_tunnel_stopped, public_port),
+                    ):
+                        if created and not stopped:
+                            try:
+                                sb.untunnel(p)
+                            except rvisor.ApiError as exc:
+                                if exc.status not in (404, 405, 501):
+                                    cleanup_errors.append(f"untunnel({p}): {exc}")
+                            except Exception as exc:
+                                cleanup_errors.append(f"untunnel({p}): {exc}")
+                    try:
+                        sb.terminate(grace_ms=1000)
+                    except rvisor.NotFoundError:
+                        pass
+                    except Exception as exc:
+                        cleanup_errors.append(f"terminate({sb.id}): {exc}")
+                    if cleanup_errors and sys.exc_info()[0] is None:
+                        raise AssertionError(
+                            "tunnel e2e cleanup failed: " + "; ".join(cleanup_errors)
+                        )
+
         for name, fn in [
             ("version_endpoint_and_binary_version_header", case_version_endpoint_and_binary_version_header),
             ("sandbox_constraints_and_attach_ticket", case_sandbox_constraints_and_attach_ticket),
@@ -3277,6 +3434,7 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
             ("functions_control_plane_crud", case_functions_control_plane_crud),
             ("function_revisions_scale_status_and_conflict", case_function_revisions_scale_status_and_conflict),
             ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
+            ("tunnel_get_or_create_stop_and_rotate", case_tunnel_get_or_create_stop_and_rotate),
         ]:
             results.append(_run_case("compute", name, fn, strict=strict))
 
