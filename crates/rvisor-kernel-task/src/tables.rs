@@ -111,6 +111,10 @@ define_atomic_row! {
         pub robust_list_head: AtomicU64,
         /// Lock-free mirror of `TaskPrivateState::robust_list_len` (`get_robust_list(2)`).
         pub robust_list_len: AtomicU64,
+        /// Pending signal substituted by a tracer on `PTRACE_CONT` / `PTRACE_DETACH`
+        /// (`0` when none). Written under `tg_signal_lock` before clearing
+        /// `GROUP_STOPPED` and consumed by the trapped task on exit from the stop.
+        pub ptrace_resume_sig: AtomicI32,
     }
 }
 
@@ -257,6 +261,9 @@ define_atomic_row! {
         pub live_tasks: AtomicU32,
         /// Counts the stop signals generated for the group; written under `tg_signal_lock`.
         pub stop_generation: AtomicU64,
+        /// Task that initiated the current group/ptrace stop (`Handle::INVALID` when
+        /// not stopped or when started without a specific task). Written under `tg_signal_lock`.
+        pub stop_task: AtomicHandle<Task>,
     }
 }
 
@@ -2559,6 +2566,16 @@ impl TaskTables {
             if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.signal_handlers_hint.store(new_sh, Ordering::Release);
             }
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                    a.ptrace_resume_sig.store(0, Ordering::Release);
+                }
+                cur = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+            }
             (new_sh, old_sh)
         };
 
@@ -2627,7 +2644,7 @@ impl TaskTables {
             .task_meta(thread, task)
             .ok_or(Errno::ESRCH)?
             .thread_group;
-        self.send_signal(tg, Some(task), info, force_was_blocked, false, thread)
+        self.send_signal(tg, Some(task), info, force_was_blocked, thread)
     }
 
     /// Queue a process-directed (thread-group-wide) signal (`kill` / `SIGTERM` /
@@ -2649,23 +2666,7 @@ impl TaskTables {
             return Err(Errno::EINVAL);
         }
         info.signo = signo;
-        self.send_signal(tg, None, info, None, false, thread)
-    }
-
-    /// The signal a tracer supplies when it resumes `tg`: sent as any group signal, but
-    /// a stop signal is not counted as generated for the group, and a `SIGCONT` is queued
-    /// whatever stop signal was generated while its continue was reported.
-    pub(crate) fn queue_tracer_signal(
-        &self,
-        tg: Handle<ThreadGroup>,
-        signo: i32,
-        thread: &RegisteredThread,
-    ) -> Result<bool, Errno> {
-        let info = SigInfo {
-            signo,
-            ..SigInfo::default()
-        };
-        self.send_signal(tg, None, info, None, true, thread)
+        self.send_signal(tg, None, info, None, thread)
     }
 
     fn send_signal(
@@ -2674,7 +2675,6 @@ impl TaskTables {
         task: Option<Handle<Task>>,
         info: SigInfo,
         force_was_blocked: Option<bool>,
-        from_tracer: bool,
         thread: &RegisteredThread,
     ) -> Result<bool, Errno> {
         let signo = info.signo;
@@ -2693,13 +2693,7 @@ impl TaskTables {
         let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
         let mut discarded_since = false;
         if job_control
-            && self.prepare_job_control_signal(
-                &mut tg_guard,
-                signo,
-                !from_tracer,
-                thread,
-                &mut discarded,
-            )
+            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded)
         {
             // This sender ended a stop: the parent learns of it before a thread can take the signal.
             let stops_before = self.stop_generation(tg);
@@ -2709,9 +2703,8 @@ impl TaskTables {
             }
             self.report_group_continued(tg, thread);
             tg_guard = self.signal_guard(tg, task)?;
-            // A stop signal generated since the stop ended has discarded this `SIGCONT`,
-            // unless a tracer supplied it.
-            discarded_since = !from_tracer && self.stop_generation(tg) != stops_before;
+            // A stop signal generated since the stop ended has discarded this `SIGCONT`.
+            discarded_since = self.stop_generation(tg) != stops_before;
         }
         let target_sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
         let queued = if discarded_since {
@@ -3027,20 +3020,22 @@ impl TaskTables {
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
         signo: i32,
-        generated: bool,
         thread: &RegisteredThread,
         discarded: &mut Vec<Handle<SignalQueueItem>>,
     ) -> bool {
         let tg = tg_guard.handle();
         if signo != SIGCONT {
             self.discard_signal_in_group_locked(tg_guard, tg, SIGCONT, thread, discarded);
-            if generated && let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+            if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.stop_generation.fetch_add(1, Ordering::Relaxed);
             }
             return false;
         }
         for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
             self.discard_signal_in_group_locked(tg_guard, tg, stop, thread, discarded);
+        }
+        if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+            a.stop_task.store(Handle::INVALID, Ordering::Release);
         }
         let st = tg_guard.write(&self.tg_sig_state);
         let was_stopped = st.stopped & GROUP_STOPPED != 0;
@@ -3432,71 +3427,14 @@ impl TaskTables {
                     ) = flags & !TASK_STOP_SYNTH_SIGSTOP;
                 }
 
-                // Look up disposition under LockLevel::SignalHandlers (nested inside ThreadGroupSignal).
-                let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
-                let mut action = if is_uncatchable(signo) {
-                    KernelSigAction {
-                        handler: SIG_DFL,
-                        flags: 0,
-                        restorer: 0,
-                        mask: SigSet::EMPTY,
-                    }
-                } else {
-                    let sh_guard = self.sh_lock.read(&self.signal_handlers, sh)?;
-                    sh_guard.read(&self.sh_actions).get(signo)
-                };
-
-                // If SA_RESETHAND is set on a caught signal, atomically reset to SIG_DFL
-                // under exclusive SignalHandlers lock (re-reading in case a concurrent
-                // CLONE_SIGHAND sigaction just changed it).
-                if !is_uncatchable(signo)
-                    && action.handler != SIG_DFL
-                    && action.handler != SIG_IGN
-                    && (action.flags & SA_RESETHAND) != 0
-                {
-                    let mut sh_wguard = self.sh_lock.write(&self.signal_handlers, sh)?;
-                    let table = sh_wguard.write(&self.sh_actions);
-                    action = table.get(signo);
-                    if action.handler != SIG_DFL
-                        && action.handler != SIG_IGN
-                        && (action.flags & SA_RESETHAND) != 0
-                    {
-                        let dfl = KernelSigAction {
-                            handler: SIG_DFL,
-                            flags: 0,
-                            restorer: 0,
-                            mask: SigSet::EMPTY,
-                        };
-                        table.set(signo, dfl);
-                        if is_disposition_ignored(signo, dfl)
-                            && let Some(ign) =
-                                self.sh_ignored.get_guarded(&self.signal_handlers, sh)
-                        {
-                            ign.fetch_or(SigSet::of(signo).0, Ordering::Release);
-                        }
-                    }
-                }
-
-                if is_disposition_ignored(signo, action) {
-                    continue;
-                }
-
-                let disposition = if action.handler == SIG_DFL || is_uncatchable(signo) {
-                    SignalDisposition::Default(default_signal_action(signo))
-                } else {
-                    SignalDisposition::Caught
-                };
-                if disposition == SignalDisposition::Default(DefaultSignalAction::Stop) {
-                    tg_guard.write(&self.tg_sig_state).stopped |= GROUP_STOP_DEQUEUED;
-                }
-
-                break Some(DeliveredSignal {
+                if let Some(resolved) = self.resolve_signal_disposition_locked(
+                    &mut tg_guard,
                     signo,
                     info,
-                    action,
-                    disposition,
                     from_group_queue,
-                });
+                ) {
+                    break Some(resolved);
+                }
             }
         };
 
@@ -3508,6 +3446,135 @@ impl TaskTables {
         }
 
         delivered
+    }
+
+    /// Resolve `signo`'s current disposition under `tg_signal_lock` (honoring
+    /// `SA_RESETHAND` and setting `GROUP_STOP_DEQUEUED` for default stop signals).
+    /// Returns `None` if `signo` is currently ignored (or default-ignored/continue).
+    fn resolve_signal_disposition_locked(
+        &self,
+        tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
+        signo: i32,
+        info: SigInfo,
+        from_group_queue: bool,
+    ) -> Option<DeliveredSignal> {
+        let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
+        let mut action = if is_uncatchable(signo) {
+            KernelSigAction {
+                handler: SIG_DFL,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }
+        } else {
+            let sh_guard = self.sh_lock.read(&self.signal_handlers, sh)?;
+            sh_guard.read(&self.sh_actions).get(signo)
+        };
+
+        if !is_uncatchable(signo)
+            && action.handler != SIG_DFL
+            && action.handler != SIG_IGN
+            && (action.flags & SA_RESETHAND) != 0
+        {
+            let mut sh_wguard = self.sh_lock.write(&self.signal_handlers, sh)?;
+            let table = sh_wguard.write(&self.sh_actions);
+            action = table.get(signo);
+            if action.handler != SIG_DFL
+                && action.handler != SIG_IGN
+                && (action.flags & SA_RESETHAND) != 0
+            {
+                let dfl = KernelSigAction {
+                    handler: SIG_DFL,
+                    flags: 0,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                };
+                table.set(signo, dfl);
+                if is_disposition_ignored(signo, dfl)
+                    && let Some(ign) = self.sh_ignored.get_guarded(&self.signal_handlers, sh)
+                {
+                    ign.fetch_or(SigSet::of(signo).0, Ordering::Release);
+                }
+            }
+        }
+
+        if is_disposition_ignored(signo, action) {
+            return None;
+        }
+
+        let disposition = if action.handler == SIG_DFL || is_uncatchable(signo) {
+            SignalDisposition::Default(default_signal_action(signo))
+        } else {
+            SignalDisposition::Caught
+        };
+        if disposition == SignalDisposition::Default(DefaultSignalAction::Stop) {
+            tg_guard.write(&self.tg_sig_state).stopped |= GROUP_STOP_DEQUEUED;
+        }
+
+        Some(DeliveredSignal {
+            signo,
+            info,
+            action,
+            disposition,
+            from_group_queue,
+        })
+    }
+
+    /// Lock-free read of any pending ptrace substitute signal recorded for `owner`
+    /// by a tracer's `PTRACE_CONT` / `PTRACE_DETACH` (`0` when none).
+    #[inline]
+    pub fn ptrace_resume_sig(&self, owner: &PrivateOwner<Task>) -> i32 {
+        self.task_atomics
+            .get_guarded(&self.tasks, owner.handle())
+            .map_or(0, |a| a.ptrace_resume_sig.load(Ordering::Acquire))
+    }
+
+    /// Clear any pending ptrace substitute signal recorded for `owner`.
+    #[inline]
+    pub fn clear_ptrace_resume_sig(&self, owner: &PrivateOwner<Task>) {
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            a.ptrace_resume_sig.store(0, Ordering::Release);
+        }
+    }
+
+    /// Consume and resolve any pending ptrace substitute signal recorded for `owner`
+    /// (Linux `ptrace_signal()` in `kernel/signal.c`):
+    ///
+    /// - If the substitute signal is blocked by `owner`'s `blocked_mask` (note
+    ///   `SIGKILL` and `SIGSTOP` can never be blocked), requeue it onto `owner`'s
+    ///   own thread-directed queue (`PIDTYPE_PID`) with all job-control generation
+    ///   side effects (discarding opposite job-control signals and bumping
+    ///   `stop_generation` for stop signals), and return `None`.
+    /// - If unblocked, resolve its disposition directly without touching any
+    ///   pending queue or job-control generation state, returning `Some(DeliveredSignal)`
+    ///   for direct delivery (or `None` if ignored / default-continue).
+    pub fn resolve_ptrace_substitute_signal(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &RegisteredThread,
+    ) -> Option<DeliveredSignal> {
+        let task = owner.handle();
+        let sig = self
+            .task_atomics
+            .get_guarded(&self.tasks, task)?
+            .ptrace_resume_sig
+            .swap(0, Ordering::AcqRel);
+        if sig == 0 || !is_valid_signal(sig) {
+            return None;
+        }
+        let meta = self.task_meta(thread, task)?;
+        let tg = meta.thread_group;
+        let blocked = self.task_private.get(owner).blocked_sigset();
+        let info = SigInfo {
+            signo: sig,
+            ..SigInfo::default()
+        };
+        if !is_uncatchable(sig) && blocked.contains(sig) {
+            let _ = self.queue_task_signal(task, sig, info, thread);
+            return None;
+        }
+        let mut tg_guard = self.tg_signal_lock.write(&self.thread_groups, tg)?;
+        self.resolve_signal_disposition_locked(&mut tg_guard, sig, info, false)
     }
 
     /// Dequeue the lowest pending signal in `set` (task queue first, then the

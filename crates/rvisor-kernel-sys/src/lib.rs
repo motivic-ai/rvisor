@@ -41,7 +41,7 @@ pub use runloop::{
 };
 pub use signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, deliver_pending_signals,
-    handle_rt_sigreturn,
+    deliver_ptrace_substitute_signal, handle_rt_sigreturn,
 };
 
 /// Upper bound (exclusive) for direct-indexed Linux syscall numbers.

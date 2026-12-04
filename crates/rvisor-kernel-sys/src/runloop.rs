@@ -51,7 +51,7 @@ use crate::arch_regs::{
 use crate::process::{Kernel, VcpuRegistry};
 use crate::signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
-    deliver_pending_signals_sparing, restart_record_matches,
+    deliver_pending_signals_sparing, deliver_ptrace_substitute_signal, restart_record_matches,
 };
 use crate::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -520,7 +520,59 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             continue;
         }
 
-        // 3. Deliver any pending unblocked signal before entering guest execution.
+        // 3a. Consume any ptrace substitute signal recorded by `PTRACE_CONT` /
+        //     `PTRACE_DETACH` before checking pending queues, matching Linux's
+        //     `ptrace_signal()` substitution on the trapped thread's own mask.
+        let mut ptrace_delivered_handler = false;
+        if tasks.ptrace_resume_sig(&owner) != 0 {
+            if is_zapped(&services, &owner, thread_group) {
+                tasks.clear_ptrace_resume_sig(&owner);
+                continue;
+            }
+            let xstate = fetch_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+            match deliver_ptrace_substitute_signal(
+                mm,
+                tasks,
+                &mut owner,
+                thread_group,
+                address_space,
+                thread,
+                xstate.as_deref(),
+            ) {
+                SignalDeliveryResult::None => {}
+                SignalDeliveryResult::DeliveredHandler { signo, layout } => {
+                    stats.signals_delivered += 1;
+                    sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
+                    notify_signal_delivered_hooks(hooks, guest_arch, tasks, &owner, signo, &layout);
+                    ptrace_delivered_handler = true;
+                }
+                SignalDeliveryResult::Terminated { signo, core_dump } => {
+                    drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
+                    return Ok(RunLoopOutcome {
+                        exit: TaskExit::Signaled { signo, core_dump },
+                        owner,
+                        stats,
+                    });
+                }
+                SignalDeliveryResult::Stopped { signo } => {
+                    owner = wait_while_stopped(
+                        platform,
+                        vcpu,
+                        tasks,
+                        owner,
+                        thread_group,
+                        thread,
+                        &mut stats,
+                        signo,
+                        services.kernel,
+                        false,
+                    )?;
+                    continue;
+                }
+            }
+        }
+
+        // 3b. Deliver any pending unblocked signal before entering guest execution.
         //
         // When unparking from a transparent `RestartKind::StopTheWorld` unwind
         // with the PC/RIP still positioned on the rewound syscall instruction
@@ -537,7 +589,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                 && cur_pc == rec.pinned_aux.wrapping_sub(insn_len)
                 && !tasks.pending_signals(&owner, thread).contains(SIGKILL)
         };
-        if !defer_signals_for_stw_restart {
+        if !ptrace_delivered_handler && !defer_signals_for_stw_restart {
             if tasks.has_deliverable_signal(&owner, thread) {
                 // The `SIGKILL` that woke an exec-killed thread must not reach the group.
                 if is_zapped(&services, &owner, thread_group) {

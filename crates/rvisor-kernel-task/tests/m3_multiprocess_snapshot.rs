@@ -1575,7 +1575,7 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
     assert_eq!(tables.fp_ext_entry_count(), 2);
     assert_eq!(tables.fp_ext_state(&cloned.owner), None);
 
-    // Capture RVPT0003 snapshot, encode/decode, and restore into fresh TaskTables.
+    // Capture RVPT0004 snapshot, encode/decode, and restore into fresh TaskTables.
     let owners = [
         (init.task, &init.owner),
         (forked.task, &forked.owner),
@@ -1585,7 +1585,7 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
         .capture_task_tree_snapshot(&thread, &owners, |_, h| TaskResourceIds::from_handle_set(h))
         .unwrap();
     let bytes = snap.encode();
-    assert_eq!(&bytes[..8], b"RVPT0003");
+    assert_eq!(&bytes[..8], b"RVPT0004");
 
     let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
     assert_eq!(decoded, snap);
@@ -1612,15 +1612,17 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
         None
     );
 
-    // Reject legacy RVPT0002 magic.
-    let mut legacy = bytes.clone();
-    legacy[..8].copy_from_slice(b"RVPT0002");
-    assert_eq!(
-        TaskTreeSnapshot::decode(&legacy),
-        Err(TaskTreeSnapshotError::InvalidMagic)
-    );
+    // Reject legacy RVPT0003 and RVPT0002 magics.
+    for old_magic in [b"RVPT0003", b"RVPT0002"] {
+        let mut legacy = bytes.clone();
+        legacy[..8].copy_from_slice(old_magic);
+        assert_eq!(
+            TaskTreeSnapshot::decode(&legacy),
+            Err(TaskTreeSnapshotError::InvalidMagic)
+        );
+    }
 
-    // Reject truncated RVPT0003 payload.
+    // Reject truncated RVPT0004 payload.
     assert_eq!(
         TaskTreeSnapshot::decode(&bytes[..bytes.len() - 5]),
         Err(TaskTreeSnapshotError::Truncated)
@@ -1668,4 +1670,126 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
     assert_eq!(tables.fp_ext_entry_count(), 1);
     let _ = tables.exit_task(init.owner, 0, &thread);
     assert_eq!(tables.fp_ext_entry_count(), 0);
+}
+
+#[test]
+fn rvpt_snapshot_preserves_and_validates_ptrace_resume_sig() {
+    use rvisor_kernel_abi::signal::{SIGKILL, SIGTSTP, SIGUSR1};
+    use rvisor_kernel_task::GroupStop;
+
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::with_config(Arc::clone(&domain), TableConfig::small()).unwrap();
+
+    let init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let child = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+
+    // Child enters a ptrace stop and tracer resumes it with SIGUSR1, recording the
+    // substitute signal on the child before the child consumes it.
+    tables.ptrace_traceme(child.thread_group).unwrap();
+    let trap = tables.ptrace_prepare_exec_stop(child.thread_group).unwrap();
+    assert_eq!(
+        tables.enter_task_group_stop(child.thread_group, child.task, trap, false, &thread),
+        GroupStop::Started
+    );
+    tables
+        .ptrace_cont(
+            init.thread_group,
+            child.thread_group,
+            SIGUSR1,
+            false,
+            &thread,
+        )
+        .unwrap();
+    assert_eq!(tables.ptrace_resume_sig(&child.owner), SIGUSR1);
+
+    // Capture, encode, decode, and restore RVPT0004.
+    let owners = [(init.task, &init.owner), (child.task, &child.owner)];
+    let snap = tables
+        .capture_task_tree_snapshot(&thread, &owners, |_, h| TaskResourceIds::from_handle_set(h))
+        .unwrap();
+    let bytes = snap.encode();
+    let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
+    assert_eq!(decoded, snap);
+
+    let restored = TaskTables::restore_task_tree_snapshot(
+        Arc::clone(&domain),
+        TableConfig::small(),
+        &thread,
+        &decoded,
+        |_, _| TaskHandleSet::default(),
+    )
+    .unwrap();
+    let (_, restored_child) = &restored.tasks[&child.tid];
+    let (_, restored_init) = &restored.tasks[&init.tid];
+    assert_eq!(restored.tables.ptrace_resume_sig(restored_init), 0);
+    assert_eq!(restored.tables.ptrace_resume_sig(restored_child), SIGUSR1);
+    let delivered = restored
+        .tables
+        .resolve_ptrace_substitute_signal(restored_child, &thread)
+        .expect("restored substitute SIGUSR1 must resolve directly");
+    assert_eq!(delivered.signo, SIGUSR1);
+    assert_eq!(restored.tables.ptrace_resume_sig(restored_child), 0);
+
+    // Validation rejects out-of-range and SIGKILL ptrace_resume_sig.
+    for bad in [-1, 65, SIGKILL] {
+        let mut invalid = snap.clone();
+        invalid.tasks[1].ptrace_resume_sig = bad;
+        assert!(
+            matches!(
+                invalid.validate(),
+                Err(TaskTreeSnapshotError::Validation(_))
+            ),
+            "expected Validation error for ptrace_resume_sig={bad}"
+        );
+    }
+
+    // Capture refuses a live task with pending ptrace SIGKILL.
+    tables.clear_ptrace_resume_sig(&child.owner);
+    let trap2 = tables.ptrace_prepare_exec_stop(child.thread_group).unwrap();
+    assert_eq!(
+        tables.enter_task_group_stop(child.thread_group, child.task, trap2, false, &thread),
+        GroupStop::Started
+    );
+    tables
+        .ptrace_cont(
+            init.thread_group,
+            child.thread_group,
+            SIGKILL,
+            false,
+            &thread,
+        )
+        .unwrap();
+    assert!(matches!(
+        tables.capture_task_tree_snapshot(&thread, &owners, |_, h| {
+            TaskResourceIds::from_handle_set(h)
+        }),
+        Err(TaskTreeSnapshotError::UnsupportedState { .. })
+    ));
+
+    // Clean up pending substitute signal with SIGTSTP blocked -> requeue check.
+    tables.clear_ptrace_resume_sig(&child.owner);
+    let trap3 = tables.ptrace_prepare_exec_stop(child.thread_group).unwrap();
+    assert_eq!(
+        tables.enter_task_group_stop(child.thread_group, child.task, trap3, false, &thread),
+        GroupStop::Started
+    );
+    tables
+        .ptrace_cont(
+            init.thread_group,
+            child.thread_group,
+            SIGTSTP,
+            true,
+            &thread,
+        )
+        .unwrap();
+    assert_eq!(tables.ptrace_resume_sig(&child.owner), SIGTSTP);
+
+    let _ = tables.exit_task(child.owner, 0, &thread);
+    let _ = tables.exit_task(init.owner, 0, &thread);
 }

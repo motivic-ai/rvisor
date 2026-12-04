@@ -536,15 +536,6 @@ type Left = (bool, bool, bool);
 fn continue_held_after_its_report(
     between: impl FnOnce(&TaskTables, &SpawnedTask, &mut SpawnedTask, &mut RegisteredThread),
 ) -> Left {
-    held_after_its_report(false, between)
-}
-
-/// The same; with `from_tracer` the child is a tracee and the `SIGCONT` is the one its
-/// tracer supplies with `PTRACE_CONT`.
-fn held_after_its_report(
-    from_tracer: bool,
-    between: impl FnOnce(&TaskTables, &SpawnedTask, &mut SpawnedTask, &mut RegisteredThread),
-) -> Left {
     struct HoldAtSigchld {
         armed: AtomicBool,
         held: mpsc::SyncSender<()>,
@@ -575,11 +566,7 @@ fn held_after_its_report(
         .fork_process(&parent.owner, ForkOptions::default(), &thread)
         .unwrap();
     let tg = child.thread_group;
-    let tracer = parent.thread_group;
     tasks.set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
-    if from_tracer {
-        tasks.ptrace_traceme(tg).unwrap();
-    }
     tasks.notify_group_stopped(tg, SIGSTOP, &thread);
     tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
     assert!(wait_status(&tasks, &parent, &child, WUNTRACED, &mut thread).is_some_and(wifstopped));
@@ -595,15 +582,9 @@ fn held_after_its_report(
     std::thread::scope(|s| {
         let sender = s.spawn(|| {
             let sender = domain.register();
-            if from_tracer {
-                tasks
-                    .ptrace_cont(tracer, tg, SIGCONT, false, &sender)
-                    .unwrap();
-            } else {
-                tasks
-                    .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
-                    .unwrap();
-            }
+            tasks
+                .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
+                .unwrap();
         });
         is_held.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -734,25 +715,30 @@ fn job_control_ptrace_stop_after_the_continue_keeps_its_sigcont() {
     assert_eq!(left, (true, true, false));
 }
 
-/// A stop signal the tracer supplies on resume is not one generated for the group: the
-/// `SIGCONT` is queued after it, whether the tracee blocks the stop signal or ignores it,
-/// as on `main`. Schedules from the kernel lead's reviewer.
+/// Issue #2544: tracee-side substitution for a stop signal supplied on
+/// `PTRACE_CONT` while an ordinary `SIGCONT` sender is held between its
+/// continue report and queueing:
+/// - Unblocked, ignored `SIGTSTP`: taken directly and dropped with no
+///   job-control side effects, so the delayed `SIGCONT` is still queued.
+/// - Blocked `SIGTSTP`: requeued thread-directed with `stop_generation`
+///   incremented, so the delayed `SIGCONT` is discarded and only `SIGTSTP`
+///   remains pending.
 #[test]
-fn job_control_stop_signal_from_the_tracer_keeps_the_delayed_sigcont() {
+fn job_control_stop_signal_from_the_tracer_substitutes_by_tracee_mask() {
     let resumed_with_tstp = |blocked: bool| {
-        continue_held_after_its_report(|tasks, parent, child, thread| {
+        let mut tstp_pending_after = false;
+        let left = continue_held_after_its_report(|tasks, parent, child, thread| {
             let tg = child.thread_group;
+            let ignore = KernelSigAction {
+                handler: SIG_IGN,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            };
+            tasks.sigaction(tg, SIGTSTP, Some(ignore), thread).unwrap();
             if blocked {
                 let mask = SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP));
                 tasks.set_blocked_mask(&mut child.owner, mask);
-            } else {
-                let ignore = KernelSigAction {
-                    handler: SIG_IGN,
-                    flags: 0,
-                    restorer: 0,
-                    mask: SigSet::EMPTY,
-                };
-                tasks.sigaction(tg, SIGTSTP, Some(ignore), thread).unwrap();
             }
             tasks.ptrace_traceme(tg).unwrap();
             let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
@@ -763,27 +749,91 @@ fn job_control_stop_signal_from_the_tracer_keeps_the_delayed_sigcont() {
             tasks
                 .ptrace_cont(parent.thread_group, tg, SIGTSTP, false, thread)
                 .unwrap();
+            // Tracee consumes the recorded substitute signal on stop exit.
+            assert!(
+                tasks
+                    .resolve_ptrace_substitute_signal(&child.owner, thread)
+                    .is_none()
+            );
             let pending = tasks.pending_signals(&child.owner, thread);
-            assert_eq!(pending.contains(SIGTSTP), blocked);
-        })
+            tstp_pending_after = pending.contains(SIGTSTP);
+            assert_eq!(tstp_pending_after, blocked);
+        });
+        (left, tstp_pending_after)
     };
-    assert_eq!(resumed_with_tstp(false), (true, false, false));
-    assert_eq!(resumed_with_tstp(true), (true, false, false));
+    assert_eq!(resumed_with_tstp(false), ((true, false, false), false));
+    assert_eq!(resumed_with_tstp(true), ((false, false, false), true));
 }
 
-/// A `SIGCONT` the tracer supplies on resume is queued whatever stop signal was generated
-/// while the tracer reported the continue, as on `main`. Schedule from the kernel lead's
-/// reviewer.
+/// Issue #2544: `PTRACE_CONT` / `PTRACE_DETACH` with `SIGCONT` does not emit
+/// `WCONTINUED` / `SIGCHLD`, preserves a pending blocked `SIGTSTP` when
+/// `SIGCONT` is unblocked, and discards pending `SIGTSTP` (without
+/// `WCONTINUED`) when `SIGCONT` is blocked.
 #[test]
-fn job_control_sigcont_from_the_tracer_is_queued_after_a_later_stop_signal() {
-    let left = held_after_its_report(true, |tasks, _, child, thread| {
-        let mask = SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP));
-        tasks.set_blocked_mask(&mut child.owner, mask);
-        let tstp =
-            tasks.queue_group_signal(child.thread_group, SIGTSTP, SigInfo::default(), thread);
-        assert_eq!(tstp, Ok(true));
-    });
-    assert_eq!(left, (true, false, false));
+fn job_control_sigcont_from_the_tracer_substitutes_without_wcontinued() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let parent = tasks.spawn_init_process(&thread, handles()).unwrap();
+
+    for detach in [false, true] {
+        for block_cont in [false, true] {
+            let mut child = tasks
+                .fork_process(&parent.owner, ForkOptions::default(), &thread)
+                .unwrap();
+            let tg = child.thread_group;
+            let mut mask = SigSet::of(SIGTSTP);
+            if block_cont {
+                mask = mask.union(SigSet::of(SIGCONT));
+            }
+            tasks.set_blocked_mask(&mut child.owner, mask);
+            tasks
+                .queue_group_signal(tg, SIGTSTP, SigInfo::default(), &thread)
+                .unwrap();
+            assert!(
+                tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGTSTP)
+            );
+
+            tasks.ptrace_traceme(tg).unwrap();
+            let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+            assert_eq!(
+                tasks.enter_task_group_stop(tg, child.task, trap, false, &thread),
+                GroupStop::Started
+            );
+            assert!(
+                wait_status(&tasks, &parent, &child, WUNTRACED, &mut thread)
+                    .is_some_and(wifstopped)
+            );
+
+            tasks
+                .ptrace_cont(parent.thread_group, tg, SIGCONT, detach, &thread)
+                .unwrap();
+            assert!(
+                tasks
+                    .resolve_ptrace_substitute_signal(&child.owner, &thread)
+                    .is_none()
+            );
+
+            // Never reports WCONTINUED to parent.
+            assert!(
+                wait_status(&tasks, &parent, &child, WCONTINUED, &mut thread).is_none(),
+                "ptrace resume (detach={detach}, block_cont={block_cont}) must not report WCONTINUED"
+            );
+            let pending = tasks.pending_signals(&child.owner, &thread);
+            if block_cont {
+                assert!(pending.contains(SIGCONT));
+                assert!(!pending.contains(SIGTSTP));
+            } else {
+                assert!(!pending.contains(SIGCONT));
+                assert!(pending.contains(SIGTSTP));
+            }
+            tasks.exit_task(child.owner, 0, &thread);
+        }
+    }
+    tasks.exit_task(parent.owner, 0, &thread);
 }
 
 /// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the
@@ -1685,13 +1735,14 @@ fn ptrace_resume_discards_synthetic_sibling_sigstop_and_preserves_tracer_signal(
             "PTRACE_CONT(SIGTSTP) must discard stale synthetic sibling SIGSTOP"
         );
         let delivered = tasks
-            .dequeue_deliverable_signal(&leader.owner, &thread)
-            .expect("tracer-supplied SIGTSTP must be preserved");
+            .resolve_ptrace_substitute_signal(&leader.owner, &thread)
+            .expect("tracer-supplied SIGTSTP must be delivered directly to trapped leader");
         assert_eq!(delivered.signo, SIGTSTP);
+        assert_eq!(tasks.ptrace_resume_sig(&sibling.owner), 0);
     }
 
     // Subcase 2b: PTRACE_CONT(SIGSTOP) discards sibling synthetic SIGSTOP while
-    // preserving the tracer's supplied group-directed SIGSTOP.
+    // preserving the tracer's supplied SIGSTOP on the trapped leader.
     {
         let leader = tasks
             .fork_process(&tracer.owner, ForkOptions::default(), &thread)
@@ -1712,15 +1763,15 @@ fn ptrace_resume_discards_synthetic_sibling_sigstop_and_preserves_tracer_signal(
             .unwrap();
         assert!(!tasks.is_group_stopped(tg));
         let delivered = tasks
-            .dequeue_deliverable_signal(&leader.owner, &thread)
-            .expect("tracer-supplied SIGSTOP must be preserved");
+            .resolve_ptrace_substitute_signal(&leader.owner, &thread)
+            .expect("tracer-supplied SIGSTOP must be delivered directly to trapped leader");
         assert_eq!(delivered.signo, SIGSTOP);
-        assert!(delivered.from_group_queue);
+        assert!(!delivered.from_group_queue);
         assert!(
             !tasks
                 .pending_signals(&sibling.owner, &thread)
                 .contains(SIGSTOP),
-            "after consuming the tracer's group SIGSTOP, no stale synthetic sibling SIGSTOP may remain"
+            "after ptrace resume with SIGSTOP, no stale synthetic sibling SIGSTOP may remain"
         );
     }
 
@@ -1971,4 +2022,135 @@ fn wait_while_stopped_ignores_caught_sigcont_and_sigstop_and_wakes_on_stop_exit_
     tasks.exit_task(t2.owner, 0, &thread);
     tasks.exit_task(child.owner, 0, &thread);
     tasks.exit_task(init.owner, 0, &thread);
+}
+
+/// Issue #2544: in a multi-threaded group with mixed masks, ptrace substitution
+/// uses the trapped thread's mask (not a sibling's), requeues blocked
+/// replacements onto the trapped thread's private queue (`PIDTYPE_PID`), and
+/// `execve_reset_signal_handlers` clears any stale `ptrace_resume_sig`.
+#[test]
+fn ptrace_substitute_signal_mixed_masks_and_exec_cleanup() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let tracer = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let ignore = KernelSigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+
+    // Case 1: Trapped thread (sibling t2) blocks SIGTSTP, leader does not.
+    // Substitute SIGTSTP must be requeued privately onto t2 and discard pending SIGCONT.
+    {
+        let mut leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let mut t2 = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.sigaction(tg, SIGTSTP, Some(ignore), &thread).unwrap();
+        tasks.set_blocked_mask(&mut leader.owner, SigSet::of(SIGCONT));
+        tasks.set_blocked_mask(
+            &mut t2.owner,
+            SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP)),
+        );
+        tasks
+            .queue_group_signal(tg, SIGCONT, SigInfo::default(), &thread)
+            .unwrap();
+        assert!(tasks.pending_signals(&t2.owner, &thread).contains(SIGCONT));
+
+        tasks.ptrace_traceme(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, t2.task, SIGSTOP, false, &thread),
+            GroupStop::Started
+        );
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, SIGTSTP, false, &thread)
+            .unwrap();
+        assert_eq!(tasks.ptrace_resume_sig(&leader.owner), 0);
+        assert_eq!(tasks.ptrace_resume_sig(&t2.owner), SIGTSTP);
+
+        assert!(
+            tasks
+                .resolve_ptrace_substitute_signal(&t2.owner, &thread)
+                .is_none()
+        );
+        // SIGTSTP is private to t2, NOT visible on leader; SIGCONT was discarded.
+        let t2_pend = tasks.pending_signals(&t2.owner, &thread);
+        let leader_pend = tasks.pending_signals(&leader.owner, &thread);
+        assert!(t2_pend.contains(SIGTSTP));
+        assert!(!t2_pend.contains(SIGCONT));
+        assert!(!leader_pend.contains(SIGTSTP));
+        assert!(!leader_pend.contains(SIGCONT));
+
+        tasks.exit_task(t2.owner, 0, &thread);
+        tasks.exit_task(leader.owner, 0, &thread);
+    }
+
+    // Case 2: Trapped thread (t2) does NOT block ignored SIGTSTP, while leader DOES block it.
+    // Substitute SIGTSTP must be ignored directly on t2, keeping pending SIGCONT intact.
+    {
+        let mut leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let mut t2 = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.sigaction(tg, SIGTSTP, Some(ignore), &thread).unwrap();
+        tasks.set_blocked_mask(
+            &mut leader.owner,
+            SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP)),
+        );
+        tasks.set_blocked_mask(&mut t2.owner, SigSet::of(SIGCONT));
+        tasks
+            .queue_group_signal(tg, SIGCONT, SigInfo::default(), &thread)
+            .unwrap();
+
+        tasks.ptrace_traceme(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, t2.task, SIGSTOP, false, &thread),
+            GroupStop::Started
+        );
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, SIGTSTP, false, &thread)
+            .unwrap();
+        assert!(
+            tasks
+                .resolve_ptrace_substitute_signal(&t2.owner, &thread)
+                .is_none()
+        );
+        let t2_pend = tasks.pending_signals(&t2.owner, &thread);
+        let leader_pend = tasks.pending_signals(&leader.owner, &thread);
+        assert!(t2_pend.contains(SIGCONT));
+        assert!(!t2_pend.contains(SIGTSTP));
+        assert!(leader_pend.contains(SIGCONT));
+        assert!(!leader_pend.contains(SIGTSTP));
+
+        // Exec reset clears any stale ptrace_resume_sig.
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, SIGUSR1, false, &thread)
+            .unwrap();
+        assert_eq!(tasks.ptrace_resume_sig(&leader.owner), SIGUSR1);
+        let mut def = rvisor_kernel_table::DeferredList::new();
+        tasks
+            .execve_reset_signal_handlers(tg, &thread, &mut def)
+            .unwrap();
+        assert_eq!(tasks.ptrace_resume_sig(&leader.owner), 0);
+        tasks.drain_deferred_list(&mut def, &thread, |_| {});
+
+        tasks.exit_task(t2.owner, 0, &thread);
+        tasks.exit_task(leader.owner, 0, &thread);
+    }
+
+    tasks.exit_task(tracer.owner, 0, &thread);
 }
