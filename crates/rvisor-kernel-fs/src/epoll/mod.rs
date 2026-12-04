@@ -56,6 +56,15 @@ pub struct EpollEvent {
     pub data: u64,
 }
 
+/// Internal snapshot view of a registered `epoll` interest entry.
+pub(crate) struct EpollInterestSnapshot {
+    pub fd: u32,
+    pub file: Handle<FileDescription>,
+    pub events: u32,
+    pub data: u64,
+    pub disabled: bool,
+}
+
 /// Outcome of [`EpollRegistry::epoll_wait`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EpollWaitOutcome {

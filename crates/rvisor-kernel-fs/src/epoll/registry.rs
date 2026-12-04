@@ -19,8 +19,8 @@ use crate::vfs::Vfs;
 
 use super::graph::EpollGraph;
 use super::{
-    EPOLL_CLOEXEC, EPOLLERR, EPOLLHUP, EpollEvent, ListenerCleanup, MAX_DEFERRED_HOPS,
-    MAX_EPOLL_NESTING_DEPTH, pin_for_poll,
+    EPOLL_CLOEXEC, EPOLLERR, EPOLLHUP, EpollEvent, EpollInterestSnapshot, ListenerCleanup,
+    MAX_DEFERRED_HOPS, MAX_EPOLL_NESTING_DEPTH, pin_for_poll,
 };
 
 pub(super) struct EpollInterest {
@@ -446,15 +446,6 @@ impl EpollRegistry {
         }
         Ok(())
     }
-}
-
-/// Internal snapshot view of a registered `epoll` interest entry.
-pub(crate) struct EpollInterestSnapshot {
-    pub fd: u32,
-    pub file: Handle<FileDescription>,
-    pub events: u32,
-    pub data: u64,
-    pub disabled: bool,
 }
 
 impl EpollWakeDrainer for EpollRegistry {
