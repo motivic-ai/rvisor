@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -710,6 +710,7 @@ fn raft_sigterm_transfer_with_unreachable_peers_stays_bounded() {
 struct BlockingSyncLog {
     inner: LocalWalDataLog,
     armed: AtomicBool,
+    wait_synced_calls: AtomicUsize,
     state: Mutex<(bool, bool)>, // (entered_wait_synced, released)
     cv: Condvar,
 }
@@ -719,6 +720,7 @@ impl BlockingSyncLog {
         Self {
             inner: LocalWalDataLog::in_memory(),
             armed: AtomicBool::new(false),
+            wait_synced_calls: AtomicUsize::new(0),
             state: Mutex::new((false, false)),
             cv: Condvar::new(),
         }
@@ -727,6 +729,7 @@ impl BlockingSyncLog {
     fn arm(&self) {
         let mut s = self.state.lock().unwrap();
         *s = (false, false);
+        self.wait_synced_calls.store(0, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
     }
 
@@ -762,6 +765,7 @@ impl DataLog for BlockingSyncLog {
     }
 
     fn wait_synced(&self, _sync_token: u64) -> Result<(), DataError> {
+        self.wait_synced_calls.fetch_add(1, Ordering::SeqCst);
         if self.armed.swap(false, Ordering::SeqCst) {
             let mut s = self.state.lock().unwrap();
             s.0 = true;
@@ -814,12 +818,16 @@ impl DataLog for BlockingSyncLog {
 #[test]
 fn durable_burst_holds_in_dispatch_during_shutdown() {
     let log = Arc::new(BlockingSyncLog::new());
-    let svc = Arc::new(DataService::new(
-        Arc::clone(&log) as Arc<dyn DataLog>,
-        Arc::new(MemoryStore::new()),
-        Arc::new(SystemClock),
-        DataServiceConfig::default(),
-    ));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open service"),
+    );
+    svc.start_serving().expect("start_serving");
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_flag = Arc::clone(&hook_ran);
     let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
@@ -878,6 +886,12 @@ fn durable_burst_holds_in_dispatch_during_shutdown() {
         r.finish().expect("finish response");
         assert_eq!(val, expected);
     }
+
+    assert_eq!(
+        log.wait_synced_calls.load(Ordering::SeqCst),
+        1,
+        "4 pipelined FLAG_DURABLE frames should coalesce into a single dispatch_durable_burst wait_synced"
+    );
 
     // Any subsequent request on the connection after shutdown is active must be cleanly refused
     // with `Draining`.
