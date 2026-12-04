@@ -575,35 +575,33 @@ impl DataService {
         for e in by_id.values().filter(|e| e.meta.session_id != 0) {
             let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
         }
-        // Trailing fencing & epoch table (omitted when all three tables are empty).
-        if r.remaining() > 0 {
-            let fenced_count = r.read_checked_count(34)?;
-            for _ in 0..fenced_count {
-                let sid = r.read_u64()?;
-                let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
-                let fence = JobFence {
-                    incarnation: r.read_u64()?,
-                    epoch: r.read_u64()?,
-                };
-                sessions.set_session_fencing(sid, job_id, fence);
-            }
-            let fence_count = r.read_checked_count(26)?;
-            for _ in 0..fence_count {
-                let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
-                let fence = JobFence {
-                    incarnation: r.read_u64()?,
-                    epoch: r.read_u64()?,
-                };
-                sessions.raise_fence(job_id, fence, 0);
-            }
-            let lock_count = r.read_checked_count(28)?;
-            for _ in 0..lock_count {
-                let sid = r.read_u64()?;
-                let oid = r.read_u64()?;
-                let token = r.read_u64()?;
-                let holder_id = r.read_string()?;
-                let _ = sessions.attach_lock(sid, oid, holder_id, token);
-            }
+        // Trailing fencing, placement-epoch, and session-bound held-lock tables.
+        let fenced_count = r.read_checked_count(34)?;
+        for _ in 0..fenced_count {
+            let sid = r.read_u64()?;
+            let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
+            let fence = JobFence {
+                incarnation: r.read_u64()?,
+                epoch: r.read_u64()?,
+            };
+            sessions.set_session_fencing(sid, job_id, fence);
+        }
+        let fence_count = r.read_checked_count(26)?;
+        for _ in 0..fence_count {
+            let job_id = JobId::new(r.read_u16()?, r.read_u64()?);
+            let fence = JobFence {
+                incarnation: r.read_u64()?,
+                epoch: r.read_u64()?,
+            };
+            sessions.raise_fence(job_id, fence, 0);
+        }
+        let lock_count = r.read_checked_count(28)?;
+        for _ in 0..lock_count {
+            let sid = r.read_u64()?;
+            let oid = r.read_u64()?;
+            let token = r.read_u64()?;
+            let holder_id = r.read_string()?;
+            let _ = sessions.attach_lock(sid, oid, holder_id, token);
         }
         r.finish()?;
         self.check_snapshot_state()?;
@@ -795,32 +793,30 @@ impl FrozenDataSnapshot {
             w.write_u64(s.expires_at_ms);
             w.write_str(&s.label);
         }
-        // Optional trailing section (omitted when all three tables are empty): per-session
-        // fencing bindings, highest per-job placement epochs, and session-bound lock ownership.
-        if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
-            held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
-            w.write_u32(fenced_sessions.len() as u32);
-            for (sid, job_id, fence) in fenced_sessions {
-                w.write_u64(sid);
-                w.write_u16(job_id.shard);
-                w.write_u64(job_id.sequence);
-                w.write_u64(fence.incarnation);
-                w.write_u64(fence.epoch);
-            }
-            w.write_u32(highest_epochs.len() as u32);
-            for (job_id, fence) in highest_epochs {
-                w.write_u16(job_id.shard);
-                w.write_u64(job_id.sequence);
-                w.write_u64(fence.incarnation);
-                w.write_u64(fence.epoch);
-            }
-            w.write_u32(held_locks.len() as u32);
-            for (sid, oid, token, holder_id) in held_locks {
-                w.write_u64(sid);
-                w.write_u64(oid);
-                w.write_u64(token);
-                w.write_str(&holder_id);
-            }
+        // Trailing per-session fencing bindings, highest per-job placement epochs, and
+        // session-bound lock ownership (always present in canonical RVDS v4).
+        held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
+        w.write_u32(fenced_sessions.len() as u32);
+        for (sid, job_id, fence) in fenced_sessions {
+            w.write_u64(sid);
+            w.write_u16(job_id.shard);
+            w.write_u64(job_id.sequence);
+            w.write_u64(fence.incarnation);
+            w.write_u64(fence.epoch);
+        }
+        w.write_u32(highest_epochs.len() as u32);
+        for (job_id, fence) in highest_epochs {
+            w.write_u16(job_id.shard);
+            w.write_u64(job_id.sequence);
+            w.write_u64(fence.incarnation);
+            w.write_u64(fence.epoch);
+        }
+        w.write_u32(held_locks.len() as u32);
+        for (sid, oid, token, holder_id) in held_locks {
+            w.write_u64(sid);
+            w.write_u64(oid);
+            w.write_u64(token);
+            w.write_str(&holder_id);
         }
 
         let checksum = crc32c(w.as_slice());
@@ -830,12 +826,12 @@ impl FrozenDataSnapshot {
 }
 
 /// Exact serialized byte size of the `SessionTable` section in an `RVDS` v4 snapshot,
-/// including the optional trailing fencing, placement-epoch, and session-bound held-lock tables.
+/// including the unconditional trailing fencing, placement-epoch, and session-bound held-lock tables.
 fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
     let sess_entries = sessions.entries();
-    let mut total = 12usize; // next_session_id(8) + count(4)
+    // next_session_id(8) + session_count(4) + three trailing u32 section counts(12).
+    let mut total = 24usize;
     let mut fenced_count = 0usize;
-    let mut held_locks_count = 0usize;
     let mut held_locks_bytes = 0usize;
     for s in sess_entries {
         // session_id(8) + ttl_ms(8) + expires_at_ms(8) + label_len(4) + label
@@ -844,7 +840,6 @@ fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
             fenced_count += 1;
         }
         for (_, holder_id) in s.held_locks.keys() {
-            held_locks_count += 1;
             // session_id(8) + object_id(8) + token(8) + holder_id_len(4) + holder_id
             held_locks_bytes = held_locks_bytes
                 .saturating_add(28)
@@ -852,15 +847,11 @@ fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
         }
     }
     let highest_epochs_count = sessions.highest_fences().len();
-    if fenced_count > 0 || highest_epochs_count > 0 || held_locks_count > 0 {
-        // Three u32 section counts (12) + fenced(34 each) + highest_epochs(26 each) + held_locks.
-        total = total
-            .saturating_add(12)
-            .saturating_add(fenced_count.saturating_mul(34))
-            .saturating_add(highest_epochs_count.saturating_mul(26))
-            .saturating_add(held_locks_bytes);
-    }
+    // fenced(34 each) + highest_epochs(26 each) + held_locks.
     total
+        .saturating_add(fenced_count.saturating_mul(34))
+        .saturating_add(highest_epochs_count.saturating_mul(26))
+        .saturating_add(held_locks_bytes)
 }
 
 /// Compute the pre-check ceiling for `estimated_snapshot_bytes()` given a clamped

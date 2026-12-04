@@ -170,7 +170,7 @@ impl FrozenQueue {
         self.estimated_bytes
     }
 
-    /// Encode this frozen queue into the canonical `RVDS` v3 queue body format.
+    /// Encode this frozen queue into the canonical `RVDS` v4 queue body format.
     pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
         w.write_u64(self.next_seq);
         w.write_u64(self.total_enqueued);

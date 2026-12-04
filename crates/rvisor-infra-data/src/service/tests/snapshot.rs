@@ -604,3 +604,33 @@ fn frozen_snapshot_point_in_time_isolation_and_byte_identity() {
     drop(cli);
     drop(server);
 }
+
+#[test]
+fn canonical_v4_snapshot_always_encodes_trailing_counts_and_rejects_omitted_counts() {
+    let svc = DataService::in_memory();
+    let est = svc.estimated_snapshot_bytes();
+    let encoded = svc.encode_snapshot(1, LeaderTerm(1)).expect("encode empty");
+    assert_eq!(
+        est,
+        encoded.len(),
+        "estimated_snapshot_bytes must match canonical empty RVDS v4 snapshot"
+    );
+
+    // The 12 bytes immediately preceding the 4-byte CRC32C trailer are the three zero u32 counts.
+    let payload_end = encoded.len() - 4;
+    assert_eq!(&encoded[payload_end - 12..payload_end], &[0u8; 12]);
+
+    // Strip the 12 trailing zero-count bytes and recompute CRC32C: restore_snapshot must reject it.
+    let mut truncated = encoded[..payload_end - 12].to_vec();
+    let crc = crc32c(&truncated);
+    truncated.extend_from_slice(&crc.to_le_bytes());
+
+    let restored = DataService::in_memory();
+    let err = restored
+        .restore_snapshot(&truncated)
+        .expect_err("RVDS v4 snapshot missing trailing counts must be rejected");
+    assert!(
+        matches!(err, DataError::InvalidFrame(_)),
+        "expected InvalidFrame error for truncated RVDS v4 snapshot, got {err:?}"
+    );
+}
