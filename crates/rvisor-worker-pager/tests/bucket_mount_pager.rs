@@ -15,8 +15,8 @@ use rvisor_blob::{
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
-    ExternalFetcher, ExternalRangeStoreFetcher, PagerAdminClient, PagerClient, PagerConfig,
-    PagerDaemon, PagerError, PlainBlobStore,
+    ErrorCode, ExternalFetcher, ExternalRangeStoreFetcher, PagerAdminClient, PagerClient,
+    PagerConfig, PagerDaemon, PagerError, PlainBlobStore,
 };
 
 fn read_exact_at(file: &std::fs::File, offset: u64, len: usize) -> Vec<u8> {
@@ -259,6 +259,31 @@ fn bucket_mount_full_lifecycle_through_pager_daemon_and_admin_socket() {
     ));
     client_a.delete_external(1, "t1/alpha.bin").unwrap();
     assert_eq!(daemon.external_cache().tenant_bytes(100), 0);
+
+    // 8. Short staging fd returns OutOfBounds cleanly before touching S3.
+    assert!(matches!(
+        client_a.put_external_fd(1, "t1/oob.bin", small_staging.as_fd(), 0, 1_000_000),
+        Err(PagerError::Remote {
+            code: ErrorCode::OutOfBounds,
+            ..
+        })
+    ));
+
+    // 9. Oversized ExternalList returns InvalidRequest without tearing down the session.
+    for i in 0..700 {
+        let key = format!("t1/many/item-{i:04}-{}.bin", "x".repeat(160));
+        s3.put_raw_object("tenant-bucket", &key, b"v".to_vec());
+    }
+    assert!(matches!(
+        client_a.list_external(1, "t1/many/", None, None, Some(700)),
+        Err(PagerError::InvalidRequest(_))
+    ));
+    // Session must remain alive and serve a smaller page cleanly.
+    let small_page = client_a
+        .list_external(1, "t1/many/", None, None, Some(5))
+        .unwrap();
+    assert_eq!(small_page.entries.len(), 5);
+    assert!(small_page.is_truncated);
 
     client_a.close();
     client_b.close();

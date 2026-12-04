@@ -642,6 +642,7 @@ pub fn normalize_and_validate_prefix(prefix: &str) -> Result<String, BlobError> 
         return Ok(String::new());
     }
     if trimmed.contains('\\')
+        || trimmed.ends_with("//")
         || trimmed
             .bytes()
             .any(|b| b < 0x20 || b == 0x7F || b == b'?' || b == b'#')

@@ -221,20 +221,15 @@ impl DaemonShared {
         job_id: JobId,
         mut grant: BucketMountGrant,
     ) -> Result<(), PagerError> {
-        let reg = self.lookup_sandbox(job_id)?;
-        // Always stamp tenant_id authoritatively from the registered sandbox.
-        grant.tenant_id = reg.tenant_id;
-        self.external.register_grant_for_sandbox(&reg, &grant)?;
-
         let mut sandboxes = self.sandboxes.write().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = sandboxes.get_mut(&job_id) else {
-            self.external
-                .fetcher()
-                .revoke_grant(grant.tenant_id, grant.grant_id);
             return Err(PagerError::Unauthorized(format!(
                 "sandbox {job_id:?} is not registered with pager"
             )));
         };
+        // Always stamp tenant_id authoritatively from the registered sandbox.
+        grant.tenant_id = entry.tenant_id;
+        self.external.register_grant_for_sandbox(entry, &grant)?;
         if let Some(existing) = entry
             .bucket_grants
             .iter_mut()
@@ -1231,7 +1226,14 @@ fn send_response(
     resp: &PagerResponse,
     out_fd: Option<OwnedFd>,
 ) -> Result<(), PagerError> {
-    let encoded = encode_response(version, req_id, resp)?;
+    let encoded = match encode_response(version, req_id, resp) {
+        Ok(bytes) => bytes,
+        Err(err) if !matches!(resp, PagerResponse::Error { .. }) => {
+            drop(out_fd);
+            return send_error_response(endpoint, version, req_id, &err);
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(fd) = out_fd {
         endpoint.send_all_fds(&req_id.to_le_bytes(), &[fd.as_fd()])?;
     }

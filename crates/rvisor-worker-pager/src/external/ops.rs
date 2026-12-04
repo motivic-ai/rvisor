@@ -83,12 +83,18 @@ impl ExternalCache {
             )));
         }
         validate_key_within_prefix(&grant.prefix, key)?;
-        if offset.checked_add(len).is_none() {
-            return Err(PagerError::OutOfBounds {
-                offset,
-                len,
-                total: u64::MAX,
-            });
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(PagerError::InvalidRequest(
+                "PutExternal descriptor must refer to a regular file".into(),
+            ));
+        }
+        let total = meta.len();
+        let Some(end) = offset.checked_add(len) else {
+            return Err(PagerError::OutOfBounds { offset, len, total });
+        };
+        if end > total {
+            return Err(PagerError::OutOfBounds { offset, len, total });
         }
         let obj_ref = self
             .fetcher
