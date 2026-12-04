@@ -8,9 +8,15 @@
 //! - `POST /v1/templates/<name>/pin`
 //! - `GET /v1/templates/<name>[?epoch=<u32>|?min_epoch=<u32>&max_epoch=<u32>]`
 //! - `DELETE /v1/templates/<name>[?epoch=<u32>]`
+//! - `GET /v1/images?tenant_id=<u64>`
+//! - `PUT /v1/images/<name>`
+//! - `GET /v1/images/<name>?tenant_id=<u64>`
+//! - `DELETE /v1/images/<name>?tenant_id=<u64>`
+//! - `GET /v1/snapshots?tenant_id=<u64>`
+//! - `PUT /v1/snapshots/<name>`
 //! - `POST /v1/snapshots/<id>`
-//! - `GET /v1/snapshots/<id>`
-//! - `DELETE /v1/snapshots/<id>`
+//! - `GET /v1/snapshots/<id>` / `GET /v1/snapshots/<name>?tenant_id=<u64>`
+//! - `DELETE /v1/snapshots/<id>` / `DELETE /v1/snapshots/<name>?tenant_id=<u64>`
 //! - `GET /v1/builds`
 //! - `POST /v1/builds/<version>`
 //! - `GET /v1/builds/<version>`
@@ -34,6 +40,7 @@ pub mod auth;
 pub mod client;
 mod routes_families;
 mod routes_manifests;
+mod routes_named;
 mod routes_ops;
 mod wire;
 
@@ -255,14 +262,38 @@ impl RegistryHttpHandler {
                 req.query.as_deref(),
                 &req.body,
             ),
+            ("GET", "/v1/images") => self.handle_list_named_images(req.query.as_deref()),
+            (_, "/v1/images") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/images",
+            ),
+            (method, path) if path.starts_with("/v1/images/") => self.handle_named_image_subpath(
+                method,
+                &path["/v1/images/".len()..],
+                req.query.as_deref(),
+                &req.body,
+            ),
+            ("GET", "/v1/snapshots") => self.handle_list_named_snapshots(req.query.as_deref()),
+            (_, "/v1/snapshots") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/snapshots",
+            ),
             (method, path) if path.starts_with("/v1/snapshots/") => {
                 let id = &path["/v1/snapshots/".len()..];
                 if !wire::is_valid_segment(id) {
                     return HttpResponse::json_error(400, "Bad Request", "invalid snapshot id");
                 }
+                let has_query = req.query.as_deref().is_some_and(|q| !q.is_empty());
                 match method {
                     "POST" => self.handle_post_snapshot(id, &req.body),
+                    "PUT" => self.handle_put_named_snapshot(id, &req.body),
+                    "GET" if has_query => self.handle_get_named_snapshot(id, req.query.as_deref()),
                     "GET" => self.handle_get_snapshot(id),
+                    "DELETE" if has_query => {
+                        self.handle_delete_named_snapshot(id, req.query.as_deref())
+                    }
                     "DELETE" => self.handle_delete_snapshot(id),
                     _ => HttpResponse::json_error(
                         405,

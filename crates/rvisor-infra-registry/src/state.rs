@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rvisor_blob::{BlobId, hash_data};
+use rvisor_blob::{BlobClass, BlobId, hash_data};
 use rvisor_common::bin::BinReader;
 use rvisor_common::fs::atomic_write_file;
 use rvisor_protocol::{ShapeClassId, TenantId};
@@ -18,9 +18,9 @@ pub const STATE_MAGIC: [u8; 4] = *b"RVRG";
 
 /// Current binary format version for persisted registry state.
 ///
-/// Format v2 embeds the optional serialized family-registry payload inside the same
-/// checksummed atomic `registry.state` file so manifest and family state persist together.
-pub const STATE_VERSION: u16 = 2;
+/// Format v3 embeds tenant-scoped named images and named snapshots together with the optional
+/// serialized family-registry payload inside the same checksummed atomic `registry.state` file.
+pub const STATE_VERSION: u16 = 3;
 
 /// Filename stored inside `state_dir`.
 pub const STATE_FILE_NAME: &str = "registry.state";
@@ -139,6 +139,38 @@ impl ReservationEntry {
     }
 }
 
+/// Tenant-scoped named image entry rooted in the registry until deleted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedImageEntry {
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub image_blob: BlobId,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+    pub description: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Tenant-scoped named snapshot entry rooted in the registry until deleted or expired.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedSnapshotEntry {
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub manifest: BlobId,
+    pub snapshot_id: Option<String>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+    pub expires_unix_ms: Option<u64>,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl NamedSnapshotEntry {
+    /// Returns `true` if this named snapshot has an expiration deadline at or before `now_unix_ms`.
+    pub fn is_expired(&self, now_unix_ms: u64) -> bool {
+        self.expires_unix_ms.is_some_and(|exp| now_unix_ms >= exp)
+    }
+}
+
 /// Complete durable state persisted by [`crate::ManifestRegistry`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistryState {
@@ -148,6 +180,8 @@ pub struct RegistryState {
     pub builds: BTreeMap<String, BuildEntry>,
     pub manifest_metadata: BTreeMap<BlobId, ManifestMetadata>,
     pub reservations: BTreeMap<ReservationId, ReservationEntry>,
+    pub named_images: BTreeMap<(TenantId, String), NamedImageEntry>,
+    pub named_snapshots: BTreeMap<(TenantId, String), NamedSnapshotEntry>,
 }
 
 impl Default for RegistryState {
@@ -159,8 +193,49 @@ impl Default for RegistryState {
             builds: BTreeMap::new(),
             manifest_metadata: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            named_images: BTreeMap::new(),
+            named_snapshots: BTreeMap::new(),
         }
     }
+}
+
+const MAX_OBJECT_NAME_LEN: usize = 128;
+
+/// Validate a tenant-scoped named object identifier (image name or snapshot name).
+///
+/// Must be non-empty, at most 128 ASCII bytes, start with an ASCII alphanumeric character,
+/// contain only `[a-zA-Z0-9._-]`, and never contain `".."`.
+pub(crate) fn validate_object_name(name: &str, field: &str) -> Result<(), RegistryError> {
+    if name.is_empty() {
+        return Err(RegistryError::InvalidInput(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if name.len() > MAX_OBJECT_NAME_LEN {
+        return Err(RegistryError::InvalidInput(format!(
+            "{field} exceeds maximum length of {MAX_OBJECT_NAME_LEN} bytes"
+        )));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(RegistryError::InvalidInput(format!(
+            "{field} must start with an ASCII letter or digit"
+        )));
+    }
+    if name.contains("..") {
+        return Err(RegistryError::InvalidInput(format!(
+            "{field} must not contain '..'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(RegistryError::InvalidInput(format!(
+            "{field} may contain only ASCII letters, digits, '.', '_', and '-'"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate that `id` is non-zero (non-zero digest) and carries a recognized hash algorithm tag.
@@ -287,6 +362,39 @@ impl RegistryState {
             for id in &res.blob_ids {
                 out.extend_from_slice(&id.to_bytes());
             }
+        }
+
+        // Tenant-scoped named images
+        write_len(&mut out, self.named_images.len(), "named_images")?;
+        for entry in self.named_images.values() {
+            out.extend_from_slice(&entry.tenant_id.to_le_bytes());
+            write_str(&mut out, &entry.name, "named_image.name")?;
+            out.extend_from_slice(&entry.image_blob.to_bytes());
+            out.extend_from_slice(&entry.created_unix_ms.to_le_bytes());
+            out.extend_from_slice(&entry.updated_unix_ms.to_le_bytes());
+            write_opt_str(
+                &mut out,
+                entry.description.as_deref(),
+                "named_image.description",
+            )?;
+            write_labels(&mut out, &entry.labels, "named_image.labels")?;
+        }
+
+        // Tenant-scoped named snapshots
+        write_len(&mut out, self.named_snapshots.len(), "named_snapshots")?;
+        for entry in self.named_snapshots.values() {
+            out.extend_from_slice(&entry.tenant_id.to_le_bytes());
+            write_str(&mut out, &entry.name, "named_snapshot.name")?;
+            out.extend_from_slice(&entry.manifest.to_bytes());
+            write_opt_str(
+                &mut out,
+                entry.snapshot_id.as_deref(),
+                "named_snapshot.snapshot_id",
+            )?;
+            out.extend_from_slice(&entry.created_unix_ms.to_le_bytes());
+            out.extend_from_slice(&entry.updated_unix_ms.to_le_bytes());
+            write_opt_u64(&mut out, entry.expires_unix_ms);
+            write_labels(&mut out, &entry.labels, "named_snapshot.labels")?;
         }
 
         // Embedded serialized family-registry payload (empty when standalone).
@@ -472,6 +580,72 @@ impl RegistryState {
             );
         }
 
+        // Tenant-scoped named images
+        let named_image_count = cur.read_count(8 + 4 + BlobId::WIRE_LEN + 8 + 8 + 1 + 4)?;
+        let mut named_images = BTreeMap::new();
+        for _ in 0..named_image_count {
+            let tenant_id = cur.read_u64()?;
+            let name = cur.read_str()?;
+            validate_object_name(&name, "named_image.name")
+                .map_err(|e| RegistryError::StateFormat(e.to_string()))?;
+            let image_blob = cur.read_blob_id()?;
+            if image_blob.tag.class() != BlobClass::Index {
+                return Err(RegistryError::StateFormat(
+                    "named_image.image_blob must be an index blob".into(),
+                ));
+            }
+            let created_unix_ms = cur.read_u64()?;
+            let updated_unix_ms = cur.read_u64()?;
+            let description = cur.read_opt_str("named_image.description")?;
+            let labels = cur.read_labels()?;
+            named_images.insert(
+                (tenant_id, name.clone()),
+                NamedImageEntry {
+                    tenant_id,
+                    name,
+                    image_blob,
+                    created_unix_ms,
+                    updated_unix_ms,
+                    description,
+                    labels,
+                },
+            );
+        }
+
+        // Tenant-scoped named snapshots
+        let named_snapshot_count = cur.read_count(8 + 4 + BlobId::WIRE_LEN + 1 + 8 + 8 + 1 + 4)?;
+        let mut named_snapshots = BTreeMap::new();
+        for _ in 0..named_snapshot_count {
+            let tenant_id = cur.read_u64()?;
+            let name = cur.read_str()?;
+            validate_object_name(&name, "named_snapshot.name")
+                .map_err(|e| RegistryError::StateFormat(e.to_string()))?;
+            let manifest = cur.read_blob_id()?;
+            if manifest.tag.class() != BlobClass::Index {
+                return Err(RegistryError::StateFormat(
+                    "named_snapshot.manifest must be an index blob".into(),
+                ));
+            }
+            let snapshot_id = cur.read_opt_str("named_snapshot.snapshot_id")?;
+            let created_unix_ms = cur.read_u64()?;
+            let updated_unix_ms = cur.read_u64()?;
+            let expires_unix_ms = cur.read_opt_u64("named_snapshot.expires_unix_ms")?;
+            let labels = cur.read_labels()?;
+            named_snapshots.insert(
+                (tenant_id, name.clone()),
+                NamedSnapshotEntry {
+                    tenant_id,
+                    name,
+                    manifest,
+                    snapshot_id,
+                    created_unix_ms,
+                    updated_unix_ms,
+                    expires_unix_ms,
+                    labels,
+                },
+            );
+        }
+
         let family_len = cur.read_u32()? as usize;
         let family_bytes = cur.read_bytes(family_len)?.to_vec();
 
@@ -490,6 +664,8 @@ impl RegistryState {
                 builds,
                 manifest_metadata,
                 reservations,
+                named_images,
+                named_snapshots,
             },
             family_bytes,
         ))
@@ -549,6 +725,44 @@ fn write_len(out: &mut Vec<u8>, len: usize, field: &'static str) -> Result<(), R
 fn write_str(out: &mut Vec<u8>, s: &str, field: &'static str) -> Result<(), RegistryError> {
     write_len(out, s.len(), field)?;
     out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn write_opt_u64(out: &mut Vec<u8>, val: Option<u64>) {
+    match val {
+        None => out.push(0),
+        Some(ts) => {
+            out.push(1);
+            out.extend_from_slice(&ts.to_le_bytes());
+        }
+    }
+}
+
+fn write_opt_str(
+    out: &mut Vec<u8>,
+    val: Option<&str>,
+    field: &'static str,
+) -> Result<(), RegistryError> {
+    match val {
+        None => out.push(0),
+        Some(s) => {
+            out.push(1);
+            write_str(out, s, field)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_labels(
+    out: &mut Vec<u8>,
+    labels: &BTreeMap<String, String>,
+    field: &'static str,
+) -> Result<(), RegistryError> {
+    write_len(out, labels.len(), field)?;
+    for (k, v) in labels {
+        write_str(out, k, field)?;
+        write_str(out, v, field)?;
+    }
     Ok(())
 }
 
@@ -620,6 +834,30 @@ impl<'a> StateDecoder<'a> {
             .get_str_u32(usize::MAX)
             .map(str::to_owned)
             .map_err(|err| RegistryError::StateFormat(err.to_string()))
+    }
+
+    pub(crate) fn read_opt_str(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<String>, RegistryError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_str()?)),
+            other => Err(RegistryError::StateFormat(format!(
+                "invalid optional string tag {other} for {field}"
+            ))),
+        }
+    }
+
+    pub(crate) fn read_labels(&mut self) -> Result<BTreeMap<String, String>, RegistryError> {
+        let count = self.read_count(4 + 4)?;
+        let mut labels = BTreeMap::new();
+        for _ in 0..count {
+            let key = self.read_str()?;
+            let val = self.read_str()?;
+            labels.insert(key, val);
+        }
+        Ok(labels)
     }
 
     pub(crate) fn read_blob_id(&mut self) -> Result<BlobId, RegistryError> {

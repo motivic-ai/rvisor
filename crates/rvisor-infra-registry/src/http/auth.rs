@@ -7,9 +7,10 @@
 //!   chain presented during the TLS 1.3 handshake (fail-closed if extraction fails) and enforce
 //!   per-endpoint RBAC before dispatching to route handlers:
 //!   - **Read & health endpoints** (`GET /healthz`, `GET /v1/version`, `GET /v1/templates/...`,
-//!     `GET /v1/snapshots/...`, `GET /v1/builds`, `GET /v1/builds/...`, `GET /v1/families`,
-//!     `GET /v1/profiles`, `GET /v1/replication/status`): allowed for any authenticated client role
-//!     that passed the mTLS client-role allowlist.
+//!     `GET /v1/images`, `GET /v1/images/<name>`, `GET /v1/snapshots`, `GET /v1/snapshots/...`,
+//!     `GET /v1/builds`, `GET /v1/builds/...`, `GET /v1/families`, `GET /v1/profiles`,
+//!     `GET /v1/replication/status`): allowed for any authenticated client role that passed the
+//!     mTLS client-role allowlist.
 //!   - **Worker + control-plane family snapshot lifecycle** (`POST /v1/families`,
 //!     `POST /v1/families/<id>/snapshots`, `DELETE /v1/families/<id>/snapshots/<blob_id>`):
 //!     allowed for [`SvidRoleKind::Api`] and [`SvidRoleKind::Worker`].
@@ -17,7 +18,8 @@
 //!     `POST /v1/regions/<id>/state`, `POST /v1/regions/<id>/evacuate`,
 //!     `POST /v1/builds/<v>`, `POST /v1/builds/<v>/active`, `DELETE /v1/builds/<v>`,
 //!     `POST /v1/templates/...`, `DELETE /v1/templates/...`,
-//!     `POST /v1/snapshots/<id>`, `DELETE /v1/snapshots/<id>`,
+//!     `PUT /v1/images/<name>`, `DELETE /v1/images/<name>`,
+//!     `POST /v1/snapshots/<id>`, `PUT /v1/snapshots/<name>`, `DELETE /v1/snapshots/<id|name>`,
 //!     `DELETE /v1/families/<id>/base_image`, `PUT /v1/profiles`, `DELETE /v1/profiles`):
 //!     restricted strictly to [`SvidRoleKind::Api`].
 
