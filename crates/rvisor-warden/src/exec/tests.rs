@@ -4,7 +4,7 @@ use crate::image::ResolvedColdBoot;
 use crate::runtime::{PlatformBackend, RunningSandbox};
 use std::cell::Cell;
 
-#[path = "../tests/common/busybox.rs"]
+#[path = "../../tests/common/busybox.rs"]
 mod busybox;
 
 fn sandbox(init: &str) -> Option<(RunningSandbox, busybox::RootDir)> {
