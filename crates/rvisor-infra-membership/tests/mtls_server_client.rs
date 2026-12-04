@@ -2,10 +2,9 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,32 +21,11 @@ use rvisor_infra_svid::{
 };
 use rvisor_protocol::{HostArch, HostProbe, JoinRequest};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-mem-mtls-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn make_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-mem-mtls-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -173,7 +151,7 @@ fn server_leaf_der_via_connector(addr: SocketAddr, connector: &MembershipMtlsCon
 
 #[test]
 fn in_process_mtls_server_client_full_rpc_rejections_and_hot_reload() {
-    let tmp = TempDir::new("inproc");
+    let tmp = make_temp_dir("inproc");
     let now = now_unix_secs();
     let trust_domain = "rvisor.internal";
     let region = "us-east-1";
@@ -403,7 +381,7 @@ fn in_process_mtls_server_client_full_rpc_rejections_and_hot_reload() {
 
 #[test]
 fn binary_mtls_rpc_plaintext_rejection_and_sighup_rotation() {
-    let tmp = TempDir::new("bin");
+    let tmp = make_temp_dir("bin");
     let now = now_unix_secs();
     let trust_domain = "rvisor.internal";
     let region = "us-west-2";
@@ -555,7 +533,7 @@ fn binary_mtls_rpc_plaintext_rejection_and_sighup_rotation() {
 
 #[test]
 fn binary_fails_closed_on_partial_tls_flags_and_wrong_leaf_role() {
-    let tmp = TempDir::new("failclosed");
+    let tmp = make_temp_dir("failclosed");
 
     // Case 1: Partial --tls-* flags must exit non-zero.
     let partial_out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-membership"))

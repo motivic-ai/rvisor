@@ -1,8 +1,8 @@
 //! Synchronous mTLS 1.3 transport wiring for `rvisor-infra-membership`.
 //!
-//! Wraps [`rvisor_infra_svid::MtlsTcpAcceptor`], [`rvisor_infra_svid::MtlsTcpConnector`],
-//! [`rvisor_infra_svid::LeafRotationSchedule`], and [`rvisor_infra_svid::SvidRotationWorker`]
-//! to authenticate inbound and outbound membership connections via canonical SPIFFE X.509-SVIDs.
+//! Thin membership-typed adapter over [`rvisor_infra_svid::service::ServiceMtlsListener`] and
+//! [`rvisor_infra_svid::service::ServiceMtlsConnector`], authenticating inbound and outbound
+//! membership connections via canonical SPIFFE X.509-SVIDs.
 
 use std::fmt;
 use std::io;
@@ -12,15 +12,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_infra_log::raft::RaftPeerMtlsConfig;
+use rvisor_infra_svid::service::{
+    DEFAULT_SERVICE_MTLS_TIMEOUT, ServiceMtlsClientConfig, ServiceMtlsConnector, ServiceMtlsError,
+    ServiceMtlsListener, ServiceMtlsServerConfig, VerifiedPeer,
+};
 use rvisor_infra_svid::{
     LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor,
     MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore, SvidError, SvidId,
-    SvidRole, SvidRoleKind, SvidRotationWorker, TrustBundleStore, build_mtls_client_config,
+    SvidRoleKind, SvidRotationWorker, TrustBundleStore, build_mtls_client_config,
     build_mtls_server_config, now_unix_secs,
 };
 
 /// Default TCP connect and TLS 1.3 handshake timeout applied by membership mTLS wrappers.
-pub const DEFAULT_MEMBERSHIP_MTLS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_MEMBERSHIP_MTLS_TIMEOUT: Duration = DEFAULT_SERVICE_MTLS_TIMEOUT;
 
 /// Canonical TLS SNI server name used when dialing `rvisor-infra-membership` servers by
 /// IP/`SocketAddr`.
@@ -183,6 +187,49 @@ impl From<MtlsTransportError> for MembershipMtlsError {
     }
 }
 
+fn validate_non_empty_region(region: &str) -> Result<(), MembershipMtlsError> {
+    if region.trim().is_empty() {
+        return Err(MembershipMtlsError::RegionMismatch {
+            expected: "<non-empty region>".to_owned(),
+            actual: region.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn map_service_error(
+    err: ServiceMtlsError,
+    allowed_roles: &[MembershipPeerRole],
+) -> MembershipMtlsError {
+    match err {
+        ServiceMtlsError::Io(e) => MembershipMtlsError::Io(e),
+        ServiceMtlsError::Svid(e) => MembershipMtlsError::Svid(e),
+        ServiceMtlsError::Transport(e) => MembershipMtlsError::Transport(e),
+        ServiceMtlsError::Pem(e) => MembershipMtlsError::Io(io::Error::other(e.to_string())),
+        ServiceMtlsError::TrustDomainMismatch { expected, actual } => {
+            MembershipMtlsError::TrustDomainMismatch { expected, actual }
+        }
+        ServiceMtlsError::RegionMismatch { expected, actual } => {
+            MembershipMtlsError::RegionMismatch { expected, actual }
+        }
+        ServiceMtlsError::InvalidPeerRole(source) => MembershipMtlsError::InvalidPeerRole {
+            spiffe_uri: String::new(),
+            source,
+        },
+        ServiceMtlsError::UnauthorizedRole { peer, role } => {
+            MembershipMtlsError::UnauthorizedRole {
+                spiffe_uri: peer,
+                actual: role,
+                allowed: allowed_roles.to_vec(),
+            }
+        }
+        ServiceMtlsError::PeerRejected(reason) => {
+            MembershipMtlsError::Io(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+        }
+        ServiceMtlsError::EmptyAllowedRoles => MembershipMtlsError::EmptyAllowedRoles,
+    }
+}
+
 /// Authenticated peer identity extracted from an mTLS 1.3 membership connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMembershipPeer {
@@ -198,6 +245,28 @@ pub struct VerifiedMembershipPeer {
     pub region: String,
     /// Verified SPIFFE trust domain.
     pub trust_domain: String,
+}
+
+fn verified_peer_to_membership(
+    peer: VerifiedPeer,
+    allowed_roles: &[MembershipPeerRole],
+) -> Result<VerifiedMembershipPeer, MembershipMtlsError> {
+    let role = MembershipPeerRole::from_svid_role_kind(peer.role_kind)
+        .filter(|role| allowed_roles.contains(role))
+        .ok_or_else(|| MembershipMtlsError::UnauthorizedRole {
+            spiffe_uri: peer.spiffe_uri.clone(),
+            actual: peer.role_kind,
+            allowed: allowed_roles.to_vec(),
+        })?;
+    let trust_domain = peer.spiffe_id.trust_domain.clone();
+    Ok(VerifiedMembershipPeer {
+        spiffe_id: peer.spiffe_id,
+        spiffe_uri: peer.spiffe_uri,
+        role,
+        peer_id: peer.peer_id,
+        region: peer.region,
+        trust_domain,
+    })
 }
 
 /// Configuration for [`MembershipMtlsListener`].
@@ -273,8 +342,24 @@ impl MembershipMtlsConfig {
         self
     }
 
+    fn to_service_config(&self) -> ServiceMtlsServerConfig {
+        ServiceMtlsServerConfig::new(
+            self.trust_domain.clone(),
+            self.region.clone(),
+            self.allowed_roles
+                .iter()
+                .map(|r| r.to_svid_role_kind())
+                .collect(),
+            Arc::clone(&self.resolver),
+            self.trust_bundle.clone(),
+        )
+        .with_handshake_timeout(self.handshake_timeout)
+        .with_rotation_schedule(self.rotation_schedule)
+    }
+
     /// Builds the [`MtlsTcpAcceptor`] enforcing this configuration's trust bundle and peer policy.
     pub fn build_acceptor(&self) -> Result<MtlsTcpAcceptor, MembershipMtlsError> {
+        validate_non_empty_region(&self.region)?;
         if self.allowed_roles.is_empty() {
             return Err(MembershipMtlsError::EmptyAllowedRoles);
         }
@@ -299,12 +384,8 @@ impl MembershipMtlsConfig {
     /// shared [`RotatingSvidStore`] and [`TrustBundleStore`], restricting both inbound and
     /// outbound Raft peers to canonical `Membership` SVIDs in `(trust_domain, region)`.
     pub fn build_raft_peer_mtls(&self) -> Result<RaftPeerMtlsConfig, MembershipMtlsError> {
-        let server_policy = PeerPolicy::roles_in_region(
-            self.trust_domain.clone(),
-            self.region.clone(),
-            [SvidRoleKind::Membership],
-        );
-        let client_policy = PeerPolicy::roles_in_region(
+        validate_non_empty_region(&self.region)?;
+        let policy = PeerPolicy::roles_in_region(
             self.trust_domain.clone(),
             self.region.clone(),
             [SvidRoleKind::Membership],
@@ -312,12 +393,12 @@ impl MembershipMtlsConfig {
         let server_cfg = build_mtls_server_config(
             Arc::clone(&self.resolver),
             self.trust_bundle.clone(),
-            server_policy,
+            policy.clone(),
         )?;
         let client_cfg = build_mtls_client_config(
             Arc::clone(&self.resolver),
             self.trust_bundle.clone(),
-            client_policy,
+            policy,
         )?;
         let timeout = self
             .handshake_timeout
@@ -345,27 +426,21 @@ impl MembershipMtlsConfig {
     }
 }
 
-/// Server-side mTLS 1.3 listener for `rvisor-infra-membership`.
-///
-/// Accepts inbound mTLS 1.3 connections, enforces canonical SPIFFE path authorization
-/// according to an explicit [`MembershipPeerRole`] allowlist, and supports zero-downtime
-/// hot leaf certificate rotation.
+/// Server-side mTLS 1.3 listener for `rvisor-infra-membership`, backed by [`ServiceMtlsListener`].
 pub struct MembershipMtlsListener {
-    listener: TcpListener,
-    acceptor: MtlsTcpAcceptor,
-    resolver: Arc<RotatingSvidStore>,
-    trust_bundle: TrustBundleStore,
+    inner: ServiceMtlsListener,
+    tcp: TcpListener,
     trust_domain: String,
     region: String,
     allowed_roles: Vec<MembershipPeerRole>,
     rotation_schedule: LeafRotationSchedule,
-    leaf_rotations: Arc<AtomicU64>,
+    clock_rotations: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for MembershipMtlsListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MembershipMtlsListener")
-            .field("local_addr", &self.listener.local_addr().ok())
+            .field("local_addr", &self.inner.local_addr().ok())
             .field("trust_domain", &self.trust_domain)
             .field("region", &self.region)
             .field("allowed_roles", &self.allowed_roles)
@@ -388,43 +463,40 @@ impl MembershipMtlsListener {
         listener: TcpListener,
         config: MembershipMtlsConfig,
     ) -> Result<Self, MembershipMtlsError> {
-        let acceptor = config.build_acceptor()?;
+        validate_non_empty_region(&config.region)?;
+        let tcp = listener.try_clone()?;
+        let service_cfg = config.to_service_config();
+        let inner = ServiceMtlsListener::from_listener(listener, service_cfg)
+            .map_err(|e| map_service_error(e, &config.allowed_roles))?;
         Ok(Self {
-            listener,
-            acceptor,
-            resolver: config.resolver,
-            trust_bundle: config.trust_bundle,
+            inner,
+            tcp,
             trust_domain: config.trust_domain,
             region: config.region,
             allowed_roles: config.allowed_roles,
             rotation_schedule: config.rotation_schedule,
-            leaf_rotations: Arc::new(AtomicU64::new(0)),
+            clock_rotations: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Returns the local socket address of the underlying [`TcpListener`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.inner.local_addr()
     }
 
     /// Returns a reference to the underlying [`TcpListener`].
     pub fn listener(&self) -> &TcpListener {
-        &self.listener
-    }
-
-    /// Returns a reference to the underlying [`MtlsTcpAcceptor`].
-    pub fn acceptor(&self) -> &MtlsTcpAcceptor {
-        &self.acceptor
+        &self.tcp
     }
 
     /// Returns the shared hot-swappable [`RotatingSvidStore`].
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.resolver
+        self.inner.resolver()
     }
 
     /// Returns the shared live [`TrustBundleStore`].
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Returns the configured SPIFFE trust domain.
@@ -449,7 +521,20 @@ impl MembershipMtlsListener {
 
     /// Returns the total number of completed leaf SVID rotations applied to this listener.
     pub fn leaf_rotations(&self) -> u64 {
-        self.leaf_rotations.load(Ordering::Acquire)
+        self.inner
+            .leaf_rotations()
+            .saturating_add(self.clock_rotations.load(Ordering::Acquire))
+    }
+
+    fn finish_accept(
+        &self,
+        res: Result<(MtlsServerStream, VerifiedPeer), ServiceMtlsError>,
+    ) -> Result<(MtlsServerStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let (stream, peer) = res.map_err(|e| map_service_error(e, &self.allowed_roles))?;
+        Ok((
+            stream,
+            verified_peer_to_membership(peer, &self.allowed_roles)?,
+        ))
     }
 
     /// Accepts one inbound TCP connection, completes the TLS 1.3 mTLS handshake, and verifies
@@ -457,8 +542,7 @@ impl MembershipMtlsListener {
     pub fn accept(
         &self,
     ) -> Result<(MtlsServerStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let (tcp, _peer_addr) = self.listener.accept()?;
-        self.accept_stream(tcp)
+        self.finish_accept(self.inner.accept())
     }
 
     /// Performs the TLS 1.3 mTLS handshake and peer SPIFFE authorization on an already-accepted
@@ -467,14 +551,7 @@ impl MembershipMtlsListener {
         &self,
         tcp: TcpStream,
     ) -> Result<(MtlsServerStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let stream = self.acceptor.accept(tcp)?;
-        let peer = verify_membership_peer(
-            stream.peer_svid(),
-            &self.trust_domain,
-            &self.region,
-            &self.allowed_roles,
-        )?;
-        Ok((stream, peer))
+        self.finish_accept(self.inner.accept_stream(tcp))
     }
 
     /// Atomically swaps the server's active leaf X.509-SVID for all future inbound connections.
@@ -485,9 +562,9 @@ impl MembershipMtlsListener {
                 actual: new_leaf.svid_id.trust_domain.clone(),
             });
         }
-        self.resolver.update(new_leaf)?;
-        self.leaf_rotations.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.inner
+            .install_leaf(new_leaf)
+            .map_err(|e| map_service_error(e, &self.allowed_roles))
     }
 
     /// Spawns a background [`SvidRotationWorker`] that checks [`Self::rotation_schedule`] every
@@ -501,15 +578,9 @@ impl MembershipMtlsListener {
     where
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        spawn_scheduled_rotation(
-            interval,
-            self.rotation_schedule,
-            initial_leaf,
-            Arc::clone(&self.resolver),
-            Some(Arc::clone(&self.leaf_rotations)),
-            now_unix_secs,
-            issue_fn,
-        )
+        Ok(self
+            .inner
+            .spawn_rotation_worker(initial_leaf, interval, issue_fn)?)
     }
 
     /// Spawns a background [`SvidRotationWorker`] using an explicit clock closure (useful for
@@ -529,23 +600,19 @@ impl MembershipMtlsListener {
             interval,
             self.rotation_schedule,
             initial_leaf,
-            Arc::clone(&self.resolver),
-            Some(Arc::clone(&self.leaf_rotations)),
+            Arc::clone(self.inner.resolver()),
+            Some(Arc::clone(&self.clock_rotations)),
             clock_fn,
             issue_fn,
         )
     }
 }
 
-/// Client-side mTLS 1.3 connector dialing a `rvisor-infra-membership` server.
-///
-/// Verifies that the remote server presents a canonical `Membership` SPIFFE X.509-SVID
-/// matching the configured trust domain and region before returning the authenticated stream.
+/// Client-side mTLS 1.3 connector dialing a `rvisor-infra-membership` server, backed by
+/// [`ServiceMtlsConnector`].
 #[derive(Clone)]
 pub struct MembershipMtlsConnector {
-    connector: MtlsTcpConnector,
-    resolver: Arc<RotatingSvidStore>,
-    trust_bundle: TrustBundleStore,
+    inner: ServiceMtlsConnector,
     trust_domain: String,
     region: String,
     rotation_schedule: LeafRotationSchedule,
@@ -556,7 +623,7 @@ impl fmt::Debug for MembershipMtlsConnector {
         f.debug_struct("MembershipMtlsConnector")
             .field("trust_domain", &self.trust_domain)
             .field("region", &self.region)
-            .field("connector", &self.connector)
+            .field("inner", &self.inner)
             .finish_non_exhaustive()
     }
 }
@@ -572,20 +639,19 @@ impl MembershipMtlsConnector {
     ) -> Result<Self, MembershipMtlsError> {
         let trust_domain = trust_domain.into();
         let region = region.into();
-        let policy = PeerPolicy::roles_in_region(
+        validate_non_empty_region(&region)?;
+        let cfg = ServiceMtlsClientConfig::new(
             trust_domain.clone(),
-            region.clone(),
-            [SvidRoleKind::Membership],
-        );
-        let client_cfg =
-            build_mtls_client_config(Arc::clone(&resolver), trust_bundle.clone(), policy)?;
-        let connector = MtlsTcpConnector::new(client_cfg)
-            .with_connect_timeout(DEFAULT_MEMBERSHIP_MTLS_TIMEOUT)
-            .with_handshake_timeout(DEFAULT_MEMBERSHIP_MTLS_TIMEOUT);
-        Ok(Self {
-            connector,
+            Some(region.clone()),
+            vec![SvidRoleKind::Membership],
             resolver,
             trust_bundle,
+        )
+        .with_timeout(DEFAULT_MEMBERSHIP_MTLS_TIMEOUT);
+        let inner = ServiceMtlsConnector::new(cfg)
+            .map_err(|e| map_service_error(e, &[MembershipPeerRole::Membership]))?;
+        Ok(Self {
+            inner,
             trust_domain,
             region,
             rotation_schedule: LeafRotationSchedule::default(),
@@ -607,13 +673,13 @@ impl MembershipMtlsConnector {
 
     /// Overrides the TCP connect timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_connect_timeout(timeout);
+        self.inner = self.inner.with_timeout(timeout);
         self
     }
 
     /// Overrides the TLS 1.3 handshake timeout.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_handshake_timeout(timeout);
+        self.inner = self.inner.with_timeout(timeout);
         self
     }
 
@@ -623,19 +689,14 @@ impl MembershipMtlsConnector {
         self
     }
 
-    /// Returns a reference to the underlying [`MtlsTcpConnector`].
-    pub fn connector(&self) -> &MtlsTcpConnector {
-        &self.connector
-    }
-
     /// Returns the shared hot-swappable [`RotatingSvidStore`].
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.resolver
+        self.inner.resolver()
     }
 
     /// Returns the shared live [`TrustBundleStore`].
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Returns the configured SPIFFE trust domain.
@@ -646,6 +707,17 @@ impl MembershipMtlsConnector {
     /// Returns the configured region.
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    fn finish_connect(
+        res: Result<(MtlsClientStream, VerifiedPeer), ServiceMtlsError>,
+    ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let (stream, peer) =
+            res.map_err(|e| map_service_error(e, &[MembershipPeerRole::Membership]))?;
+        Ok((
+            stream,
+            verified_peer_to_membership(peer, &[MembershipPeerRole::Membership])?,
+        ))
     }
 
     /// Dials `addr` over TCP, performs the TLS 1.3 mTLS handshake, and verifies that the remote
@@ -666,14 +738,12 @@ impl MembershipMtlsConnector {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let stream = self.connector.connect(addr, server_name)?;
-        let peer = verify_membership_peer(
-            stream.peer_svid(),
-            &self.trust_domain,
-            &self.region,
-            &[MembershipPeerRole::Membership],
-        )?;
-        Ok((stream, peer))
+        Self::finish_connect(
+            self.inner
+                .clone()
+                .with_server_name(server_name)
+                .connect(addr),
+        )
     }
 
     /// Dials `addr` over TCP with an explicit TCP connect `timeout` and TLS SNI `server_name`,
@@ -684,8 +754,12 @@ impl MembershipMtlsConnector {
         timeout: Duration,
         server_name: &str,
     ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
-        self.wrap_with_server_name(tcp, server_name)
+        Self::finish_connect(
+            self.inner
+                .clone()
+                .with_server_name(server_name)
+                .connect_timeout(addr, timeout),
+        )
     }
 
     /// Wraps an already-connected [`TcpStream`] in TLS 1.3 mTLS and verifies the membership
@@ -704,14 +778,12 @@ impl MembershipMtlsConnector {
         tcp: TcpStream,
         server_name: &str,
     ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let stream = self.connector.wrap(tcp, server_name)?;
-        let peer = verify_membership_peer(
-            stream.peer_svid(),
-            &self.trust_domain,
-            &self.region,
-            &[MembershipPeerRole::Membership],
-        )?;
-        Ok((stream, peer))
+        Self::finish_connect(
+            self.inner
+                .clone()
+                .with_server_name(server_name)
+                .connect_stream(tcp),
+        )
     }
 
     /// Atomically swaps the client's active leaf X.509-SVID for all future outbound connections.
@@ -722,8 +794,9 @@ impl MembershipMtlsConnector {
                 actual: new_leaf.svid_id.trust_domain.clone(),
             });
         }
-        self.resolver.update(new_leaf)?;
-        Ok(())
+        self.inner
+            .install_leaf(new_leaf)
+            .map_err(|e| map_service_error(e, &[MembershipPeerRole::Membership]))
     }
 
     /// Spawns a background [`SvidRotationWorker`] renewing the client's leaf SVID into the
@@ -741,7 +814,7 @@ impl MembershipMtlsConnector {
             interval,
             self.rotation_schedule,
             initial_leaf,
-            Arc::clone(&self.resolver),
+            Arc::clone(self.inner.resolver()),
             None,
             now_unix_secs,
             issue_fn,
@@ -780,54 +853,29 @@ pub(crate) fn verify_membership_peer(
     expected_region: &str,
     allowed_roles: &[MembershipPeerRole],
 ) -> Result<VerifiedMembershipPeer, MembershipMtlsError> {
+    validate_non_empty_region(expected_region)?;
     if peer.trust_domain != expected_trust_domain {
         return Err(MembershipMtlsError::TrustDomainMismatch {
             expected: expected_trust_domain.to_owned(),
             actual: peer.trust_domain.clone(),
         });
     }
-    let spiffe_uri = peer.to_spiffe_uri();
-    let role = peer
-        .role()
-        .map_err(|source| MembershipMtlsError::InvalidPeerRole {
-            spiffe_uri: spiffe_uri.clone(),
+    let verified = VerifiedPeer::from_svid(peer.clone()).map_err(|err| match err {
+        ServiceMtlsError::InvalidPeerRole(source) => MembershipMtlsError::InvalidPeerRole {
+            spiffe_uri: peer.to_spiffe_uri(),
             source,
-        })?;
-    if role.region() != expected_region {
+        },
+        other => map_service_error(other, allowed_roles),
+    })?;
+    if verified.region != expected_region {
         return Err(MembershipMtlsError::RegionMismatch {
             expected: expected_region.to_owned(),
-            actual: role.region().to_owned(),
+            actual: verified.region,
         });
     }
-    let kind = role.kind();
-    let Some(peer_role) = MembershipPeerRole::from_svid_role_kind(kind) else {
-        return Err(MembershipMtlsError::UnauthorizedRole {
-            spiffe_uri,
-            actual: kind,
-            allowed: allowed_roles.to_vec(),
-        });
-    };
-    if !allowed_roles.contains(&peer_role) {
-        return Err(MembershipMtlsError::UnauthorizedRole {
-            spiffe_uri,
-            actual: kind,
-            allowed: allowed_roles.to_vec(),
-        });
-    }
-    let peer_id = match &role {
-        SvidRole::Membership { node, .. } => node.clone(),
-        SvidRole::Scheduler { id, .. }
-        | SvidRole::Autoscaler { id, .. }
-        | SvidRole::Api { id, .. }
-        | SvidRole::Worker { id, .. } => id.clone(),
-        _ => unreachable!("filtered by MembershipPeerRole::from_svid_role_kind"),
-    };
-    Ok(VerifiedMembershipPeer {
-        spiffe_id: peer.clone(),
-        spiffe_uri,
-        role: peer_role,
-        peer_id,
-        region: role.region().to_owned(),
-        trust_domain: peer.trust_domain.clone(),
-    })
+    verified_peer_to_membership(verified, allowed_roles)
 }
+
+#[cfg(test)]
+#[path = "mtls_test.rs"]
+mod tests;

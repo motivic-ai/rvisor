@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,8 @@ use rvisor_infra_membership::{
     MembershipConfig, MembershipMtlsConfig, MembershipNode, MembershipServer,
     MembershipServerConfig, MembershipStateMachine,
 };
-use rvisor_infra_svid::{PemSvidReloader, SvidPemPaths, SvidRoleKind, load_svid_from_pem_files};
+use rvisor_infra_svid::service::ServicePemBootstrap;
+use rvisor_infra_svid::{SvidPemPaths, SvidRoleKind};
 use rvisor_protocol::BINARY_VERSION_TAG;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,30 +330,13 @@ where
     })))
 }
 
-fn write_addr_file_atomic(path: &Path, addr: &str) -> io::Result<()> {
+fn write_addr_file_with_parent(path: &Path, addr: SocketAddr) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("addr"),
-        process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        f.write_all(addr.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    rvisor_common::fs::write_addr_file(path, addr)
 }
 
 fn build_cluster_config(
@@ -405,33 +389,26 @@ fn run() -> Result<(), String> {
 
     let mtls_config = if let Some(tls) = &cli.tls {
         let paths = SvidPemPaths::new(&tls.cert, &tls.key, &tls.trust_bundle, &tls.trust_domain);
-        let loaded = load_svid_from_pem_files(&paths)
+        let loaded = ServicePemBootstrap::load_from_paths(paths, &tls.trust_domain, &tls.region)
             .map_err(|e| format!("failed to load SVID PEM files: {e}"))?;
 
-        let role = loaded.svid_id.role().map_err(|e| {
+        let role = loaded.local_svid.role().map_err(|e| {
             format!(
                 "leaf SVID '{}' does not carry a canonical rvisor role: {e}",
-                loaded.svid_id
+                loaded.local_svid
             )
         })?;
         if role.kind() != SvidRoleKind::Membership {
             return Err(format!(
                 "leaf SVID '{}' has role {:?}, expected {:?}",
-                loaded.svid_id,
+                loaded.local_svid,
                 role.kind(),
                 SvidRoleKind::Membership
             ));
         }
-        if role.region() != tls.region {
-            return Err(format!(
-                "leaf SVID '{}' region '{}' does not match configured region '{}'",
-                loaded.svid_id,
-                role.region(),
-                tls.region
-            ));
-        }
 
-        let reloader = PemSvidReloader::from_loaded(paths, &loaded)
+        let reloader = loaded
+            .reloader()
             .with_expected_role(SvidRoleKind::Membership);
 
         #[cfg(unix)]
@@ -482,7 +459,7 @@ fn run() -> Result<(), String> {
     };
 
     if let Some(raft_addr_file) = &cli.raft_addr_file {
-        write_addr_file_atomic(raft_addr_file, &bound_raft.addr.to_string()).map_err(|e| {
+        write_addr_file_with_parent(raft_addr_file, bound_raft.addr).map_err(|e| {
             format!(
                 "failed to write raft addr file {}: {e}",
                 raft_addr_file.display()
@@ -526,7 +503,7 @@ fn run() -> Result<(), String> {
 
     let bound = server.local_addr();
     if let Some(addr_file) = &cli.addr_file {
-        write_addr_file_atomic(addr_file, &bound.to_string())
+        write_addr_file_with_parent(addr_file, bound)
             .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
     }
 
