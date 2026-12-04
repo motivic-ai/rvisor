@@ -1,6 +1,18 @@
-# `rvisor-worker` — Package N4
+# `rvisor-worker`
+
+Per-machine worker bundle supervisor.
 
 The worker advertises GPUs when configured with a broker and a scrub command. Each warden job gets its spawn item’s count of clean slots matching its GPU kind. This replaces `--gpu-every-job`.
+
+## Module Layout
+
+- `src/worker/`: core state machine split into `mod.rs`, `state.rs`, `console_cache.rs`, `shared.rs`, `gpu_reconcile.rs`, `session.rs`, `inbound.rs`, `spawn.rs`, `lifecycle.rs`, `snapshot.rs`, `loops.rs`, `exit_outbox.rs`, `exec.rs`, `runtime_io.rs`, and `tests/`.
+- `src/supervisor/`: per-sandbox warden/bare/vivid supervision (`mod.rs`, `control.rs`, `recovery.rs`, `launch.rs`, `spec_io.rs`, `tests.rs`).
+- `src/hooks/`: cross-swath hooks (`mod.rs`, `spec_validator.rs`, `tls_signer.rs`, `gpu_cleanup.rs`, `gpu_scrub_cmd.rs`, `lifecycle.rs`, `tests.rs`, `gpu_scrub_tests.rs`).
+- `src/cli/`: single-bundle personality dispatch and daemon CLI (`mod.rs`, `config.rs`, `parse.rs`, `tests.rs`).
+- `src/imds/`: multi-cloud spot reclaim/rebalance pollers using `rvisor_common::json` (`mod.rs`, `http.rs`, `aws.rs`, `gcp.rs`, `azure.rs`, `poller.rs`, `tests.rs`).
+- `src/mtls.rs`: worker-scoped mTLS 1.3 listener/connector delegating to `rvisor_infra_svid::service`.
+- Remaining single-file modules (`bare.rs`, `cgroup.rs`, `console.rs`, `exposure.rs`, `gpu_broker.rs`, `image_build.rs`, `job_series.rs`, `journal.rs`, `live_upgrade.rs`, `net.rs`, `pager_hook.rs`, `peer_auth.rs`, `pool.rs`, `probe.rs`, `telemetry.rs`, `vivid.rs`, `wire.rs`) keep their unit tests in sibling `*_test.rs` files.
 
 
 ## Goal
@@ -21,13 +33,20 @@ Keep the crate `#![forbid(unsafe_code)]`.
 
 ```sh
 rvisor-worker \
-  [--personality <worker|pager|switch|gpuio|data|bare>] \
+  [--personality <worker|pager|switch|gpuio|data|bare|image-build>] \
   --control-plane <host:port> \
   --listen <host:port> \
   --blob-dir <dir> \
   --journal-dir <dir> \
-  [--warden-bin <path>]
+  [--warden-bin <path>] \
+  [--region <name>] \
+  [--pager-admin-socket <path>] \
+  [--upgrade-handover-socket <path>] \
+  [--api-addr <ip:port> [--api-key-file <path>]] \
+  [-V | --version]
 ```
+
+Legacy aliases (`--pager-admin-sock`, `--upgrade-handover-sock`, `--net-api`, `--net-api-key-file`, `--tls-region`) remain accepted for backwards compatibility. `-V` / `--version` prints `rvisor-worker {BINARY_VERSION_TAG}` and exits 0.
 
 ## Needs Merged First
 
@@ -58,8 +77,8 @@ cargo xtask test rvisor-worker acceptance_n4
 - `cpu_millis` and `memory_mib` are counted against worker capacity but not enforced on a bare job (no rlimit or cgroup).
 - The worker journal is written at v3, with a runtime byte per active job, only while a bare job is active; otherwise it stays v2, which the previous build reads. v2 journals load as all `rvisor`.
 - Linux only (`src/bare/linux.rs`). Elsewhere a bare item is refused at admission with `UnsupportedBuild` and `--personality bare` exits with an error.
-- `SpawnSource::Bare` exists from protocol version 3 (`SPAWN_BARE_PROTOCOL_VERSION`); the scheduler places a bare job only on a worker whose session negotiated it. Frames built without a version (`encode_frame`, a fresh warden, replies to an inbound peer) stay at `DEFAULT_FRAME_VERSION` (2), which an N-1 peer reads.
-- Inbound `--listen` peers are unauthenticated and may only send `TerminateRequest` and `SnapshotRequest`; every other control message is accepted only on the outbound control-plane session. A `SnapshotRequest` is served only from a loopback peer (IPv4-mapped included); any other peer gets exactly the answer an unknown job gets, and the request never reaches worker state. Until the peer MAC from issue 419 covers snapshot and terminate, an API front that snapshots must run on the worker's host. Neither message from an inbound peer raises the leader term, and a wrong lease term reads as an unknown job.
+- The worker speaks single-version `rvisor_protocol::PROTOCOL_VERSION` (v7) on both outbound control-plane sessions and inbound `--listen` peers; unsupported protocol versions are rejected at join.
+- Inbound `--listen` peers are unauthenticated (when mTLS is not configured) and may only send `TerminateRequest` and `SnapshotRequest`; every other control message is accepted only on the outbound control-plane session. A `SnapshotRequest` is served only from a loopback peer (IPv4-mapped included); any other peer gets exactly the answer an unknown job gets, and the request never reaches worker state. Neither message from an inbound peer raises the leader term, and a wrong lease term reads as an unknown job.
 
 ## Vivid image jobs (`JobRuntime::Vivid`, a cold boot with a non-zero spec)
 

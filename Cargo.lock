@@ -1626,6 +1626,7 @@ dependencies = [
  "ring",
  "rustix",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-image",
  "rvisor-infra-ami",
  "rvisor-infra-api",
@@ -1645,6 +1646,7 @@ dependencies = [
  "rvisor-worker-switch",
  "signal-hook",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

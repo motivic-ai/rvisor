@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rvisor_infra_svid::service::ServicePemBootstrap;
 use rvisor_infra_svid::{
-    MtlsClientStream, MtlsServerStream, PemReloadOutcome, PemReloadTrigger, PemSvidReloader,
-    SvidPemPaths, SvidRole, SvidRoleKind, load_svid_from_pem_files,
+    MtlsClientStream, MtlsServerStream, PemReloadOutcome, PemReloadTrigger, SvidPemPaths, SvidRole,
+    SvidRoleKind,
 };
 
 use crate::cli::WorkerTlsConfig;
@@ -89,24 +90,26 @@ impl WorkerMtlsRuntime {
             &tls.trust_bundle_path,
             &tls.trust_domain,
         );
-        let loaded = load_svid_from_pem_files(&paths).map_err(|e| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("failed to load worker mTLS SVID PEM files: {e}"),
-            )
-        })?;
-        validate_worker_leaf_identity(&loaded.svid_id, &tls.region)
+        let loaded = ServicePemBootstrap::load_from_paths(paths, &tls.trust_domain, &tls.region)
+            .map_err(|e| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("failed to load worker mTLS SVID PEM files: {e}"),
+                )
+            })?;
+        validate_worker_leaf_identity(&loaded.local_svid, &tls.region)
             .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
 
         let expected_region = tls.region.clone();
-        let reloader = PemSvidReloader::from_loaded(paths, &loaded)
+        let reloader = loaded
+            .reloader()
             .with_expected_role(SvidRoleKind::Worker)
             .with_validator(move |leaf, _bundle| {
                 validate_worker_leaf_identity(&leaf.svid_id, &expected_region)
             });
 
-        let resolver = Arc::clone(reloader.resolver());
-        let trust_bundle = reloader.trust_bundle().clone();
+        let resolver = Arc::clone(&loaded.resolver);
+        let trust_bundle = loaded.trust_bundle.clone();
 
         let connector = WorkerMtlsConnector::new(
             &tls.trust_domain,
