@@ -1,0 +1,1089 @@
+use rvisor_infra_log::JobState;
+use rvisor_protocol::{JobRuntime, TenantId};
+
+use crate::function_store::MAX_FUNCTION_CAS_RETRIES;
+use crate::http::{HttpRequest, HttpResponse};
+use crate::json::{JsonObject, JsonValue};
+use crate::routes::{
+    ApiState, OPERATOR_TENANT_ID, backend_unavailable_response, get_non_null,
+    parse_json_body_object, parse_json_u32, require_authenticated, spec_store_unavailable,
+};
+use crate::tenancy::AuthIdentity;
+
+use super::admission::handle_admit_function;
+use super::cas_loop::{
+    HandlerStep, StepCas, compose_inline_spec, count_replica_states, query_live_replicas,
+    reserve_and_spawn_slots, resolve_intents, resolve_revision_spec_digest, run_handler_cas_loop,
+    terminate_stopping_replicas_in_rev, try_cas_step,
+};
+use super::json_codec::{
+    attach_cache_age, bad_request, entry_to_json, internal_error_response, not_found,
+    push_internal_entry_json, store_conflict_response, store_unavailable_response,
+};
+use super::model::{
+    CachedEntryLookup, FunctionPoolError, FunctionPoolRecord, FunctionPoolUpdate, TrackedReplica,
+    normalize_optional_string, parse_job_runtime, parse_job_tier,
+};
+use super::store::{apply_retire_to_entry, apply_rollback_to_entry, apply_update_to_entry};
+
+/// Dispatch `/v1/functions` and `/v1/functions/<name>`.
+pub(crate) fn dispatch_functions(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
+    }
+
+    if req.path == "/v1/functions" {
+        return match req.method.as_str() {
+            "POST" => handle_create_function(req, auth, state),
+            "GET" | "HEAD" => handle_list_functions(req, auth, state),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, HEAD, POST",
+            )
+            .with_header("Allow", "GET, HEAD, POST"),
+        };
+    }
+
+    let Some(rest) = req.path.strip_prefix("/v1/functions/") else {
+        return not_found("unknown route");
+    };
+    if rest.is_empty() {
+        return not_found("unknown function path");
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return not_found("unknown function path");
+    }
+
+    match segments.as_slice() {
+        [name] => match req.method.as_str() {
+            "GET" | "HEAD" => handle_get_function(req, auth, state, name),
+            "PATCH" => handle_patch_function(req, auth, state, name),
+            "DELETE" => handle_delete_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, HEAD, PATCH, DELETE",
+            )
+            .with_header("Allow", "GET, HEAD, PATCH, DELETE"),
+        },
+        [name, "status"] => match req.method.as_str() {
+            "GET" | "HEAD" => handle_get_function_status(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, HEAD",
+            )
+            .with_header("Allow", "GET, HEAD"),
+        },
+        [name, "rollback"] => match req.method.as_str() {
+            "POST" => handle_rollback_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
+        [name, "admissions"] => match req.method.as_str() {
+            "POST" => handle_admit_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
+        [name, "revisions", rev_str] => match req.method.as_str() {
+            "DELETE" => handle_retire_revision(req, auth, state, name, rev_str),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: DELETE",
+            )
+            .with_header("Allow", "DELETE"),
+        },
+        _ => not_found("unknown function path"),
+    }
+}
+
+/// Admin-only `GET /v1/internal/functions` discovery handler for `rvisor-infra-autoscaler`.
+///
+/// Caller has already been verified as `AuthIdentity::Admin` by
+/// `internal_ingress::dispatch_internal_admin`.
+pub(crate) fn handle_internal_list_functions(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use GET",
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+    let (entries, cache_age_ms) = state.functions.list_all_entries_cached();
+    let mut items = Vec::new();
+    for entry in entries {
+        push_internal_entry_json(&entry, &mut items);
+    }
+    let mut obj = JsonObject::new();
+    obj.insert("functions".into(), JsonValue::Array(items));
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
+}
+
+fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let runtime = match get_non_null(&obj, "runtime") {
+        None => JobRuntime::Rvisor,
+        Some(v) => match v
+            .as_str()
+            .ok_or_else(|| "`runtime` must be a string".to_owned())
+        {
+            Ok(s) => match parse_job_runtime(s) {
+                Ok(rt) => rt,
+                Err(msg) => return bad_request(&msg),
+            },
+            Err(msg) => return bad_request(&msg),
+        },
+    };
+
+    if runtime == JobRuntime::Bare && !matches!(auth, AuthIdentity::Admin) {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden_runtime",
+            "runtime `bare` runs without isolation and is restricted to the admin API key",
+        );
+    }
+
+    let body_tenant_id = match get_non_null(&obj, "tenant_id") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(tid) => Some(tid),
+            None => return bad_request("`tenant_id` must be a non-negative integer"),
+        },
+    };
+
+    let tenant_id = match auth {
+        AuthIdentity::Tenant(caller_tid) => {
+            if let Some(requested) = body_tenant_id
+                && requested != caller_tid
+            {
+                return HttpResponse::error(
+                    true,
+                    403,
+                    "Forbidden",
+                    "tenant_mismatch",
+                    "request tenant_id does not match authenticated API key tenant",
+                );
+            }
+            caller_tid
+        }
+        AuthIdentity::Admin => body_tenant_id.unwrap_or(OPERATOR_TENANT_ID),
+        AuthIdentity::Unauthenticated => {
+            return HttpResponse::error(
+                true,
+                401,
+                "Unauthorized",
+                "unauthorized",
+                "missing or invalid Authorization: Bearer <key>",
+            )
+            .with_header("WWW-Authenticate", "Bearer");
+        }
+    };
+
+    let Some(name) = get_non_null(&obj, "name").and_then(JsonValue::as_str) else {
+        return bad_request("`name` is required and must be a string");
+    };
+
+    let Some(queue_object_id) = get_non_null(&obj, "queue_object_id").and_then(JsonValue::as_u64)
+    else {
+        return bad_request("`queue_object_id` is required and must be a positive integer");
+    };
+
+    let mut rec = FunctionPoolRecord::new(tenant_id, name, queue_object_id);
+    rec.runtime = runtime;
+
+    if let Some(v) = get_non_null(&obj, "image") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`image` must be a string");
+        };
+        rec.image = Some(s.to_owned());
+    }
+    if let Some(v) = get_non_null(&obj, "spec_digest") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`spec_digest` must be a string");
+        };
+        rec.spec_digest = Some(s.to_owned());
+    }
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
+        Ok(Some((spec, digest))) => {
+            rec.spec_digest = Some(digest);
+            Some(spec)
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    if let Some(v) = get_non_null(&obj, "shape_class") {
+        match parse_json_u32(v, "shape_class") {
+            Ok(n) => rec.shape_class = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "cpu_millis") {
+        match parse_json_u32(v, "cpu_millis") {
+            Ok(n) => rec.cpu_millis = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "memory_mib") {
+        match parse_json_u32(v, "memory_mib") {
+            Ok(n) => rec.memory_mib = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "tier") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`tier` must be a string");
+        };
+        match parse_job_tier(s) {
+            Ok(t) => rec.tier = t,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "target_concurrency") {
+        match parse_json_u32(v, "target_concurrency") {
+            Ok(n) => {
+                rec.target_concurrency = n;
+                rec.max_concurrency = n;
+            }
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_concurrency") {
+        match parse_json_u32(v, "max_concurrency") {
+            Ok(n) => rec.max_concurrency = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "min_replicas") {
+        match parse_json_u32(v, "min_replicas") {
+            Ok(n) => rec.min_replicas = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_replicas") {
+        match parse_json_u32(v, "max_replicas") {
+            Ok(n) => rec.max_replicas = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "buffer_replicas") {
+        match parse_json_u32(v, "buffer_replicas") {
+            Ok(n) => rec.buffer_replicas = n,
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "scaleup_window_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`scaleup_window_ms` must be a non-negative integer");
+        };
+        rec.scaleup_window_ms = n;
+    }
+    if let Some(v) = get_non_null(&obj, "scaledown_window_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`scaledown_window_ms` must be a non-negative integer");
+        };
+        rec.scaledown_window_ms = n;
+    }
+    if let Some(v) = get_non_null(&obj, "stale_after_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`stale_after_ms` must be a positive integer");
+        };
+        rec.stale_after_ms = n;
+    }
+    if let Some(v) = get_non_null(&obj, "queue_age_target_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`queue_age_target_ms` must be a positive integer");
+        };
+        rec.queue_age_target_ms = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "max_queued") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`max_queued` must be a positive integer");
+        };
+        rec.max_queued = Some(n);
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(spec) = &inline_spec {
+        normalize_optional_string(&mut rec.image);
+        normalize_optional_string(&mut rec.spec_digest);
+        rec.revision = 1;
+        if let Err(err) = rec.validate() {
+            return map_store_error(err);
+        }
+        if state.functions.get(tenant_id, name).is_some() {
+            return map_store_error(FunctionPoolError::AlreadyExists {
+                tenant_id,
+                name: rec.name,
+            });
+        }
+        if let Some(specs) = &state.spec_store
+            && let Err(err) = specs.put(spec)
+        {
+            return spec_store_unavailable(&err, true);
+        }
+    }
+
+    match state.functions.create_entry(rec) {
+        Ok(created) => HttpResponse::json(201, "Created", &entry_to_json(&created)),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let (entries, cache_age_ms) = match auth {
+        AuthIdentity::Tenant(tid) => state.functions.list_entries_for_tenant_cached(tid),
+        AuthIdentity::Admin => match parse_optional_query_tenant_id(req) {
+            Ok(Some(tid)) => state.functions.list_entries_for_tenant_cached(tid),
+            Ok(None) => state.functions.list_all_entries_cached(),
+            Err(resp) => return resp,
+        },
+        AuthIdentity::Unauthenticated => {
+            return HttpResponse::error(
+                true,
+                401,
+                "Unauthorized",
+                "unauthorized",
+                "missing or invalid Authorization: Bearer <key>",
+            )
+            .with_header("WWW-Authenticate", "Bearer");
+        }
+    };
+
+    let items: Vec<JsonValue> = entries.iter().map(entry_to_json).collect();
+    let mut obj = JsonObject::new();
+    obj.insert("functions".into(), JsonValue::Array(items));
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
+}
+
+fn handle_get_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let resp = match lookup {
+        CachedEntryLookup::Found(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
+        CachedEntryLookup::Missing => not_found("function pool not found"),
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
+    };
+    attach_cache_age(resp, cache_age_ms)
+}
+
+fn handle_get_function_status(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let mut entry = match lookup {
+        CachedEntryLookup::Found(entry) => *entry,
+        CachedEntryLookup::Missing => {
+            return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+        }
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
+    };
+
+    if cache_age_ms.is_none() && entry.has_unresolved_intents() {
+        let lock = state.functions.lock_function(tenant_id, name);
+        let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_intents(state, tenant_id, name) {
+            Ok(Some(resolved)) => entry = resolved.entry,
+            Ok(None) => return not_found("function pool not found"),
+            Err(_) => {}
+        }
+    }
+
+    let mut rev_items = Vec::with_capacity(entry.revisions.len());
+    for rev in entry.revisions.values() {
+        let mut live = Vec::with_capacity(rev.replicas.len());
+        let mut exited = Vec::new();
+        for &rep in &rev.replicas {
+            let status = match state.backend.query_job(rep.job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found || status.state == JobState::Exited {
+                exited.push(rep.job_id);
+                continue;
+            }
+            let is_ready = status.ready || status.state == JobState::Running;
+            live.push((rep, Some(is_ready)));
+        }
+        state.functions.prune_exited_replicas_best_effort(
+            tenant_id,
+            name,
+            rev.meta.revision,
+            &exited,
+        );
+
+        let (starting, ready, stopping) = count_replica_states(&live);
+        let mut item = JsonObject::new();
+        item.insert("revision".into(), JsonValue::from(rev.meta.revision));
+        item.insert(
+            "current".into(),
+            JsonValue::from(rev.meta.revision == entry.current.revision),
+        );
+        item.insert("desired".into(), JsonValue::from(rev.desired_replicas));
+        item.insert("starting".into(), JsonValue::from(starting));
+        item.insert("ready".into(), JsonValue::from(ready));
+        item.insert("stopping".into(), JsonValue::from(stopping));
+        let (accepted, rejected) =
+            state
+                .functions
+                .get_admission_counters(tenant_id, name, rev.meta.revision);
+        item.insert("accepted".into(), JsonValue::from(accepted));
+        item.insert("rejected".into(), JsonValue::from(rejected));
+        match state
+            .functions
+            .get_last_sample(tenant_id, name, rev.meta.revision)
+        {
+            Some(s) => {
+                item.insert("queued".into(), JsonValue::from(s.queued));
+                item.insert("in_flight".into(), JsonValue::from(s.in_flight));
+                item.insert(
+                    "oldest_queued_age_ms".into(),
+                    JsonValue::from(s.oldest_queued_age_ms),
+                );
+                item.insert(
+                    "sampled_at_unix_ms".into(),
+                    JsonValue::from(s.sampled_at_unix_ms),
+                );
+            }
+            None => {
+                item.insert("queued".into(), JsonValue::Null);
+                item.insert("in_flight".into(), JsonValue::Null);
+                item.insert("oldest_queued_age_ms".into(), JsonValue::Null);
+                item.insert("sampled_at_unix_ms".into(), JsonValue::Null);
+            }
+        }
+        rev_items.push(JsonValue::Object(item));
+    }
+
+    let mut obj = JsonObject::new();
+    obj.insert("name".into(), JsonValue::from(entry.current.name.as_str()));
+    obj.insert("revisions".into(), JsonValue::Array(rev_items));
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
+}
+
+fn handle_patch_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    if obj.contains_key("name") {
+        return bad_request("`name` is immutable and cannot be patched");
+    }
+    if obj.contains_key("runtime") {
+        return bad_request("`runtime` is immutable and cannot be patched");
+    }
+    if obj.contains_key("tenant_id") {
+        return bad_request("`tenant_id` is immutable and cannot be patched");
+    }
+
+    let mut patch = FunctionPoolUpdate::default();
+
+    if let Some(v) = obj.get("image") {
+        if v.is_null() {
+            patch.image = Some(None);
+        } else if let Some(s) = v.as_str() {
+            patch.image = Some(Some(s.to_owned()));
+        } else {
+            return bad_request("`image` must be a string or null");
+        }
+    }
+    if let Some(v) = obj.get("spec_digest") {
+        if v.is_null() {
+            patch.spec_digest = Some(None);
+        } else if let Some(s) = v.as_str() {
+            patch.spec_digest = Some(Some(s.to_owned()));
+        } else {
+            return bad_request("`spec_digest` must be a string or null");
+        }
+    }
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
+        Ok(Some((spec, digest))) => {
+            patch.spec_digest = Some(Some(digest));
+            Some(spec)
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    if let Some(v) = get_non_null(&obj, "queue_object_id") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`queue_object_id` must be a positive integer");
+        };
+        patch.queue_object_id = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "expected_revision") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`expected_revision` must be a non-negative integer");
+        };
+        patch.expected_revision = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "shape_class") {
+        match parse_json_u32(v, "shape_class") {
+            Ok(n) => patch.shape_class = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "cpu_millis") {
+        match parse_json_u32(v, "cpu_millis") {
+            Ok(n) => patch.cpu_millis = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "memory_mib") {
+        match parse_json_u32(v, "memory_mib") {
+            Ok(n) => patch.memory_mib = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "tier") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`tier` must be a string");
+        };
+        match parse_job_tier(s) {
+            Ok(t) => patch.tier = Some(t),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "target_concurrency") {
+        match parse_json_u32(v, "target_concurrency") {
+            Ok(n) => patch.target_concurrency = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_concurrency") {
+        match parse_json_u32(v, "max_concurrency") {
+            Ok(n) => patch.max_concurrency = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "min_replicas") {
+        match parse_json_u32(v, "min_replicas") {
+            Ok(n) => patch.min_replicas = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_replicas") {
+        match parse_json_u32(v, "max_replicas") {
+            Ok(n) => patch.max_replicas = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "buffer_replicas") {
+        match parse_json_u32(v, "buffer_replicas") {
+            Ok(n) => patch.buffer_replicas = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "scaleup_window_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`scaleup_window_ms` must be a non-negative integer");
+        };
+        patch.scaleup_window_ms = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "scaledown_window_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`scaledown_window_ms` must be a non-negative integer");
+        };
+        patch.scaledown_window_ms = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "stale_after_ms") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`stale_after_ms` must be a positive integer");
+        };
+        patch.stale_after_ms = Some(n);
+    }
+    if let Some(v) = obj.get("queue_age_target_ms") {
+        if v.is_null() {
+            patch.queue_age_target_ms = Some(None);
+        } else if let Some(n) = v.as_u64() {
+            patch.queue_age_target_ms = Some(Some(n));
+        } else {
+            return bad_request("`queue_age_target_ms` must be a positive integer or null");
+        }
+    }
+    if let Some(v) = obj.get("max_queued") {
+        if v.is_null() {
+            patch.max_queued = Some(None);
+        } else if let Some(n) = v.as_u64() {
+            patch.max_queued = Some(Some(n));
+        } else {
+            return bad_request("`max_queued` must be a positive integer or null");
+        }
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let existing = match resolve_intents(state, tenant_id, name) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return not_found("function pool not found"),
+        Err(resp) => return resp,
+    };
+
+    if let Some(spec) = &inline_spec {
+        if let Err(err) = apply_update_to_entry(&existing.entry, &patch) {
+            return map_store_error(err);
+        }
+        if let Some(specs) = &state.spec_store
+            && let Err(err) = specs.put(spec)
+        {
+            return spec_store_unavailable(&err, true);
+        }
+    }
+
+    match state.functions.update_entry(tenant_id, name, patch) {
+        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn handle_rollback_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let Some(revision) = get_non_null(&obj, "revision").and_then(JsonValue::as_u64) else {
+        return bad_request("`revision` is required and must be >= 1");
+    };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut skipped_slots: u32 = 0;
+
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries rolling back function",
+        |loaded| {
+            let entry = &loaded.entry;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
+            if entry.current.revision == revision {
+                return Ok(HandlerStep::Done(HttpResponse::json(
+                    200,
+                    "OK",
+                    &entry_to_json(entry),
+                )));
+            }
+
+            let mut pruned_replicas: Option<Vec<TrackedReplica>> = None;
+            if entry.current.min_replicas > 0 {
+                let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+                let (live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
+                let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                if entry.current.min_replicas > active_count {
+                    let min_replicas = entry.current.min_replicas;
+                    let target_desired = stored_rev.desired_replicas.max(min_replicas);
+                    let needed = (min_replicas - active_count) as usize;
+                    let Some(outcome) = reserve_and_spawn_slots(
+                        state,
+                        tenant_id,
+                        name,
+                        revision,
+                        &loaded,
+                        live.iter().map(|(r, _)| *r).collect(),
+                        target_desired,
+                        true,
+                        needed,
+                        spec_digest,
+                        &mut skipped_slots,
+                        |done_entry, active_after| {
+                            if active_after >= min_replicas {
+                                apply_rollback_to_entry(done_entry, revision)
+                                    .map(Some)
+                                    .map_err(map_store_error)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?
+                    else {
+                        return Ok(HandlerStep::RetryCas);
+                    };
+                    if outcome.finished {
+                        return Ok(HandlerStep::Done(HttpResponse::json(
+                            200,
+                            "OK",
+                            &entry_to_json(&outcome.entry),
+                        )));
+                    }
+                    return Ok(HandlerStep::Continue);
+                }
+                if !exited.is_empty() {
+                    pruned_replicas = Some(live.iter().map(|(r, _)| *r).collect());
+                }
+            }
+
+            let mut base = entry.clone();
+            if let Some(kept) = pruned_replicas
+                && let Some(rev_mut) = base.revisions.get_mut(&revision)
+            {
+                rev_mut.replicas = kept;
+            }
+            let candidate = apply_rollback_to_entry(&base, revision).map_err(map_store_error)?;
+            if matches!(
+                try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                StepCas::Mismatch(_)
+            ) {
+                return Ok(HandlerStep::RetryCas);
+            }
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &entry_to_json(&candidate),
+            )))
+        },
+    )
+}
+
+fn handle_retire_revision(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+    rev_str: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    if !rev_str.bytes().all(|b| b.is_ascii_digit()) {
+        return bad_request(&format!("invalid revision `{rev_str}`"));
+    }
+    let Ok(revision) = rev_str.parse::<u64>() else {
+        return bad_request(&format!("invalid revision `{rev_str}`"));
+    };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cas_conflicts = 0usize;
+    loop {
+        let fresh = match state.functions.load_entry_fresh(tenant_id, name) {
+            Ok(Some(l)) => l,
+            Ok(None) => return not_found("function pool not found"),
+            Err(err) => return map_store_error(err),
+        };
+        // Check on the freshly loaded entry before any effect (resolve, terminate, or CAS).
+        if fresh.entry.current.revision == revision {
+            return bad_request(&format!("cannot retire current revision {revision}"));
+        }
+        if !fresh.entry.revisions.contains_key(&revision) {
+            return not_found("function revision not found");
+        }
+
+        let loaded = if fresh.entry.has_unresolved_intents() {
+            match resolve_intents(state, tenant_id, name) {
+                Ok(Some(l)) => l,
+                Ok(None) => return not_found("function pool not found"),
+                Err(resp) => return resp,
+            }
+        } else {
+            fresh
+        };
+
+        let entry = &loaded.entry;
+        if entry.current.revision == revision {
+            return bad_request(&format!("cannot retire current revision {revision}"));
+        }
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            return not_found("function revision not found");
+        };
+
+        let (expected_raw, base_entry) = if stored_rev.replicas.iter().any(|r| !r.stopping) {
+            // Step (a): mark every replica on this revision `stopping` with desired 0 before terminating.
+            let mut intent_entry = entry.clone();
+            if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
+                rev_mut.desired_replicas = 0;
+                for rep in &mut rev_mut.replicas {
+                    if !rep.stopping {
+                        rep.stopping = true;
+                        rep.terminate_delivered = false;
+                    }
+                }
+            }
+            let intent_raw =
+                match try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry)) {
+                    Ok(StepCas::Ok(Some(raw))) => raw,
+                    Ok(StepCas::Ok(None)) => unreachable!(),
+                    Ok(StepCas::Mismatch(_)) => {
+                        cas_conflicts += 1;
+                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                            return store_conflict_response(
+                                "exhausted compare-and-set retries retiring revision",
+                            );
+                        }
+                        continue;
+                    }
+                    Err(resp) => return resp,
+                };
+
+            // Step (b): terminate all undelivered stopping replicas newest-first.
+            let mut progress_entry = intent_entry.clone();
+            if let Some(rev_mut) = progress_entry.revisions.get_mut(&revision)
+                && let Some(err_resp) = terminate_stopping_replicas_in_rev(state, rev_mut, auth)
+            {
+                if progress_entry != intent_entry {
+                    let _ = state.functions.cas_entry(
+                        tenant_id,
+                        name,
+                        Some(&intent_raw),
+                        Some(&progress_entry),
+                    );
+                }
+                return err_resp;
+            }
+            (intent_raw, intent_entry)
+        } else {
+            (loaded.raw, loaded.entry)
+        };
+
+        // Step (c): remove the revision against an entry with no pending slots or unhandled replicas.
+        let candidate = match apply_retire_to_entry(&base_entry, revision) {
+            Ok(c) => c,
+            Err(err) => return map_store_error(err),
+        };
+        match try_cas_step(state, tenant_id, name, &expected_raw, Some(&candidate)) {
+            Ok(StepCas::Ok(_)) => {}
+            Ok(StepCas::Mismatch(_)) => {
+                cas_conflicts += 1;
+                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                    return store_conflict_response(
+                        "exhausted compare-and-set retries retiring revision",
+                    );
+                }
+                continue;
+            }
+            Err(resp) => return resp,
+        }
+        state
+            .functions
+            .remove_last_sample(tenant_id, name, revision);
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(true));
+        obj.insert("name".into(), JsonValue::from(name));
+        obj.insert("revision".into(), JsonValue::from(revision));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+}
+
+pub(super) fn map_store_error(err: FunctionPoolError) -> HttpResponse {
+    match err {
+        FunctionPoolError::NotFound => not_found("function pool not found"),
+        FunctionPoolError::InvalidInput(msg) => bad_request(&msg),
+        err @ FunctionPoolError::AlreadyExists { .. } => {
+            HttpResponse::error(true, 409, "Conflict", "already_exists", &err.to_string())
+        }
+        err @ FunctionPoolError::RevisionConflict { .. } => {
+            HttpResponse::error(true, 409, "Conflict", "revision_conflict", &err.to_string())
+        }
+        FunctionPoolError::Unavailable(msg) => store_unavailable_response(&msg),
+        FunctionPoolError::Conflict(msg) => store_conflict_response(&msg),
+        FunctionPoolError::Internal(msg) => internal_error_response(&msg),
+    }
+}
+
+fn handle_delete_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries deleting function",
+        |loaded| {
+            let entry = &loaded.entry;
+            let needs_stop = entry
+                .revisions
+                .values()
+                .any(|rev| rev.replicas.iter().any(|r| !r.stopping));
+            let expected_raw = if needs_stop {
+                // Step (a): set every revision's desired to 0 and mark every replica `stopping`.
+                let mut intent_entry = entry.clone();
+                for rev_mut in intent_entry.revisions.values_mut() {
+                    rev_mut.desired_replicas = 0;
+                    for rep in &mut rev_mut.replicas {
+                        if !rep.stopping {
+                            rep.stopping = true;
+                            rep.terminate_delivered = false;
+                        }
+                    }
+                }
+                let StepCas::Ok(Some(intent_raw)) =
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry))?
+                else {
+                    return Ok(HandlerStep::RetryCas);
+                };
+
+                // Step (b): terminate all undelivered stopping replicas newest-first.
+                let mut progress_entry = intent_entry.clone();
+                for rev_mut in progress_entry.revisions.values_mut() {
+                    if let Some(err_resp) = terminate_stopping_replicas_in_rev(state, rev_mut, auth)
+                    {
+                        if progress_entry != intent_entry {
+                            let _ = state.functions.cas_entry(
+                                tenant_id,
+                                name,
+                                Some(&intent_raw),
+                                Some(&progress_entry),
+                            );
+                        }
+                        return Err(err_resp);
+                    }
+                }
+                intent_raw
+            } else {
+                loaded.raw
+            };
+
+            // Step (c): delete the entry against an entry with no pending slots or unhandled replicas.
+            if matches!(
+                try_cas_step(state, tenant_id, name, &expected_raw, None)?,
+                StepCas::Mismatch(_)
+            ) {
+                return Ok(HandlerStep::RetryCas);
+            }
+            state.functions.remove_all_last_samples(tenant_id, name);
+            let mut obj = JsonObject::new();
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("name".into(), JsonValue::from(name));
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &JsonValue::Object(obj),
+            )))
+        },
+    )
+}
+
+pub(super) fn resolve_target_tenant(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+) -> Result<TenantId, HttpResponse> {
+    match auth {
+        AuthIdentity::Tenant(tid) => Ok(tid),
+        AuthIdentity::Admin => {
+            Ok(parse_optional_query_tenant_id(req)?.unwrap_or(OPERATOR_TENANT_ID))
+        }
+        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
+            true,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid Authorization: Bearer <key>",
+        )
+        .with_header("WWW-Authenticate", "Bearer")),
+    }
+}
+
+fn parse_optional_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResponse> {
+    let Some(raw) = req.query_param("tenant_id") else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<TenantId>()
+        .map(Some)
+        .map_err(|_| bad_request(&format!("invalid `tenant_id` query parameter `{raw}`")))
+}
