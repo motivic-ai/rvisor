@@ -44,10 +44,6 @@ pub const EXPECTED_KIND_HEADER: &str = "X-Rvisor-Kind";
 
 /// HTTP response header returning the authenticated session identifier.
 pub const RESP_SESSION_ID_HEADER: &str = "X-Rvisor-Session-Id";
-/// HTTP response header returning the sandbox's derived control-plane IPv6 address.
-pub const RESP_CONTROL_IPV6_HEADER: &str = "X-Rvisor-Control-Ipv6";
-/// HTTP response header returning the active placement epoch.
-pub const RESP_PLACEMENT_EPOCH_HEADER: &str = "X-Rvisor-Placement-Epoch";
 /// HTTP response header returning the server's highest contiguous received client byte offset.
 pub const RESP_SERVER_ACK_OFFSET_HEADER: &str = "X-Rvisor-Server-Ack-Offset";
 /// HTTP response header returning the server's outbound replay start offset.
@@ -1024,11 +1020,9 @@ fn handle_attach_session(
                  Upgrade: rvisor-attach\r\n\
                  Connection: Upgrade\r\n\
                  {RESP_SESSION_ID_HEADER}: {}\r\n\
-                 {RESP_CONTROL_IPV6_HEADER}: {control_ipv6}\r\n\
-                 {RESP_PLACEMENT_EPOCH_HEADER}: {}\r\n\
                  {RESP_SERVER_ACK_OFFSET_HEADER}: {server_ack_offset}\r\n\
                  {RESP_SERVER_SEND_OFFSET_HEADER}: {server_send_offset}\r\n\r\n",
-                claims.session_id, loc.epoch.0
+                claims.session_id
             );
             if client.write_all(resp.as_bytes()).is_err() || client.flush().is_err() {
                 return;
@@ -1195,8 +1189,8 @@ fn handle_attach_session(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttachHandshakeAck {
     pub session_id: u128,
-    pub control_ipv6: Ipv6Addr,
-    pub epoch: PlacementEpoch,
+    pub control_ipv6: Option<Ipv6Addr>,
+    pub epoch: Option<PlacementEpoch>,
     pub server_ack_offset: u64,
     pub server_send_offset: u64,
 }
@@ -1322,8 +1316,8 @@ impl DirectAttachClient {
                         epoch,
                     } => AttachHandshakeAck {
                         session_id,
-                        control_ipv6,
-                        epoch,
+                        control_ipv6: Some(control_ipv6),
+                        epoch: Some(epoch),
                         server_ack_offset,
                         server_send_offset,
                     },
@@ -1546,7 +1540,7 @@ impl<R: Read> Read for PrefixedReader<'_, R> {
 }
 
 fn read_http_upgrade_response(
-    sock: &mut TcpStream,
+    sock: &mut impl Read,
 ) -> Result<(AttachHandshakeAck, Vec<u8>), DirectAttachError> {
     let mut buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 1024];
@@ -1598,8 +1592,6 @@ fn read_http_upgrade_response(
     }
 
     let mut session_id: Option<u128> = None;
-    let mut control_ipv6: Option<Ipv6Addr> = None;
-    let mut epoch: Option<PlacementEpoch> = None;
     let mut server_ack_offset: u64 = 0;
     let mut server_send_offset: u64 = 0;
 
@@ -1611,10 +1603,6 @@ fn read_http_upgrade_response(
         let val = val.trim();
         if name.eq_ignore_ascii_case(RESP_SESSION_ID_HEADER) {
             session_id = val.parse::<u128>().ok();
-        } else if name.eq_ignore_ascii_case(RESP_CONTROL_IPV6_HEADER) {
-            control_ipv6 = val.parse::<Ipv6Addr>().ok();
-        } else if name.eq_ignore_ascii_case(RESP_PLACEMENT_EPOCH_HEADER) {
-            epoch = val.parse::<u64>().ok().map(PlacementEpoch);
         } else if name.eq_ignore_ascii_case(RESP_SERVER_ACK_OFFSET_HEADER) {
             server_ack_offset = val.parse::<u64>().unwrap_or(0);
         } else if name.eq_ignore_ascii_case(RESP_SERVER_SEND_OFFSET_HEADER) {
@@ -1626,12 +1614,8 @@ fn read_http_upgrade_response(
         session_id: session_id.ok_or(DirectAttachError::Stream(
             ControlStreamError::MalformedFrame,
         ))?,
-        control_ipv6: control_ipv6.ok_or(DirectAttachError::Stream(
-            ControlStreamError::MalformedFrame,
-        ))?,
-        epoch: epoch.ok_or(DirectAttachError::Stream(
-            ControlStreamError::MalformedFrame,
-        ))?,
+        control_ipv6: None,
+        epoch: None,
         server_ack_offset,
         server_send_offset,
     };
@@ -1662,5 +1646,25 @@ mod tests {
         // Evicts session 1 because cap == 2.
         assert_eq!(tr.record(3, PlacementEpoch(1), a1), (false, false));
         assert_eq!(tr.record(1, PlacementEpoch(2), a2), (false, false));
+    }
+
+    #[test]
+    fn http_upgrade_response_parses_without_internal_headers() {
+        let raw = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: rvisor-attach\r\n\
+             Connection: Upgrade\r\n\
+             {RESP_SESSION_ID_HEADER}: 42\r\n\
+             {RESP_SERVER_ACK_OFFSET_HEADER}: 10\r\n\
+             {RESP_SERVER_SEND_OFFSET_HEADER}: 20\r\n\r\n"
+        );
+        let mut cursor = io::Cursor::new(raw.as_bytes());
+        let (ack, leftover) = read_http_upgrade_response(&mut cursor).unwrap();
+        assert_eq!(ack.session_id, 42);
+        assert_eq!(ack.control_ipv6, None);
+        assert_eq!(ack.epoch, None);
+        assert_eq!(ack.server_ack_offset, 10);
+        assert_eq!(ack.server_send_offset, 20);
+        assert!(leftover.is_empty());
     }
 }

@@ -664,47 +664,50 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     let epoch = PlacementEpoch(99);
     let payload = b"bit-for-bit canonical RVTN wire parity payload";
 
-    // 1. Header parity for both version N (2) and N - 1 (1)
-    for version in [1u8, 2u8] {
-        let mut sw_hdr = SwitchTunnelHeader::data(
-            job_id,
-            network_id,
-            epoch,
-            1,
-            2,
-            SwitchTunnelFlags::DEDICATED_INGRESS
-                .union(SwitchTunnelFlags::EGRESS_RETURN)
-                .union(SwitchTunnelFlags::CONTROL_ENDPOINT)
-                .union(SwitchTunnelFlags::EGRESS_OUTBOUND)
-                .union(SwitchTunnelFlags::EDGE_INGRESS),
-            payload.len() as u32,
-        );
-        sw_hdr.version = version;
+    // 1. Header parity for canonical RVTN v2 (and edge rejects v1).
+    let sw_hdr = SwitchTunnelHeader::data(
+        job_id,
+        network_id,
+        epoch,
+        1,
+        2,
+        SwitchTunnelFlags::DEDICATED_INGRESS
+            .union(SwitchTunnelFlags::EGRESS_RETURN)
+            .union(SwitchTunnelFlags::CONTROL_ENDPOINT)
+            .union(SwitchTunnelFlags::EGRESS_OUTBOUND)
+            .union(SwitchTunnelFlags::EDGE_INGRESS),
+        payload.len() as u32,
+    );
 
-        let mut edge_hdr = EdgeTunnelHeader::data(
-            job_id,
-            network_id,
-            epoch,
-            1,
-            2,
-            EdgeTunnelFlags::DEDICATED_INGRESS
-                .union(EdgeTunnelFlags::EGRESS_RETURN)
-                .union(EdgeTunnelFlags::CONTROL_ENDPOINT)
-                .union(EdgeTunnelFlags::EGRESS_OUTBOUND)
-                .union(EdgeTunnelFlags::EDGE_INGRESS),
-            payload.len() as u32,
-        );
-        edge_hdr.version = version;
+    let edge_hdr = EdgeTunnelHeader::data(
+        job_id,
+        network_id,
+        epoch,
+        1,
+        2,
+        EdgeTunnelFlags::DEDICATED_INGRESS
+            .union(EdgeTunnelFlags::EGRESS_RETURN)
+            .union(EdgeTunnelFlags::CONTROL_ENDPOINT)
+            .union(EdgeTunnelFlags::EGRESS_OUTBOUND)
+            .union(EdgeTunnelFlags::EDGE_INGRESS),
+        payload.len() as u32,
+    );
 
-        let sw_raw = sw_hdr.encode().unwrap();
-        let edge_raw = edge_hdr.encode().unwrap();
-        assert_eq!(
-            sw_raw, edge_raw,
-            "48-byte TunnelHeader must match bit-for-bit (v{version})"
-        );
-        assert_eq!(SwitchTunnelHeader::decode(&edge_raw).unwrap(), sw_hdr);
-        assert_eq!(EdgeTunnelHeader::decode(&sw_raw).unwrap(), edge_hdr);
-    }
+    let sw_raw = sw_hdr.encode().unwrap();
+    let edge_raw = edge_hdr.encode().unwrap();
+    assert_eq!(
+        sw_raw, edge_raw,
+        "48-byte TunnelHeader must match bit-for-bit (v2)"
+    );
+    assert_eq!(SwitchTunnelHeader::decode(&edge_raw).unwrap(), sw_hdr);
+    assert_eq!(EdgeTunnelHeader::decode(&sw_raw).unwrap(), edge_hdr);
+
+    let mut raw_v1 = edge_raw;
+    raw_v1[4] = 1;
+    assert_eq!(
+        EdgeTunnelHeader::decode(&raw_v1),
+        Err(rvisor_protocol::WireError::UnsupportedVersion(1))
+    );
 
     assert_eq!(
         rvisor_worker_switch::DEFAULT_EDGE_INGRESS_PREFIX,

@@ -12,7 +12,7 @@ pub(super) struct ServiceRouterTun {
     pub(super) node: crate::tun_uplink::EdgeTunNode,
 }
 
-const CREDENTIAL_ERROR: &str = "--tun requires a well-formed API credential from --router-token or --api-token or --api-token-file";
+const CREDENTIAL_ERROR: &str = "--tun requires a well-formed API credential from --router-token-file, --api-key-file, --api-token-file, RVISOR_ROUTER_TOKEN, or RVISOR_API_KEY";
 
 pub(super) struct TunOptions<'a> {
     name: &'a str,
@@ -23,8 +23,8 @@ pub(super) struct TunOptions<'a> {
 }
 
 impl<'a> TunOptions<'a> {
-    pub(super) fn parse(
-        options: &[super::ServiceRouterOption<'a>],
+    pub(crate) fn parse(
+        options: &[crate::cli::ServiceRouterOption<'a>],
     ) -> Result<Option<Self>, String> {
         let mut name = None;
         let mut bind = None;

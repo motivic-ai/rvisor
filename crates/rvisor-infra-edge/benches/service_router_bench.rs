@@ -832,10 +832,13 @@ async fn bench_scale_from_zero_50ms(
                 service_id: format!("bench-s0-{s_idx}"),
                 tenant_id: 1,
                 worker_threads: 1,
-                tls: Some(ServiceTlsConfig::local_der(
-                    vec![tls.leaf_cert_der.clone()],
-                    tls.key_pkcs8_der.clone(),
-                )),
+                tls: Some(
+                    ServiceTlsConfig::local_der(
+                        vec![tls.leaf_cert_der.clone()],
+                        tls.key_pkcs8_der.clone(),
+                    )
+                    .with_service_domain("apps.rvisor.test"),
+                ),
                 upstream_h2_prior_knowledge: true,
                 scale_from_zero: Some((coord, wakeup as Arc<dyn ReplicaWakeup>)),
                 ..ServiceRouterConfig::default()
@@ -917,10 +920,13 @@ async fn run_one_trial(
             service_id: "bench-svc-router".into(),
             tenant_id: 1,
             worker_threads: 1,
-            tls: Some(ServiceTlsConfig::local_der(
-                vec![tls.leaf_cert_der.clone()],
-                tls.key_pkcs8_der.clone(),
-            )),
+            tls: Some(
+                ServiceTlsConfig::local_der(
+                    vec![tls.leaf_cert_der.clone()],
+                    tls.key_pkcs8_der.clone(),
+                )
+                .with_service_domain("apps.rvisor.test"),
+            ),
             upstream_h2_prior_knowledge: true,
             ..ServiceRouterConfig::default()
         },
@@ -2404,10 +2410,13 @@ fn run_remote_signer_bench() -> Result<(), Box<dyn std::error::Error>> {
                     service_id: "bench-remote-signer-local".into(),
                     tenant_id: 1,
                     worker_threads: cfg.router_threads,
-                    tls: Some(ServiceTlsConfig::local_der(
-                        local_cert_chain_der.clone(),
-                        local_key_der.clone(),
-                    )),
+                    tls: Some(
+                        ServiceTlsConfig::local_der(
+                            local_cert_chain_der.clone(),
+                            local_key_der.clone(),
+                        )
+                        .with_service_domain(REMOTE_SIGNER_APPS_DOMAIN),
+                    ),
                     upstream_h2_prior_knowledge: true,
                     ..ServiceRouterConfig::default()
                 },

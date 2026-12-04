@@ -81,3 +81,11 @@ harness = false
 [[bench]]
 name = "relay_envelope"
 harness = false
+
+[[bench]]
+name = "t10_port_blocks"
+harness = false
+
+[[bench]]
+name = "router_sni_bench"
+harness = false

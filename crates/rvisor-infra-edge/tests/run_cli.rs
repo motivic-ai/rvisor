@@ -104,3 +104,17 @@ fn run_accepts_loopback_ipv6_tunnel() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains(" tunnel=[::1]:"), "{stdout}");
 }
+
+#[test]
+fn version_flags_print_binary_version_tag() {
+    let expected = format!("rvisor-infra-edge {}", rvisor_protocol::BINARY_VERSION_TAG);
+    for flag in ["-V", "--version"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.trim(), expected);
+    }
+}

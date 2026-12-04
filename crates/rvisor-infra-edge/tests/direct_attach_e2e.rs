@@ -153,8 +153,8 @@ fn happy_path_interactive_pty_and_exec_direct_attach() {
         .connect(proxy.local_addr())
         .expect("connect pty over HTTP upgrade");
     assert_eq!(ack.session_id, pty_sid);
-    assert_eq!(ack.control_ipv6, expected_ipv6);
-    assert_eq!(ack.epoch, epoch);
+    assert_eq!(ack.control_ipv6, None);
+    assert_eq!(ack.epoch, None);
 
     pty_client.resize_pty(120, 40).expect("resize pty");
     pty_client.send_bytes(b"echo hello-pty\n").expect("send");
@@ -195,8 +195,8 @@ fn happy_path_interactive_pty_and_exec_direct_attach() {
         .connect(proxy.local_addr())
         .expect("connect exec over raw framed");
     assert_eq!(ack2.session_id, exec_sid);
-    assert_eq!(ack2.control_ipv6, expected_ipv6);
-    assert_eq!(ack2.epoch, epoch);
+    assert_eq!(ack2.control_ipv6, Some(expected_ipv6));
+    assert_eq!(ack2.epoch, Some(epoch));
 
     exec_client.send_bytes(b"uname -a\n").expect("send exec");
     let echoed2 = exec_client
@@ -569,7 +569,8 @@ fn live_sandbox_move_cutover_resumes_exact_offset_and_rejects_stale_epoch() {
     let ack1 = client
         .connect(proxy.local_addr())
         .expect("connect on epoch 1");
-    assert_eq!(ack1.epoch, epoch1);
+    assert_eq!(ack1.session_id, session_id);
+    assert_eq!(ack1.epoch, None);
 
     let pre_move = b"before-move-stream-data|";
     client.send_bytes(pre_move).expect("send pre_move");
@@ -623,11 +624,9 @@ fn live_sandbox_move_cutover_resumes_exact_offset_and_rejects_stale_epoch() {
     let ack2 = client
         .connect(proxy.local_addr())
         .expect("reconnect on epoch 2");
-    assert_eq!(ack2.epoch, epoch2);
-    assert_eq!(
-        ack2.control_ipv6,
-        derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, job_id)
-    );
+    assert_eq!(ack2.session_id, session_id);
+    assert_eq!(ack2.epoch, None);
+    assert_eq!(ack2.control_ipv6, None);
 
     let resumed = client
         .recv_exact_output(during_move_output.len() + post_move.len())
@@ -751,7 +750,7 @@ fn cli_attach_proxy_subprocess_smoke_test() {
     );
     let ack = client.connect(proxy_addr).expect("connect to cli proxy");
     assert_eq!(ack.session_id, session_id);
-    assert_eq!(ack.epoch, epoch);
+    assert_eq!(ack.epoch, None);
 
     client.send_bytes(b"cli-smoke-ping\n").expect("send");
     let got = client
@@ -1038,4 +1037,83 @@ fn shutdown_returns_promptly_while_client_mid_handshake() {
     );
     drop(http_stalled);
     drop(raw_stalled);
+}
+
+#[test]
+fn http_upgrade_101_omits_internal_control_and_epoch_headers() {
+    let key = AttachTicketKeyPair::generate(1).expect("gen key");
+    let issuer = AttachTicketIssuer::new(key.clone());
+    let verifier = Arc::new(AttachTicketVerifier::new([key.public_key()]));
+
+    let job_id = JobId::new(4, 9001);
+    let epoch = PlacementEpoch(7);
+    let session_id: u128 = 0xaaaa_bbbb_cccc_dddd;
+
+    let warden = WardenControlEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        DEFAULT_CONTROL_PREFIX_48,
+        epoch,
+        DEFAULT_MAX_REPLAY_BYTES,
+        true,
+    )
+    .expect("start warden");
+
+    let dir = Arc::new(InMemoryDirectory::new(64, 64));
+    register_sandbox(&dir, job_id, 1, warden.local_addr(), epoch);
+
+    let proxy = AttachProxy::start(AttachProxyConfig::default(), verifier, dir)
+        .expect("start attach proxy");
+
+    let ticket = issuer
+        .issue(&AttachTicketClaims::with_default_ttl(
+            job_id,
+            1,
+            epoch,
+            AttachTicketKind::Pty,
+            session_id,
+            proxy.local_addr().to_string(),
+            now_unix_ms(),
+        ))
+        .expect("issue ticket");
+
+    let mut sock = TcpStream::connect(proxy.local_addr()).expect("connect");
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Upgrade: rvisor-attach\r\n\
+         Connection: Upgrade\r\n\
+         {ATTACH_TICKET_HEADER}: {ticket}\r\n\r\n",
+        proxy.local_addr()
+    );
+    sock.write_all(req.as_bytes()).expect("write request");
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = sock.read(&mut chunk).expect("read response");
+        assert!(n > 0, "unexpected EOF before 101 headers complete");
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header terminator");
+    let headers = std::str::from_utf8(&buf[..header_end]).expect("utf8 headers");
+    assert!(
+        headers.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "expected 101 response, got: {headers}"
+    );
+    let lower = headers.to_ascii_lowercase();
+    assert!(
+        !lower.contains("x-rvisor-control-ipv6"),
+        "101 response leaked X-Rvisor-Control-Ipv6: {headers}"
+    );
+    assert!(
+        !lower.contains("x-rvisor-placement-epoch"),
+        "101 response leaked X-Rvisor-Placement-Epoch: {headers}"
+    );
 }

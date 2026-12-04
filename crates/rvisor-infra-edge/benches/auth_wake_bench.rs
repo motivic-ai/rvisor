@@ -107,7 +107,9 @@ fn router_child() -> BenchResult<()> {
         service_id,
         tenant_id: 1,
         worker_threads: 1,
-        tls: Some(ServiceTlsConfig::local_der(vec![cert], key)),
+        tls: Some(
+            ServiceTlsConfig::local_der(vec![cert], key).with_service_domain("apps.rvisor.test"),
+        ),
         scale_from_zero: Some((coord, Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>)),
         ..ServiceRouterConfig::default()
     }
