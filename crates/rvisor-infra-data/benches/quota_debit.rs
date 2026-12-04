@@ -74,7 +74,7 @@ fn run_cell(mode: BenchMode, clients: usize, batch_size: usize, duration: Durati
                     DataServiceConfig::default(),
                     wal,
                     Arc::new(MemoryStore::new()),
-                    Arc::new(SystemClock),
+                    Arc::new(SystemClock::new()),
                 )
                 .expect("open DataService"),
             );
@@ -91,7 +91,7 @@ fn run_cell(mode: BenchMode, clients: usize, batch_size: usize, duration: Durati
                     DataServiceConfig::default(),
                     wal,
                     Arc::new(MemoryStore::new()),
-                    Arc::new(SystemClock),
+                    Arc::new(SystemClock::new()),
                 )
                 .expect("open DataService"),
             );

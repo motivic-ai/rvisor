@@ -82,7 +82,7 @@ fn tenant_billing_lifecycle_and_dict_get_interop() {
             DataServiceConfig::default(),
             wal,
             Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock),
+            Arc::new(SystemClock::new()),
         )
         .expect("open DataService"),
     );
