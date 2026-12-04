@@ -3710,7 +3710,7 @@ mod tests {
                     2,
                     2,
                     2,
-                    ExitReason::Terminated,
+                    ExitReason::Killed,
                 )),
             );
         });
