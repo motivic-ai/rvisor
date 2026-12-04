@@ -161,19 +161,19 @@ impl EgressSecretProxyHook {
         let prepared = prepare_sandbox_secrets(bindings)?;
 
         if prepared.proxy_rules.is_empty() {
-            // If an older placement of this job had proxy state, clean it up cleanly.
-            let previous = self
-                .tracked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&job_id);
-            if let Some(prev) = previous {
-                if prev.proxy_registered {
-                    self.proxy.unregister_sandbox(job_id);
-                }
-                if let Some(prev_ca) = prev.ca_path {
-                    remove_sandbox_ca(&prev_ca);
-                }
+            // If an older placement of this job had proxy state, unregister atomically
+            // under `self.tracked` so a concurrent prepare cannot be clobbered.
+            let prev_ca = {
+                let mut map = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&job_id).and_then(|prev| {
+                    if prev.proxy_registered {
+                        self.proxy.unregister_sandbox(job_id);
+                    }
+                    prev.ca_path
+                })
+            };
+            if let Some(ca) = prev_ca {
+                remove_sandbox_ca(&ca);
             }
 
             return Ok(PreparedSandboxEgress {
@@ -188,53 +188,69 @@ impl EgressSecretProxyHook {
             });
         }
 
-        let handle = self
-            .proxy
-            .register_sandbox(job_id, tenant_id, prepared.proxy_rules)?;
-
-        let ca_path = match self
-            .ca_stage
-            .stage(job_id, attempt, epoch, handle.ca_cert_pem())
-        {
-            Ok(path) => path,
-            Err(err) => {
-                self.proxy.unregister_sandbox(job_id);
-                return Err(EgressSecretHookError::CaStage(err));
-            }
-        };
-
-        let proxy_url = handle.proxy_url(self.proxy_addr());
-        let guest_env = match build_guest_proxy_env(
-            &proxy_url,
-            &self.guest_ca_path,
-            self.no_proxy.as_deref(),
-            &prepared.secret_env_vars,
-        ) {
-            Ok(env) => env,
-            Err(err) => {
-                self.proxy.unregister_sandbox(job_id);
-                remove_sandbox_ca(&ca_path);
-                return Err(err);
-            }
-        };
-
-        let previous = {
+        // Hold `self.tracked` across `register_sandbox`, rollback, and map update so
+        // `EgressProxyServer` (keyed only by `JobId`) and `(attempt, epoch)` fencing stay
+        // strictly atomic against concurrent `teardown_sandbox` or rollback calls.
+        let (ca_path, guest_env, prev_ca) = {
             let mut map = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(
-                job_id,
-                TrackedSandbox {
-                    attempt,
-                    epoch,
-                    ca_path: Some(ca_path.clone()),
-                    proxy_registered: true,
-                },
-            )
+            let handle = self
+                .proxy
+                .register_sandbox(job_id, tenant_id, prepared.proxy_rules)?;
+
+            let ca_path = match self
+                .ca_stage
+                .stage(job_id, attempt, epoch, handle.ca_cert_pem())
+            {
+                Ok(path) => path,
+                Err(err) => {
+                    self.proxy.unregister_sandbox(job_id);
+                    if let Some(prev) = map.remove(&job_id)
+                        && let Some(old_ca) = prev.ca_path
+                    {
+                        remove_sandbox_ca(&old_ca);
+                    }
+                    return Err(EgressSecretHookError::CaStage(err));
+                }
+            };
+
+            let proxy_url = handle.proxy_url(self.proxy_addr());
+            let guest_env = match build_guest_proxy_env(
+                &proxy_url,
+                &self.guest_ca_path,
+                self.no_proxy.as_deref(),
+                &prepared.secret_env_vars,
+            ) {
+                Ok(env) => env,
+                Err(err) => {
+                    self.proxy.unregister_sandbox(job_id);
+                    remove_sandbox_ca(&ca_path);
+                    if let Some(prev) = map.remove(&job_id)
+                        && let Some(old_ca) = prev.ca_path
+                    {
+                        remove_sandbox_ca(&old_ca);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let prev_ca = map
+                .insert(
+                    job_id,
+                    TrackedSandbox {
+                        attempt,
+                        epoch,
+                        ca_path: Some(ca_path.clone()),
+                        proxy_registered: true,
+                    },
+                )
+                .and_then(|prev| prev.ca_path)
+                .filter(|old| old != &ca_path);
+
+            (ca_path, guest_env, prev_ca)
         };
-        if let Some(prev) = previous
-            && let Some(prev_ca) = prev.ca_path
-            && prev_ca != ca_path
-        {
-            remove_sandbox_ca(&prev_ca);
+
+        if let Some(old_ca) = prev_ca {
+            remove_sandbox_ca(&old_ca);
         }
 
         Ok(PreparedSandboxEgress {
@@ -254,21 +270,25 @@ impl EgressSecretProxyHook {
     /// Fenced by `(attempt, epoch)`: delayed or duplicate teardowns for older placements
     /// never unregister or delete the CA file of a newer live placement of the same `job_id`.
     pub fn teardown_sandbox(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch) {
-        let removed = {
+        let removed_ca = {
             let mut map = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let matches = map
                 .get(&job_id)
                 .is_some_and(|entry| entry.attempt == attempt && entry.epoch == epoch);
-            if matches { map.remove(&job_id) } else { None }
+            if matches {
+                map.remove(&job_id).and_then(|entry| {
+                    if entry.proxy_registered {
+                        self.proxy.unregister_sandbox(job_id);
+                    }
+                    entry.ca_path
+                })
+            } else {
+                None
+            }
         };
 
-        if let Some(entry) = removed {
-            if entry.proxy_registered {
-                self.proxy.unregister_sandbox(job_id);
-            }
-            if let Some(ca_path) = entry.ca_path {
-                remove_sandbox_ca(&ca_path);
-            }
+        if let Some(ca_path) = removed_ca {
+            remove_sandbox_ca(&ca_path);
         }
     }
 }

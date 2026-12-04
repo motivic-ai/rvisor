@@ -384,3 +384,69 @@ fn guest_proxy_addr_ca_path_and_no_proxy_overrides_apply() {
     assert_eq!(map.get("NO_PROXY"), Some(&custom_no_proxy));
     assert_eq!(map.get("no_proxy"), Some(&custom_no_proxy));
 }
+
+#[test]
+fn concurrent_stale_teardown_never_unregisters_newer_placement() {
+    let proxy = start_test_proxy();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hook = Arc::new(EgressSecretProxyHook::new(
+        Arc::clone(&proxy),
+        tmp.path().join("ca"),
+    ));
+    let job_id = test_job(88);
+    let binding = EgressSecretBinding::proxy_injected(
+        "CONCURRENT_KEY",
+        "sk-concurrent-secret",
+        vec![AllowHostPattern::parse("api.example.com").expect("valid host")],
+        SecretInjectionScope::default(),
+    );
+
+    for iter in 1u32..=12 {
+        let old_attempt = iter * 2 - 1;
+        let new_attempt = iter * 2;
+        hook.prepare_sandbox(
+            job_id,
+            9,
+            old_attempt,
+            PlacementEpoch(u64::from(old_attempt)),
+            std::slice::from_ref(&binding),
+        )
+        .expect("prepare old placement");
+
+        let hook_a = Arc::clone(&hook);
+        let hook_b = Arc::clone(&hook);
+        let binding_b = binding.clone();
+
+        let t_teardown = std::thread::spawn(move || {
+            hook_a.on_exit_committed(job_id, old_attempt, PlacementEpoch(u64::from(old_attempt)));
+        });
+        let t_prepare = std::thread::spawn(move || {
+            hook_b
+                .prepare_sandbox(
+                    job_id,
+                    9,
+                    new_attempt,
+                    PlacementEpoch(u64::from(new_attempt)),
+                    &[binding_b],
+                )
+                .expect("prepare new placement")
+        });
+
+        t_teardown.join().expect("teardown thread");
+        let newer = t_prepare.join().expect("prepare thread");
+        assert_eq!(hook.tracked_count(), 1);
+        assert_eq!(
+            proxy.stats().registered_sandboxes,
+            1,
+            "stale teardown must never unregister newer placement on iter {iter}"
+        );
+        assert!(
+            newer
+                .ca_pem_host_path
+                .as_ref()
+                .expect("newer CA path")
+                .exists(),
+            "newer CA PEM file must remain intact on iter {iter}"
+        );
+    }
+}
