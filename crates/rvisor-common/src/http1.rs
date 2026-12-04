@@ -164,10 +164,16 @@ fn read_crlf_line(
         reader.consume(n);
     }
 
-    if raw.ends_with(b"\r\n") {
-        raw.truncate(raw.len() - 2);
-    } else if raw.ends_with(b"\n") {
-        raw.truncate(raw.len() - 1);
+    if !raw.ends_with(b"\r\n") {
+        return Err(HttpError::InvalidFraming(
+            "HTTP line missing CRLF terminator".to_owned(),
+        ));
+    }
+    raw.truncate(raw.len() - 2);
+    if raw.contains(&b'\r') {
+        return Err(HttpError::InvalidFraming(
+            "HTTP line contains bare CR".to_owned(),
+        ));
     }
     String::from_utf8(raw)
         .map(Some)
@@ -201,7 +207,6 @@ fn read_headers(
                 "malformed header line without colon: {line:?}"
             )));
         };
-        let name = name.trim();
         if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
             return Err(HttpError::InvalidFraming(format!(
                 "invalid header name: {name:?}"
@@ -227,6 +232,11 @@ fn determine_body_framing(
 
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("content-length") {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpError::InvalidFraming(format!(
+                    "invalid Content-Length value: {value:?}"
+                )));
+            }
             let parsed = value.parse::<usize>().map_err(|_| {
                 HttpError::InvalidFraming(format!("invalid Content-Length value: {value:?}"))
             })?;
@@ -239,9 +249,14 @@ fn determine_body_framing(
             }
             content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_chunked {
+                return Err(HttpError::ConflictingFraming(
+                    "duplicate Transfer-Encoding header",
+                ));
+            }
             let lower = value.to_ascii_lowercase();
             let encodings: Vec<&str> = lower.split(',').map(str::trim).collect();
-            if encodings.last() == Some(&"chunked") {
+            if encodings.as_slice() == ["chunked"] {
                 has_chunked = true;
             } else {
                 return Err(HttpError::InvalidFraming(format!(
@@ -279,10 +294,17 @@ fn read_chunked_body(reader: &mut impl BufRead, limits: &HttpLimits) -> Result<V
             ));
         };
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpError::InvalidFraming(format!(
+                "invalid chunk size: {size_hex:?}"
+            )));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| HttpError::InvalidFraming(format!("invalid chunk size: {size_hex:?}")))?;
         if chunk_len == 0 {
-            // Consume optional trailer headers until empty line.
+            // Consume optional trailer headers until empty line, enforcing header limits.
+            let mut trailer_count = 0usize;
+            let mut trailer_bytes = 0usize;
             loop {
                 let Some(trailer) = read_crlf_line(reader, limits.max_header_bytes, "trailer")?
                 else {
@@ -293,16 +315,27 @@ fn read_chunked_body(reader: &mut impl BufRead, limits: &HttpLimits) -> Result<V
                 if trailer.is_empty() {
                     break;
                 }
+                trailer_count += 1;
+                if trailer_count > limits.max_headers {
+                    return Err(HttpError::LimitExceeded("chunked trailer count"));
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > limits.max_header_bytes {
+                    return Err(HttpError::LimitExceeded("chunked trailer bytes"));
+                }
             }
             break;
         }
-        if body.len().saturating_add(chunk_len) > limits.max_body_bytes {
+        let start = body.len();
+        let new_len = start
+            .checked_add(chunk_len)
+            .ok_or(HttpError::LimitExceeded("chunked body size overflow"))?;
+        if new_len > limits.max_body_bytes {
             return Err(HttpError::LimitExceeded(
                 "chunked body exceeds max_body_bytes",
             ));
         }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
+        body.resize(new_len, 0);
         reader.read_exact(&mut body[start..])?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
@@ -421,6 +454,11 @@ pub fn read_response(
         Some((code, r)) => (code, r),
         None => (rest, ""),
     };
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpError::InvalidFraming(format!(
+            "invalid HTTP status code: {status_str:?}"
+        )));
+    }
     let status = status_str.parse::<u16>().map_err(|_| {
         HttpError::InvalidFraming(format!("invalid HTTP status code: {status_str:?}"))
     })?;
@@ -629,5 +667,99 @@ mod tests {
                 ("k".to_owned(), "1+2".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_rfc9112_smuggling_and_trailer_dos() {
+        // 1. Bare LF line ending and embedded bare CR.
+        let bare_lf = b"GET / HTTP/1.1\nHost: localhost\r\n\r\n";
+        assert!(matches!(
+            read_request(&mut BufReader::new(&bare_lf[..]), &HttpLimits::default()),
+            Err(HttpError::InvalidFraming(_))
+        ));
+        let bare_cr = b"GET / HTTP/1.1\r\nX-Test: a\rb\r\n\r\n";
+        assert!(matches!(
+            read_request(&mut BufReader::new(&bare_cr[..]), &HttpLimits::default()),
+            Err(HttpError::InvalidFraming(_))
+        ));
+
+        // 2. Whitespace before colon in header name.
+        let space_before_colon = b"POST / HTTP/1.1\r\nContent-Length : 0\r\n\r\n";
+        assert!(matches!(
+            read_request(
+                &mut BufReader::new(&space_before_colon[..]),
+                &HttpLimits::default()
+            ),
+            Err(HttpError::InvalidFraming(_))
+        ));
+
+        // 3. Signed Content-Length, signed chunk size, signed or 2-digit status code.
+        let signed_cl = b"POST / HTTP/1.1\r\nContent-Length: +2\r\n\r\nhi";
+        assert!(matches!(
+            read_request(&mut BufReader::new(&signed_cl[..]), &HttpLimits::default()),
+            Err(HttpError::InvalidFraming(_))
+        ));
+        let signed_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nhi\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_response(
+                &mut BufReader::new(&signed_chunk[..]),
+                &HttpLimits::default()
+            ),
+            Err(HttpError::InvalidFraming(_))
+        ));
+        let signed_status = b"HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(matches!(
+            read_response(
+                &mut BufReader::new(&signed_status[..]),
+                &HttpLimits::default()
+            ),
+            Err(HttpError::InvalidFraming(_))
+        ));
+        let short_status = b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(matches!(
+            read_response(
+                &mut BufReader::new(&short_status[..]),
+                &HttpLimits::default()
+            ),
+            Err(HttpError::InvalidFraming(_))
+        ));
+
+        // 4. Unsupported Transfer-Encoding chain and duplicate Transfer-Encoding.
+        let gzip_chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_request(
+                &mut BufReader::new(&gzip_chunked[..]),
+                &HttpLimits::default()
+            ),
+            Err(HttpError::InvalidFraming(_))
+        ));
+        let dup_te = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_request(&mut BufReader::new(&dup_te[..]), &HttpLimits::default()),
+            Err(HttpError::ConflictingFraming(_))
+        ));
+
+        // 5. Chunked trailer count / byte cap and size overflow.
+        let many_trailers =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+        let tight = HttpLimits {
+            max_headers: 2,
+            ..HttpLimits::default()
+        };
+        assert!(matches!(
+            read_response(&mut BufReader::new(&many_trailers[..]), &tight),
+            Err(HttpError::LimitExceeded("chunked trailer count"))
+        ));
+        let overflow_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n";
+        let huge = HttpLimits {
+            max_body_bytes: usize::MAX,
+            ..HttpLimits::default()
+        };
+        assert!(matches!(
+            read_response(&mut BufReader::new(&overflow_chunk[..]), &huge),
+            Err(HttpError::LimitExceeded(_))
+        ));
     }
 }
