@@ -33,7 +33,7 @@ use crate::cputime::{GroupCpuTime, TaskCpuTime};
 use crate::futex::FutexTable;
 use crate::itimer::GroupItimers;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
-use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+use crate::regs::{FpExtState, TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::resources::{GroupResources, TaskIdentity};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
@@ -364,6 +364,10 @@ pub struct TaskTables {
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
     pub(crate) ptrace: RwLock<HashMap<Handle<ThreadGroup>, crate::process::PtraceState>>,
+    /// Per-task extended FP/XSAVE state beyond the 528-byte `TaskFpState` column
+    /// (0 bytes on arm64 and FXSAVE-only hosts). Leaf lock: never held across any
+    /// other kernel lock or platform call.
+    pub(crate) task_fp_ext: RwLock<HashMap<Handle<Task>, FpExtState>>,
     stw_active_fast: AtomicBool,
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
@@ -509,6 +513,7 @@ impl TaskTables {
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
             ptrace: RwLock::new(HashMap::new()),
+            task_fp_ext: RwLock::new(HashMap::new()),
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
@@ -1692,6 +1697,62 @@ impl TaskTables {
     #[inline]
     pub fn store_fp_state(&self, owner: &mut PrivateOwner<Task>, fp: FpState) {
         *self.task_fp_state.get_mut(owner) = TaskFpState::from_arch(fp);
+    }
+
+    /// Read a task's extended FP/XSAVE state (bytes `512..size` + `feature_mask`),
+    /// returning `None` on arm64, FXSAVE-only hosts, or freshly initialized tasks.
+    #[inline]
+    pub fn fp_ext_state(&self, owner: &PrivateOwner<Task>) -> Option<FpExtState> {
+        let map = self.task_fp_ext.read().unwrap();
+        map.get(&owner.handle()).cloned()
+    }
+
+    /// Read a claimed task's extended FP/XSAVE state (used by snapshot capture).
+    #[inline]
+    pub fn fp_ext_state_claimed(
+        &self,
+        claim: &ClaimedPrivateGuard<'_, Task>,
+    ) -> Option<FpExtState> {
+        let map = self.task_fp_ext.read().unwrap();
+        map.get(&claim.handle()).cloned()
+    }
+
+    /// Install or clear a task's extended FP/XSAVE state. Passing `None` or an
+    /// empty `tail` removes the entry so tasks without extended state occupy 0 bytes.
+    #[inline]
+    pub fn set_fp_ext_state(&self, owner: &mut PrivateOwner<Task>, ext: Option<FpExtState>) {
+        let task = owner.handle();
+        match ext {
+            Some(ext) if !ext.tail.is_empty() => {
+                self.task_fp_ext.write().unwrap().insert(task, ext);
+            }
+            _ => {
+                self.remove_fp_ext_state_by_handle(task);
+            }
+        }
+    }
+
+    /// Clear a task's extended FP/XSAVE state (e.g. on `execve` or signal handler entry).
+    #[inline]
+    pub fn clear_fp_ext_state(&self, owner: &mut PrivateOwner<Task>) {
+        self.remove_fp_ext_state_by_handle(owner.handle());
+    }
+
+    /// Remove any extended FP/XSAVE entry for `task` (called on task teardown/free).
+    #[inline]
+    pub(crate) fn remove_fp_ext_state_by_handle(&self, task: Handle<Task>) {
+        // Fast path: avoid taking the write lock when the map has no entry for `task`
+        // (always true on arm64 and FXSAVE-only hosts).
+        if !self.task_fp_ext.read().unwrap().contains_key(&task) {
+            return;
+        }
+        self.task_fp_ext.write().unwrap().remove(&task);
+    }
+
+    /// Number of tasks currently storing out-of-line extended FP/XSAVE state.
+    #[inline]
+    pub fn fp_ext_entry_count(&self) -> usize {
+        self.task_fp_ext.read().unwrap().len()
     }
 
     #[inline]

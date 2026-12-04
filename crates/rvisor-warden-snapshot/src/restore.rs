@@ -1092,6 +1092,12 @@ impl SnapshotEngine {
                     manifest.arch, plat_arch
                 )));
             }
+            let dst_fp = mm.platform().caps().fp_state;
+            for task in &manifest.live_tasks {
+                if let Some(ref ext) = task.fp_ext {
+                    crate::cpu_compat::validate_fp_ext_compat(ext, dst_fp)?;
+                }
+            }
         }
 
         let mut lineage = SnapshotLineage::with_family(manifest.family_id);
