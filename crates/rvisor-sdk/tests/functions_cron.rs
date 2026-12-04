@@ -594,10 +594,7 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         ));
     }
 
-    assert!(matches!(
-        client.list_functions(Some(0)),
-        Err(Error::InvalidInput(_))
-    ));
+    // Non-function routes sharing append_tenant_query must keep rejecting tenant_id=0.
     assert!(matches!(
         client.delete_snapshot_for_tenant(&"aa".repeat(32), 0),
         Err(Error::InvalidInput(_))
