@@ -1182,6 +1182,11 @@ impl WorkerShared {
     /// Construct a standalone [`WorkerShared`] with a pluggable [`SnapshotBackend`]
     /// (useful for deterministic reclaim/snapshot integration tests without a live
     /// control-plane socket).
+    #[cfg(test)]
+    pub(crate) fn load_journal_for_test(&self) -> io::Result<JournalData> {
+        self.journal.load()
+    }
+
     pub fn new_standalone(
         worker_id: WorkerId,
         blob_dir: PathBuf,
@@ -7746,9 +7751,10 @@ exec sleep 20"#,
         let job_id = JobId::new(3, 41);
         let mut item = vivid_item(job_id, source);
         if monitor == MonitorStart::AnswersRenewalsOnly {
-            item.deadline_unix_ms = now_unix_ms() + 800;
+            // Generous budget so admission and monitor launch do not consume it on a busy host;
+            // the test itself waits for the deadline and verifies a post-deadline ack (#2211).
+            item.deadline_unix_ms = now_unix_ms() + 1_200;
         }
-        let create_deadline = Instant::now() + Duration::from_millis(800);
         let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
         let dir = bare::job_dir(&journal);
         thread::scope(|scope| {
@@ -7819,19 +7825,53 @@ exec sleep 20"#,
                 )
             };
             if monitor == MonitorStart::AnswersRenewalsOnly {
-                // Renewal answers keep arriving well past the create deadline. The launch
-                // has to fail while they still do, not when the stand-in gives up.
+                // Renewal answers keep arriving past the create deadline with no short give-up.
+                // Verify both that the budget was not spent before admission and that the worker
+                // processed an acknowledgement after the deadline while still failing on it (#2211).
+                let control = Arc::clone(
+                    &shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .sandboxes
+                        .get(&job_id)
+                        .expect("admitted sandbox entry")
+                        .control,
+                );
                 let failed = AtomicBool::new(false);
                 let gave_up = AtomicBool::new(false);
+                let acks_before_deadline = AtomicU64::new(0);
                 thread::scope(|acks| {
                     acks.spawn(|| {
-                        let until = create_deadline + Duration::from_secs(3);
+                        let safety_cap = Instant::now() + Duration::from_secs(30);
+                        // Send acknowledgements until just before the deadline so `renew_acks` > 0
+                        // proves the launch reached the wait loop well before the deadline.
+                        while !failed.load(Ordering::Acquire)
+                            && now_unix_ms() + 10 < item.deadline_unix_ms
+                        {
+                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let wait_ack = Instant::now() + Duration::from_millis(100);
+                        while control.renew_acks() == 0 && Instant::now() < wait_ack {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        acks_before_deadline.store(control.renew_acks(), Ordering::Release);
+                        // Cross the deadline within one 20 ms poll window (< 12 ms gap), then keep
+                        // sending renewals until the worker fails so a post-deadline ack is read.
+                        while !failed.load(Ordering::Acquire)
+                            && now_unix_ms() < item.deadline_unix_ms + 2
+                        {
+                            thread::sleep(Duration::from_millis(1));
+                        }
                         while !failed.load(Ordering::Acquire) {
-                            if Instant::now() >= until {
+                            if Instant::now() >= safety_cap {
                                 gave_up.store(true, Ordering::Release);
                                 break;
                             }
-                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
+                            if try_send(WardenControlMessage::RenewLeaseAck, 1).is_err() {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(2));
                         }
                     });
@@ -7846,6 +7886,16 @@ exec sleep 20"#,
                 assert!(
                     !gave_up.load(Ordering::Acquire),
                     "the launch outlived its create deadline while renewals were answered"
+                );
+                let before = acks_before_deadline.load(Ordering::Acquire);
+                let total = control.renew_acks();
+                assert!(
+                    before > 0,
+                    "stand-in must deliver at least one renewal ack before the create deadline"
+                );
+                assert!(
+                    total > before,
+                    "worker must have processed a renewal ack after the create deadline (before={before}, total={total})"
                 );
                 return;
             }
