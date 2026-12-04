@@ -134,19 +134,23 @@ pub fn validate_opened_nvidia_node(
         return Ok(());
     }
 
-    let dynamic_major = |driver_name: &str| -> std::result::Result<Option<u32>, String> {
+    let dynamic_major = |driver_name: &str| -> std::result::Result<u32, String> {
         let Some(text) = proc_devices else {
-            return Ok(None);
+            return Err(format!(
+                "{}: opened char device ({},{}) but /proc/devices is unavailable to verify `{driver_name}` major",
+                requested.display(),
+                stat.major,
+                stat.minor
+            ));
         };
-        match parse_proc_char_major(text, driver_name) {
-            Some(major) => Ok(Some(major)),
-            None => Err(format!(
+        parse_proc_char_major(text, driver_name).ok_or_else(|| {
+            format!(
                 "{}: opened char device ({},{}) but /proc/devices lists no `{driver_name}` driver",
                 requested.display(),
                 stat.major,
                 stat.minor
-            )),
-        }
+            )
+        })
     };
 
     match node {
@@ -172,43 +176,34 @@ pub fn validate_opened_nvidia_node(
         }
         ExpectedNvidiaNode::Uvm => {
             let expected_major = dynamic_major("nvidia-uvm")?;
-            let major_ok =
-                expected_major.map_or(stat.major != NVIDIA_FRONTEND_MAJOR, |m| stat.major == m);
-            if !major_ok || stat.minor != 0 {
+            if stat.major != expected_major || stat.minor != 0 {
                 return Err(format!(
-                    "{}: opened char device ({},{}), expected nvidia-uvm minor 0 (major {:?})",
+                    "{}: opened char device ({},{}), expected nvidia-uvm ({expected_major},0)",
                     requested.display(),
                     stat.major,
                     stat.minor,
-                    expected_major
                 ));
             }
         }
         ExpectedNvidiaNode::UvmTools => {
             let expected_major = dynamic_major("nvidia-uvm")?;
-            let major_ok =
-                expected_major.map_or(stat.major != NVIDIA_FRONTEND_MAJOR, |m| stat.major == m);
-            if !major_ok || stat.minor != 1 {
+            if stat.major != expected_major || stat.minor != 1 {
                 return Err(format!(
-                    "{}: opened char device ({},{}), expected nvidia-uvm minor 1 (major {:?})",
+                    "{}: opened char device ({},{}), expected nvidia-uvm-tools ({expected_major},1)",
                     requested.display(),
                     stat.major,
                     stat.minor,
-                    expected_major
                 ));
             }
         }
         ExpectedNvidiaNode::MigCap(cap_minor) => {
             let expected_major = dynamic_major("nvidia-caps")?;
-            let major_ok =
-                expected_major.map_or(stat.major != NVIDIA_FRONTEND_MAJOR, |m| stat.major == m);
-            if !major_ok || stat.minor != cap_minor {
+            if stat.major != expected_major || stat.minor != cap_minor {
                 return Err(format!(
-                    "{}: opened char device ({},{}), expected nvidia-caps minor {cap_minor} (major {:?})",
+                    "{}: opened char device ({},{}), expected nvidia-caps ({expected_major},{cap_minor})",
                     requested.display(),
                     stat.major,
                     stat.minor,
-                    expected_major
                 ));
             }
         }
@@ -659,18 +654,11 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
         .custom_flags(libc::O_CLOEXEC)
         .open(&ctl_path)?;
     let ctl_fd = ctl_file.as_fd();
-    let proc_devices = std::fs::read_to_string("/proc/devices").ok();
     let ctl_canon = std::fs::canonicalize(&ctl_path).unwrap_or_else(|_| ctl_path.clone());
     let ctl_stat = crate::sys::fstat_device(ctl_fd.as_raw_fd())
         .map_err(|e| io::Error::other(e.to_string()))?;
-    validate_opened_nvidia_node(
-        &ctl_path,
-        &ctl_canon,
-        ctl_stat,
-        false,
-        proc_devices.as_deref(),
-    )
-    .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
+    validate_opened_nvidia_node(&ctl_path, &ctl_canon, ctl_stat, true, None)
+        .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
 
     let mut card_buf = [0u8; NV_CARD_INFO_TABLE_SIZE];
     let card_info_cmd = linux_iowr(NV_IOCTL_MAGIC, NV_ESC_CARD_INFO, NV_CARD_INFO_TABLE_SIZE);
@@ -827,15 +815,7 @@ fn query_card_details(
         .ok()?;
     let dev_canon = std::fs::canonicalize(&dev_path).unwrap_or_else(|_| dev_path.clone());
     let dev_stat = crate::sys::fstat_device(std::os::fd::AsRawFd::as_raw_fd(&gpu_file)).ok()?;
-    let proc_devices = std::fs::read_to_string("/proc/devices").ok();
-    validate_opened_nvidia_node(
-        &dev_path,
-        &dev_canon,
-        dev_stat,
-        false,
-        proc_devices.as_deref(),
-    )
-    .ok()?;
+    validate_opened_nvidia_node(&dev_path, &dev_canon, dev_stat, true, None).ok()?;
     let _gpu_file = gpu_file;
 
     // 1. Allocate a fresh RM root client; freed on drop via `RmClientGuard`.
@@ -1352,6 +1332,38 @@ mod tests {
                 chr(4, 12),
                 false,
                 Some("Character devices:\n195 nvidia-frontend\n"),
+            )
+            .is_err()
+        );
+        // Unavailable /proc/devices must fail closed on dynamic-major nodes (UVM, UVM-tools, MIG caps).
+        for (path, stat) in [
+            ("/dev/nvidia-uvm", chr(509, 0)),
+            ("/dev/nvidia-uvm-tools", chr(509, 1)),
+            ("/dev/nvidia-caps/nvidia-cap12", chr(234, 12)),
+        ] {
+            let err =
+                validate_opened_nvidia_node(Path::new(path), Path::new(path), stat, true, None)
+                    .expect_err("unavailable /proc/devices must fail closed");
+            assert!(err.contains("/proc/devices is unavailable"), "{err}");
+        }
+        // Matching dynamic major with wrong minor must fail closed.
+        assert!(
+            validate_opened_nvidia_node(
+                Path::new("/dev/nvidia-uvm-tools"),
+                Path::new("/dev/nvidia-uvm-tools"),
+                chr(509, 0),
+                true,
+                Some(proc),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_opened_nvidia_node(
+                Path::new("/dev/nvidia-caps/nvidia-cap12"),
+                Path::new("/dev/nvidia-caps/nvidia-cap12"),
+                chr(234, 13),
+                true,
+                Some(proc),
             )
             .is_err()
         );

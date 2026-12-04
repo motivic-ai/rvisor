@@ -655,6 +655,8 @@ fn mig_slice_makes_installed_sandbox_non_checkpointable() {
         .expect("install_mappable with MIG slice");
     let proxy = installed.nvidia_proxy().expect("NVIDIA proxy");
     assert!(proxy.has_mig_assignment());
+    // Without verified mig-caps, CapabilityMask::MIG stays disabled and sentinel cap 0 is refused.
+    assert!(proxy.open_mig_cap(0, 0).is_err());
     let reason = installed
         .is_checkpointable()
         .expect_err("MIG slice must refuse checkpointing");
@@ -992,6 +994,7 @@ fn mig_slice_identity_is_verified_pinned_and_survives_handover() {
     let ci_fd = proxy.open_mig_cap(13, 0).expect("open assigned ci cap");
     proxy.close_fd(gi_fd.guest_fd).unwrap();
     proxy.close_fd(ci_fd.guest_fd).unwrap();
+    assert!(proxy.open_mig_cap(0, 0).is_err());
     assert!(proxy.open_mig_cap(99, 0).is_err());
 
     // Broker holds 4 pinned descriptors: nvidia3, nvidia-cap12, nvidia-cap13, and nvidiactl

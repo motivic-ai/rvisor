@@ -1030,33 +1030,62 @@ mod install {
                 .open_device(&path, flags)
                 .map_err(|e| format!("does not open {path}: {e}"))
         };
+        let mut opened_pins = Vec::with_capacity(gpus.len() * 3);
+        let close_pins = |pins: &[BrokerFdId]| {
+            for &pin_fd in pins {
+                let _ = transport.close_fd(pin_fd);
+            }
+        };
         let mut mig_caps = Vec::with_capacity(gpus.len());
         for gpu in gpus {
-            open(format!("{dev_dir}/nvidia{}", gpu.host_minor), O_RDWR)?;
+            let card_fd = match open(format!("{dev_dir}/nvidia{}", gpu.host_minor), O_RDWR) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    close_pins(&opened_pins);
+                    return Err(e);
+                }
+            };
+            opened_pins.push(card_fd);
             if let Some(mig) = &gpu.mig_slice {
                 match (mig.gi_cap_minor, mig.ci_cap_minor) {
                     (0, 0) => mig_caps.push(None),
                     (0, ci) | (ci, 0) => {
+                        close_pins(&opened_pins);
                         return Err(format!(
                             "minor {}: incomplete MIG capability minors (gi={}, ci={})",
                             gpu.host_minor, mig.gi_cap_minor, ci
                         ));
                     }
                     (gi_cap, ci_cap) if gi_cap == ci_cap => {
+                        close_pins(&opened_pins);
                         return Err(format!(
                             "minor {}: MIG GI and CI capability minors must differ (both {gi_cap})",
                             gpu.host_minor
                         ));
                     }
                     (gi_cap, ci_cap) => {
-                        let gi_fd = open(
+                        let gi_fd = match open(
                             format!("{dev_dir}/nvidia-caps/nvidia-cap{gi_cap}"),
                             O_RDONLY,
-                        )?;
-                        let ci_fd = open(
+                        ) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                close_pins(&opened_pins);
+                                return Err(e);
+                            }
+                        };
+                        opened_pins.push(gi_fd);
+                        let ci_fd = match open(
                             format!("{dev_dir}/nvidia-caps/nvidia-cap{ci_cap}"),
                             O_RDONLY,
-                        )?;
+                        ) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                close_pins(&opened_pins);
+                                return Err(e);
+                            }
+                        };
+                        opened_pins.push(ci_fd);
                         mig_caps.push(Some((gi_fd, ci_fd)));
                     }
                 }
@@ -1064,7 +1093,13 @@ mod install {
                 mig_caps.push(None);
             }
         }
-        let fd = open(format!("{dev_dir}/nvidiactl"), O_RDWR)?;
+        let fd = match open(format!("{dev_dir}/nvidiactl"), O_RDWR) {
+            Ok(fd) => fd,
+            Err(e) => {
+                close_pins(&opened_pins);
+                return Err(e);
+            }
+        };
         let checked = check_card_table(transport, fd, gpus)
             .and_then(|()| check_uuids_and_mig(transport, fd, gpus, &mig_caps));
         match checked {
@@ -1075,6 +1110,7 @@ mod install {
             }
             Err(e) => {
                 let _ = transport.close_fd(fd);
+                close_pins(&opened_pins);
                 Err(e)
             }
         }
@@ -1168,7 +1204,12 @@ mod install {
                 } => {
                     check_cards(&transport, dev_dir, gpus)
                         .map_err(|e| format!("GPU broker {broker}: {e}"))?;
-                    let capabilities = if gpus.iter().any(|g| g.mig_slice.is_some()) {
+                    let has_verified_mig_caps = gpus.iter().any(|g| {
+                        g.mig_slice
+                            .as_ref()
+                            .is_some_and(|m| m.gi_cap_minor != 0 && m.ci_cap_minor != 0)
+                    });
+                    let capabilities = if has_verified_mig_caps {
                         CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::MIG)
                     } else {
                         CapabilityMask::DEFAULT_COMPUTE

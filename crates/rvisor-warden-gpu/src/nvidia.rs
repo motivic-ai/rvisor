@@ -1672,6 +1672,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 "/dev/nvidia-caps/nvidia-cap{cap_minor} (MIG capability disabled)"
             )));
         }
+        if cap_minor == 0 {
+            return Err(PassthroughError::DeviceNotAssigned(
+                "/dev/nvidia-caps/nvidia-cap0".into(),
+            ));
+        }
         let allowed = self.assigned_gpus.iter().any(|g| {
             g.mig_slice
                 .as_ref()

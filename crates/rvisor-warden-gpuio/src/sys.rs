@@ -83,7 +83,6 @@ pub fn fstat_device(fd: RawFd) -> Result<crate::nv_query::DeviceStat> {
     let st = unsafe { st.assume_init() };
     let is_char_device = (st.st_mode & libc::S_IFMT) == libc::S_IFCHR;
     let (major, minor) = if is_char_device {
-        // SAFETY: `libc::major` / `libc::minor` are pure bit-extraction helpers on `dev_t`.
         #[allow(clippy::unnecessary_cast)]
         (
             libc::major(st.st_rdev) as u32,

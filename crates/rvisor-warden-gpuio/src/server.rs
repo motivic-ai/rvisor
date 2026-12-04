@@ -545,10 +545,24 @@ impl BrokerShared {
         let canon = self.validate_and_canonicalize_path(path)?;
         let owned = sys::open_cloexec(&canon, flags_i32)?;
         let stat = sys::fstat_device(owned.as_raw_fd())?;
-        let proc_devices = fs::read_to_string("/proc/devices").ok();
+        let req_path = Path::new(path);
+        let canon_path = Path::new(&canon);
+        let needs_proc_devices = stat.is_char_device
+            && matches!(
+                crate::nv_query::parse_expected_nvidia_node(req_path)
+                    .or_else(|| crate::nv_query::parse_expected_nvidia_node(canon_path)),
+                Some(
+                    crate::nv_query::ExpectedNvidiaNode::Uvm
+                        | crate::nv_query::ExpectedNvidiaNode::UvmTools
+                        | crate::nv_query::ExpectedNvidiaNode::MigCap(_)
+                )
+            );
+        let proc_devices = needs_proc_devices
+            .then(|| fs::read_to_string("/proc/devices").ok())
+            .flatten();
         if let Err(detail) = crate::nv_query::validate_opened_nvidia_node(
-            Path::new(path),
-            Path::new(&canon),
+            req_path,
+            canon_path,
             stat,
             self.config.require_char_devices,
             proc_devices.as_deref(),
