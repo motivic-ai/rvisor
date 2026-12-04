@@ -36,6 +36,39 @@ export const IMAGE_BUILD_STATE_VALUES = ["pending", "running", "succeeded", "fai
 export type ServiceTokenScope = "sandboxes:read" | "sandboxes:write" | "functions:read" | "functions:write" | "workflows:read" | "workflows:write" | "ingress:write" | "admin";
 export const SERVICE_TOKEN_SCOPE_VALUES = ["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"] as const;
 
+export type GroupPlacementMode = "independent" | "gang";
+export const GROUP_PLACEMENT_MODE_VALUES = ["independent", "gang"] as const;
+
+export type GroupLocality = "none" | "same_host" | "same_az" | "spread";
+export const GROUP_LOCALITY_VALUES = ["none", "same_host", "same_az", "spread"] as const;
+
+export type GroupFateSharing = "independent" | "terminate_group" | "checkpoint_restart";
+export const GROUP_FATE_SHARING_VALUES = ["independent", "terminate_group", "checkpoint_restart"] as const;
+
+export type GpuInterconnectTier = "none" | "pcie" | "nvlink" | "nvswitch" | "nvlink_fabric";
+export const GPU_INTERCONNECT_TIER_VALUES = ["none", "pcie", "nvlink", "nvswitch", "nvlink_fabric"] as const;
+
+export type FsFileKind = "regular" | "directory" | "symlink" | "fifo" | "char_dev" | "block_dev" | "socket" | "other";
+export const FS_FILE_KIND_VALUES = ["regular", "directory", "symlink", "fifo", "char_dev", "block_dev", "socket", "other"] as const;
+
+export type FsWatchEventKind = "created" | "modified" | "deleted" | "renamed" | "attr_changed" | "overflow";
+export const FS_WATCH_EVENT_KIND_VALUES = ["created", "modified", "deleted", "renamed", "attr_changed", "overflow"] as const;
+
+export type ExecStateKind = "running" | "exited" | "failed";
+export const EXEC_STATE_KIND_VALUES = ["running", "exited", "failed"] as const;
+
+export type SecretMountMode = "egress" | "env";
+export const SECRET_MOUNT_MODE_VALUES = ["egress", "env"] as const;
+
+export type SecretSubstitutionScope = "headers" | "body" | "headers_and_body";
+export const SECRET_SUBSTITUTION_SCOPE_VALUES = ["headers", "body", "headers_and_body"] as const;
+
+export type BucketProvider = "s3" | "r2" | "gcs";
+export const BUCKET_PROVIDER_VALUES = ["s3", "r2", "gcs"] as const;
+
+export type BucketMountMode = "ro" | "rw";
+export const BUCKET_MOUNT_MODE_VALUES = ["ro", "rw"] as const;
+
 export interface ApiErrorEnvelope {
   error: string;
   message: string;
@@ -85,6 +118,14 @@ export interface CreateSandboxRequest {
   env?: Record<string, string>;
   labels?: Record<string, string>;
   batch_start_deadline_unix_ms?: number;
+  idle_timeout_ms?: number;
+  auto_pause?: boolean;
+  auto_resume?: boolean;
+  regions?: string[];
+  region_fallback?: boolean;
+  egress_secrets?: SecretMount[];
+  env_secrets?: string[];
+  bucket_mounts?: CloudBucketMount[];
 }
 
 export interface Sandbox {
@@ -103,6 +144,15 @@ export interface Sandbox {
   created_unix_ms: number;
   updated_unix_ms: number;
   deduplicated?: boolean;
+  idle_timeout_ms?: number;
+  auto_pause?: boolean;
+  auto_resume?: boolean;
+  regions?: string[];
+  region_fallback?: boolean;
+  placed_region?: string;
+  egress_secrets?: SecretMount[];
+  env_secrets?: string[];
+  bucket_mounts?: CloudBucketMount[];
 }
 
 export interface SandboxListSummary {
@@ -466,6 +516,243 @@ export interface ServiceTokenListResponse {
   items: ServiceToken[];
 }
 
+export interface GpuAffinitySpec {
+  min_interconnect?: GpuInterconnectTier;
+  require_same_az?: boolean;
+  require_same_nvlink_fabric?: boolean;
+  require_single_nvlink_island?: boolean;
+  min_nvlink_links_per_gpu?: number;
+}
+
+export interface JobGroupMember {
+  rank: number;
+  job_id: string;
+  alias: string;
+  state: SandboxState;
+  worker_id?: string;
+  region?: string;
+}
+
+export interface CreateJobGroupRequest {
+  name: string;
+  image: string;
+  world_size: number;
+  command?: string[];
+  vcpus?: number;
+  ram_mib?: number;
+  tier?: JobTier;
+  runtime?: JobRuntime;
+  placement?: GroupPlacementMode;
+  locality?: GroupLocality;
+  anti_affinity_host?: boolean;
+  fate_sharing?: GroupFateSharing;
+  gpu_affinity?: GpuAffinitySpec;
+  master_port?: number;
+  env?: Record<string, string>;
+  labels?: Record<string, string>;
+  regions?: string[];
+  region_fallback?: boolean;
+  wait?: boolean;
+  wait_timeout_ms?: number;
+}
+
+export interface JobGroup {
+  id: string;
+  name: string;
+  world_size: number;
+  placement: GroupPlacementMode;
+  locality: GroupLocality;
+  anti_affinity_host: boolean;
+  fate_sharing: GroupFateSharing;
+  gpu_affinity?: GpuAffinitySpec;
+  master_addr: string;
+  master_port: number;
+  members: JobGroupMember[];
+  created_unix_ms: number;
+  updated_unix_ms: number;
+}
+
+export interface JobGroupListResponse {
+  items: JobGroup[];
+  next_cursor?: string;
+}
+
+export interface FsStat {
+  kind: FsFileKind;
+  size: number;
+  mode: number;
+  uid: number;
+  gid: number;
+  nlink: number;
+  ino: number;
+  atime_ns: number;
+  mtime_ns: number;
+  ctime_ns: number;
+  symlink_target?: string;
+}
+
+export interface FsDirEntry {
+  name: string;
+  kind: FsFileKind;
+  ino: number;
+  size: number;
+  mode: number;
+  mtime_ns: number;
+}
+
+export interface FsLsResponse {
+  path: string;
+  entries: FsDirEntry[];
+}
+
+export interface FsMkdirRequest {
+  path: string;
+  mode?: number;
+  parents?: boolean;
+  as_root?: boolean;
+}
+
+export interface FsMvRequest {
+  src: string;
+  dst: string;
+  replace?: boolean;
+  as_root?: boolean;
+}
+
+export interface FsOpResponse {
+  ok: boolean;
+  path: string;
+}
+
+export interface FsWatchEvent {
+  watch_id: number;
+  seq: number;
+  kind: FsWatchEventKind;
+  path: string;
+  old_path?: string;
+  is_dir: boolean;
+}
+
+export interface ExecStartRequest {
+  command: string[];
+  env?: Record<string, string>;
+  workdir?: string;
+  timeout_ms?: number;
+  stdin?: string;
+  detached?: boolean;
+  stream?: boolean;
+  max_output_buffer_bytes?: number;
+}
+
+export interface ExecStartedResponse {
+  exec_id: string;
+  pid?: number;
+  state: ExecStateKind;
+}
+
+export interface ExecStatusResponse {
+  exec_id: string;
+  state: ExecStateKind;
+  pid?: number;
+  exit_code?: number;
+  signal?: number;
+  error_code?: number;
+  error_message?: string;
+  stdout_bytes: number;
+  stderr_bytes: number;
+  stdout_dropped_bytes: number;
+  stderr_dropped_bytes: number;
+}
+
+export interface ExecOutputResponse {
+  exec_id: string;
+  stdout: string;
+  stdout_offset: number;
+  stdout_next_offset: number;
+  stderr: string;
+  stderr_offset: number;
+  stderr_next_offset: number;
+  done: boolean;
+}
+
+export interface ExecKillRequest {
+  signal?: number;
+}
+
+export interface ExecKillResponse {
+  exec_id: string;
+  signaled: boolean;
+  signal: number;
+}
+
+export interface SecretMount {
+  name: string;
+  mode: SecretMountMode;
+  allowed_hosts?: string[];
+  placeholder?: string;
+  scope?: SecretSubstitutionScope;
+  env_var?: string;
+}
+
+export interface PutSecretRequest {
+  value: string;
+  description?: string;
+  allowed_hosts?: string[];
+}
+
+export interface SecretMetadata {
+  name: string;
+  version: number;
+  description?: string;
+  allowed_hosts?: string[];
+  created_unix_ms: number;
+  updated_unix_ms: number;
+}
+
+export interface SecretListResponse {
+  items: SecretMetadata[];
+  next_cursor?: string;
+}
+
+export interface CloudBucketMount {
+  provider: BucketProvider;
+  bucket: string;
+  prefix?: string;
+  mount_path: string;
+  mode?: BucketMountMode;
+  endpoint?: string;
+  region?: string;
+  credentials_secret?: string;
+}
+
+export interface BillingUsageSummary {
+  tenant_id: string;
+  period_start_unix_ms: number;
+  period_end_unix_ms: number;
+  cpu_ms: number;
+  memory_mib_ms: number;
+  gpu_ms: number;
+  egress_bytes: number;
+  storage_gib_hours: number;
+  total_cost_micros: number;
+  credit_balance_micros?: number;
+}
+
+export interface BillingDebitEntry {
+  id: string;
+  job_id?: string;
+  resource: string;
+  quantity: number;
+  unit: string;
+  amount_micros: number;
+  timestamp_unix_ms: number;
+}
+
+export interface BillingLedgerResponse {
+  items: BillingDebitEntry[];
+  next_cursor?: string;
+}
+
 export interface ListSandboxesQuery {
   cursor?: string;
   limit?: number;
@@ -498,6 +785,52 @@ export interface ListWorkflowRunsQuery {
 export interface ListCronTriggersQuery {
   cursor?: string;
   limit?: number;
+}
+
+export interface ListJobGroupsQuery {
+  cursor?: string;
+  limit?: number;
+}
+
+export interface FsStatQuery {
+  path?: string;
+  follow_symlinks?: boolean;
+  as_root?: boolean;
+}
+
+export interface FsLsQuery {
+  path?: string;
+  as_root?: boolean;
+}
+
+export interface FsRmQuery {
+  path?: string;
+  recursive?: boolean;
+  force?: boolean;
+  as_root?: boolean;
+}
+
+export interface ExecOutputQuery {
+  stdout_offset?: number;
+  stderr_offset?: number;
+  max_bytes?: number;
+}
+
+export interface ListSecretsQuery {
+  cursor?: string;
+  limit?: number;
+}
+
+export interface GetBillingUsageQuery {
+  start_unix_ms?: number;
+  end_unix_ms?: number;
+}
+
+export interface ListBillingLedgerQuery {
+  cursor?: string;
+  limit?: number;
+  start_unix_ms?: number;
+  end_unix_ms?: number;
 }
 
 export interface RequestOptions {
@@ -583,6 +916,25 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "list_service_tokens", method: "GET", path: "/v1/service-tokens", tag: "tokens", idempotent: false },
   { name: "create_service_token", method: "POST", path: "/v1/service-tokens", tag: "tokens", idempotent: false },
   { name: "delete_service_token", method: "DELETE", path: "/v1/service-tokens/{id}", tag: "tokens", idempotent: false },
+  { name: "create_job_group", method: "POST", path: "/v1/job-groups", tag: "job-groups", idempotent: true },
+  { name: "list_job_groups", method: "GET", path: "/v1/job-groups", tag: "job-groups", idempotent: false },
+  { name: "get_job_group", method: "GET", path: "/v1/job-groups/{group_id}", tag: "job-groups", idempotent: false },
+  { name: "delete_job_group", method: "DELETE", path: "/v1/job-groups/{group_id}", tag: "job-groups", idempotent: false },
+  { name: "fs_stat", method: "GET", path: "/v1/sandboxes/{job_id}/fs/stat", tag: "fs", idempotent: false },
+  { name: "fs_ls", method: "GET", path: "/v1/sandboxes/{job_id}/fs/ls", tag: "fs", idempotent: false },
+  { name: "fs_mkdir", method: "POST", path: "/v1/sandboxes/{job_id}/fs/mkdir", tag: "fs", idempotent: false },
+  { name: "fs_rm", method: "DELETE", path: "/v1/sandboxes/{job_id}/fs", tag: "fs", idempotent: false },
+  { name: "fs_mv", method: "POST", path: "/v1/sandboxes/{job_id}/fs/mv", tag: "fs", idempotent: false },
+  { name: "exec_start", method: "POST", path: "/v1/sandboxes/{job_id}/exec/start", tag: "exec", idempotent: false },
+  { name: "exec_poll", method: "GET", path: "/v1/sandboxes/{job_id}/exec/{exec_id}", tag: "exec", idempotent: false },
+  { name: "exec_output", method: "GET", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/output", tag: "exec", idempotent: false },
+  { name: "exec_kill", method: "POST", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/kill", tag: "exec", idempotent: false },
+  { name: "put_secret", method: "PUT", path: "/v1/secrets/{name}", tag: "secrets", idempotent: false },
+  { name: "list_secrets", method: "GET", path: "/v1/secrets", tag: "secrets", idempotent: false },
+  { name: "get_secret", method: "GET", path: "/v1/secrets/{name}", tag: "secrets", idempotent: false },
+  { name: "delete_secret", method: "DELETE", path: "/v1/secrets/{name}", tag: "secrets", idempotent: false },
+  { name: "get_billing_usage", method: "GET", path: "/v1/billing/usage", tag: "billing", idempotent: false },
+  { name: "list_billing_ledger", method: "GET", path: "/v1/billing/ledger", tag: "billing", idempotent: false },
 ] as const;
 
 export class GeneratedApiClient {
@@ -806,6 +1158,82 @@ export class GeneratedApiClient {
 
   async deleteServiceToken(id: string, options?: RequestOptions): Promise<DeleteResponse> {
     return this.transport.request<DeleteResponse>("DELETE", `/v1/service-tokens/${encodeURIComponent(String(id))}`, { ...options });
+  }
+
+  async createJobGroup(body?: CreateJobGroupRequest, options?: RequestOptions): Promise<JobGroup> {
+    return this.transport.request<JobGroup>("POST", "/v1/job-groups", { body, ...options });
+  }
+
+  async listJobGroups(query?: ListJobGroupsQuery, options?: RequestOptions): Promise<JobGroupListResponse> {
+    return this.transport.request<JobGroupListResponse>("GET", "/v1/job-groups", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getJobGroup(groupId: string, options?: RequestOptions): Promise<JobGroup> {
+    return this.transport.request<JobGroup>("GET", `/v1/job-groups/${encodeURIComponent(String(groupId))}`, { ...options });
+  }
+
+  async deleteJobGroup(groupId: string, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/job-groups/${encodeURIComponent(String(groupId))}`, { ...options });
+  }
+
+  async fsStat(jobId: string, query?: FsStatQuery, options?: RequestOptions): Promise<FsStat> {
+    return this.transport.request<FsStat>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/stat`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async fsLs(jobId: string, query?: FsLsQuery, options?: RequestOptions): Promise<FsLsResponse> {
+    return this.transport.request<FsLsResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/ls`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async fsMkdir(jobId: string, body?: FsMkdirRequest, options?: RequestOptions): Promise<FsOpResponse> {
+    return this.transport.request<FsOpResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/mkdir`, { body, ...options });
+  }
+
+  async fsRm(jobId: string, query?: FsRmQuery, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async fsMv(jobId: string, body?: FsMvRequest, options?: RequestOptions): Promise<FsOpResponse> {
+    return this.transport.request<FsOpResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/mv`, { body, ...options });
+  }
+
+  async execStart(jobId: string, body?: ExecStartRequest, options?: RequestOptions): Promise<ExecStartedResponse> {
+    return this.transport.request<ExecStartedResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/start`, { body, ...options });
+  }
+
+  async execPoll(jobId: string, execId: string, options?: RequestOptions): Promise<ExecStatusResponse> {
+    return this.transport.request<ExecStatusResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}`, { ...options });
+  }
+
+  async execOutput(jobId: string, execId: string, query?: ExecOutputQuery, options?: RequestOptions): Promise<ExecOutputResponse> {
+    return this.transport.request<ExecOutputResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/output`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async execKill(jobId: string, execId: string, body?: ExecKillRequest, options?: RequestOptions): Promise<ExecKillResponse> {
+    return this.transport.request<ExecKillResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/kill`, { body, ...options });
+  }
+
+  async putSecret(name: string, body?: PutSecretRequest, options?: RequestOptions): Promise<SecretMetadata> {
+    return this.transport.request<SecretMetadata>("PUT", `/v1/secrets/${encodeURIComponent(String(name))}`, { body, ...options });
+  }
+
+  async listSecrets(query?: ListSecretsQuery, options?: RequestOptions): Promise<SecretListResponse> {
+    return this.transport.request<SecretListResponse>("GET", "/v1/secrets", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getSecret(name: string, options?: RequestOptions): Promise<SecretMetadata> {
+    return this.transport.request<SecretMetadata>("GET", `/v1/secrets/${encodeURIComponent(String(name))}`, { ...options });
+  }
+
+  async deleteSecret(name: string, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/secrets/${encodeURIComponent(String(name))}`, { ...options });
+  }
+
+  async getBillingUsage(query?: GetBillingUsageQuery, options?: RequestOptions): Promise<BillingUsageSummary> {
+    return this.transport.request<BillingUsageSummary>("GET", "/v1/billing/usage", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async listBillingLedger(query?: ListBillingLedgerQuery, options?: RequestOptions): Promise<BillingLedgerResponse> {
+    return this.transport.request<BillingLedgerResponse>("GET", "/v1/billing/ledger", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
 }

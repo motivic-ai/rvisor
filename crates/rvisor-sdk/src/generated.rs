@@ -564,6 +564,448 @@ impl ToJson for ServiceTokenScope {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GroupPlacementMode {
+    Independent,
+    Gang,
+}
+
+impl GroupPlacementMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Independent => "independent",
+            Self::Gang => "gang",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "independent" => Ok(Self::Independent),
+            "gang" => Ok(Self::Gang),
+            other => Err(format!("invalid GroupPlacementMode value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for GroupPlacementMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for GroupPlacementMode {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GroupLocality {
+    None,
+    SameHost,
+    SameAz,
+    Spread,
+}
+
+impl GroupLocality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SameHost => "same_host",
+            Self::SameAz => "same_az",
+            Self::Spread => "spread",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Self::None),
+            "same_host" => Ok(Self::SameHost),
+            "same_az" => Ok(Self::SameAz),
+            "spread" => Ok(Self::Spread),
+            other => Err(format!("invalid GroupLocality value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for GroupLocality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for GroupLocality {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GroupFateSharing {
+    Independent,
+    TerminateGroup,
+    CheckpointRestart,
+}
+
+impl GroupFateSharing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Independent => "independent",
+            Self::TerminateGroup => "terminate_group",
+            Self::CheckpointRestart => "checkpoint_restart",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "independent" => Ok(Self::Independent),
+            "terminate_group" => Ok(Self::TerminateGroup),
+            "checkpoint_restart" => Ok(Self::CheckpointRestart),
+            other => Err(format!("invalid GroupFateSharing value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for GroupFateSharing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for GroupFateSharing {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GpuInterconnectTier {
+    None,
+    Pcie,
+    Nvlink,
+    Nvswitch,
+    NvlinkFabric,
+}
+
+impl GpuInterconnectTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pcie => "pcie",
+            Self::Nvlink => "nvlink",
+            Self::Nvswitch => "nvswitch",
+            Self::NvlinkFabric => "nvlink_fabric",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Self::None),
+            "pcie" => Ok(Self::Pcie),
+            "nvlink" => Ok(Self::Nvlink),
+            "nvswitch" => Ok(Self::Nvswitch),
+            "nvlink_fabric" => Ok(Self::NvlinkFabric),
+            other => Err(format!("invalid GpuInterconnectTier value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for GpuInterconnectTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for GpuInterconnectTier {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FsFileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Fifo,
+    CharDev,
+    BlockDev,
+    Socket,
+    Other,
+}
+
+impl FsFileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Fifo => "fifo",
+            Self::CharDev => "char_dev",
+            Self::BlockDev => "block_dev",
+            Self::Socket => "socket",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "regular" => Ok(Self::Regular),
+            "directory" => Ok(Self::Directory),
+            "symlink" => Ok(Self::Symlink),
+            "fifo" => Ok(Self::Fifo),
+            "char_dev" => Ok(Self::CharDev),
+            "block_dev" => Ok(Self::BlockDev),
+            "socket" => Ok(Self::Socket),
+            "other" => Ok(Self::Other),
+            other => Err(format!("invalid FsFileKind value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for FsFileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for FsFileKind {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FsWatchEventKind {
+    Created,
+    Modified,
+    Deleted,
+    Renamed,
+    AttrChanged,
+    Overflow,
+}
+
+impl FsWatchEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::Renamed => "renamed",
+            Self::AttrChanged => "attr_changed",
+            Self::Overflow => "overflow",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "created" => Ok(Self::Created),
+            "modified" => Ok(Self::Modified),
+            "deleted" => Ok(Self::Deleted),
+            "renamed" => Ok(Self::Renamed),
+            "attr_changed" => Ok(Self::AttrChanged),
+            "overflow" => Ok(Self::Overflow),
+            other => Err(format!("invalid FsWatchEventKind value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for FsWatchEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for FsWatchEventKind {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExecStateKind {
+    Running,
+    Exited,
+    Failed,
+}
+
+impl ExecStateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "running" => Ok(Self::Running),
+            "exited" => Ok(Self::Exited),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("invalid ExecStateKind value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for ExecStateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for ExecStateKind {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SecretMountMode {
+    Egress,
+    Env,
+}
+
+impl SecretMountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Egress => "egress",
+            Self::Env => "env",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "egress" => Ok(Self::Egress),
+            "env" => Ok(Self::Env),
+            other => Err(format!("invalid SecretMountMode value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for SecretMountMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for SecretMountMode {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SecretSubstitutionScope {
+    Headers,
+    Body,
+    HeadersAndBody,
+}
+
+impl SecretSubstitutionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Headers => "headers",
+            Self::Body => "body",
+            Self::HeadersAndBody => "headers_and_body",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "headers" => Ok(Self::Headers),
+            "body" => Ok(Self::Body),
+            "headers_and_body" => Ok(Self::HeadersAndBody),
+            other => Err(format!("invalid SecretSubstitutionScope value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for SecretSubstitutionScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for SecretSubstitutionScope {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BucketProvider {
+    S3,
+    R2,
+    Gcs,
+}
+
+impl BucketProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::R2 => "r2",
+            Self::Gcs => "gcs",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "s3" => Ok(Self::S3),
+            "r2" => Ok(Self::R2),
+            "gcs" => Ok(Self::Gcs),
+            other => Err(format!("invalid BucketProvider value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for BucketProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for BucketProvider {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BucketMountMode {
+    Ro,
+    Rw,
+}
+
+impl BucketMountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "ro" => Ok(Self::Ro),
+            "rw" => Ok(Self::Rw),
+            other => Err(format!("invalid BucketMountMode value `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for BucketMountMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ToJson for BucketMountMode {
+    fn write_json(&self, out: &mut String) {
+        write_json_str(self.as_str(), out);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiErrorEnvelope {
     pub error: String,
@@ -771,6 +1213,14 @@ pub struct CreateSandboxRequest {
     pub env: Option<BTreeMap<String, String>>,
     pub labels: Option<BTreeMap<String, String>>,
     pub batch_start_deadline_unix_ms: Option<u64>,
+    pub idle_timeout_ms: Option<u64>,
+    pub auto_pause: Option<bool>,
+    pub auto_resume: Option<bool>,
+    pub regions: Option<Vec<String>>,
+    pub region_fallback: Option<bool>,
+    pub egress_secrets: Option<Vec<SecretMount>>,
+    pub env_secrets: Option<Vec<String>>,
+    pub bucket_mounts: Option<Vec<CloudBucketMount>>,
 }
 
 impl CreateSandboxRequest {
@@ -848,6 +1298,46 @@ impl ToJson for CreateSandboxRequest {
             out.push_str("\"batch_start_deadline_unix_ms\":");
             val.write_json(out);
         }
+        if let Some(val) = &self.idle_timeout_ms {
+            write_field_sep(out, &mut first);
+            out.push_str("\"idle_timeout_ms\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.auto_pause {
+            write_field_sep(out, &mut first);
+            out.push_str("\"auto_pause\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.auto_resume {
+            write_field_sep(out, &mut first);
+            out.push_str("\"auto_resume\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.regions {
+            write_field_sep(out, &mut first);
+            out.push_str("\"regions\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.region_fallback {
+            write_field_sep(out, &mut first);
+            out.push_str("\"region_fallback\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.egress_secrets {
+            write_field_sep(out, &mut first);
+            out.push_str("\"egress_secrets\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.env_secrets {
+            write_field_sep(out, &mut first);
+            out.push_str("\"env_secrets\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.bucket_mounts {
+            write_field_sep(out, &mut first);
+            out.push_str("\"bucket_mounts\":");
+            val.write_json(out);
+        }
         out.push('}');
     }
 }
@@ -869,6 +1359,15 @@ pub struct Sandbox {
     pub created_unix_ms: u64,
     pub updated_unix_ms: u64,
     pub deduplicated: Option<bool>,
+    pub idle_timeout_ms: Option<u64>,
+    pub auto_pause: Option<bool>,
+    pub auto_resume: Option<bool>,
+    pub regions: Option<Vec<String>>,
+    pub region_fallback: Option<bool>,
+    pub placed_region: Option<String>,
+    pub egress_secrets: Option<Vec<SecretMount>>,
+    pub env_secrets: Option<Vec<String>>,
+    pub bucket_mounts: Option<Vec<CloudBucketMount>>,
 }
 
 impl Sandbox {
@@ -936,6 +1435,51 @@ impl ToJson for Sandbox {
         if let Some(val) = &self.deduplicated {
             write_field_sep(out, &mut first);
             out.push_str("\"deduplicated\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.idle_timeout_ms {
+            write_field_sep(out, &mut first);
+            out.push_str("\"idle_timeout_ms\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.auto_pause {
+            write_field_sep(out, &mut first);
+            out.push_str("\"auto_pause\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.auto_resume {
+            write_field_sep(out, &mut first);
+            out.push_str("\"auto_resume\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.regions {
+            write_field_sep(out, &mut first);
+            out.push_str("\"regions\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.region_fallback {
+            write_field_sep(out, &mut first);
+            out.push_str("\"region_fallback\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.placed_region {
+            write_field_sep(out, &mut first);
+            out.push_str("\"placed_region\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.egress_secrets {
+            write_field_sep(out, &mut first);
+            out.push_str("\"egress_secrets\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.env_secrets {
+            write_field_sep(out, &mut first);
+            out.push_str("\"env_secrets\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.bucket_mounts {
+            write_field_sep(out, &mut first);
+            out.push_str("\"bucket_mounts\":");
             val.write_json(out);
         }
         out.push('}');
@@ -2960,6 +3504,1290 @@ impl ToJson for ServiceTokenListResponse {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuAffinitySpec {
+    pub min_interconnect: Option<GpuInterconnectTier>,
+    pub require_same_az: Option<bool>,
+    pub require_same_nvlink_fabric: Option<bool>,
+    pub require_single_nvlink_island: Option<bool>,
+    pub min_nvlink_links_per_gpu: Option<u16>,
+}
+
+impl GpuAffinitySpec {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for GpuAffinitySpec {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        if let Some(val) = &self.min_interconnect {
+            write_field_sep(out, &mut first);
+            out.push_str("\"min_interconnect\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.require_same_az {
+            write_field_sep(out, &mut first);
+            out.push_str("\"require_same_az\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.require_same_nvlink_fabric {
+            write_field_sep(out, &mut first);
+            out.push_str("\"require_same_nvlink_fabric\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.require_single_nvlink_island {
+            write_field_sep(out, &mut first);
+            out.push_str("\"require_single_nvlink_island\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.min_nvlink_links_per_gpu {
+            write_field_sep(out, &mut first);
+            out.push_str("\"min_nvlink_links_per_gpu\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobGroupMember {
+    pub rank: u16,
+    pub job_id: String,
+    pub alias: String,
+    pub state: SandboxState,
+    pub worker_id: Option<String>,
+    pub region: Option<String>,
+}
+
+impl JobGroupMember {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for JobGroupMember {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"rank\":");
+        self.rank.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"job_id\":");
+        self.job_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"alias\":");
+        self.alias.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"state\":");
+        self.state.write_json(out);
+        if let Some(val) = &self.worker_id {
+            write_field_sep(out, &mut first);
+            out.push_str("\"worker_id\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.region {
+            write_field_sep(out, &mut first);
+            out.push_str("\"region\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateJobGroupRequest {
+    pub name: String,
+    pub image: String,
+    pub world_size: u16,
+    pub command: Option<Vec<String>>,
+    pub vcpus: Option<f64>,
+    pub ram_mib: Option<u32>,
+    pub tier: Option<JobTier>,
+    pub runtime: Option<JobRuntime>,
+    pub placement: Option<GroupPlacementMode>,
+    pub locality: Option<GroupLocality>,
+    pub anti_affinity_host: Option<bool>,
+    pub fate_sharing: Option<GroupFateSharing>,
+    pub gpu_affinity: Option<GpuAffinitySpec>,
+    pub master_port: Option<u16>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub labels: Option<BTreeMap<String, String>>,
+    pub regions: Option<Vec<String>>,
+    pub region_fallback: Option<bool>,
+    pub wait: Option<bool>,
+    pub wait_timeout_ms: Option<u64>,
+}
+
+impl CreateJobGroupRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for CreateJobGroupRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"name\":");
+        self.name.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"image\":");
+        self.image.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"world_size\":");
+        self.world_size.write_json(out);
+        if let Some(val) = &self.command {
+            write_field_sep(out, &mut first);
+            out.push_str("\"command\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.vcpus {
+            write_field_sep(out, &mut first);
+            out.push_str("\"vcpus\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.ram_mib {
+            write_field_sep(out, &mut first);
+            out.push_str("\"ram_mib\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.tier {
+            write_field_sep(out, &mut first);
+            out.push_str("\"tier\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.runtime {
+            write_field_sep(out, &mut first);
+            out.push_str("\"runtime\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.placement {
+            write_field_sep(out, &mut first);
+            out.push_str("\"placement\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.locality {
+            write_field_sep(out, &mut first);
+            out.push_str("\"locality\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.anti_affinity_host {
+            write_field_sep(out, &mut first);
+            out.push_str("\"anti_affinity_host\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.fate_sharing {
+            write_field_sep(out, &mut first);
+            out.push_str("\"fate_sharing\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.gpu_affinity {
+            write_field_sep(out, &mut first);
+            out.push_str("\"gpu_affinity\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.master_port {
+            write_field_sep(out, &mut first);
+            out.push_str("\"master_port\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.env {
+            write_field_sep(out, &mut first);
+            out.push_str("\"env\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.labels {
+            write_field_sep(out, &mut first);
+            out.push_str("\"labels\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.regions {
+            write_field_sep(out, &mut first);
+            out.push_str("\"regions\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.region_fallback {
+            write_field_sep(out, &mut first);
+            out.push_str("\"region_fallback\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.wait {
+            write_field_sep(out, &mut first);
+            out.push_str("\"wait\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.wait_timeout_ms {
+            write_field_sep(out, &mut first);
+            out.push_str("\"wait_timeout_ms\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobGroup {
+    pub id: String,
+    pub name: String,
+    pub world_size: u16,
+    pub placement: GroupPlacementMode,
+    pub locality: GroupLocality,
+    pub anti_affinity_host: bool,
+    pub fate_sharing: GroupFateSharing,
+    pub gpu_affinity: Option<GpuAffinitySpec>,
+    pub master_addr: String,
+    pub master_port: u16,
+    pub members: Vec<JobGroupMember>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+impl JobGroup {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for JobGroup {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"id\":");
+        self.id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"name\":");
+        self.name.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"world_size\":");
+        self.world_size.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"placement\":");
+        self.placement.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"locality\":");
+        self.locality.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"anti_affinity_host\":");
+        self.anti_affinity_host.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"fate_sharing\":");
+        self.fate_sharing.write_json(out);
+        if let Some(val) = &self.gpu_affinity {
+            write_field_sep(out, &mut first);
+            out.push_str("\"gpu_affinity\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"master_addr\":");
+        self.master_addr.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"master_port\":");
+        self.master_port.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"members\":");
+        self.members.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"created_unix_ms\":");
+        self.created_unix_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"updated_unix_ms\":");
+        self.updated_unix_ms.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobGroupListResponse {
+    pub items: Vec<JobGroup>,
+    pub next_cursor: Option<String>,
+}
+
+impl JobGroupListResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for JobGroupListResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"items\":");
+        self.items.write_json(out);
+        if let Some(val) = &self.next_cursor {
+            write_field_sep(out, &mut first);
+            out.push_str("\"next_cursor\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsStat {
+    pub kind: FsFileKind,
+    pub size: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u64,
+    pub ino: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub symlink_target: Option<String>,
+}
+
+impl FsStat {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsStat {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"kind\":");
+        self.kind.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"size\":");
+        self.size.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"mode\":");
+        self.mode.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"uid\":");
+        self.uid.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"gid\":");
+        self.gid.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"nlink\":");
+        self.nlink.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"ino\":");
+        self.ino.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"atime_ns\":");
+        self.atime_ns.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"mtime_ns\":");
+        self.mtime_ns.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"ctime_ns\":");
+        self.ctime_ns.write_json(out);
+        if let Some(val) = &self.symlink_target {
+            write_field_sep(out, &mut first);
+            out.push_str("\"symlink_target\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsDirEntry {
+    pub name: String,
+    pub kind: FsFileKind,
+    pub ino: u64,
+    pub size: u64,
+    pub mode: u32,
+    pub mtime_ns: i64,
+}
+
+impl FsDirEntry {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsDirEntry {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"name\":");
+        self.name.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"kind\":");
+        self.kind.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"ino\":");
+        self.ino.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"size\":");
+        self.size.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"mode\":");
+        self.mode.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"mtime_ns\":");
+        self.mtime_ns.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsLsResponse {
+    pub path: String,
+    pub entries: Vec<FsDirEntry>,
+}
+
+impl FsLsResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsLsResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"path\":");
+        self.path.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"entries\":");
+        self.entries.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsMkdirRequest {
+    pub path: String,
+    pub mode: Option<u32>,
+    pub parents: Option<bool>,
+    pub as_root: Option<bool>,
+}
+
+impl FsMkdirRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsMkdirRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"path\":");
+        self.path.write_json(out);
+        if let Some(val) = &self.mode {
+            write_field_sep(out, &mut first);
+            out.push_str("\"mode\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.parents {
+            write_field_sep(out, &mut first);
+            out.push_str("\"parents\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.as_root {
+            write_field_sep(out, &mut first);
+            out.push_str("\"as_root\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsMvRequest {
+    pub src: String,
+    pub dst: String,
+    pub replace: Option<bool>,
+    pub as_root: Option<bool>,
+}
+
+impl FsMvRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsMvRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"src\":");
+        self.src.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"dst\":");
+        self.dst.write_json(out);
+        if let Some(val) = &self.replace {
+            write_field_sep(out, &mut first);
+            out.push_str("\"replace\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.as_root {
+            write_field_sep(out, &mut first);
+            out.push_str("\"as_root\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsOpResponse {
+    pub ok: bool,
+    pub path: String,
+}
+
+impl FsOpResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsOpResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"ok\":");
+        self.ok.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"path\":");
+        self.path.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsWatchEvent {
+    pub watch_id: u64,
+    pub seq: u64,
+    pub kind: FsWatchEventKind,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub is_dir: bool,
+}
+
+impl FsWatchEvent {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for FsWatchEvent {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"watch_id\":");
+        self.watch_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"seq\":");
+        self.seq.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"kind\":");
+        self.kind.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"path\":");
+        self.path.write_json(out);
+        if let Some(val) = &self.old_path {
+            write_field_sep(out, &mut first);
+            out.push_str("\"old_path\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"is_dir\":");
+        self.is_dir.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecStartRequest {
+    pub command: Vec<String>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub workdir: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub stdin: Option<String>,
+    pub detached: Option<bool>,
+    pub stream: Option<bool>,
+    pub max_output_buffer_bytes: Option<u32>,
+}
+
+impl ExecStartRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecStartRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"command\":");
+        self.command.write_json(out);
+        if let Some(val) = &self.env {
+            write_field_sep(out, &mut first);
+            out.push_str("\"env\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.workdir {
+            write_field_sep(out, &mut first);
+            out.push_str("\"workdir\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.timeout_ms {
+            write_field_sep(out, &mut first);
+            out.push_str("\"timeout_ms\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.stdin {
+            write_field_sep(out, &mut first);
+            out.push_str("\"stdin\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.detached {
+            write_field_sep(out, &mut first);
+            out.push_str("\"detached\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.stream {
+            write_field_sep(out, &mut first);
+            out.push_str("\"stream\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.max_output_buffer_bytes {
+            write_field_sep(out, &mut first);
+            out.push_str("\"max_output_buffer_bytes\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecStartedResponse {
+    pub exec_id: String,
+    pub pid: Option<u32>,
+    pub state: ExecStateKind,
+}
+
+impl ExecStartedResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecStartedResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"exec_id\":");
+        self.exec_id.write_json(out);
+        if let Some(val) = &self.pid {
+            write_field_sep(out, &mut first);
+            out.push_str("\"pid\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"state\":");
+        self.state.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecStatusResponse {
+    pub exec_id: String,
+    pub state: ExecStateKind,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub error_code: Option<i32>,
+    pub error_message: Option<String>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_dropped_bytes: u64,
+    pub stderr_dropped_bytes: u64,
+}
+
+impl ExecStatusResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecStatusResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"exec_id\":");
+        self.exec_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"state\":");
+        self.state.write_json(out);
+        if let Some(val) = &self.pid {
+            write_field_sep(out, &mut first);
+            out.push_str("\"pid\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.exit_code {
+            write_field_sep(out, &mut first);
+            out.push_str("\"exit_code\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.signal {
+            write_field_sep(out, &mut first);
+            out.push_str("\"signal\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.error_code {
+            write_field_sep(out, &mut first);
+            out.push_str("\"error_code\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.error_message {
+            write_field_sep(out, &mut first);
+            out.push_str("\"error_message\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"stdout_bytes\":");
+        self.stdout_bytes.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stderr_bytes\":");
+        self.stderr_bytes.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stdout_dropped_bytes\":");
+        self.stdout_dropped_bytes.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stderr_dropped_bytes\":");
+        self.stderr_dropped_bytes.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecOutputResponse {
+    pub exec_id: String,
+    pub stdout: String,
+    pub stdout_offset: u64,
+    pub stdout_next_offset: u64,
+    pub stderr: String,
+    pub stderr_offset: u64,
+    pub stderr_next_offset: u64,
+    pub done: bool,
+}
+
+impl ExecOutputResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecOutputResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"exec_id\":");
+        self.exec_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stdout\":");
+        self.stdout.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stdout_offset\":");
+        self.stdout_offset.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stdout_next_offset\":");
+        self.stdout_next_offset.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stderr\":");
+        self.stderr.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stderr_offset\":");
+        self.stderr_offset.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"stderr_next_offset\":");
+        self.stderr_next_offset.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"done\":");
+        self.done.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecKillRequest {
+    pub signal: Option<i32>,
+}
+
+impl ExecKillRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecKillRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        if let Some(val) = &self.signal {
+            write_field_sep(out, &mut first);
+            out.push_str("\"signal\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecKillResponse {
+    pub exec_id: String,
+    pub signaled: bool,
+    pub signal: i32,
+}
+
+impl ExecKillResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for ExecKillResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"exec_id\":");
+        self.exec_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"signaled\":");
+        self.signaled.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"signal\":");
+        self.signal.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretMount {
+    pub name: String,
+    pub mode: SecretMountMode,
+    pub allowed_hosts: Option<Vec<String>>,
+    pub placeholder: Option<String>,
+    pub scope: Option<SecretSubstitutionScope>,
+    pub env_var: Option<String>,
+}
+
+impl SecretMount {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for SecretMount {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"name\":");
+        self.name.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"mode\":");
+        self.mode.write_json(out);
+        if let Some(val) = &self.allowed_hosts {
+            write_field_sep(out, &mut first);
+            out.push_str("\"allowed_hosts\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.placeholder {
+            write_field_sep(out, &mut first);
+            out.push_str("\"placeholder\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.scope {
+            write_field_sep(out, &mut first);
+            out.push_str("\"scope\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.env_var {
+            write_field_sep(out, &mut first);
+            out.push_str("\"env_var\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutSecretRequest {
+    pub value: String,
+    pub description: Option<String>,
+    pub allowed_hosts: Option<Vec<String>>,
+}
+
+impl PutSecretRequest {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for PutSecretRequest {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"value\":");
+        self.value.write_json(out);
+        if let Some(val) = &self.description {
+            write_field_sep(out, &mut first);
+            out.push_str("\"description\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.allowed_hosts {
+            write_field_sep(out, &mut first);
+            out.push_str("\"allowed_hosts\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretMetadata {
+    pub name: String,
+    pub version: u64,
+    pub description: Option<String>,
+    pub allowed_hosts: Option<Vec<String>>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+impl SecretMetadata {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for SecretMetadata {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"name\":");
+        self.name.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"version\":");
+        self.version.write_json(out);
+        if let Some(val) = &self.description {
+            write_field_sep(out, &mut first);
+            out.push_str("\"description\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.allowed_hosts {
+            write_field_sep(out, &mut first);
+            out.push_str("\"allowed_hosts\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"created_unix_ms\":");
+        self.created_unix_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"updated_unix_ms\":");
+        self.updated_unix_ms.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretListResponse {
+    pub items: Vec<SecretMetadata>,
+    pub next_cursor: Option<String>,
+}
+
+impl SecretListResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for SecretListResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"items\":");
+        self.items.write_json(out);
+        if let Some(val) = &self.next_cursor {
+            write_field_sep(out, &mut first);
+            out.push_str("\"next_cursor\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudBucketMount {
+    pub provider: BucketProvider,
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub mount_path: String,
+    pub mode: Option<BucketMountMode>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub credentials_secret: Option<String>,
+}
+
+impl CloudBucketMount {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for CloudBucketMount {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"provider\":");
+        self.provider.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"bucket\":");
+        self.bucket.write_json(out);
+        if let Some(val) = &self.prefix {
+            write_field_sep(out, &mut first);
+            out.push_str("\"prefix\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"mount_path\":");
+        self.mount_path.write_json(out);
+        if let Some(val) = &self.mode {
+            write_field_sep(out, &mut first);
+            out.push_str("\"mode\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.endpoint {
+            write_field_sep(out, &mut first);
+            out.push_str("\"endpoint\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.region {
+            write_field_sep(out, &mut first);
+            out.push_str("\"region\":");
+            val.write_json(out);
+        }
+        if let Some(val) = &self.credentials_secret {
+            write_field_sep(out, &mut first);
+            out.push_str("\"credentials_secret\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BillingUsageSummary {
+    pub tenant_id: String,
+    pub period_start_unix_ms: u64,
+    pub period_end_unix_ms: u64,
+    pub cpu_ms: u64,
+    pub memory_mib_ms: u64,
+    pub gpu_ms: u64,
+    pub egress_bytes: u64,
+    pub storage_gib_hours: f64,
+    pub total_cost_micros: u64,
+    pub credit_balance_micros: Option<i64>,
+}
+
+impl BillingUsageSummary {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for BillingUsageSummary {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"tenant_id\":");
+        self.tenant_id.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"period_start_unix_ms\":");
+        self.period_start_unix_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"period_end_unix_ms\":");
+        self.period_end_unix_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"cpu_ms\":");
+        self.cpu_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"memory_mib_ms\":");
+        self.memory_mib_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"gpu_ms\":");
+        self.gpu_ms.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"egress_bytes\":");
+        self.egress_bytes.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"storage_gib_hours\":");
+        self.storage_gib_hours.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"total_cost_micros\":");
+        self.total_cost_micros.write_json(out);
+        if let Some(val) = &self.credit_balance_micros {
+            write_field_sep(out, &mut first);
+            out.push_str("\"credit_balance_micros\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BillingDebitEntry {
+    pub id: String,
+    pub job_id: Option<String>,
+    pub resource: String,
+    pub quantity: f64,
+    pub unit: String,
+    pub amount_micros: i64,
+    pub timestamp_unix_ms: u64,
+}
+
+impl BillingDebitEntry {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for BillingDebitEntry {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"id\":");
+        self.id.write_json(out);
+        if let Some(val) = &self.job_id {
+            write_field_sep(out, &mut first);
+            out.push_str("\"job_id\":");
+            val.write_json(out);
+        }
+        write_field_sep(out, &mut first);
+        out.push_str("\"resource\":");
+        self.resource.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"quantity\":");
+        self.quantity.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"unit\":");
+        self.unit.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"amount_micros\":");
+        self.amount_micros.write_json(out);
+        write_field_sep(out, &mut first);
+        out.push_str("\"timestamp_unix_ms\":");
+        self.timestamp_unix_ms.write_json(out);
+        out.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BillingLedgerResponse {
+    pub items: Vec<BillingDebitEntry>,
+    pub next_cursor: Option<String>,
+}
+
+impl BillingLedgerResponse {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+impl ToJson for BillingLedgerResponse {
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        write_field_sep(out, &mut first);
+        out.push_str("\"items\":");
+        self.items.write_json(out);
+        if let Some(val) = &self.next_cursor {
+            write_field_sep(out, &mut first);
+            out.push_str("\"next_cursor\":");
+            val.write_json(out);
+        }
+        out.push('}');
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EndpointSpec {
     pub name: &'static str,
@@ -3348,6 +5176,139 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         tag: "tokens",
         idempotent: false,
     },
+    EndpointSpec {
+        name: "create_job_group",
+        method: "POST",
+        path_template: "/v1/job-groups",
+        tag: "job-groups",
+        idempotent: true,
+    },
+    EndpointSpec {
+        name: "list_job_groups",
+        method: "GET",
+        path_template: "/v1/job-groups",
+        tag: "job-groups",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "get_job_group",
+        method: "GET",
+        path_template: "/v1/job-groups/{group_id}",
+        tag: "job-groups",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "delete_job_group",
+        method: "DELETE",
+        path_template: "/v1/job-groups/{group_id}",
+        tag: "job-groups",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "fs_stat",
+        method: "GET",
+        path_template: "/v1/sandboxes/{job_id}/fs/stat",
+        tag: "fs",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "fs_ls",
+        method: "GET",
+        path_template: "/v1/sandboxes/{job_id}/fs/ls",
+        tag: "fs",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "fs_mkdir",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/fs/mkdir",
+        tag: "fs",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "fs_rm",
+        method: "DELETE",
+        path_template: "/v1/sandboxes/{job_id}/fs",
+        tag: "fs",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "fs_mv",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/fs/mv",
+        tag: "fs",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "exec_start",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/exec/start",
+        tag: "exec",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "exec_poll",
+        method: "GET",
+        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}",
+        tag: "exec",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "exec_output",
+        method: "GET",
+        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/output",
+        tag: "exec",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "exec_kill",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/kill",
+        tag: "exec",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "put_secret",
+        method: "PUT",
+        path_template: "/v1/secrets/{name}",
+        tag: "secrets",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "list_secrets",
+        method: "GET",
+        path_template: "/v1/secrets",
+        tag: "secrets",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "get_secret",
+        method: "GET",
+        path_template: "/v1/secrets/{name}",
+        tag: "secrets",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "delete_secret",
+        method: "DELETE",
+        path_template: "/v1/secrets/{name}",
+        tag: "secrets",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "get_billing_usage",
+        method: "GET",
+        path_template: "/v1/billing/usage",
+        tag: "billing",
+        idempotent: false,
+    },
+    EndpointSpec {
+        name: "list_billing_ledger",
+        method: "GET",
+        path_template: "/v1/billing/ledger",
+        tag: "billing",
+        idempotent: false,
+    },
 ];
 
 pub mod endpoints {
@@ -3658,5 +5619,117 @@ pub mod endpoints {
     pub fn delete_service_token_path(id: &str) -> String {
         let id = percent_encode_segment(id);
         format!("/v1/service-tokens/{id}")
+    }
+
+    pub const CREATE_JOB_GROUP_METHOD: &str = "POST";
+    pub fn create_job_group_path() -> String {
+        String::from("/v1/job-groups")
+    }
+
+    pub const LIST_JOB_GROUPS_METHOD: &str = "GET";
+    pub fn list_job_groups_path() -> String {
+        String::from("/v1/job-groups")
+    }
+
+    pub const GET_JOB_GROUP_METHOD: &str = "GET";
+    pub fn get_job_group_path(group_id: &str) -> String {
+        let group_id = percent_encode_segment(group_id);
+        format!("/v1/job-groups/{group_id}")
+    }
+
+    pub const DELETE_JOB_GROUP_METHOD: &str = "DELETE";
+    pub fn delete_job_group_path(group_id: &str) -> String {
+        let group_id = percent_encode_segment(group_id);
+        format!("/v1/job-groups/{group_id}")
+    }
+
+    pub const FS_STAT_METHOD: &str = "GET";
+    pub fn fs_stat_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/fs/stat")
+    }
+
+    pub const FS_LS_METHOD: &str = "GET";
+    pub fn fs_ls_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/fs/ls")
+    }
+
+    pub const FS_MKDIR_METHOD: &str = "POST";
+    pub fn fs_mkdir_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/fs/mkdir")
+    }
+
+    pub const FS_RM_METHOD: &str = "DELETE";
+    pub fn fs_rm_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/fs")
+    }
+
+    pub const FS_MV_METHOD: &str = "POST";
+    pub fn fs_mv_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/fs/mv")
+    }
+
+    pub const EXEC_START_METHOD: &str = "POST";
+    pub fn exec_start_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/exec/start")
+    }
+
+    pub const EXEC_POLL_METHOD: &str = "GET";
+    pub fn exec_poll_path(job_id: &str, exec_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        let exec_id = percent_encode_segment(exec_id);
+        format!("/v1/sandboxes/{job_id}/exec/{exec_id}")
+    }
+
+    pub const EXEC_OUTPUT_METHOD: &str = "GET";
+    pub fn exec_output_path(job_id: &str, exec_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        let exec_id = percent_encode_segment(exec_id);
+        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/output")
+    }
+
+    pub const EXEC_KILL_METHOD: &str = "POST";
+    pub fn exec_kill_path(job_id: &str, exec_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        let exec_id = percent_encode_segment(exec_id);
+        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/kill")
+    }
+
+    pub const PUT_SECRET_METHOD: &str = "PUT";
+    pub fn put_secret_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/secrets/{name}")
+    }
+
+    pub const LIST_SECRETS_METHOD: &str = "GET";
+    pub fn list_secrets_path() -> String {
+        String::from("/v1/secrets")
+    }
+
+    pub const GET_SECRET_METHOD: &str = "GET";
+    pub fn get_secret_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/secrets/{name}")
+    }
+
+    pub const DELETE_SECRET_METHOD: &str = "DELETE";
+    pub fn delete_secret_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/secrets/{name}")
+    }
+
+    pub const GET_BILLING_USAGE_METHOD: &str = "GET";
+    pub fn get_billing_usage_path() -> String {
+        String::from("/v1/billing/usage")
+    }
+
+    pub const LIST_BILLING_LEDGER_METHOD: &str = "GET";
+    pub fn list_billing_ledger_path() -> String {
+        String::from("/v1/billing/ledger")
     }
 }
