@@ -83,7 +83,8 @@ pub struct AddressSpaceLayout {
     pub low_reserved: AddressRange,
     /// Region available for guest `mmap`, `brk`, ELF segments, and stacks.
     pub user_mappable: AddressRange,
-    /// Fixed reserved window for the signal-return trampoline page and future vDSO/vvar growth.
+    /// Fixed reserved window for the signal-return trampoline page, guard page, `vvar` data page,
+    /// and vDSO ELF64 code page.
     pub vdso_reserved: AddressRange,
     /// Page-aligned guest virtual address of the read+exec signal-return trampoline page.
     pub sigreturn_trampoline_page: u64,
