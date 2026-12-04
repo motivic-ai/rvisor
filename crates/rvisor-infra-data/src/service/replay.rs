@@ -474,6 +474,9 @@ impl DataService {
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.put_batch(pairs, now_ms);
+                    if d.has_expiring_entries() {
+                        self.reaper.register_local(&entry);
+                    }
                 }
             }
             WAL_CMD_DICT_DELETE => {
@@ -489,6 +492,17 @@ impl DataService {
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.delete_batch(&keys, now_ms);
+                }
+            }
+            WAL_CMD_DICT_SWEEP_EXPIRED => {
+                let object_id = r.read_u64()?;
+                let now_ms = r.read_u64()?;
+                let max_keys = r.read_u32()?;
+                finish(r)?;
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
+                    && let PrimitiveBody::Dict(ref d) = entry.body
+                {
+                    d.sweep_expired_batch(now_ms, max_keys);
                 }
             }
             WAL_CMD_DICT_CLEAR => {
@@ -512,6 +526,9 @@ impl DataService {
                             DataError::InvalidArgument(_) => WalApplyError::Rejected(e),
                             other => WalApplyError::Storage(other),
                         })?;
+                    if d.has_expiring_entries() {
+                        self.reaper.register_local(&entry);
+                    }
                 }
             }
             WAL_CMD_DICT_MERGE_DELTA => {
@@ -540,6 +557,9 @@ impl DataService {
                 {
                     d.merge_delta(deltas, &self.spiller)
                         .map_err(WalApplyError::Storage)?;
+                    if d.has_expiring_entries() {
+                        self.reaper.register_local(&entry);
+                    }
                 }
             }
             WAL_CMD_DICT_TX => {
@@ -589,6 +609,9 @@ impl DataService {
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
                     d.apply_prepared_tx(ops, now_ms);
+                    if d.has_expiring_entries() {
+                        self.reaper.register_local(&entry);
+                    }
                 }
             }
             WAL_CMD_COUNTER_SET => {

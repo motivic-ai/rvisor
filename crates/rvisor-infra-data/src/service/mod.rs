@@ -111,9 +111,10 @@ use reaper::{NEXT_REAPER_KEY, REAPER_IDLE, REAPER_REGISTERED, ReaperMap, ReaperR
 use snapshot::{effective_raft_compact_bytes, effective_raft_snapshot_ceiling};
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-/// v5 adds the bounded FIFO `DictDebit` idempotency dedup log to each dict snapshot body.
+/// v6 unifies replicated `epoch`, per-entry `expires_at_ms`, and the bounded FIFO `DictDebit`
+/// idempotency dedup log in each dict snapshot body.
 /// Older versions are refused.
-const DATA_SNAPSHOT_VERSION: u16 = 5;
+const DATA_SNAPSHOT_VERSION: u16 = 6;
 /// Dedicated non-colliding ID space for unlogged local handles of remote `Consistency::Global`
 /// objects homed in another region. Local/logged object IDs occupy `1..REMOTE_ALIAS_ID_BASE`,
 /// while remote-global alias handles occupy `REMOTE_ALIAS_ID_BASE..u64::MAX` and are allocated
@@ -155,6 +156,7 @@ const WAL_CMD_QUEUE_WITH_EXPIRY: u8 = 27;
 const WAL_CMD_FENCE_RAISE: u8 = 28;
 const WAL_CMD_SESSION_ID_FLOOR: u8 = 29;
 const WAL_CMD_DICT_DEBIT: u8 = 30;
+const WAL_CMD_DICT_SWEEP_EXPIRED: u8 = 31;
 
 /// Number of session IDs reserved per `WAL_CMD_SESSION_ID_FLOOR` record on a local WAL.
 const LOCAL_SESSION_ID_FLOOR_STRIDE: u64 = 1 << 20;
@@ -751,9 +753,10 @@ impl DataService {
             | Opcode::SessionOpenFenced
             | Opcode::CloseSession
             | Opcode::ListObjects
-            // A page may build an index and read spilled bodies from the blob store.
+            // A page may build an index and read spilled bodies from the blob store, or long-poll.
             | Opcode::QueuePeek
-            | Opcode::DictScan => return true,
+            | Opcode::DictScan
+            | Opcode::DictChanges => return true,
             // Their payloads do not start with an object id.
             Opcode::Hello
             | Opcode::Ping

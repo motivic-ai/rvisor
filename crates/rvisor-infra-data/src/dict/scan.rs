@@ -39,13 +39,24 @@ pub(super) fn build_btree_from_arena(arena: &[u8], ends: &[usize]) -> BTreeSet<B
 impl DictObject {
     /// Paginated prefix scan over live keys sorted lexicographically, strictly bounded to
     /// `MAX_DATA_FRAME_LEN` wire bytes (truncating the page with `done = false` & `next_cursor`).
-    pub fn keys(&self, prefix: &[u8], cursor: u64, limit: u32) -> DictKeysResp {
+    pub fn keys(
+        &self,
+        prefix: &[u8],
+        cursor: u64,
+        limit: u32,
+        eval_now_ms: Option<u64>,
+    ) -> DictKeysResp {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let eval_now = if g.retention.has_expiring_entries() {
+            eval_now_ms
+        } else {
+            None
+        };
         let mut matching: Vec<&[u8]> = g
             .store
             .map()
             .iter()
-            .filter(|(k, e)| e.value.is_some() && k.starts_with(prefix))
+            .filter(|(k, e)| e.is_live_at(eval_now) && k.starts_with(prefix))
             .map(|(k, _)| k.as_slice())
             .collect();
         matching.sort_unstable();
@@ -161,6 +172,7 @@ impl DictObject {
         limit: u32,
         preview_bytes: u32,
         now_ms: u64,
+        eval_now_ms: Option<u64>,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -201,8 +213,13 @@ impl DictObject {
                 "scan index length drifted from live_len"
             );
 
+            let eval_now = if g.retention.has_expiring_entries() {
+                eval_now_ms
+            } else {
+                None
+            };
             let dict_version = g.version;
-            let live_len = g.store.live_len();
+            let live_len = g.live_len_at(eval_now);
             let entries = g.store.map();
 
             // Response header: done(1) + dict_version(8) + live_len(8) + count(4) = 21 bytes.
@@ -223,6 +240,9 @@ impl DictObject {
                     debug_assert!(false, "scan index contains key absent from map");
                     continue;
                 };
+                if !entry.is_live_at(eval_now) {
+                    continue;
+                }
                 let Some(val) = entry.value.as_ref() else {
                     debug_assert!(false, "scan index contains tombstoned key");
                     continue;

@@ -798,6 +798,9 @@ impl DataService {
                             unreachable!();
                         };
                         let (version, written) = dict.put_batch(pairs, now_ms);
+                        if dict.has_expiring_entries() {
+                            reaper.register_local(&entry_arc);
+                        }
                         enc.write_u64(version);
                         enc.write_u32(written);
                         results.push((slot_idx, Ok(enc.as_slice().to_vec())));

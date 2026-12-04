@@ -195,6 +195,7 @@ impl ReaperRegistry {
     pub(super) fn replace_all(
         &self,
         replaced: &[Arc<ObjectEntry>],
+        new_local: ReaperMap,
         new_leader: ReaperMap,
         new_standalone: BTreeSet<(u64, u64, u64)>,
     ) {
@@ -204,7 +205,7 @@ impl ReaperRegistry {
         for old in replaced {
             old.reaper_state.store(REAPER_RETIRED, Ordering::Release);
         }
-        local.clear();
+        *local = new_local;
         *leader = new_leader;
         *standalone = new_standalone;
     }
@@ -219,6 +220,7 @@ impl DataService {
         // Reap local async ring long-poll waiters and idle derived dict scan indexes on every
         // node regardless of Raft leadership: `FLAG_STALE_OK` `RingFetch` / `DictScan` calls run
         // on followers too, and both touch only node-local derived state (no WAL writes).
+        let mut expiring_dicts: Vec<Arc<ObjectEntry>> = Vec::new();
         let local_entries = self.reaper.snapshot_local();
         if !local_entries.is_empty() {
             let mut now_inst: Option<Instant> = None;
@@ -238,7 +240,10 @@ impl DataService {
                     PrimitiveBody::Dict(d) => {
                         let now_ms = *now_ms_local.get_or_insert_with(|| self.clock.now_unix_ms());
                         d.drop_index_if_idle(now_ms, idle_ms);
-                        if !d.has_scan_index() {
+                        d.drop_change_log_if_idle(now_ms, idle_ms);
+                        if d.has_expiring_entries() {
+                            expiring_dicts.push(entry);
+                        } else if !d.has_scan_index() && !d.has_change_log() {
                             self.reaper.unregister_local_if_idle(&entry);
                         }
                     }
@@ -336,6 +341,63 @@ impl DataService {
                         self.reaper.unregister_leader_if_idle(&entry);
                     }
                 }
+            }
+        }
+
+        // 4. Proactively reap expired Dict entries on standalone / Raft leader so expired keys
+        //    and their spilled blobs are reclaimed even without new writes.
+        for entry in expiring_dicts {
+            if entry.is_remote_global(&self.cfg.region_name) {
+                continue;
+            }
+            let PrimitiveBody::Dict(ref d) = entry.body else {
+                continue;
+            };
+            self.reap_expired_dict_entries(&mut ctx, &entry, d, now_ms);
+            if !d.has_scan_index() && !d.has_change_log() && !d.has_expiring_entries() {
+                self.reaper.unregister_local_if_idle(&entry);
+            }
+        }
+    }
+
+    fn reap_expired_dict_entries(
+        &self,
+        ctx: &mut RequestCtx,
+        entry: &Arc<ObjectEntry>,
+        dict: &DictObject,
+        now_ms: u64,
+    ) {
+        const REAP_BATCH: u32 = 256;
+        const MAX_BATCHES_PER_TICK: usize = 16;
+
+        for _ in 0..MAX_BATCHES_PER_TICK {
+            if dict.expired_keys_batch(now_ms, 1).is_empty() {
+                break;
+            }
+            let durable = self.log.is_replicated()
+                || entry.meta.durable_default
+                || entry.logged_in_wal_fast.load(Ordering::Acquire);
+            let swept = if durable {
+                let mut w = BinWriter::with_capacity(21);
+                w.write_u8(WAL_CMD_DICT_SWEEP_EXPIRED);
+                w.write_u64(entry.meta.object_id);
+                w.write_u64(now_ms);
+                w.write_u32(REAP_BATCH);
+                let entry_clone = Arc::clone(entry);
+                match self.commit_ordered_durable(ctx, entry, w.as_slice(), move || {
+                    let PrimitiveBody::Dict(ref d) = entry_clone.body else {
+                        unreachable!();
+                    };
+                    d.sweep_expired_batch(now_ms, REAP_BATCH)
+                }) {
+                    Ok((swept, _)) => swept,
+                    Err(_) => break,
+                }
+            } else {
+                dict.sweep_expired_batch(now_ms, REAP_BATCH).0
+            };
+            if swept < REAP_BATCH {
+                break;
             }
         }
     }

@@ -20,7 +20,7 @@ fn keys(service: &DataService, id: u64) -> Vec<Vec<u8>> {
     let PrimitiveBody::Dict(dict) = &entry.body else {
         unreachable!()
     };
-    let mut keys = dict.keys(b"", 0, 10).keys;
+    let mut keys = dict.keys(b"", 0, 10, None).keys;
     keys.sort();
     keys
 }

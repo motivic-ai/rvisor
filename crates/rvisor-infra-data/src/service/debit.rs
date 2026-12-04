@@ -76,6 +76,11 @@ impl DataService {
 
         let entry =
             self.lookup_object_kind(ctx, caller, object_id, ObjectKind::Dict, Opcode::DictDebit)?;
+        if entry.meta.encrypted {
+            return Err(DataError::InvalidArgument(
+                "DictDebit is not supported on encrypted dicts".into(),
+            ));
+        }
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -87,7 +92,7 @@ impl DataService {
                 && decoded.outcomes.len() == items.len()
             {
                 for (item, outcome) in items.iter().zip(&decoded.outcomes) {
-                    if outcome.status == DictDebitStatus::Applied {
+                    if outcome.status == DictDebitStatus::Applied && !outcome.deduplicated {
                         let encoded =
                             QuotaAccountValue::new(outcome.new_balance, outcome.total_debited)
                                 .encode();
@@ -117,7 +122,7 @@ impl DataService {
         let resp = if durable {
             let mut gate = self.durable_gate(ctx, &entry)?;
             entry.pending_applies.wait_empty(self)?;
-            dict.validate_debit_batch(&items, &self.spiller)?;
+            dict.validate_debit_batch(&items, now_ms, &self.spiller)?;
             self.ensure_object_logged(ctx, &entry)?;
             let wal = encode_dict_debit_wal(object_id, now_ms, &items);
             let spiller = self.spiller.clone();
@@ -132,6 +137,9 @@ impl DataService {
             dict.debit_batch_checked(self.mutation_check(caller), &items, now_ms, &self.spiller)?
         };
 
+        if dict.has_expiring_entries() {
+            self.reaper.register_local(&entry);
+        }
         resp.encode(out);
         Ok(())
     }

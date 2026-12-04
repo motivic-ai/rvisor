@@ -995,6 +995,7 @@ impl DataService {
         }
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
+            PrimitiveBody::Dict(d) => (u128::from(d.epoch()), 0),
             _ => (0, 0),
         };
         let mut w = BinWriter::with_capacity(128);

@@ -144,7 +144,9 @@ impl DictObject {
             };
             if should_apply {
                 let ver = g.bump_version();
-                g.store.upsert_entry(
+                let is_deleted = value.is_none();
+                let key_copy = key.clone();
+                let prev_live = g.store.upsert_entry(
                     key,
                     DictEntry {
                         value,
@@ -152,10 +154,27 @@ impl DictObject {
                         hlc_ms,
                         logical,
                         region_id,
+                        expires_at_ms: 0,
                     },
                 );
+                if is_deleted {
+                    if let Some((old_ver, old_exp)) = prev_live {
+                        g.retention.on_remove(old_ver, old_exp, &key_copy);
+                    }
+                } else {
+                    g.retention.on_put(&key_copy, prev_live, ver, 0);
+                }
+                if let Some(ref mut cl) = g.change_log {
+                    cl.record(ver, &key_copy, is_deleted);
+                }
+                if !is_deleted && g.retention.max_entries() > 0 {
+                    g.evict_for_capacity(ver, (hlc_ms, logical));
+                }
                 merged += 1;
             }
+        }
+        if merged > 0 {
+            self.finish_mutation(&g);
         }
         Ok(merged)
     }

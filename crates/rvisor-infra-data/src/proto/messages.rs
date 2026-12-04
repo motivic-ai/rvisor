@@ -351,6 +351,23 @@ pub struct DictScanResp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictChangeEntry {
+    pub key: Vec<u8>,
+    pub version: u64,
+    pub deleted: bool,
+    pub value: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictChangesResp {
+    pub epoch: u64,
+    pub current_version: u64,
+    pub reset_required: bool,
+    pub done: bool,
+    pub entries: Vec<DictChangeEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DictTxWrite {
     Put { key: Vec<u8>, value: Vec<u8> },
     Delete { key: Vec<u8> },

@@ -28,6 +28,7 @@ fn scan_page(
         limit,
         preview_bytes,
         now_ms,
+        Some(now_ms),
         spiller,
         &mut out,
     )

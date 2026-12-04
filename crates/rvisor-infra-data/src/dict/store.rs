@@ -153,39 +153,50 @@ impl DictStore {
     }
 
     /// Insert or overwrite a live entry. Overwriting an already-live key never touches the
-    /// ordered scan index.
+    /// ordered scan index. Returns `Some((old_version, old_expires_at_ms))` if the key was
+    /// already live before the insert.
     #[inline]
-    pub(super) fn insert_live(&mut self, key: Vec<u8>, entry: DictEntry) {
+    pub(super) fn insert_live(&mut self, key: Vec<u8>, entry: DictEntry) -> Option<(u64, u64)> {
         debug_assert!(entry.value.is_some());
         match self.map.entry(key) {
             Entry::Occupied(mut occ) => {
                 let existing = occ.get_mut();
-                let was_live = existing.value.is_some();
+                let prev_live = existing
+                    .value
+                    .is_some()
+                    .then_some((existing.version, existing.expires_at_ms));
                 *existing = entry;
-                if !was_live {
+                if prev_live.is_none() {
                     self.live_len += 1;
                     self.scan_index
                         .on_key_added(occ.key(), &mut self.index_mutations);
                 }
+                prev_live
             }
             Entry::Vacant(vac) => {
                 self.live_len += 1;
                 self.scan_index
                     .on_key_added(vac.key(), &mut self.index_mutations);
                 vac.insert(entry);
+                None
             }
         }
     }
 
     /// Insert or overwrite an entry that may be live (`Some`) or a tombstone (`None`), used
-    /// by CRDT LWW delta merge.
+    /// by CRDT LWW delta merge. Returns `Some((old_version, old_expires_at_ms))` if the key
+    /// was live before the upsert.
     #[inline]
-    pub(super) fn upsert_entry(&mut self, key: Vec<u8>, entry: DictEntry) {
+    pub(super) fn upsert_entry(&mut self, key: Vec<u8>, entry: DictEntry) -> Option<(u64, u64)> {
         let now_live = entry.value.is_some();
         match self.map.entry(key) {
             Entry::Occupied(mut occ) => {
                 let existing = occ.get_mut();
-                let was_live = existing.value.is_some();
+                let prev_live = existing
+                    .value
+                    .is_some()
+                    .then_some((existing.version, existing.expires_at_ms));
+                let was_live = prev_live.is_some();
                 *existing = entry;
                 match (was_live, now_live) {
                     (false, true) => {
@@ -200,6 +211,7 @@ impl DictStore {
                     }
                     _ => {}
                 }
+                prev_live
             }
             Entry::Vacant(vac) => {
                 if now_live {
@@ -208,29 +220,38 @@ impl DictStore {
                         .on_key_added(vac.key(), &mut self.index_mutations);
                 }
                 vac.insert(entry);
+                None
             }
         }
     }
 
     /// Delete a key: in `Regional` mode records `tombstone` (`Some`), otherwise removes the
-    /// entry (`None`). Returns whether the key was live before the delete.
+    /// entry (`None`). Returns `Some((old_version, old_expires_at_ms))` if the key was live
+    /// before the delete.
     #[inline]
-    pub(super) fn delete_key(&mut self, key: &[u8], tombstone: Option<DictEntry>) -> bool {
+    pub(super) fn delete_key(
+        &mut self,
+        key: &[u8],
+        tombstone: Option<DictEntry>,
+    ) -> Option<(u64, u64)> {
         match tombstone {
             Some(tomb) => {
                 debug_assert!(tomb.value.is_none());
                 if let Some(existing) = self.map.get_mut(key) {
-                    let was_live = existing.value.is_some();
+                    let prev_live = existing
+                        .value
+                        .is_some()
+                        .then_some((existing.version, existing.expires_at_ms));
                     *existing = tomb;
-                    if was_live {
+                    if prev_live.is_some() {
                         self.live_len -= 1;
                         self.scan_index
                             .on_key_removed(key, &mut self.index_mutations);
                     }
-                    was_live
+                    prev_live
                 } else {
                     self.map.insert(key.to_vec(), tomb);
-                    false
+                    None
                 }
             }
             None => {
@@ -240,9 +261,9 @@ impl DictStore {
                     self.live_len -= 1;
                     self.scan_index
                         .on_key_removed(key, &mut self.index_mutations);
-                    true
+                    Some((old.version, old.expires_at_ms))
                 } else {
-                    false
+                    None
                 }
             }
         }
@@ -273,6 +294,7 @@ impl DictStore {
                 entry.hlc_ms = hlc.0;
                 entry.logical = hlc.1;
                 entry.region_id = region_id;
+                entry.expires_at_ms = 0;
                 *dirty_gen += 1;
                 dirty_keys.insert(k.clone(), *dirty_gen);
             }

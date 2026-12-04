@@ -419,6 +419,9 @@ impl DataService {
         } else {
             dict.merge_delta(deltas, &self.spiller)?
         };
+        if dict.has_expiring_entries() {
+            self.reaper.register_local(&entry);
+        }
         out.write_u32(merged);
         Ok(())
     }
