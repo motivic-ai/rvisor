@@ -241,6 +241,16 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
+    /// Copy-on-write child of `parent` (`fork`) with optional prefaulting hints.
+    fn fork_address_space_with_hints(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+        _hints: rvisor_kernel_mm::ForkHints,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        self.fork_address_space(thread, parent)
+    }
+
     /// Take a shared reference on `as_handle` (`CLONE_VM`).
     fn get_address_space(&self, as_handle: Handle<AddressSpace>) -> Result<(), MmError> {
         let _ = as_handle;
@@ -622,6 +632,15 @@ impl<P: Platform> GuestMm for MmManager<P> {
         parent: Handle<AddressSpace>,
     ) -> Result<Handle<AddressSpace>, MmError> {
         MmManager::fork_cow(self, thread, parent)
+    }
+
+    fn fork_address_space_with_hints(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+        hints: rvisor_kernel_mm::ForkHints,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        MmManager::fork_cow_with_hints(self, thread, parent, hints)
     }
 
     fn get_address_space(&self, as_handle: Handle<AddressSpace>) -> Result<(), MmError> {

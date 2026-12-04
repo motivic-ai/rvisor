@@ -41,11 +41,17 @@ const PAGE: u64 = 4096;
 struct MapOnlyPlatform {
     arch: ArchKind,
     layout: AddressSpaceLayout,
+    native_dirty_tracking: bool,
     next: Mutex<u64>,
+    mapped: Mutex<Vec<(GuestRange, Prot)>>,
 }
 
 impl MapOnlyPlatform {
     fn new(arch: ArchKind) -> std::sync::Arc<Self> {
+        Self::new_with_native_dirty(arch, false)
+    }
+
+    fn new_with_native_dirty(arch: ArchKind, native_dirty_tracking: bool) -> std::sync::Arc<Self> {
         let layout = match arch {
             ArchKind::Arm64 => ARM64_LAYOUT,
             ArchKind::X86_64 => X86_64_LAYOUT,
@@ -53,8 +59,14 @@ impl MapOnlyPlatform {
         std::sync::Arc::new(Self {
             arch,
             layout,
+            native_dirty_tracking,
             next: Mutex::new(1),
+            mapped: Mutex::new(Vec::new()),
         })
+    }
+
+    fn mapped_ranges(&self) -> Vec<(GuestRange, Prot)> {
+        self.mapped.lock().unwrap().clone()
     }
 
     fn check(&self, at: GuestRange) -> Result<(), PlatformError> {
@@ -75,7 +87,7 @@ impl Platform for MapOnlyPlatform {
         PlatformCaps {
             arch: self.arch,
             cpu_feature_masking: false,
-            native_dirty_tracking: false,
+            native_dirty_tracking: self.native_dirty_tracking,
             precise_fault_access: false,
             device_mapping: false,
             vcpu_thread_movable: true,
@@ -107,9 +119,11 @@ impl Platform for MapOnlyPlatform {
         _space: SpaceId,
         at: GuestRange,
         _src: MapSource,
-        _prot: Prot,
+        prot: Prot,
     ) -> Result<(), PlatformError> {
-        self.check(at)
+        self.check(at)?;
+        self.mapped.lock().unwrap().push((at, prot));
+        Ok(())
     }
     fn protect(&self, _space: SpaceId, at: GuestRange, _prot: Prot) -> Result<(), PlatformError> {
         self.check(at)
@@ -815,5 +829,111 @@ fn f5_huge_in_range_bss_is_lazy_not_allocated() {
         let used = e.pool.live_frames() - before;
         assert!(used < 4096, "loading a 1 TiB bss allocated {used} frames");
         e.teardown();
+    }
+}
+
+#[test]
+fn f5_elf_content_eager_map_prefaults_only_on_native_dirty_tracking_preserving_bss_and_cow() {
+    for native_dirty in [true, false] {
+        let platform = MapOnlyPlatform::new_with_native_dirty(ArchKind::X86_64, native_dirty);
+        let e = TestKernelEnv::with_platform(std::sync::Arc::clone(&platform));
+
+        // 2-page data segment: page 0 is full file data, page 1 has non-zero tail in file
+        // that must be zeroed by BSS (`p_memsz > p_filesz`).
+        let data_filesz = PAGE + 64;
+        let data_memsz = 2 * PAGE;
+        let mut exe = with_loads(
+            ArchKind::X86_64,
+            ET_DYN,
+            &[
+                load(PF_R | PF_X, 0, 0, PAGE, PAGE),
+                load(PF_R | PF_W, DATA_OFF, DATA_VADDR, data_filesz, data_memsz),
+            ],
+        );
+        // Fill the file bytes past `data_filesz` in the second data page with 0xCC
+        // so we can prove `zero_user` zeroed the BSS tail and `prefault_file_range` did not overwrite it.
+        let bss_file_off = (DATA_OFF + data_filesz) as usize;
+        if exe.len() < (DATA_OFF + 2 * PAGE) as usize {
+            exe.resize((DATA_OFF + 2 * PAGE) as usize, 0xCC);
+        }
+        exe[bss_file_off..(DATA_OFF + 2 * PAGE) as usize].fill(0xCC);
+        exe[DATA_OFF as usize..DATA_OFF as usize + 8].copy_from_slice(b"DATA_PG0");
+
+        let fc = e.mm.create_file_content(&e.thread).unwrap();
+        e.mm.write_file(fc, 0, &exe).unwrap();
+        let spec = ElfLoadSpec {
+            eager_map: true,
+            ..ElfLoadSpec::default()
+        };
+        let loaded = load_elf64(
+            &e.mm,
+            &e.thread,
+            e.as_handle,
+            ElfImage::Content(fc),
+            &mut NoInterp,
+            &spec,
+        )
+        .expect("ElfImage::Content load succeeds");
+        assert_eq!(rvisor_kernel_table::held_lock_count(), 0);
+
+        let code_va = loaded.load_bias;
+        let data_pg0 = loaded.load_bias + DATA_VADDR;
+        let bss_tail_va = data_pg0 + data_filesz;
+
+        let mapped = platform.mapped_ranges();
+        let code_mapped = mapped.iter().any(|(r, p)| {
+            r.start <= code_va && code_va < r.start + r.len && *p == Prot::READ.union(Prot::EXEC)
+        });
+        let data_pg0_mapped_ro = mapped
+            .iter()
+            .any(|(r, p)| r.start <= data_pg0 && data_pg0 < r.start + r.len && *p == Prot::READ);
+
+        if native_dirty {
+            assert!(
+                code_mapped,
+                "native_dirty_tracking backend must prefault RX code segment on ElfImage::Content"
+            );
+            assert!(
+                data_pg0_mapped_ro,
+                "native_dirty_tracking backend must prefault MAP_PRIVATE RW data page RO to preserve CoW"
+            );
+        } else {
+            assert!(
+                !code_mapped,
+                "stub backend must NOT eagerly prefault code segment on ElfImage::Content"
+            );
+            assert!(
+                !data_pg0_mapped_ro,
+                "stub backend must NOT eagerly prefault data page 0 on ElfImage::Content"
+            );
+        }
+
+        // Verify BSS zero tail is preserved as zeroes on both paths, and page 0 data is intact.
+        let mut pg0_buf = [0u8; 8];
+        e.mm.copy_in(e.as_handle, data_pg0, &mut pg0_buf).unwrap();
+        assert_eq!(&pg0_buf, b"DATA_PG0");
+
+        let mut bss_buf = [0xFFu8; 64];
+        e.mm.copy_in(e.as_handle, bss_tail_va, &mut bss_buf)
+            .unwrap();
+        assert_eq!(bss_buf, [0u8; 64], "BSS tail must remain zeroed");
+
+        // Verify CoW isolation: writing to data_pg0 does not modify FileContent.
+        e.mm.copy_out(e.as_handle, data_pg0, b"MODIFIED").unwrap();
+        let mut fc_check = [0u8; 8];
+        e.mm.read_file(fc, DATA_OFF, &mut fc_check).unwrap();
+        assert_eq!(
+            &fc_check, b"DATA_PG0",
+            "MAP_PRIVATE write must not mutate FileContent"
+        );
+
+        e.mm.munmap(&e.thread, e.as_handle, code_va, PAGE).unwrap();
+        let data_page_start = data_pg0 & !(PAGE - 1);
+        let data_page_len = ((data_pg0 + data_memsz + PAGE - 1) & !(PAGE - 1)) - data_page_start;
+        e.mm.munmap(&e.thread, e.as_handle, data_page_start, data_page_len)
+            .unwrap();
+        e.mm.destroy_file_content(&e.thread, fc).unwrap();
+        e.teardown();
+        assert_eq!(rvisor_kernel_table::held_lock_count(), 0);
     }
 }

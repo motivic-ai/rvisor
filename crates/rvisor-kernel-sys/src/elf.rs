@@ -444,6 +444,13 @@ pub trait ElfMm {
         dst: &mut [u8],
     ) -> Result<usize, MmError>;
     fn file_content_size(&self, fc: Handle<FileContent>) -> Result<u64, MmError>;
+    fn prefault_file_range(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        len: u64,
+    ) -> Result<u64, MmError>;
+    fn eager_file_prefault(&self) -> bool;
 }
 
 impl<P: Platform> ElfMm for MmManager<P> {
@@ -584,6 +591,17 @@ impl<P: Platform> ElfMm for MmManager<P> {
     }
     fn file_content_size(&self, fc: Handle<FileContent>) -> Result<u64, MmError> {
         MmManager::file_content_size(self, fc)
+    }
+    fn prefault_file_range(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        len: u64,
+    ) -> Result<u64, MmError> {
+        MmManager::prefault_file_range(self, as_handle, start_va, len)
+    }
+    fn eager_file_prefault(&self) -> bool {
+        self.platform().caps().native_dirty_tracking
     }
 }
 
@@ -1005,6 +1023,9 @@ impl<'a> ElfFile<'a> {
                         }
                         if map_prot != prot {
                             mm.mprotect(thread, as_handle, page_start, len, prot)?;
+                        }
+                        if spec.eager_map && mm.eager_file_prefault() {
+                            mm.prefault_file_range(as_handle, page_start, len)?;
                         }
                     }
                 }

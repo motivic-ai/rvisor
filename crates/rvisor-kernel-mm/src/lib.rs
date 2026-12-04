@@ -53,7 +53,7 @@ pub use file_content::{
 };
 pub use guest_word::{ResolvedGuestWord, SharedFutexBacking};
 pub use pinned::PinnedGuestBacking;
-pub use space::{MmConfig, MmManager, VdsoConfig};
+pub use space::{ForkHints, MmConfig, MmManager, VdsoConfig};
 pub use trampoline::{ARM64_SIGRETURN_TRAMPOLINE, TrampolineConfig, X86_64_SIGRETURN_TRAMPOLINE};
 pub use types::{
     AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,

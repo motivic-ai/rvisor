@@ -1316,8 +1316,18 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
             .map_err(|e| e.to_errno())?;
         ctx.address_space
     } else {
+        let (regs, _) = tasks.load_regs(ctx.owner);
+        let child_sp = if a.stack != 0 { a.stack } else { regs.pt.sp };
         ctx.mm
-            .fork_address_space(thread, ctx.address_space)
+            .fork_address_space_with_hints(
+                thread,
+                ctx.address_space,
+                rvisor_kernel_mm::ForkHints {
+                    ip: regs.pt.pc,
+                    sp: child_sp,
+                    prefault_child: true,
+                },
+            )
             .map_err(|e| e.to_errno())?
     };
     let mm = ctx.mm;
