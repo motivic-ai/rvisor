@@ -6,7 +6,7 @@
 //! the warden over shared memory (spin-before-futex fast path) with zero
 //! `ptrace` involvement on the hot path.
 //!
-//! Architecture-specific implementations live beside one another (`x86_64.rs`
+//! Architecture-specific implementations live beside one another (`x86_64/`
 //! and `arm64/`) while sharing [`SeccompTrapConfig`] and `common`.
 //!
 //! ## Stub pool defaults (x86-64 vs arm64)
