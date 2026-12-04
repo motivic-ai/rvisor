@@ -19,7 +19,7 @@
 - `loadgen` — Concurrent control-plane create/retry/terminate load generator with exact-once duplicate/loss accounting and latency percentiles.
 - `chatter` — Paced, self-describing stdout log stream generator.
 
-Companion Python comparison harnesses live in subdirectories under `crates/rvisor-bench/` (e.g., `idle-footprint/` / `idle_footprint/`, `data_bench/`, `vivid_bench/`, `gpu_bench/`, etc.).
+Companion Python comparison harnesses live in subdirectories under `crates/rvisor-bench/` (`context_upload/`, `dashboard_load/`, `idle-footprint/`, `parity/`, `root_lifecycle/`, `runtime_workloads/`, `sdk_lifecycle/`, and `serial_create/`).
 
 ## Testing & Benchmark Discipline
 

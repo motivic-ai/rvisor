@@ -28,7 +28,7 @@ cargo xtask fixtures --ubuntu
 cargo xtask local-stack
 
 # Run the unified Python SDK end-to-end test suite (self-contained loopback mock)
-cargo xtask e2e -- --self-test --tier all
+cargo xtask e2e --self-test --tier all
 ```
 
 For end-to-end runnable demo applications, fleet setup, and CLI usage, see [`examples/README.md`](examples/README.md). For end-to-end test tiers and GPU E2E verification, see [`e2e/README.md`](e2e/README.md).
