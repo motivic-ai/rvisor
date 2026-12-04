@@ -9,8 +9,8 @@ use crate::error::{ControlError, FrameError};
 
 /// Default maximum payload length accepted on the warden control socket.
 ///
-/// Accommodates both bounded exec output streams and their wire headers.
-pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * rvisor_protocol::MAX_EXEC_OUTPUT_BYTES + 64;
+/// Accommodates bounded exec output slices, filesystem chunks, and their wire headers.
+pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * rvisor_protocol::MAX_EXEC_OUTPUT_BYTES + 1024;
 
 /// Encode and write one framed [`WardenControlMessage`] to `writer`, preserving `correlation_id`.
 pub fn write_frame<W: Write>(

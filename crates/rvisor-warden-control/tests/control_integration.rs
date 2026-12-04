@@ -2564,3 +2564,390 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
     );
     wait_connected_clients(&server, 0);
 }
+
+#[test]
+fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
+    use rvisor_protocol::{
+        WardenExec, WardenExecStart, WardenFsRequest, WardenMaintenanceKind,
+        WardenMaintenanceNotice,
+    };
+
+    let tmp = TempDir::new("rvisor-w2b-maint");
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
+    let mut client = start_running(&server);
+
+    server.close_admission();
+
+    // ExecStart and FsRequest are refused once admission is closed.
+    let exec_start = WardenExecStart {
+        exec: WardenExec {
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            workdir: None,
+            timeout_ms: 1_000,
+        },
+        detached: false,
+        stream: true,
+        max_output_buffer_bytes: 0,
+    };
+    write_frame(
+        &mut client,
+        10,
+        &WardenControlMessage::ExecStart(exec_start),
+    )
+    .unwrap();
+    expect_error(&mut client, 10, error_codes::INVALID_STATE);
+
+    write_frame(
+        &mut client,
+        11,
+        &WardenControlMessage::FsRequest(WardenFsRequest::Ls {
+            path: "/".into(),
+            as_root: false,
+        }),
+    )
+    .unwrap();
+    expect_error(&mut client, 11, error_codes::INVALID_STATE);
+
+    // NotifyMaintenance is still admitted while Running even when admission is closed.
+    let notice = WardenMaintenanceNotice {
+        id: "maint-drain-1".into(),
+        kind: WardenMaintenanceKind::Terminate,
+        grace_ms: 5_000,
+        reason: Some("quota_exhausted".into()),
+    };
+    write_frame(
+        &mut client,
+        12,
+        &WardenControlMessage::NotifyMaintenance(notice.clone()),
+    )
+    .unwrap();
+    let Some(ControlCommand::NotifyMaintenance {
+        notice: got,
+        client_id,
+        correlation_id,
+    }) = server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected NotifyMaintenance command");
+    };
+    assert_eq!(got, notice);
+    assert_eq!(correlation_id, 12);
+
+    assert!(
+        server
+            .notify_maintenance_ack(client_id, correlation_id)
+            .unwrap()
+    );
+    assert_eq!(
+        recv_msg(&mut client),
+        (12, WardenControlMessage::NotifyMaintenanceAck)
+    );
+}
+
+#[test]
+fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
+    use rvisor_protocol::{
+        WardenExec, WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenExecStreamKind,
+        WardenFsRequest, WardenFsResponse, WardenFsWatchEvent, WardenFsWatchEventKind,
+    };
+
+    let tmp = TempDir::new("rvisor-w2b-stream");
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
+    let mut client = start_running(&server);
+
+    let req = WardenExecStart {
+        exec: WardenExec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+            env: vec![],
+            workdir: None,
+            timeout_ms: 5_000,
+        },
+        detached: true,
+        stream: true,
+        max_output_buffer_bytes: 65_536,
+    };
+    write_frame(
+        &mut client,
+        20,
+        &WardenControlMessage::ExecStart(req.clone()),
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        21,
+        &WardenControlMessage::ExecPoll { exec_id: 1 },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        22,
+        &WardenControlMessage::ExecOutput {
+            exec_id: 1,
+            stdout_offset: 0,
+            stderr_offset: 0,
+            max_bytes: 4096,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        23,
+        &WardenControlMessage::ExecKill {
+            exec_id: 1,
+            signo: 15,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        24,
+        &WardenControlMessage::ExecSubscribe {
+            exec_id: 1,
+            stdout_offset: 0,
+            stderr_offset: 0,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        25,
+        &WardenControlMessage::FsRequest(WardenFsRequest::Read {
+            path: "/etc/hosts".into(),
+            offset: 0,
+            max_bytes: 0,
+            as_root: false,
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        26,
+        &WardenControlMessage::FsWriteChunk {
+            stream_id: 3,
+            data: b"abc".to_vec(),
+            finish: true,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        27,
+        &WardenControlMessage::FsWriteAbort { stream_id: 3 },
+    )
+    .unwrap();
+    write_frame(
+        &mut client,
+        28,
+        &WardenControlMessage::FsWatchClose { watch_id: 9 },
+    )
+    .unwrap();
+
+    let Some(ControlCommand::ExecStart {
+        request: got_req,
+        client_id,
+        correlation_id: 20,
+        ..
+    }) = server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected ExecStart");
+    };
+    assert_eq!(got_req, req);
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ExecPoll {
+            exec_id: 1,
+            correlation_id: 21,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ExecOutput {
+            exec_id: 1,
+            max_bytes: 4096,
+            correlation_id: 22,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ExecKill {
+            exec_id: 1,
+            signo: 15,
+            correlation_id: 23,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::ExecSubscribe {
+            exec_id: 1,
+            correlation_id: 24,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::FsRequest {
+            request: WardenFsRequest::Read { .. },
+            correlation_id: 25,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::FsWriteChunk {
+            stream_id: 3,
+            finish: true,
+            correlation_id: 26,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::FsWriteAbort {
+            stream_id: 3,
+            correlation_id: 27,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::FsWatchClose {
+            watch_id: 9,
+            correlation_id: 28,
+            ..
+        })
+    ));
+
+    // Stream replies back via send_client_message.
+    let replies = [
+        (
+            20,
+            WardenControlMessage::ExecStarted {
+                exec_id: 1,
+                pid: 55,
+            },
+        ),
+        (
+            24,
+            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+                exec_id: 1,
+                stream: WardenExecStreamKind::Stdout,
+                offset: 0,
+                data: b"hi\n".to_vec(),
+            }),
+        ),
+        (
+            24,
+            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+                exec_id: 1,
+                state: WardenExecState::Exited {
+                    exit_code: 0,
+                    signal: None,
+                },
+            }),
+        ),
+        (
+            25,
+            WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { stream_id: 3 }),
+        ),
+        (
+            25,
+            WardenControlMessage::FsDataChunk {
+                stream_id: 3,
+                data: b"127.0.0.1 localhost\n".to_vec(),
+                eof: true,
+            },
+        ),
+        (
+            0,
+            WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+                watch_id: 9,
+                seq: 1,
+                kind: WardenFsWatchEventKind::Modified,
+                path: "/etc/hosts".into(),
+                old_path: None,
+                is_dir: false,
+            }),
+        ),
+    ];
+    for (corr, msg) in &replies {
+        assert!(server.send_client_message(client_id, *corr, msg).unwrap());
+    }
+    for (corr, msg) in replies {
+        assert_eq!(recv_msg(&mut client), (corr, msg));
+    }
+
+    // Disconnecting the client causes send_client_message to return Ok(false).
+    drop(client);
+    wait_connected_clients(&server, 0);
+    assert!(
+        !server
+            .send_client_message(client_id, 0, &WardenControlMessage::ExecKillAck)
+            .unwrap()
+    );
+}
+
+#[test]
+fn wave2b_server_only_messages_rejected_from_client() {
+    use rvisor_protocol::{
+        WardenExecOutputSlice, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
+        WardenFsResponse, WardenFsWatchEvent, WardenFsWatchEventKind,
+    };
+
+    let tmp = TempDir::new("rvisor-w2b-server-only");
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
+    let mut client = start_running(&server);
+
+    let forbidden = [
+        WardenControlMessage::NotifyMaintenanceAck,
+        WardenControlMessage::ExecStarted { exec_id: 1, pid: 2 },
+        WardenControlMessage::ExecStatus(WardenExecStatus {
+            exec_id: 1,
+            state: WardenExecState::Running { pid: 2 },
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+        }),
+        WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+            exec_id: 1,
+            stdout: vec![],
+            stdout_offset: 0,
+            stdout_next_offset: 0,
+            stderr: vec![],
+            stderr_offset: 0,
+            stderr_next_offset: 0,
+            done: false,
+        }),
+        WardenControlMessage::ExecKillAck,
+        WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+            exec_id: 1,
+            state: WardenExecState::Exited {
+                exit_code: 0,
+                signal: None,
+            },
+        }),
+        WardenControlMessage::FsResponse(WardenFsResponse::Ok),
+        WardenControlMessage::FsDataChunk {
+            stream_id: 1,
+            data: vec![],
+            eof: true,
+        },
+        WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+            watch_id: 1,
+            seq: 1,
+            kind: WardenFsWatchEventKind::Overflow,
+            path: "/".into(),
+            old_path: None,
+            is_dir: true,
+        }),
+    ];
+
+    for (idx, msg) in forbidden.iter().enumerate() {
+        let corr = 100 + idx as u64;
+        write_frame(&mut client, corr, msg).unwrap();
+        expect_error(&mut client, corr, error_codes::UNEXPECTED_MESSAGE);
+    }
+}

@@ -259,6 +259,63 @@ impl ControlHandle {
         Ok(())
     }
 
+    /// Encode and send a [`WardenControlMessage`] to a specific connected client.
+    ///
+    /// Returns `Ok(true)` if the client was connected and the frame was written, or `Ok(false)`
+    /// if the client has disconnected or writing failed (allowing streaming producers such as
+    /// `ExecStreamEvent`, `FsDataChunk`, and `FsWatchEvent` to stop immediately).
+    pub fn send_client_message(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        msg: &WardenControlMessage,
+    ) -> Result<bool, ControlError> {
+        let frame = msg.encode_frame(correlation_id)?;
+        let conn = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.clients.get(&client_id).map(|e| Arc::clone(&e.conn))
+        };
+        let Some(conn) = conn else {
+            return Ok(false);
+        };
+        Ok(conn.send_frame(&frame).is_ok())
+    }
+
+    /// Reply with [`WardenControlMessage::Error`] to a specific connected client.
+    ///
+    /// Returns `Ok(true)` if delivered, or `Ok(false)` if the client disconnected.
+    pub fn reply_error(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        code: i32,
+        message: impl Into<String>,
+    ) -> Result<bool, ControlError> {
+        self.send_client_message(
+            client_id,
+            correlation_id,
+            &WardenControlMessage::Error {
+                code,
+                message: message.into(),
+            },
+        )
+    }
+
+    /// Acknowledge a [`ControlCommand::NotifyMaintenance`] on its originating connection.
+    ///
+    /// Returns `Ok(true)` if delivered, or `Ok(false)` if the client disconnected.
+    pub fn notify_maintenance_ack(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+    ) -> Result<bool, ControlError> {
+        self.send_client_message(
+            client_id,
+            correlation_id,
+            &WardenControlMessage::NotifyMaintenanceAck,
+        )
+    }
+
     /// Record the terminal [`ExitRecord`], transition to [`WardenStatus::Exited`], and
     /// broadcast [`WardenControlMessage::Exited`] to all currently connected clients.
     ///

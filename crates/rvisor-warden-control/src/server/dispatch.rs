@@ -82,6 +82,94 @@ pub(super) fn handle_client_message(
                 correlation_id: corr_id,
             })
         }
+        WardenControlMessage::NotifyMaintenance(notice) => {
+            admit_command_inner(shared, conn, corr_id, true, || {
+                ControlCommand::NotifyMaintenance {
+                    notice,
+                    client_id,
+                    correlation_id: corr_id,
+                }
+            })
+        }
+        WardenControlMessage::ExecStart(request) => {
+            admit_command(shared, conn, corr_id, || ControlCommand::ExecStart {
+                request,
+                admitted_at: Instant::now(),
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
+        WardenControlMessage::ExecPoll { exec_id } => {
+            admit_command(shared, conn, corr_id, || ControlCommand::ExecPoll {
+                exec_id,
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
+        WardenControlMessage::ExecOutput {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            max_bytes,
+        } => admit_command(shared, conn, corr_id, || ControlCommand::ExecOutput {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            max_bytes,
+            client_id,
+            correlation_id: corr_id,
+        }),
+        WardenControlMessage::ExecKill { exec_id, signo } => {
+            admit_command(shared, conn, corr_id, || ControlCommand::ExecKill {
+                exec_id,
+                signo,
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
+        WardenControlMessage::ExecSubscribe {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+        } => admit_command(shared, conn, corr_id, || ControlCommand::ExecSubscribe {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            client_id,
+            correlation_id: corr_id,
+        }),
+        WardenControlMessage::FsRequest(request) => {
+            admit_command(shared, conn, corr_id, || ControlCommand::FsRequest {
+                request,
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
+        WardenControlMessage::FsWriteChunk {
+            stream_id,
+            data,
+            finish,
+        } => admit_command(shared, conn, corr_id, || ControlCommand::FsWriteChunk {
+            stream_id,
+            data,
+            finish,
+            client_id,
+            correlation_id: corr_id,
+        }),
+        WardenControlMessage::FsWriteAbort { stream_id } => {
+            admit_command(shared, conn, corr_id, || ControlCommand::FsWriteAbort {
+                stream_id,
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
+        WardenControlMessage::FsWatchClose { watch_id } => {
+            admit_command(shared, conn, corr_id, || ControlCommand::FsWatchClose {
+                watch_id,
+                client_id,
+                correlation_id: corr_id,
+            })
+        }
         WardenControlMessage::Terminate(term) => {
             let (already_exited, waker) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,7 +284,16 @@ pub(super) fn handle_client_message(
         | WardenControlMessage::GuestReady
         | WardenControlMessage::Status(_)
         | WardenControlMessage::Exited(_)
-        | WardenControlMessage::Error { .. } => conn
+        | WardenControlMessage::Error { .. }
+        | WardenControlMessage::NotifyMaintenanceAck
+        | WardenControlMessage::ExecStarted { .. }
+        | WardenControlMessage::ExecStatus(_)
+        | WardenControlMessage::ExecOutputSlice(_)
+        | WardenControlMessage::ExecKillAck
+        | WardenControlMessage::ExecStreamEvent(_)
+        | WardenControlMessage::FsResponse(_)
+        | WardenControlMessage::FsDataChunk { .. }
+        | WardenControlMessage::FsWatchEvent(_) => conn
             .send_error(
                 corr_id,
                 error_codes::UNEXPECTED_MESSAGE,
@@ -223,39 +320,50 @@ fn admit_command(
     corr_id: u64,
     command: impl FnOnce() -> ControlCommand,
 ) -> bool {
+    admit_command_inner(shared, conn, corr_id, false, command)
+}
+
+fn admit_command_inner(
+    shared: &Shared,
+    conn: &ClientConn,
+    corr_id: u64,
+    allow_when_admission_closed: bool,
+    command: impl FnOnce() -> ControlCommand,
+) -> bool {
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    let (code, message) =
-        if state.admission_closed || !matches!(state.lifecycle, LifecycleState::Running) {
+    let (code, message) = if !matches!(state.lifecycle, LifecycleState::Running)
+        || (state.admission_closed && !allow_when_admission_closed)
+    {
+        (
+            error_codes::INVALID_STATE,
+            "command requires a running sandbox with open admission",
+        )
+    } else if let Some(tx) = &state.cmd_tx {
+        if state.pending_commands >= shared.config.max_pending_commands {
             (
-                error_codes::INVALID_STATE,
-                "command requires a running sandbox with open admission",
+                error_codes::COMMAND_QUEUE_FULL,
+                "runtime command queue is full",
             )
-        } else if let Some(tx) = &state.cmd_tx {
-            if state.pending_commands >= shared.config.max_pending_commands {
-                (
-                    error_codes::COMMAND_QUEUE_FULL,
-                    "runtime command queue is full",
-                )
-            } else if tx.send(command()).is_ok() {
-                state.pending_commands += 1;
-                let waker = state.command_waker.clone();
-                drop(state);
-                if let Some(waker) = waker {
-                    waker();
-                }
-                return true;
-            } else {
-                (
-                    error_codes::INVALID_STATE,
-                    "warden runtime command receiver closed",
-                )
+        } else if tx.send(command()).is_ok() {
+            state.pending_commands += 1;
+            let waker = state.command_waker.clone();
+            drop(state);
+            if let Some(waker) = waker {
+                waker();
             }
+            return true;
         } else {
             (
                 error_codes::INVALID_STATE,
-                "warden control server is shutting down",
+                "warden runtime command receiver closed",
             )
-        };
+        }
+    } else {
+        (
+            error_codes::INVALID_STATE,
+            "warden control server is shutting down",
+        )
+    };
     drop(state);
     conn.send_error(corr_id, code, message).is_ok()
 }
