@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 
+use super::HostUplinkConfig;
 use crate::policy::IpCidr;
 
 /// Why a destination was refused.
@@ -141,6 +142,38 @@ fn bound_means_host(bind: std::io::Result<()>) -> bool {
         Ok(()) => true,
         Err(e) => e.kind() != std::io::ErrorKind::AddrNotAvailable,
     }
+}
+
+/// Flows held when one more is asked for.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct Holdings {
+    pub(super) total: usize,
+    /// By the asking sandbox's tenant, over all its sandboxes here.
+    pub(super) tenant: usize,
+    /// Tenants with a sandbox here.
+    pub(super) tenants: usize,
+    pub(super) sandbox: usize,
+    /// The sandbox's UDP sockets, when the new flow is UDP.
+    pub(super) sandbox_udp: Option<usize>,
+}
+
+/// The flow budget: the total, a cap per sandbox (and on its UDP sockets) inside a cap per
+/// tenant of at most half the total, past three quarters of the total a fair share (a tenant
+/// holding a quarter of an even split among the tenants present gets no more), and past seven
+/// eighths a small-tenant reserve: only tenants holding strictly fewer than `(max_flows / 64).max(1)`
+/// flows (capped by `per_tenant`) may open flows in the final eighth, so heavy cooperating tenants
+/// cannot starve a newcomer.
+pub(super) fn admits(config: &HostUplinkConfig, h: Holdings) -> bool {
+    let max = config.max_flows;
+    let per_tenant = config.max_flows_per_tenant.min(max / 2).max(1);
+    let share = (max / (4 * h.tenants.max(1))).max(1);
+    let small_cap = (max / 64).max(1).min(per_tenant);
+    h.total < max
+        && h.sandbox < config.max_flows_per_sandbox
+        && h.sandbox_udp.is_none_or(|n| n < config.max_udp_per_sandbox)
+        && h.tenant < per_tenant
+        && !(h.total >= max - max / 4 && h.tenant >= share)
+        && !(h.total >= max - max / 8 && h.tenant >= small_cap)
 }
 
 #[cfg(test)]
