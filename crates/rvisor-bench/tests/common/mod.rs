@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use rvisor_protocol::{
-    Attempt, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
-    WardenSnapshotCommitted,
+    Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode,
+    WardenControlMessage, WardenSnapshotCommitted,
 };
 
 #[cfg(unix)]
@@ -153,7 +153,10 @@ pub fn run_mock_warden_from_env() {
                 }
                 other => panic!("expected Snapshot, got {other:?}"),
             }
-            let manifest = BlobId::new(BlobTag::Index, [0xde; 32]);
+            let manifest = BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xde; 32],
+            );
             write_frame(
                 &mut conn,
                 seq,
