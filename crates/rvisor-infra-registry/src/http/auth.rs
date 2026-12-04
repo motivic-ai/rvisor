@@ -114,7 +114,16 @@ fn is_worker_family_snapshot_mutation(method: &str, path: &str) -> bool {
             let Some(blob) = after_id.strip_prefix("snapshots/") else {
                 return false;
             };
-            !id.is_empty() && !blob.is_empty() && !blob.contains('/')
+            if id.is_empty() || blob.is_empty() {
+                return false;
+            }
+            if !blob.contains('/') {
+                return true;
+            }
+            matches!(
+                blob.split_once('/'),
+                Some(("d" | "i", rest)) if !rest.is_empty() && !rest.contains('/')
+            )
         }
         _ => false,
     }

@@ -479,6 +479,12 @@ fn load_trust_keys_from_file(
             })?;
         let pubkey = hex_decode_32(trimmed)
             .map_err(|e| format!("invalid 32-byte hex Ed25519 key in {}: {e}", path.display()))?;
+        if store.get_key(key_id).is_some() {
+            return Err(format!(
+                "duplicate build trust key_id {key_id:?} in {}",
+                path.display()
+            ));
+        }
         store.add_key(key_id, pubkey).map_err(|e| {
             format!(
                 "invalid build trust key {key_id:?} in {}: {e}",
@@ -510,6 +516,13 @@ fn load_trust_keys_from_file(
                 idx + 1
             )
         })?;
+        if store.get_key(key_id).is_some() {
+            return Err(format!(
+                "duplicate build trust key_id {key_id:?} at {}:{}",
+                path.display(),
+                idx + 1
+            ));
+        }
         store.add_key(key_id, pubkey).map_err(|e| {
             format!(
                 "invalid build trust key_id {key_id:?} at {}:{}: {e}",
@@ -548,7 +561,17 @@ fn load_s3_credentials(
                 ));
             };
             let k = k.trim();
-            let v = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+            let v_trimmed = v.trim();
+            let v = v_trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    v_trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(v_trimmed)
+                .to_owned();
             match k {
                 "AWS_ACCESS_KEY_ID" | "aws_access_key_id" | "access_key_id" => {
                     access_key = Some(v);
@@ -2131,9 +2154,15 @@ mod tests {
         fs::create_dir_all(&subdir).unwrap();
         fs::write(subdir.join("key-b.pub"), format!("{key_b_hex}\n")).unwrap();
 
-        let store = load_build_trust_store(&[file_path, subdir]).unwrap();
+        let store = load_build_trust_store(&[file_path.clone(), subdir.clone()]).unwrap();
         assert_eq!(store.get_key("key-a"), Some(&[0x11u8; 32]));
         assert_eq!(store.get_key("key-b"), Some(&[0x22u8; 32]));
+
+        // Duplicate key_id across files or lines must fail closed instead of overwriting.
+        let dup_file = dir.join("dup.txt");
+        fs::write(&dup_file, format!("key-a={key_a_hex}\nkey-a={key_b_hex}\n")).unwrap();
+        assert!(load_build_trust_store(&[dup_file]).is_err());
+        assert!(load_build_trust_store(&[file_path.clone(), file_path]).is_err());
 
         let empty_file = dir.join("empty.txt");
         fs::write(&empty_file, "# only comments\n\n").unwrap();

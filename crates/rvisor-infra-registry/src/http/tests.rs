@@ -171,6 +171,8 @@ fn rbac_enforces_control_plane_vs_worker_vs_readonly_roles() {
         ("POST", "/v1/families"),
         ("POST", "/v1/families/42/snapshots"),
         ("DELETE", "/v1/families/42/snapshots/010203"),
+        ("DELETE", "/v1/families/42/snapshots/d/010203"),
+        ("DELETE", "/v1/families/42/snapshots/i/010203"),
     ];
     for (method, path) in worker_allowed_mutations {
         assert!(
