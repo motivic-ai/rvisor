@@ -9405,7 +9405,7 @@ mod x86_64_machine_tests {
         }
 
         // 2b. Unknown versions, bad magic, trailing byte, and truncated RAM stream are refused.
-        for ver in [0u32, 1, 2, 4, 99, u32::MAX] {
+        for ver in [0u32, 1, 2, 3, 5, 99, u32::MAX] {
             let mut bad_ver = state.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
             assert!(matches!(

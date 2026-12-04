@@ -6212,7 +6212,7 @@ fn save_is_refused_unless_paused_and_restore_refuses_a_mismatched_or_malformed_s
         "x86-64 magic on arm64",
     );
 
-    for ver in [0u32, 1, 2, 4, u32::MAX] {
+    for ver in [0u32, 1, 2, 3, 5, u32::MAX] {
         let mut bad_ver = state.clone();
         bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
         check_restore_err(
