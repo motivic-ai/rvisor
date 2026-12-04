@@ -98,6 +98,9 @@ impl DataRaftStateMachine {
             Arc::new(ManualClock::new(0)),
         )
         .expect("in-memory state machine DataService init cannot fail");
+        state
+            .start_serving()
+            .expect("in-memory state machine start_serving cannot fail");
         let stopped = Arc::default();
         state.actor_stop = Some(Arc::clone(&stopped));
         Self {

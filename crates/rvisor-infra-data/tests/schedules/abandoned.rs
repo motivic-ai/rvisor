@@ -398,6 +398,7 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
     };
     check_abort(false, 1);
     let (log, recovered) = group_commit_service(&dir.0);
+    recovered.start_serving().unwrap();
     let mut out = BinWriter::new();
     recovered
         .dispatch_frame(
@@ -617,7 +618,8 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
             "served before the recovery DELETE synced"
         );
         // This WAL refuses further appends until reopen. A second frontend must also fail.
-        let rpc = crate::DataRpcServer::start(endpoint(), crate::DataRpcHandler::new(service), 1);
+        let rpc = crate::DataRpcHandler::new(service)
+            .and_then(|handler| crate::DataRpcServer::start(endpoint(), handler, 1));
         assert!(matches!(rpc, Err(DataError::Io(_))));
     }
     for restart in 1..=2 {

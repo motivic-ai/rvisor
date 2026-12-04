@@ -54,7 +54,7 @@ impl Drop for TempDir {
 fn start(service: DataService) -> DataRpcServer {
     DataRpcServer::start(
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
-        DataRpcHandler::new(Arc::new(service)),
+        DataRpcHandler::new(Arc::new(service)).expect("start serving for rvrp"),
         64,
     )
     .expect("start rvrp data server")
@@ -1257,6 +1257,7 @@ fn a_log_that_commits_inside_enqueue_has_its_write_applied_once_across_a_takeove
         Arc::new(SystemClock::new()),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(
             ObjectKind::Counter,
