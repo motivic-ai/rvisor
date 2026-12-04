@@ -1,12 +1,13 @@
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReport, FrameHeader, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm,
+    BlobId, FrameHeader, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm,
     LeaseRenewResponse, LeaseTerm, PlacementEpoch, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
 };

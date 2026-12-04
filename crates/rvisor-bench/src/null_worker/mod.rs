@@ -23,8 +23,8 @@ use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, HostArch, HostProbe, JobId, JobLimits, LeaderTerm, LeaseTerm, PlacementEpoch,
-    RequestId, WorkerId, WorkerMessage,
+    Attempt, ExitReport, HostArch, HostProbe, JobId, JobLimits, LeaderTerm, LeaseTerm,
+    PlacementEpoch, RequestId, WorkerId, WorkerMessage,
 };
 
 pub use runner::{read_frame_or_eof, run_null_worker, run_null_worker_with_shutdown};

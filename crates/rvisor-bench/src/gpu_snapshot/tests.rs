@@ -3,7 +3,7 @@ use rvisor_blob::IndexKind;
 use rvisor_protocol::SnapshotParts as ProtoParts;
 use rvisor_protocol::WardenSnapshotCommitted;
 use rvisor_warden_gpu::snapshot::GpuSnapshotImage;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;

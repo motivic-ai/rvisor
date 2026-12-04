@@ -1,5 +1,3 @@
-use super::*;
-
 /// Verify `nvidia-smi` output for correctness and (in sandbox mode) virtual GPU isolation.
 ///
 /// Accepts either CSV output (`nvidia-smi --query-gpu=uuid,pci.bus_id --format=csv,noheader`

@@ -1,6 +1,5 @@
 use crate::drain::ChildGuard;
 use crate::drain::escape_json;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;

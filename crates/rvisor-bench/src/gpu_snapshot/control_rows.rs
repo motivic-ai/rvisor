@@ -15,7 +15,6 @@ use rvisor_protocol::WardenSnapshot;
 use rvisor_protocol::WardenStartColdBoot;
 use rvisor_protocol::WardenStartFromManifest;
 use rvisor_protocol::WardenTerminate;
-use std::env;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;

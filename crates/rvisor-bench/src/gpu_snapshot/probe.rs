@@ -462,7 +462,7 @@ pub(crate) fn select_host_gpu<'a>(
     }
 }
 
-fn build_ckpt_probe_and_ptx<F1, F2>(
+pub(super) fn build_ckpt_probe_and_ptx<F1, F2>(
     build_probe: F1,
     build_ptx: F2,
 ) -> Result<(PathBuf, PathBuf), AssembledCtxError>

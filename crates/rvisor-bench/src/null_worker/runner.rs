@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{FrameHeader, JoinResponse, MAX_FRAME_PAYLOAD_LEN, WorkerMessage};
+use rvisor_protocol::{FrameHeader, JoinRequest, MAX_FRAME_PAYLOAD_LEN, WorkerMessage};
 
 use super::{Diagnostics, FrameTotals, NullWorkerConfig, NullWorkerState, OutboundFrame, optional};
 
