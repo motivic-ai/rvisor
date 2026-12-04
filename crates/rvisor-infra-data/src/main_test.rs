@@ -395,3 +395,31 @@ fn parse_args_tls_fail_closed_validation() {
         .is_err()
     );
 }
+
+#[test]
+fn parse_args_encryption_key_file() {
+    let def = parse(&[]).unwrap().unwrap();
+    assert!(def.encryption_key_file.is_none());
+
+    let space = parse(&["--encryption-key-file", "/etc/rvisor/data.keys"])
+        .expect("valid --encryption-key-file")
+        .unwrap();
+    assert_eq!(
+        space.encryption_key_file,
+        Some(PathBuf::from("/etc/rvisor/data.keys"))
+    );
+
+    let eq = parse(&["--encryption-key-file=/var/run/rvisor/keys"])
+        .expect("valid inline --encryption-key-file")
+        .unwrap();
+    assert_eq!(
+        eq.encryption_key_file,
+        Some(PathBuf::from("/var/run/rvisor/keys"))
+    );
+
+    let err = parse(&["--encryption-key-file", ""]).err().unwrap();
+    assert!(
+        err.contains("--encryption-key-file must not be empty"),
+        "{err}"
+    );
+}

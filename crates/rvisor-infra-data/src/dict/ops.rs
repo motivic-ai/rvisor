@@ -5,6 +5,32 @@ use crate::proto::{BinWriter, DictCasResp, DictTxWrite, MAX_DATA_FRAME_LEN};
 use crate::service::MutationCheck;
 
 impl DictObject {
+    /// Snapshot raw `(version, StoredValue)` handles for a batch of keys under a single read lock.
+    pub(crate) fn get_batch_raw(&self, keys: &[&[u8]]) -> Vec<Option<(u64, StoredValue)>> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entries = g.store.map();
+        let mut out = Vec::with_capacity(keys.len());
+        for &k in keys {
+            if let Some(entry) = entries.get(k)
+                && let Some(ref val) = entry.value
+            {
+                out.push(Some((entry.version, val.clone())));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    /// Snapshot the raw `(version, StoredValue)` handle for a single key under a read lock.
+    pub(crate) fn get_raw(&self, key: &[u8]) -> Option<(u64, StoredValue)> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.store
+            .map()
+            .get(key)
+            .and_then(|e| e.value.as_ref().map(|v| (e.version, v.clone())))
+    }
+
     /// Batched `DictGet` encoding directly into `out`.
     /// Enforces `MAX_DATA_FRAME_LEN` BEFORE allocating snapshots or writing wire bytes so
     /// repeated-key amplification requests cannot OOM the server.
@@ -271,6 +297,62 @@ impl DictObject {
             };
             Ok::<_, DataError>((g, cur_bytes, cur_ver))
         })??;
+
+        let matches = match (cur_bytes.as_deref(), expected) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+
+        if !matches {
+            return Ok(DictCasResp {
+                swapped: false,
+                version: cur_ver,
+                current: cur_bytes,
+            });
+        }
+
+        let ver = g.bump_version();
+        let hlc = g.next_hlc(now_ms);
+        match stored_new {
+            Some(v) => g.put_internal(key, v, ver, hlc),
+            None => {
+                g.delete_internal(&key, ver, hlc);
+            }
+        }
+        Ok(DictCasResp {
+            swapped: true,
+            version: ver,
+            current: new_value,
+        })
+    }
+
+    /// Atomic compare-and-swap on an encrypted dictionary (non-durable direct path), unsealing the
+    /// currently stored ciphertext under the write lock before comparing against `expected`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cas_with_stored_and_unseal_checked<F>(
+        &self,
+        check: MutationCheck<'_>,
+        key: Vec<u8>,
+        expected: Option<&[u8]>,
+        stored_new: Option<StoredValue>,
+        new_value: Option<Vec<u8>>,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+        unseal: F,
+    ) -> Result<DictCasResp, DataError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, DataError>,
+    {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
+        let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
+            Some(entry) if entry.value.is_some() => {
+                let raw = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
+                let plaintext = unseal(&raw)?;
+                (Some(plaintext), entry.version)
+            }
+            _ => (None, 0),
+        };
 
         let matches = match (cur_bytes.as_deref(), expected) {
             (None, None) => true,

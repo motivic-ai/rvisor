@@ -167,6 +167,7 @@ impl DataService {
                     standalone_expires_at_ms,
                     consistency: req.consistency,
                     durable_default,
+                    encrypted: (req.obj_flags & OBJ_FLAG_ENCRYPTED) != 0,
                     home_region: if req.home_region.is_empty() {
                         self.cfg.region_name.clone()
                     } else {

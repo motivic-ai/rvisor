@@ -62,6 +62,12 @@ pub const MAX_QUEUE_PEEK_PREVIEW_BYTES: u32 = 4096;
 /// `CreateOrOpenObject::obj_flags` bit 0: single-reader fast path for Queue.
 pub const OBJ_FLAG_SINGLE_READER: u32 = 0x0000_0001;
 
+/// `CreateOrOpenObject::obj_flags` bit 1: envelope-encrypt all values at rest for Dict (`RVSE` v1).
+pub const OBJ_FLAG_ENCRYPTED: u32 = 0x0000_0002;
+
+/// Bitmask of all recognized `CreateOrOpenObject::obj_flags` bits.
+pub const KNOWN_OBJ_FLAGS_MASK: u32 = OBJ_FLAG_SINGLE_READER | OBJ_FLAG_ENCRYPTED;
+
 /// Returns `true` if `version` is within `[MIN_DATA_PROTO_VERSION, DATA_PROTO_VERSION]`.
 pub const fn is_supported_data_version(version: u16) -> bool {
     version >= MIN_DATA_PROTO_VERSION && version <= DATA_PROTO_VERSION

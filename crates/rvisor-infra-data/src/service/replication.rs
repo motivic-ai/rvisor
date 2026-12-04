@@ -355,11 +355,20 @@ impl DataService {
             ));
         }
 
+        // Preserve `OBJ_FLAG_ENCRYPTED` if the named dict already exists locally as encrypted.
+        let existing_encrypted = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.get_by_name(&namespace, &name)
+                .and_then(|id| cat.by_id.get(&id))
+                .is_some_and(|e| e.meta.encrypted)
+        };
+        let mut open_req = CreateOrOpenReq::named(ObjectKind::Dict, namespace, name);
+        if existing_encrypted {
+            open_req.obj_flags |= OBJ_FLAG_ENCRYPTED;
+        }
+
         // The entry the open resolved: its number alone can come to name another object.
-        let (entry, _) = self.create_or_open_entry(
-            ctx,
-            CreateOrOpenReq::named(ObjectKind::Dict, namespace, name),
-        )?;
+        let (entry, _) = self.create_or_open_entry(ctx, open_req)?;
         #[cfg(test)]
         if let Some(hook) = abandoned::AFTER_SYNC_OPEN.take() {
             hook();
@@ -370,6 +379,13 @@ impl DataService {
             ));
         }
         self.confirm_opened(ctx, caller, &entry, Opcode::SyncDictDelta)?;
+        if entry.meta.encrypted {
+            for d in &deltas {
+                if !d.deleted {
+                    let _ = self.unseal_dict_value(&entry, &d.key, &d.value)?;
+                }
+            }
+        }
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
