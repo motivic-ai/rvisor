@@ -16,6 +16,16 @@ rvisor-kernel-net = { workspace = true }
 mio = { workspace = true, features = ["os-ext"] }
 socket2 = { workspace = true }
 rustix = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
