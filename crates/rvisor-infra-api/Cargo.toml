@@ -24,6 +24,7 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+rvisor-infra-scheduler = { workspace = true }
 
 [[bench]]
 name = "api_perf"
