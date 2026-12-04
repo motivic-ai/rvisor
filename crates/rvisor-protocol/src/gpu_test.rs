@@ -104,6 +104,41 @@ fn topology_summary_codec_and_validation() {
         fabric_domain_hash: 0,
     };
     assert!(bad_fabric_without_hash.encode().is_err());
+
+    // Reject non-fabric tiers advertising FLAG_HAS_FABRIC_DOMAIN + hash.
+    let bad_pcie_with_fabric = GpuTopologySummary {
+        interconnect_tier: GpuInterconnectTier::Pcie,
+        flags: GpuTopologySummary::FLAG_HAS_FABRIC_DOMAIN,
+        fabric_domain_hash: 0x1234_5678,
+        ..pcie
+    };
+    assert!(bad_pcie_with_fabric.encode().is_err());
+
+    // Reject FLAG_HAS_FABRIC_DOMAIN with zero hash, Pcie with non-zero NVLink counts,
+    // and NvLink with island size < 2.
+    let bad_flag_zero_hash = GpuTopologySummary {
+        interconnect_tier: GpuInterconnectTier::NvLinkFabric,
+        flags: GpuTopologySummary::FLAG_HAS_FABRIC_DOMAIN,
+        nvlink_island_count: 1,
+        max_nvlink_island_size: 8,
+        fabric_domain_hash: 0,
+        ..pcie
+    };
+    assert!(bad_flag_zero_hash.encode().is_err());
+
+    let bad_pcie_nvlink = GpuTopologySummary {
+        nvlink_island_count: 1,
+        ..pcie
+    };
+    assert!(bad_pcie_nvlink.encode().is_err());
+
+    let bad_small_island = GpuTopologySummary {
+        interconnect_tier: GpuInterconnectTier::NvLink,
+        nvlink_island_count: 1,
+        max_nvlink_island_size: 1,
+        ..pcie
+    };
+    assert!(bad_small_island.encode().is_err());
     assert!(GpuTopologySummary::decode(&encoded[..10]).is_err());
 }
 
@@ -144,6 +179,8 @@ fn affinity_spec_codec_and_gang_matching() {
         fabric_domain_hash: 0,
     };
 
+    assert!(spec.matches_worker(&fabric_a, 0));
+    assert!(spec.matches_worker(&fabric_a, 1));
     assert!(spec.matches_worker(&fabric_a, 8));
     assert!(!spec.matches_worker(&fabric_a, 16)); // exceeds single-island size 8
     assert!(!spec.matches_worker(&nvswitch_only, 8)); // missing multi-node fabric domain

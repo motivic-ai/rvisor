@@ -197,7 +197,7 @@ impl GpuTopologySummary {
         {
             return Err(WireError::InvalidField("gpu_topology.nvlink_island_size"));
         }
-        if matches!(self.interconnect_tier, GpuInterconnectTier::NvLinkFabric) && !has_flag {
+        if matches!(self.interconnect_tier, GpuInterconnectTier::NvLinkFabric) != has_flag {
             return Err(WireError::InvalidField("gpu_topology.fabric_domain_hash"));
         }
         Ok(())
@@ -217,7 +217,7 @@ impl GpuTopologySummary {
         Ok(out)
     }
 
-    /// Decode from fixed 18-byte little-endian wire representation.
+    /// Decode from the leading [`Self::WIRE_LEN`] (18) little-endian bytes of `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
@@ -344,7 +344,7 @@ impl GpuAffinitySpec {
         Ok(out)
     }
 
-    /// Decode from fixed 4-byte little-endian wire representation.
+    /// Decode from the leading [`Self::WIRE_LEN`] (4) little-endian bytes of `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
