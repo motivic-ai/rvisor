@@ -867,7 +867,7 @@ pub fn probe_and_reattach_with_version(
                         }
                         return RecoveryOutcome::RecoveredExit {
                             record: synthesized_exit(active, ExitReason::Failed, -1),
-                            consume_exit_journal: true,
+                            consume_exit_journal: false,
                         };
                     }
                     Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
@@ -1730,7 +1730,11 @@ fn try_launch_warden_until_ready(
                     after_spawn_ran: true,
                 };
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
+                if rec.job_id == spec.item.job_id
+                    && rec.attempt == spec.item.attempt
+                    && rec.epoch == spec.item.epoch =>
+            {
                 if can_retry_gpu {
                     return LaunchAttemptOutcome::RetryableFailure {
                         child: Some(child),
@@ -1740,6 +1744,14 @@ fn try_launch_warden_until_ready(
                     };
                 }
                 return LaunchAttemptOutcome::ExitedBeforeReady { child, record: rec };
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(_))) => {
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code: -1,
+                    message: "warden reported Exited for mismatched placement before Ready".into(),
+                    after_spawn_ran: true,
+                };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 spec.control.record_renew_ack();
@@ -2024,16 +2036,19 @@ fn monitor_warden_until_exit(
 
         match reader.read_next(&mut read_stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
-                stage_trace::emit("warden_exited", rec.job_id);
-                socket_exit = Some(rec);
+                if exit_record_matches_active(&rec, &active) {
+                    stage_trace::emit("warden_exited", rec.job_id);
+                    socket_exit = Some(rec);
+                }
                 break;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
                 // Real `rvisor-warden-control` immediately sends a follow-up
                 // `Exited(ExitRecord)` frame right after `Status(Exited)`.
-                socket_exit = try_read_followup_exited(
+                socket_exit = try_read_followup_exited_for_active(
                     &mut read_stream,
                     &mut reader,
+                    &active,
                     EXITED_FOLLOWUP_TIMEOUT,
                 );
                 break;
@@ -2072,9 +2087,10 @@ fn monitor_warden_until_exit(
                     child_status = Some(status);
                     child = None;
                     // Drain any buffered `Exited` frame sent just before process exit.
-                    socket_exit = try_read_followup_exited(
+                    socket_exit = try_read_followup_exited_for_active(
                         &mut read_stream,
                         &mut reader,
+                        &active,
                         Duration::from_millis(50),
                     );
                     break;
