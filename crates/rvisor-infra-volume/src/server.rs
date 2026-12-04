@@ -77,6 +77,38 @@ impl fmt::Display for BoundAddress {
     }
 }
 
+/// Atomically write an address string (plus trailing newline) to `path` via a unique temp file
+/// and `sync_all` + `rename`, so external launchers never observe partial files.
+pub fn write_addr_file(path: &Path, addr: &str) -> Result<(), VolumeError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let tmp = loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".addr.tmp-{pid}-{n}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                writeln!(f, "{addr}")?;
+                f.sync_all()?;
+                break candidate;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(VolumeError::Io(e)),
+        }
+    };
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 enum Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
@@ -154,33 +186,7 @@ impl VolumeServer {
     /// Atomically write [`Self::bound_addr`] to `path` so external launchers observe readiness
     /// without observing partial files.
     pub fn write_addr_file(&self, path: &Path) -> Result<(), VolumeError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
-        let tmp = loop {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".addr.tmp-{pid}-{n}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut f) => {
-                    writeln!(f, "{}", self.bound)?;
-                    f.sync_all()?;
-                    break candidate;
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(VolumeError::Io(e)),
-            }
-        };
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_addr_file(path, &self.bound.to_string())
     }
 
     /// Run the accept loop on the current thread until `stop` becomes `true`, then join active

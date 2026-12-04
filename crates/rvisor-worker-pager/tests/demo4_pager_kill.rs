@@ -187,10 +187,6 @@ fn spawn_pager(env: &Env) -> (ChildGuard, BufReader<std::process::ChildStdout>) 
             &env.s3_endpoint,
             "--s3-bucket",
             BUCKET,
-            "--s3-access-key",
-            "ak",
-            "--s3-secret-key",
-            "sk",
             "--max-cache-bytes",
             &BUDGET.to_string(),
             "--max-job-bytes",
@@ -198,6 +194,8 @@ fn spawn_pager(env: &Env) -> (ChildGuard, BufReader<std::process::ChildStdout>) 
             "--fetch-unit-bytes",
             &UNIT.to_string(),
         ])
+        .env("AWS_ACCESS_KEY_ID", "ak")
+        .env("AWS_SECRET_ACCESS_KEY", "sk")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

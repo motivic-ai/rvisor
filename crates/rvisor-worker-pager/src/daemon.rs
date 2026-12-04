@@ -29,7 +29,7 @@ use crate::cache::{
     PagerCache, VerifyMode,
 };
 use crate::client::default_pager_ring_config;
-use crate::error::{ErrorCode, PagerError};
+use crate::error::PagerError;
 use crate::external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, SandboxRegistration,
 };
@@ -1183,8 +1183,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut s3_endpoint: Option<String> = None;
     let mut s3_bucket: Option<String> = None;
     let mut s3_region: String = "us-east-1".into();
-    let mut s3_access_key: String = String::new();
-    let mut s3_secret_key: String = String::new();
+    let mut s3_credentials_file: Option<PathBuf> = None;
     let mut max_cache_bytes: u64 = 256 * 1024 * 1024;
     let mut max_job_bytes: Option<u64> = None;
     let mut max_tenant_bytes: Option<u64> = None;
@@ -1199,8 +1198,29 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let raw = &args[i];
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw.as_str(), None),
+        };
+        let mut next_val = || -> Result<String, PagerError> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_owned());
+            }
+            next_arg(args, &mut i, flag)
+        };
+        let reject_inline = |flag_name: &str| -> Result<(), PagerError> {
+            if inline_val.is_some() {
+                return Err(PagerError::InvalidConfig(format!(
+                    "flag {flag_name} does not take a value"
+                )));
+            }
+            Ok(())
+        };
+
+        match flag {
             "-h" | "--help" => {
+                reject_inline(flag)?;
                 println!(
                     "rvisor-worker-pager ({BINARY_VERSION_TAG})\n\n\
                      USAGE:\n  \
@@ -1209,13 +1229,14 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT[,...]|unix:///PATH>]...\n                      \
                      [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM> --tls-trust-domain <DOM> --tls-region <REG>\n                       \
                      [--tls-volume-cluster <CLUSTER>] [--tls-volume-server-name <SNI>] [--tls-reload-interval-ms <MS>]]\n                      \
-                     [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
+                     [--s3-endpoint <URL> --s3-bucket <NAME> [--s3-region <REG>] [--s3-credentials-file <PATH>]]\n                      \
                      [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-tenant-bytes <N>] [--sparse-accounting]\n                      \
                      [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
                      [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
                      [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n                      \
                      [-V | --version] [-h | --help]\n\n\
                      --hold-sandbox-socket   bind --admin-socket first and defer binding --socket (and writing --addr-file /\n                                             printing listening=...) until the worker sends admin READY (requires --socket and --admin-socket).\n\
+                     --s3-credentials-file <PATH>\n                                             file containing KEY=VALUE S3 credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY);\n                                             when omitted, credentials are read from the AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.\n\
                      --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
                                              (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
                                              up to 256 KiB units, plus 8 KiB per file; nothing is refunded until the job is unregistered,\n\
@@ -1228,26 +1249,28 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 return Ok(());
             }
             "-V" | "--version" => {
+                reject_inline(flag)?;
                 println!("rvisor-worker-pager {BINARY_VERSION_TAG}");
                 return Ok(());
             }
             "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
+                cache_dir = Some(PathBuf::from(next_val()?));
             }
             "--socket" => {
-                socket_path = Some(PathBuf::from(next_arg(args, &mut i, "--socket")?));
+                socket_path = Some(PathBuf::from(next_val()?));
             }
             "--admin-socket" => {
-                admin_socket_path = Some(PathBuf::from(next_arg(args, &mut i, "--admin-socket")?));
+                admin_socket_path = Some(PathBuf::from(next_val()?));
             }
             "--hold-sandbox-socket" => {
+                reject_inline(flag)?;
                 hold_sandbox_socket = true;
             }
             "--addr-file" => {
-                addr_file = Some(PathBuf::from(next_arg(args, &mut i, "--addr-file")?));
+                addr_file = Some(PathBuf::from(next_val()?));
             }
             "--peer-listen" => {
-                let raw = next_arg(args, &mut i, "--peer-listen")?;
+                let raw = next_val()?;
                 let parsed: SocketAddr = raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!(
                         "invalid --peer-listen {raw:?} (expected <ip>:<port>): {e}"
@@ -1256,39 +1279,37 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 peer_listen = Some(parsed);
             }
             "--peer-addr-file" => {
-                peer_addr_file = Some(PathBuf::from(next_arg(args, &mut i, "--peer-addr-file")?));
+                peer_addr_file = Some(PathBuf::from(next_val()?));
             }
             "--store-dir" | "--blob-dir" => {
-                let flag = args[i].as_str();
-                store_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+                store_dir = Some(PathBuf::from(next_val()?));
             }
             "--volume-addr" => {
-                volume_addrs.push(next_arg(args, &mut i, "--volume-addr")?);
+                volume_addrs.push(next_val()?);
             }
             "--tls-cert" => {
-                tls_cert = Some(PathBuf::from(next_arg(args, &mut i, "--tls-cert")?));
+                tls_cert = Some(PathBuf::from(next_val()?));
             }
             "--tls-key" => {
-                tls_key = Some(PathBuf::from(next_arg(args, &mut i, "--tls-key")?));
+                tls_key = Some(PathBuf::from(next_val()?));
             }
             "--tls-trust-bundle" => {
-                tls_trust_bundle =
-                    Some(PathBuf::from(next_arg(args, &mut i, "--tls-trust-bundle")?));
+                tls_trust_bundle = Some(PathBuf::from(next_val()?));
             }
             "--tls-trust-domain" => {
-                tls_trust_domain = Some(next_arg(args, &mut i, "--tls-trust-domain")?);
+                tls_trust_domain = Some(next_val()?);
             }
             "--tls-region" => {
-                tls_region = Some(next_arg(args, &mut i, "--tls-region")?);
+                tls_region = Some(next_val()?);
             }
             "--tls-volume-cluster" => {
-                tls_volume_cluster = Some(next_arg(args, &mut i, "--tls-volume-cluster")?);
+                tls_volume_cluster = Some(next_val()?);
             }
             "--tls-volume-server-name" => {
-                tls_volume_server_name = Some(next_arg(args, &mut i, "--tls-volume-server-name")?);
+                tls_volume_server_name = Some(next_val()?);
             }
             "--tls-reload-interval-ms" => {
-                let raw = next_arg(args, &mut i, "--tls-reload-interval-ms")?;
+                let raw = next_val()?;
                 tls_reload_interval_ms = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!(
                         "invalid --tls-reload-interval-ms {raw:?}: {e}"
@@ -1296,49 +1317,47 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 })?);
             }
             "--s3-endpoint" => {
-                s3_endpoint = Some(next_arg(args, &mut i, "--s3-endpoint")?);
+                s3_endpoint = Some(next_val()?);
             }
             "--s3-bucket" => {
-                s3_bucket = Some(next_arg(args, &mut i, "--s3-bucket")?);
+                s3_bucket = Some(next_val()?);
             }
             "--s3-region" => {
-                s3_region = next_arg(args, &mut i, "--s3-region")?;
+                s3_region = next_val()?;
             }
-            "--s3-access-key" => {
-                s3_access_key = next_arg(args, &mut i, "--s3-access-key")?;
-            }
-            "--s3-secret-key" => {
-                s3_secret_key = next_arg(args, &mut i, "--s3-secret-key")?;
+            "--s3-credentials-file" => {
+                s3_credentials_file = Some(PathBuf::from(next_val()?));
             }
             "--max-cache-bytes" => {
-                let raw = next_arg(args, &mut i, "--max-cache-bytes")?;
+                let raw = next_val()?;
                 max_cache_bytes = raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-cache-bytes {raw:?}: {e}"))
                 })?;
             }
             "--max-job-bytes" => {
-                let raw = next_arg(args, &mut i, "--max-job-bytes")?;
+                let raw = next_val()?;
                 max_job_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-job-bytes {raw:?}: {e}"))
                 })?);
             }
             "--max-tenant-bytes" => {
-                let raw = next_arg(args, &mut i, "--max-tenant-bytes")?;
+                let raw = next_val()?;
                 max_tenant_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-tenant-bytes {raw:?}: {e}"))
                 })?);
             }
             "--sparse-accounting" => {
+                reject_inline(flag)?;
                 accounting_mode = CacheAccountingMode::PresentUnits;
             }
             "--max-ext-cache-bytes" => {
-                let raw = next_arg(args, &mut i, "--max-ext-cache-bytes")?;
+                let raw = next_val()?;
                 max_ext_cache_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-ext-cache-bytes {raw:?}: {e}"))
                 })?);
             }
             "--max-ext-tenant-bytes" => {
-                let raw = next_arg(args, &mut i, "--max-ext-tenant-bytes")?;
+                let raw = next_val()?;
                 max_ext_tenant_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!(
                         "invalid --max-ext-tenant-bytes {raw:?}: {e}"
@@ -1346,13 +1365,13 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 })?);
             }
             "--fetch-unit-bytes" => {
-                let raw = next_arg(args, &mut i, "--fetch-unit-bytes")?;
+                let raw = next_val()?;
                 fetch_unit_bytes = raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --fetch-unit-bytes {raw:?}: {e}"))
                 })?;
             }
             "--verify-mode" => {
-                let raw = next_arg(args, &mut i, "--verify-mode")?;
+                let raw = next_val()?;
                 verify_mode = match raw.as_str() {
                     "eager" => VerifyMode::Eager,
                     "lazy" => VerifyMode::Lazy,
@@ -1365,18 +1384,19 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 };
             }
             "--freshness-window-ms" => {
-                let raw = next_arg(args, &mut i, "--freshness-window-ms")?;
+                let raw = next_val()?;
                 freshness_window_f_ms = raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --freshness-window-ms {raw:?}: {e}"))
                 })?;
             }
             "--exit-after-ms" => {
-                let raw = next_arg(args, &mut i, "--exit-after-ms")?;
+                let raw = next_val()?;
                 exit_after_ms = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --exit-after-ms {raw:?}: {e}"))
                 })?);
             }
             "--exit-on-stdin-eof" => {
+                reject_inline(flag)?;
                 exit_on_stdin_eof = true;
             }
             other => {
@@ -1511,6 +1531,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
 
     let store: Arc<dyn PagerBlobStore> = match (store_dir, s3_endpoint, s3_bucket) {
         (Some(dir), Some(ep), Some(bucket)) => {
+            let (s3_access_key, s3_secret_key) =
+                load_s3_credentials(s3_credentials_file.as_deref())?;
             let local = Arc::new(LocalDirStore::open(dir)?);
             let s3_cfg = S3Config::new(ep, s3_region, bucket, s3_access_key, s3_secret_key);
             let s3 = Arc::new(S3Store::new(s3_cfg)?);
@@ -1521,6 +1543,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             Arc::new(tiered)
         }
         (None, Some(ep), Some(bucket)) => {
+            let (s3_access_key, s3_secret_key) =
+                load_s3_credentials(s3_credentials_file.as_deref())?;
             let s3_cfg = S3Config::new(ep, s3_region, bucket, s3_access_key, s3_secret_key);
             Arc::new(S3Store::new(s3_cfg)?)
         }
@@ -1529,8 +1553,22 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 "--s3-endpoint and --s3-bucket must be specified together".into(),
             ));
         }
-        (Some(dir), None, None) => Arc::new(LocalDirStore::open(dir)?),
-        (None, None, None) => Arc::new(LocalDirStore::open(cache_dir.join("store"))?),
+        (Some(dir), None, None) => {
+            if s3_credentials_file.is_some() {
+                return Err(PagerError::InvalidConfig(
+                    "--s3-credentials-file requires --s3-endpoint and --s3-bucket".into(),
+                ));
+            }
+            Arc::new(LocalDirStore::open(dir)?)
+        }
+        (None, None, None) => {
+            if s3_credentials_file.is_some() {
+                return Err(PagerError::InvalidConfig(
+                    "--s3-credentials-file requires --s3-endpoint and --s3-bucket".into(),
+                ));
+            }
+            Arc::new(LocalDirStore::open(cache_dir.join("store"))?)
+        }
     };
 
     let mut cfg = PagerConfig::new(cache_dir);
@@ -1579,9 +1617,24 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         None
     };
 
+    let sig_stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let signal_ids = {
+        let mut ids = Vec::with_capacity(2);
+        for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(&sig_stop)) {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+
     if let Some(ms) = exit_after_ms {
         let deadline = Instant::now() + Duration::from_millis(ms);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline
+            && !sig_stop.load(Ordering::Acquire)
+            && !daemon.shared.shutdown.load(Ordering::Acquire)
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
@@ -1589,6 +1642,9 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let mut buf = [0u8; 16];
         let stdin = std::io::stdin();
         loop {
+            if sig_stop.load(Ordering::Acquire) || daemon.shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             match stdin.lock().read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
@@ -1596,15 +1652,81 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             }
         }
     } else {
-        // Stay alive until terminated by parent/supervisor even when spawned with Stdio::null().
-        while !daemon.shared.shutdown.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(250));
+        // Stay alive until terminated by SIGTERM/SIGINT or supervisor shutdown even when spawned with Stdio::null().
+        while !sig_stop.load(Ordering::Acquire) && !daemon.shared.shutdown.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[cfg(unix)]
+    for id in signal_ids {
+        signal_hook::low_level::unregister(id);
     }
 
     drop(peer_server);
     daemon.shutdown();
     Ok(())
+}
+
+fn load_s3_credentials(path: Option<&Path>) -> Result<(String, String), PagerError> {
+    if let Some(file_path) = path {
+        let contents = fs::read_to_string(file_path).map_err(|e| {
+            PagerError::InvalidConfig(format!(
+                "failed to read --s3-credentials-file {}: {e}",
+                file_path.display()
+            ))
+        })?;
+        return parse_s3_credentials_file(&contents, file_path);
+    }
+    let access_key = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
+    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
+    Ok((access_key, secret_key))
+}
+
+fn parse_s3_credentials_file(contents: &str, path: &Path) -> Result<(String, String), PagerError> {
+    let mut access_key: Option<String> = None;
+    let mut secret_key: Option<String> = None;
+    for (line_no, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(PagerError::InvalidConfig(format!(
+                "malformed line {} in --s3-credentials-file {} (expected KEY=VALUE)",
+                line_no + 1,
+                path.display()
+            )));
+        };
+        let key = k.trim();
+        let val = v.trim().to_owned();
+        match key {
+            "AWS_ACCESS_KEY_ID" | "access_key_id" | "s3_access_key" => access_key = Some(val),
+            "AWS_SECRET_ACCESS_KEY" | "secret_access_key" | "s3_secret_key" => {
+                secret_key = Some(val)
+            }
+            other => {
+                return Err(PagerError::InvalidConfig(format!(
+                    "unknown key {other:?} on line {} in --s3-credentials-file {}",
+                    line_no + 1,
+                    path.display()
+                )));
+            }
+        }
+    }
+    let ak = access_key.ok_or_else(|| {
+        PagerError::InvalidConfig(format!(
+            "missing AWS_ACCESS_KEY_ID in --s3-credentials-file {}",
+            path.display()
+        ))
+    })?;
+    let sk = secret_key.ok_or_else(|| {
+        PagerError::InvalidConfig(format!(
+            "missing AWS_SECRET_ACCESS_KEY in --s3-credentials-file {}",
+            path.display()
+        ))
+    })?;
+    Ok((ak, sk))
 }
 
 fn write_addr_file(path: &Path, value: &str) -> Result<(), PagerError> {
@@ -2169,10 +2291,6 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Page
         .ok_or_else(|| PagerError::InvalidConfig(format!("flag {flag} requires a value")))
 }
 
-// Keep ErrorCode imported for clean exhaustiveness and future extension.
-#[allow(dead_code)]
-const _ERROR_CODE_CHECK: ErrorCode = ErrorCode::Internal;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2581,5 +2699,77 @@ mod tests {
         assert!(dispatch_admin_line("READY extra", shared).starts_with("ERR"));
         daemon.shutdown();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_rejects_s3_secret_argv_flags_and_supports_flag_equals_syntax() {
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-pager-cli-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let err_ak = run_pager_main(&[
+            format!("--cache-dir={}", dir.display()),
+            "--s3-access-key".into(),
+            "ak".into(),
+        ])
+        .unwrap_err();
+        assert!(err_ak.to_string().contains("unknown CLI argument"));
+
+        let err_sk = run_pager_main(&[
+            format!("--cache-dir={}", dir.display()),
+            "--s3-secret-key=sk".into(),
+        ])
+        .unwrap_err();
+        assert!(err_sk.to_string().contains("unknown CLI argument"));
+
+        let err_bool = run_pager_main(&[
+            format!("--cache-dir={}", dir.display()),
+            "--sparse-accounting=true".into(),
+        ])
+        .unwrap_err();
+        assert!(err_bool.to_string().contains("does not take a value"));
+
+        let err_orphan_creds = run_pager_main(&[
+            format!("--cache-dir={}", dir.display()),
+            "--s3-credentials-file=/nonexistent/creds".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            err_orphan_creds
+                .to_string()
+                .contains("--s3-credentials-file requires --s3-endpoint and --s3-bucket")
+        );
+
+        // --flag=value works end-to-end with short --exit-after-ms.
+        run_pager_main(&[
+            format!("--cache-dir={}", dir.display()),
+            "--max-cache-bytes=16777216".into(),
+            "--exit-after-ms=1".into(),
+        ])
+        .expect("pager --flag=value run");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_s3_credentials_file_formats_and_errors() {
+        let p = Path::new("/tmp/s3.creds");
+        let (ak, sk) = parse_s3_credentials_file(
+            "# comment\n\nAWS_ACCESS_KEY_ID = my-ak \nAWS_SECRET_ACCESS_KEY=my-sk\n",
+            p,
+        )
+        .unwrap();
+        assert_eq!(ak, "my-ak");
+        assert_eq!(sk, "my-sk");
+
+        let (ak2, sk2) =
+            parse_s3_credentials_file("access_key_id=ak2\nsecret_access_key=sk2\n", p).unwrap();
+        assert_eq!(ak2, "ak2");
+        assert_eq!(sk2, "sk2");
+
+        assert!(parse_s3_credentials_file("AWS_ACCESS_KEY_ID=only-ak\n", p).is_err());
+        assert!(parse_s3_credentials_file("BAD_LINE_NO_EQUALS\n", p).is_err());
+        assert!(parse_s3_credentials_file("UNKNOWN_KEY=1\n", p).is_err());
     }
 }

@@ -4,7 +4,7 @@
 //! - Real `rvisor-infra-volume` binary (`Stdio::null()` stdin, default `--listen`, `listening=`)
 //! - `rvisor-worker-pager::PagerDaemon` + `SocketVolumeRelayBackend` + `PagerClient`
 //! - `rvisor-warden-volume::SharedVolumeMount` + `RelayVolumeTransport`
-//! - Minimal `VolumeLog` adapter without `advance_term_for_test` + `VolumeError::NotLeader` wire code.
+//! - Minimal `VolumeLog` adapter + `VolumeError::NotLeader` wire code.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -755,8 +755,8 @@ fn warden_volume_rename_edge_cases_through_pager_relay_to_real_volume_process() 
     pager.shutdown();
 }
 
-/// Minimal production-like `VolumeLog` adapter proving `advance_term_for_test` is NOT required
-/// (seam with `rvisor-infra-log::raft::ReplicatedLog`) and `VolumeError::NotLeader` surfaces cleanly.
+/// Minimal production-like `VolumeLog` adapter proving `VolumeError::NotLeader` surfaces cleanly
+/// across the seam with `rvisor-infra-log::raft::ReplicatedLog`.
 struct FollowerOrLeaderLog {
     is_leader: bool,
     inner: LocalWalVolumeLog,
@@ -798,7 +798,7 @@ fn volume_log_default_advance_term_and_not_leader_wire_mapping() {
         is_leader: false,
         inner: LocalWalVolumeLog::in_memory(),
     });
-    assert_eq!(follower_log.advance_term_for_test(), LeaderTerm(1));
+    assert_eq!(follower_log.leader_term(), LeaderTerm(1));
 
     let svc = VolumeService::open(
         store,

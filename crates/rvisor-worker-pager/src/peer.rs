@@ -1454,18 +1454,18 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 /// Streaming IEEE 802.3 CRC-32 hasher.
-struct Crc32 {
+pub(crate) struct Crc32 {
     state: u32,
 }
 
 impl Crc32 {
     #[inline]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: 0xFFFF_FFFF }
     }
 
     #[inline]
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         let mut crc = self.state;
         for &b in bytes {
             let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
@@ -1475,9 +1475,17 @@ impl Crc32 {
     }
 
     #[inline]
-    fn finalize(self) -> u32 {
+    pub(crate) fn finalize(self) -> u32 {
         !self.state
     }
+}
+
+/// Compute an IEEE 802.3 CRC-32 checksum over a single byte slice using [`Crc32`].
+#[inline]
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut hasher = Crc32::new();
+    hasher.update(bytes);
+    hasher.finalize()
 }
 
 #[cfg(test)]

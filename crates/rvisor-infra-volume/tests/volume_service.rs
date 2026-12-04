@@ -1933,7 +1933,7 @@ fn recall_timing_silence_progress_pause_and_leader_grace() {
     ));
     // At T=64_000 (1s before silence expiry at 65_000), leader changes -> grace extends to 74_000!
     clock.set_ms(64_000);
-    let new_term = log.advance_term_for_test();
+    let new_term = log.advance_term();
     assert_eq!(svc.on_leader_change().unwrap(), new_term);
     assert_eq!(new_term, LeaderTerm(2));
 

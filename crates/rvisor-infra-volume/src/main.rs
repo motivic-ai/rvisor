@@ -8,12 +8,12 @@
 //! client-facing `RVVM` and inter-node Raft peer links.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use rvisor_infra_svid::SvidRoleKind;
 use rvisor_infra_volume::{
     DEFAULT_SVID_RELOAD_INTERVAL_MS, ListenEndpoint, LocalWalVolumeLog, RaftVolumeLog, SystemClock,
     VolumeLog, VolumeRaftMtlsConfig, VolumeRaftStateMachine, VolumeServer, VolumeService,
-    VolumeServiceConfig, load_svid_from_pem_files, validate_raft_state_dir,
+    VolumeServiceConfig, load_svid_from_pem_files, validate_raft_state_dir, write_addr_file,
 };
 use rvisor_protocol::BINARY_VERSION_TAG;
 
@@ -100,13 +100,14 @@ fn usage() -> &'static str {
     "Usage: rvisor-infra-volume --blob-dir <dir> [--state-dir <dir>] [--listen <host:port|unix:///path>] \
 [--addr-file <path>] [--recall-silence-ms <ms>] [--leader-grace-ms <ms>] \
 [--durability <memory|buffered|fdatasync>] \
-[--node-id <u64> [--raft-listen <host:port>] [--raft-addr-file <path>] \
-[--raft-peer <id>=<raft_addr>[=<client_addr>]]... \
+[--raft-node-id <u64> [--raft-listen <host:port>] [--raft-addr-file <path>] \
+[--raft-peer <id>=<raft_addr>[,<client_addr>]]... \
 [--raft-lease-reads|--no-raft-lease-reads] [--raft-lease-margin-ms <ms>] \
 [--raft-compact-every <entries>] [--shutdown-transfer-ms <ms>]] \
 [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> --tls-trust-domain <domain> --tls-region <region> \
 [--tls-cluster <name>] [--tls-server-name <sni>] [--tls-client-roles <csv>] [--tls-reload-interval-ms <ms>]] \
 [-V|--version] [-h|--help]\n\
+Note: Raft mode requires --state-dir <dir> unless --durability memory is passed explicitly.\n\
 Note: When --tls-* is configured on Unix, sending SIGHUP triggers an immediate SVID PEM hot-reload."
 }
 
@@ -115,12 +116,13 @@ fn print_usage() {
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeerArg, String> {
-    let mut parts = spec.splitn(3, '=');
-    let id_str = parts.next().unwrap_or("");
-    let raft_addr = parts.next().ok_or_else(|| {
-        format!("invalid --raft-peer `{spec}` (expected <id>=<raft_addr>[=<client_addr>])")
+    let (id_str, addrs) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid --raft-peer `{spec}` (expected <id>=<raft_addr>[,<client_addr>])")
     })?;
-    let client_addr = parts.next().map(str::to_owned);
+    let (raft_addr, client_addr) = match addrs.split_once(',') {
+        Some((r, c)) => (r, Some(c.to_owned())),
+        None => (addrs, None),
+    };
     let id = id_str
         .parse::<NodeId>()
         .map_err(|_| format!("invalid node id `{id_str}` in --raft-peer `{spec}`"))?;
@@ -262,13 +264,13 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
                     }
                 });
             }
-            "--node-id" => {
+            "--raft-node-id" => {
                 let val = next_val()?;
                 let id = val
                     .parse::<NodeId>()
-                    .map_err(|_| format!("invalid --node-id value: {val}"))?;
+                    .map_err(|_| format!("invalid --raft-node-id value: {val}"))?;
                 if id == 0 {
-                    return Err("--node-id must be >= 1".into());
+                    return Err("--raft-node-id must be >= 1".into());
                 }
                 node_id = Some(id);
             }
@@ -331,16 +333,7 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
     }
 
     let blob_dir = blob_dir.ok_or("missing required --blob-dir <dir>")?;
-    let resolved_durability = match durability {
-        Some(d) => d,
-        None => {
-            if state_dir.is_some() || node_id.is_none() {
-                DurabilityArg::Fdatasync
-            } else {
-                DurabilityArg::Memory
-            }
-        }
-    };
+    let resolved_durability = durability.unwrap_or(DurabilityArg::Fdatasync);
 
     if node_id.is_none() {
         if state_dir.is_none() {
@@ -348,7 +341,7 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
         }
         if resolved_durability != DurabilityArg::Fdatasync {
             return Err(
-                "--durability memory|buffered is only supported in Raft mode (pass --node-id <u64>)"
+                "--durability memory|buffered is only supported in Raft mode (pass --raft-node-id <u64>)"
                     .into(),
             );
         }
@@ -361,13 +354,14 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
             || shutdown_transfer_ms.is_some()
         {
             return Err(
-                "--raft-listen, --raft-addr-file, --raft-peer, --raft-lease-reads, --no-raft-lease-reads, --raft-lease-margin-ms, --raft-compact-every, and --shutdown-transfer-ms require --node-id"
+                "--raft-listen, --raft-addr-file, --raft-peer, --raft-lease-reads, --no-raft-lease-reads, --raft-lease-margin-ms, --raft-compact-every, and --shutdown-transfer-ms require --raft-node-id"
                     .into(),
             );
         }
     } else if resolved_durability != DurabilityArg::Memory && state_dir.is_none() {
         return Err(
-            "--state-dir is required when --durability is `buffered` or `fdatasync`".into(),
+            "--state-dir <dir> is required in Raft mode unless --durability memory is explicitly set"
+                .into(),
         );
     }
 
@@ -471,45 +465,6 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
     })))
 }
 
-fn write_socket_addr_file(path: &Path, addr: SocketAddr) -> Result<(), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create dir for {}: {e}", path.display()))?;
-    }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    let tmp = loop {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".raft-addr.tmp-{pid}-{n}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                writeln!(f, "{addr}")
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| format!("failed writing {}: {e}", candidate.display()))?;
-                break candidate;
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "failed to create temp addr file {}: {e}",
-                    candidate.display()
-                ));
-            }
-        }
-    };
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to publish addr file {}: {e}", path.display())
-    })
-}
-
 fn resolve_addr_spec(spec: &str, stop: &AtomicBool) -> Result<String, String> {
     let Some(path) = spec.strip_prefix('@') else {
         return Ok(spec.to_owned());
@@ -580,7 +535,8 @@ fn start_raft(
     };
     let bound_raft_addr = bound.addr;
     if let Some(ref path) = raft.addr_file {
-        write_socket_addr_file(path, bound_raft_addr)?;
+        write_addr_file(path, &bound_raft_addr.to_string())
+            .map_err(|e| format!("failed to write raft addr file {}: {e}", path.display()))?;
     }
 
     let mut members = vec![(raft.node_id, bound_raft_addr)];
@@ -959,13 +915,13 @@ mod tests {
         let ParseAction::Run(cli) = parse(&[
             "--blob-dir=/tmp/b",
             "--state-dir=/tmp/s",
-            "--node-id",
+            "--raft-node-id",
             "1",
             "--raft-listen=127.0.0.1:0",
             "--raft-addr-file",
             "/tmp/r1",
             "--raft-peer",
-            "2=@/tmp/r2=@/tmp/c2",
+            "2=@/tmp/r2,@/tmp/c2",
             "--raft-peer=3=127.0.0.1:5003",
             "--raft-compact-every",
             "16",
@@ -987,12 +943,32 @@ mod tests {
         assert_eq!(raft.peers[0].client_addr.as_deref(), Some("@/tmp/c2"));
         assert_eq!(raft.peers[1].client_addr, None);
 
+        // Raft mode without --state-dir and without explicit --durability memory fails closed.
+        assert!(parse(&["--blob-dir", "/tmp/b", "--raft-node-id", "1"]).is_err());
+
+        // Explicit --durability memory opt-in succeeds without --state-dir.
+        let ParseAction::Run(mem_cli) = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--raft-node-id",
+            "1",
+            "--durability",
+            "memory",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(mem_cli.durability, DurabilityArg::Memory);
+        assert!(mem_cli.state_dir.is_none());
+
         // Duplicate peer ID rejected.
         assert!(
             parse(&[
                 "--blob-dir",
                 "/tmp/b",
-                "--node-id",
+                "--state-dir",
+                "/tmp/s",
+                "--raft-node-id",
                 "1",
                 "--raft-peer",
                 "1=127.0.0.1:5001"
@@ -1000,13 +976,23 @@ mod tests {
             .is_err()
         );
         // Zero node ID rejected.
-        assert!(parse(&["--blob-dir", "/tmp/b", "--node-id", "0"]).is_err());
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--raft-node-id",
+                "0"
+            ])
+            .is_err()
+        );
         // Buffered durability without state-dir rejected.
         assert!(
             parse(&[
                 "--blob-dir",
                 "/tmp/b",
-                "--node-id",
+                "--raft-node-id",
                 "1",
                 "--durability",
                 "buffered"
@@ -1018,7 +1004,9 @@ mod tests {
             parse(&[
                 "--blob-dir",
                 "/tmp/b",
-                "--node-id",
+                "--state-dir",
+                "/tmp/s",
+                "--raft-node-id",
                 "1",
                 "--raft-lease-margin-ms",
                 "1"

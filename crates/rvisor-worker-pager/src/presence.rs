@@ -441,18 +441,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Standard IEEE 802.3 CRC-32 checksum (pure Rust, zero external crates).
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
+use crate::peer::crc32_ieee;
 
 #[cfg(test)]
 mod tests {
