@@ -21,6 +21,8 @@ pub mod handshake;
 pub mod ingress;
 pub mod record;
 pub mod signer;
+pub mod state;
+pub mod table;
 
 pub use crypto::{CryptoError, SecretBuf, Tls13CipherSuite};
 pub use handshake::{
@@ -33,14 +35,7 @@ pub use ingress::{
     ProxyV2Tlv, TlsCertChain, encode_proxy_v2, encode_proxy_v2_local, encode_proxy_v2_tlvs,
     parse_proxy_v2, tcp_read_decrypted_app_data,
 };
-pub use record::{
-    COMPACT_ROW_BYTES, CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA,
-    CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE, DecryptedRecord, FULL_ROW_BYTES,
-    HANDSHAKE_TYPE_KEY_UPDATE, KeyUpdateRequest, MAX_TLS13_CIPHERTEXT_LEN, MAX_TLS13_PLAINTEXT_LEN,
-    RecordLayerError, SerializableTls13State, SnapshotKind, Tls13RecordLayer, TlsConnId,
-    TlsConnStatus, TlsConnTable, TlsTableSnapshotCompact, TlsTableSnapshotFull,
-    compute_tls13_nonce,
-};
+pub use record::Tls13RecordLayer;
 pub use signer::{
     CertId, PerJobRateLimit, RemoteSignError, RemoteSigner, TLS13_SERVER_VERIFY_PREFIX,
     TLS13_VERIFY_PAYLOAD_LEN_SHA256, TLS13_VERIFY_PAYLOAD_LEN_SHA384, TlsSignatureScheme,
@@ -48,3 +43,10 @@ pub use signer::{
 };
 #[cfg(unix)]
 pub use signer::{UnixSocketRemoteSignerClient, UnixSocketRemoteSignerServer};
+pub use state::{
+    COMPACT_ROW_BYTES, CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA,
+    CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE, DecryptedRecord, FULL_ROW_BYTES,
+    HANDSHAKE_TYPE_KEY_UPDATE, KeyUpdateRequest, MAX_TLS13_CIPHERTEXT_LEN, MAX_TLS13_PLAINTEXT_LEN,
+    RecordLayerError, SerializableTls13State, SnapshotKind, TlsConnStatus, compute_tls13_nonce,
+};
+pub use table::{TlsConnId, TlsConnTable, TlsTableSnapshotCompact, TlsTableSnapshotFull};

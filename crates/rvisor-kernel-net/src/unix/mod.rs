@@ -2138,8 +2138,7 @@ fn compute_connected_readiness(ep: &UnixEndpoint, peer: Option<&UnixEndpoint>) -
                     p.recv_bytes < limit
                 } else {
                     let limit = p.recv_buf_limit().max(ep.options.sndbuf as usize);
-                    (p.sock_type != UnixSockType::Dgram || p.recv_queue.len() < UNIX_MAX_DGRAM_QLEN)
-                        && p.recv_bytes < limit
+                    p.recv_queue.len() < UNIX_MAX_DGRAM_QLEN && p.recv_bytes < limit
                 }
             }
             None => true, // Peer dead: Linux reports POLLOUT (+ POLLHUP/POLLERR) so write fails with EPIPE.
@@ -2224,7 +2223,9 @@ fn enqueue_into_target(
             return Err(Errno::EMSGSIZE);
         }
         let limit = target.recv_buf_limit().max(sender_sndbuf);
-        if sock_type == UnixSockType::Dgram && target.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN {
+        if matches!(sock_type, UnixSockType::Dgram | UnixSockType::SeqPacket)
+            && target.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN
+        {
             return Err(Errno::EAGAIN);
         }
         if !target.recv_queue.is_empty() && target.recv_bytes.saturating_add(data.len()) > limit {
@@ -2300,6 +2301,51 @@ mod tests {
             table.close(a, &mut deferred).unwrap();
             table.close(b, &mut deferred).unwrap();
         }
+        assert_eq!(table.live_count(), 0);
+    }
+
+    #[test]
+    fn seqpacket_zero_byte_messages_capped_by_unix_max_dgram_qlen() {
+        let table = UnixTable::new();
+        let mut deferred = DeferredActions::new();
+        let creds = PeerCredentials::new(1, 0, 0);
+        let (a, b) = table.socketpair(UnixSockType::SeqPacket, creds).unwrap();
+
+        for i in 0..UNIX_MAX_DGRAM_QLEN {
+            let n = table
+                .sendmsg(
+                    a,
+                    &[],
+                    None,
+                    SendControl::default(),
+                    MsgFlags::EMPTY,
+                    creds,
+                    &mut deferred,
+                )
+                .unwrap_or_else(|e| panic!("zero-byte seqpacket send #{i} failed: {e:?}"));
+            assert_eq!(n, 0);
+        }
+
+        // The (UNIX_MAX_DGRAM_QLEN + 1)-th zero-byte message must fail with EAGAIN.
+        let err = table
+            .sendmsg(
+                a,
+                &[],
+                None,
+                SendControl::default(),
+                MsgFlags::EMPTY,
+                creds,
+                &mut deferred,
+            )
+            .unwrap_err();
+        assert_eq!(err, Errno::EAGAIN);
+        assert!(
+            !table.poll_readiness(a).unwrap().contains(Readiness::OUT),
+            "full seqpacket peer queue must clear POLLOUT"
+        );
+
+        table.close(a, &mut deferred).unwrap();
+        table.close(b, &mut deferred).unwrap();
         assert_eq!(table.live_count(), 0);
     }
 }

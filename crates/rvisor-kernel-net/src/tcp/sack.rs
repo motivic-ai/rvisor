@@ -15,6 +15,9 @@ pub const MAX_OOO_BYTES: usize = 16 << 20;
 const MAX_OOO_PREPEND_COPY: usize = 64 * 1024;
 /// Standard RFC 6675 `DupThresh` (3 segments / 3*MSS SACKed above an unsacked byte).
 pub const SACK_DUP_THRESH: u32 = 3;
+/// Hard upper bound on discontiguous SACKed ranges tracked per connection in
+/// [`SackScoreboard`] (mitigates CVE-2019-11477-style SACK fragmentation DoS).
+pub const MAX_SACK_SCOREBOARD_RANGES: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OooSegment {
@@ -449,6 +452,26 @@ impl SackScoreboard {
         let pos = self
             .ranges
             .partition_point(|&(rs, _)| seq_lt(rs, merged_start));
+        if self.ranges.len() >= MAX_SACK_SCOREBOARD_RANGES {
+            // Keep the lowest-sequence ranges nearest `snd_una` (most critical for RFC 6675
+            // loss recovery): drop an incoming range above all existing ones, or evict the
+            // highest range to admit a lower one.
+            if pos >= self.ranges.len() {
+                return false;
+            }
+            if let Some((es, ee)) = self.ranges.pop() {
+                self.sacked_bytes = self.sacked_bytes.saturating_sub(ee.wrapping_sub(es));
+            }
+            self.ranges.insert(pos, (merged_start, merged_end));
+            self.sacked_bytes = self
+                .sacked_bytes
+                .saturating_add(merged_end.wrapping_sub(merged_start));
+            if let Some(&(_, last_end)) = self.ranges.last() {
+                self.max_sacked_seq = last_end;
+                self.has_sacked = true;
+            }
+            return true;
+        }
         self.ranges.insert(pos, (merged_start, merged_end));
         self.sacked_bytes = self
             .sacked_bytes
@@ -769,5 +792,41 @@ mod tests {
         assert_eq!(drained, block_len + 250);
         assert_eq!(q.total_bytes(), 0);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn sack_scoreboard_caps_ranges_under_alternating_1_byte_flood() {
+        let mut sb = SackScoreboard::new(1460);
+        // Feed 1,000 alternating 1-byte discontiguous SACK blocks (CVE-2019-11477 pattern).
+        for i in 0..1000u32 {
+            let start = 10_000 + i * 2;
+            sb.insert_range(start, start + 1);
+            assert!(
+                sb.ranges().len() <= MAX_SACK_SCOREBOARD_RANGES,
+                "ranges exceeded cap at i={i}: {}",
+                sb.ranges().len()
+            );
+        }
+        assert_eq!(sb.ranges().len(), MAX_SACK_SCOREBOARD_RANGES);
+        // Verify invariants: strictly sorted, non-overlapping, exact sacked_bytes sum.
+        let mut sum = 0u32;
+        for w in sb.ranges().windows(2) {
+            assert!(seq_lt(w[0].1, w[1].0));
+        }
+        for &(s, e) in sb.ranges() {
+            assert!(seq_lt(s, e));
+            sum += e.wrapping_sub(s);
+        }
+        assert_eq!(sb.sacked_bytes(), sum);
+
+        // Also test descending inserts (below existing ranges) evicting from the high end.
+        for i in 1..=300u32 {
+            let start = 10_000 - i * 2;
+            sb.insert_range(start, start + 1);
+            assert!(sb.ranges().len() <= MAX_SACK_SCOREBOARD_RANGES);
+        }
+        assert_eq!(sb.ranges().len(), MAX_SACK_SCOREBOARD_RANGES);
+        let sum2: u32 = sb.ranges().iter().map(|&(s, e)| e.wrapping_sub(s)).sum();
+        assert_eq!(sb.sacked_bytes(), sum2);
     }
 }

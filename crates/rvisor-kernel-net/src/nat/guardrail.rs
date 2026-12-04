@@ -101,9 +101,46 @@ pub enum GuardrailVerdict {
     Denied(Option<String>),
 }
 
+/// Action returned by [`DomainGuardrail::stage_outbound`] for [`crate::stack::NetStack::tcp_send`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardrailStage {
+    /// Guardrail is disabled or flow is already `Allowed` with no buffered prefix;
+    /// caller may send `chunk` directly to TCP.
+    PassThrough,
+    /// Flow is already `Allowed`, but still holds buffered prefix bytes that must be
+    /// flushed to TCP before sending `chunk`.
+    FlushPendingBeforeSend,
+    /// `chunk` was completely absorbed into the pre-verdict inspection buffer and the
+    /// verdict is still `Pending`. Caller must NOT transmit anything yet and should
+    /// return `Ok(n)` to the writer.
+    BufferedPending(usize),
+    /// Verdict just transitioned to `Allowed`; `staged_from_chunk` bytes of `chunk`
+    /// were appended to the buffered prefix. Caller must flush the buffered prefix
+    /// through TCP, and if fully flushed, send `&chunk[staged_from_chunk..]`.
+    AllowedWithBuffered { staged_from_chunk: usize },
+    /// Verdict is `Denied` (and the flow entry has been removed from `self.flows`).
+    /// Caller must close the TCP socket and return `Err(Errno::EACCES)`.
+    Denied(Option<String>),
+}
+
+/// Result of claiming a flow's buffered outbound bytes for TCP flush.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PendingTxTake {
+    /// No buffered bytes pending and no flush currently in progress.
+    Empty,
+    /// Another thread is currently flushing this flow's buffered prefix;
+    /// callers must not transmit ahead of it.
+    InProgress,
+    /// Caller now owns the buffered prefix and must complete via
+    /// [`DomainGuardrail::finish_pending_tx`] (or [`DomainGuardrail::remove_flow`]).
+    Taken(Vec<u8>),
+}
+
 #[derive(Clone, Debug)]
 struct FlowInspectState {
     buf: Vec<u8>,
+    pending_tx: Vec<u8>,
+    flushing: bool,
     verdict: GuardrailVerdict,
 }
 
@@ -112,6 +149,7 @@ struct FlowInspectState {
 pub struct DomainGuardrail {
     policy: DomainPolicy,
     flows: HashMap<ConnHandle, FlowInspectState>,
+    pending_tx_flows: usize,
 }
 
 impl DomainGuardrail {
@@ -119,6 +157,7 @@ impl DomainGuardrail {
         Self {
             policy,
             flows: HashMap::new(),
+            pending_tx_flows: 0,
         }
     }
 
@@ -129,6 +168,7 @@ impl DomainGuardrail {
     pub fn set_policy(&mut self, policy: DomainPolicy) {
         self.policy = policy;
         self.flows.clear();
+        self.pending_tx_flows = 0;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -136,16 +176,158 @@ impl DomainGuardrail {
     }
 
     pub fn remove_flow(&mut self, h: ConnHandle) {
-        self.flows.remove(&h);
+        if let Some(removed) = self.flows.remove(&h)
+            && !removed.pending_tx.is_empty()
+        {
+            self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+        }
+    }
+
+    /// Number of flows currently tracked in the guardrail table.
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Returns `true` if at least one `Allowed` flow still has buffered outbound bytes
+    /// awaiting TCP flush (`O(1)` fast path).
+    #[inline]
+    pub fn has_pending_tx(&self) -> bool {
+        self.pending_tx_flows > 0
+    }
+
+    /// Snapshot of tracked flow handles (for pruning closed TCP connections without
+    /// holding the guardrail lock across TCP shard locks).
+    pub fn flow_handles(&self) -> Vec<ConnHandle> {
+        self.flows.keys().copied().collect()
+    }
+
+    /// Snapshot of flow handles that currently hold buffered outbound bytes awaiting
+    /// TCP flush (so callers never hold the guardrail lock across TCP shard locks).
+    pub fn pending_tx_handles(&self) -> Vec<ConnHandle> {
+        if self.pending_tx_flows == 0 {
+            return Vec::new();
+        }
+        self.flows
+            .iter()
+            .filter_map(|(&h, s)| (!s.pending_tx.is_empty() && !s.flushing).then_some(h))
+            .collect()
     }
 
     /// Clear per-flow inspection buffers while preserving the configured [`DomainPolicy`].
     pub fn clear_flows(&mut self) {
         self.flows.clear();
+        self.pending_tx_flows = 0;
     }
 
     pub fn verdict(&self, h: ConnHandle) -> Option<&GuardrailVerdict> {
         self.flows.get(&h).map(|s| &s.verdict)
+    }
+
+    /// Claim any buffered outbound bytes awaiting TCP flush for an `Allowed` flow.
+    pub fn take_pending_tx(&mut self, h: ConnHandle) -> PendingTxTake {
+        let Some(state) = self.flows.get_mut(&h) else {
+            return PendingTxTake::Empty;
+        };
+        if state.flushing {
+            return PendingTxTake::InProgress;
+        }
+        if state.pending_tx.is_empty() {
+            return PendingTxTake::Empty;
+        }
+        self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+        state.flushing = true;
+        PendingTxTake::Taken(core::mem::take(&mut state.pending_tx))
+    }
+
+    /// Complete an in-flight flush claimed by [`Self::take_pending_tx`], restoring any
+    /// unsent remainder bytes at the front of `h`'s pending flush buffer after a partial
+    /// `TcpEngine::send` or `EAGAIN`.
+    pub fn finish_pending_tx(&mut self, h: ConnHandle, mut unsent: Vec<u8>) {
+        if let Some(state) = self.flows.get_mut(&h) {
+            state.flushing = false;
+            if !unsent.is_empty() {
+                if state.pending_tx.is_empty() {
+                    self.pending_tx_flows += 1;
+                    state.pending_tx = unsent;
+                } else {
+                    unsent.extend_from_slice(&state.pending_tx);
+                    state.pending_tx = unsent;
+                }
+            }
+        }
+    }
+
+    /// Stage and inspect outbound TCP payload for `h` without leaking pre-verdict bytes.
+    ///
+    /// - While `Pending`, bytes are buffered inside the flow state (up to
+    ///   [`MAX_GUARDRAIL_BUFFER_BYTES`]) and nothing is transmitted on the wire.
+    /// - When `Allowed`, all buffered bytes move into `pending_tx` for in-order flush.
+    /// - When `Denied`, the flow entry is immediately removed so it never leaks.
+    pub fn stage_outbound(&mut self, h: ConnHandle, chunk: &[u8]) -> GuardrailStage {
+        if !self.policy.enabled {
+            return GuardrailStage::PassThrough;
+        }
+
+        if let Some(state) = self.flows.get(&h) {
+            match &state.verdict {
+                GuardrailVerdict::Allowed(_) => {
+                    return if state.pending_tx.is_empty() && !state.flushing {
+                        GuardrailStage::PassThrough
+                    } else {
+                        GuardrailStage::FlushPendingBeforeSend
+                    };
+                }
+                GuardrailVerdict::Denied(_) => {
+                    let removed = self.flows.remove(&h);
+                    if let Some(ref s) = removed
+                        && !s.pending_tx.is_empty()
+                    {
+                        self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+                    }
+                    let host = match removed.map(|s| s.verdict) {
+                        Some(GuardrailVerdict::Denied(host)) => host,
+                        _ => None,
+                    };
+                    return GuardrailStage::Denied(host);
+                }
+                GuardrailVerdict::Pending => {}
+            }
+        }
+
+        if chunk.is_empty() {
+            return GuardrailStage::BufferedPending(0);
+        }
+
+        let state = self.flows.entry(h).or_insert_with(|| FlowInspectState {
+            buf: Vec::new(),
+            pending_tx: Vec::new(),
+            flushing: false,
+            verdict: GuardrailVerdict::Pending,
+        });
+
+        let remaining = MAX_GUARDRAIL_BUFFER_BYTES.saturating_sub(state.buf.len());
+        let take = chunk.len().min(remaining);
+        state.buf.extend_from_slice(&chunk[..take]);
+
+        let verdict = evaluate_buffer(&self.policy, &state.buf);
+        match verdict {
+            GuardrailVerdict::Pending => GuardrailStage::BufferedPending(take),
+            GuardrailVerdict::Allowed(host) => {
+                state.verdict = GuardrailVerdict::Allowed(host);
+                let was_empty = state.pending_tx.is_empty();
+                state.pending_tx = core::mem::take(&mut state.buf);
+                if was_empty && !state.pending_tx.is_empty() {
+                    self.pending_tx_flows += 1;
+                }
+                GuardrailStage::AllowedWithBuffered {
+                    staged_from_chunk: take,
+                }
+            }
+            GuardrailVerdict::Denied(host) => {
+                self.remove_flow(h);
+                GuardrailStage::Denied(host)
+            }
+        }
     }
 
     /// Inspect newly written outbound bytes on TCP connection `h` (handles arbitrary 1-byte splits!).
@@ -155,6 +337,8 @@ impl DomainGuardrail {
         }
         let state = self.flows.entry(h).or_insert_with(|| FlowInspectState {
             buf: Vec::new(),
+            pending_tx: Vec::new(),
+            flushing: false,
             verdict: GuardrailVerdict::Pending,
         });
 
@@ -169,45 +353,56 @@ impl DomainGuardrail {
         let take = chunk.len().min(remaining);
         state.buf.extend_from_slice(&chunk[..take]);
 
-        // Attempt TLS ClientHello SNI extraction first if starts with TLS Handshake record (0x16).
-        let extracted = if state.buf.first() == Some(&0x16) {
-            extract_tls_sni(&state.buf)
-        } else {
-            extract_http_host(&state.buf)
-        };
+        let verdict = evaluate_buffer(&self.policy, &state.buf);
+        if verdict != GuardrailVerdict::Pending {
+            state.buf.clear();
+            state.buf.shrink_to_fit();
+            state.verdict = verdict.clone();
+        }
+        verdict
+    }
+}
 
-        match extracted {
-            ParseStatus::Found(host) => {
-                let allowed = self.policy.evaluate_host(&host);
-                state.buf.clear();
-                state.buf.shrink_to_fit();
-                state.verdict = if allowed {
-                    GuardrailVerdict::Allowed(Some(host))
-                } else {
-                    GuardrailVerdict::Denied(Some(host))
-                };
+fn evaluate_buffer(policy: &DomainPolicy, buf: &[u8]) -> GuardrailVerdict {
+    if buf.is_empty() {
+        return GuardrailVerdict::Pending;
+    }
+    // Attempt TLS ClientHello SNI extraction first if starts with TLS Handshake record (0x16).
+    let extracted = if buf.first() == Some(&0x16) {
+        extract_tls_sni(buf)
+    } else {
+        extract_http_host(buf)
+    };
+
+    match extracted {
+        ParseStatus::Found(host) => {
+            if policy.evaluate_host(&host) {
+                GuardrailVerdict::Allowed(Some(host))
+            } else {
+                GuardrailVerdict::Denied(Some(host))
             }
-            ParseStatus::NeedMore => {
-                if state.buf.len() >= MAX_GUARDRAIL_BUFFER_BYTES {
-                    state.buf.clear();
-                    state.verdict = if self.policy.default_deny {
-                        GuardrailVerdict::Denied(None)
-                    } else {
-                        GuardrailVerdict::Allowed(None)
-                    };
-                }
-            }
-            ParseStatus::NotPresent => {
-                state.buf.clear();
-                state.verdict = if self.policy.default_deny {
+        }
+        ParseStatus::Rejected => GuardrailVerdict::Denied(None),
+        ParseStatus::NeedMore => {
+            if buf.len() >= MAX_GUARDRAIL_BUFFER_BYTES {
+                // Fail closed when inspection budget is exhausted while default-deny
+                // or any denylist rule is active (prevents >8 KiB padding bypasses).
+                if policy.default_deny || !policy.denylist.is_empty() {
                     GuardrailVerdict::Denied(None)
                 } else {
                     GuardrailVerdict::Allowed(None)
-                };
+                }
+            } else {
+                GuardrailVerdict::Pending
             }
         }
-
-        state.verdict.clone()
+        ParseStatus::NotPresent => {
+            if policy.default_deny {
+                GuardrailVerdict::Denied(None)
+            } else {
+                GuardrailVerdict::Allowed(None)
+            }
+        }
     }
 }
 
@@ -216,6 +411,9 @@ pub enum ParseStatus {
     Found(String),
     NeedMore,
     NotPresent,
+    /// Malformed or conflicting framing (e.g. duplicate conflicting `Host:` headers)
+    /// that must always be rejected.
+    Rejected,
 }
 
 /// Extract SNI `host_name` from a (possibly fragmented across multiple TLS records) ClientHello.
@@ -401,7 +599,29 @@ fn parse_client_hello_sni(hs: &[u8], partial: bool) -> ParseStatus {
     }
 }
 
-/// Extract HTTP/1.x `Host:` header from a possibly split request buffer.
+fn extract_authority_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    // Strip optional `:port` (preserving bracketed IPv6 literals `[::1]:80`).
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        inside
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Extract HTTP/1.x `Host:` header (or `CONNECT host:port` authority target) from a
+/// possibly split request buffer. Rejects duplicate conflicting `Host:` headers.
 pub fn extract_http_host(data: &[u8]) -> ParseStatus {
     // Verify it could start with an ASCII HTTP method prefix (avoid waiting forever on non-HTTP binary protocols).
     let methods: &[&[u8]] = &[
@@ -421,9 +641,11 @@ pub fn extract_http_host(data: &[u8]) -> ParseStatus {
         return ParseStatus::NotPresent;
     }
 
-    // Search header lines delimited by \r\n (or \n).
+    // Search all header lines delimited by \r\n (or \n) through the terminating blank line
+    // so duplicate conflicting `Host:` headers are always detected.
     let mut start = 0usize;
     let mut first_line = true;
+    let mut found_host: Option<String> = None;
     while start < data.len() {
         let Some(rel_nl) = data[start..].iter().position(|&b| b == b'\n') else {
             return ParseStatus::NeedMore;
@@ -436,27 +658,43 @@ pub fn extract_http_host(data: &[u8]) -> ParseStatus {
 
         if first_line {
             first_line = false;
+            if line.starts_with(b"CONNECT ") {
+                let Ok(req_line) = core::str::from_utf8(line) else {
+                    return ParseStatus::Rejected;
+                };
+                let mut parts = req_line.split_ascii_whitespace();
+                let _method = parts.next();
+                let Some(authority) = parts.next() else {
+                    return ParseStatus::Rejected;
+                };
+                let Some(host) = extract_authority_host(authority) else {
+                    return ParseStatus::Rejected;
+                };
+                found_host = Some(host);
+            }
             continue;
         }
         if line.is_empty() {
-            // Reached end of HTTP headers without seeing Host:.
-            return ParseStatus::NotPresent;
+            // Reached end of HTTP headers.
+            return match found_host {
+                Some(host) => ParseStatus::Found(host),
+                None => ParseStatus::NotPresent,
+            };
         }
         if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"host:") {
             let Ok(val) = core::str::from_utf8(&line[5..]) else {
-                return ParseStatus::NotPresent;
+                return ParseStatus::Rejected;
             };
-            let trimmed = val.trim();
-            // Strip optional `:port` (preserving bracketed IPv6 literals `[::1]:80`).
-            let host = if let Some(rest) = trimmed.strip_prefix('[') {
-                rest.split(']').next().unwrap_or(trimmed)
+            let Some(host) = extract_authority_host(val) else {
+                return ParseStatus::Rejected;
+            };
+            if let Some(prev) = &found_host {
+                if prev.trim_end_matches('.') != host.trim_end_matches('.') {
+                    return ParseStatus::Rejected;
+                }
             } else {
-                trimmed.split(':').next().unwrap_or(trimmed)
-            };
-            if !host.is_empty() {
-                return ParseStatus::Found(host.to_ascii_lowercase());
+                found_host = Some(host);
             }
-            return ParseStatus::NotPresent;
         }
     }
 
@@ -565,6 +803,92 @@ mod tests {
         assert_eq!(
             hv,
             GuardrailVerdict::Allowed(Some("allowed.example.com".into()))
+        );
+    }
+
+    #[test]
+    fn denylist_fails_closed_when_8k_budget_exhausted_before_sni_or_host() {
+        let mut g = DomainGuardrail::new(DomainPolicy::denylist_only(&["evil.example.com"]));
+
+        // TLS ClientHello with >8 KiB padding extension pushing SNI past MAX_GUARDRAIL_BUFFER_BYTES.
+        let padded_tls = build_test_tls_client_hello("evil.example.com", 9000);
+        let h_tls = ConnHandle::new(0, 10, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(h_tls, &padded_tls),
+            GuardrailVerdict::Denied(None),
+            "denylist mode must fail closed when TLS SNI is pushed past 8 KiB budget"
+        );
+
+        // HTTP request with >8 KiB padding header before Host:.
+        let mut padded_http = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        padded_http.resize(padded_http.len() + MAX_GUARDRAIL_BUFFER_BYTES, b'A');
+        padded_http.extend_from_slice(b"\r\nHost: evil.example.com\r\n\r\n");
+        let h_http = ConnHandle::new(0, 11, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(h_http, &padded_http),
+            GuardrailVerdict::Denied(None),
+            "denylist mode must fail closed when HTTP Host is pushed past 8 KiB budget"
+        );
+
+        // When enabled with default_deny=false and NO denylist rules, >8 KiB remains allowed.
+        let mut permissive = DomainGuardrail::new(DomainPolicy {
+            enabled: true,
+            default_deny: false,
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
+        });
+        let h_perm = ConnHandle::new(0, 12, 1);
+        assert_eq!(
+            permissive.inspect_outbound_bytes(h_perm, &padded_tls),
+            GuardrailVerdict::Allowed(None)
+        );
+    }
+
+    #[test]
+    fn connect_authority_and_duplicate_conflicting_host_headers() {
+        let mut g = DomainGuardrail::new(DomainPolicy::denylist_only(&["evil.example.com"]));
+
+        // CONNECT target without Host: header is parsed and enforced.
+        let h_conn_bad = ConnHandle::new(0, 20, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(h_conn_bad, b"CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n"),
+            GuardrailVerdict::Denied(Some("evil.example.com".into()))
+        );
+
+        let h_conn_ok = ConnHandle::new(0, 21, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(h_conn_ok, b"CONNECT ok.example.com:443 HTTP/1.1\r\n\r\n"),
+            GuardrailVerdict::Allowed(Some("ok.example.com".into()))
+        );
+
+        // Duplicate conflicting Host: headers must be rejected even in denylist mode.
+        let h_dup = ConnHandle::new(0, 22, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(
+                h_dup,
+                b"GET / HTTP/1.1\r\nHost: ok.example.com\r\nHost: evil.example.com\r\n\r\n",
+            ),
+            GuardrailVerdict::Denied(None)
+        );
+
+        // Conflicting CONNECT authority vs Host: header must be rejected.
+        let h_conn_conflict = ConnHandle::new(0, 23, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(
+                h_conn_conflict,
+                b"CONNECT ok.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
+            ),
+            GuardrailVerdict::Denied(None)
+        );
+
+        // Matching CONNECT authority and Host: header is allowed.
+        let h_conn_match = ConnHandle::new(0, 24, 1);
+        assert_eq!(
+            g.inspect_outbound_bytes(
+                h_conn_match,
+                b"CONNECT ok.example.com:443 HTTP/1.1\r\nHost: ok.example.com:443\r\n\r\n",
+            ),
+            GuardrailVerdict::Allowed(Some("ok.example.com".into()))
         );
     }
 }

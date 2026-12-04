@@ -2535,12 +2535,15 @@ fn bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency() {
         nl.send(&req_link, &mut ports, &ifaces, &mut deferred)
             .unwrap();
         let _ = nl.recv(&mut nl_rx, MsgFlags::EMPTY).unwrap();
+        while nl.recv(&mut nl_rx, MsgFlags::EMPTY).is_ok() {}
         nl.send(&req_addr, &mut ports, &ifaces, &mut deferred)
             .unwrap();
         let _ = nl.recv(&mut nl_rx, MsgFlags::EMPTY).unwrap();
+        while nl.recv(&mut nl_rx, MsgFlags::EMPTY).is_ok() {}
         nl.send(&req_route, &mut ports, &ifaces, &mut deferred)
             .unwrap();
         let _ = nl.recv(&mut nl_rx, MsgFlags::EMPTY).unwrap();
+        while nl.recv(&mut nl_rx, MsgFlags::EMPTY).is_ok() {}
         deferred.clear();
     }
     let nl_elapsed = t_nl.elapsed();

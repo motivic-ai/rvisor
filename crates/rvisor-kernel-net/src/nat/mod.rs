@@ -21,8 +21,9 @@ use crate::wire::ip::{IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_HDR_LEN};
 use crate::wire::nic::{NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_TX_CSUM, NicFrameMeta};
 
 pub use guardrail::{
-    DomainGuardrail, DomainPattern, DomainPolicy, GuardrailVerdict, MAX_GUARDRAIL_BUFFER_BYTES,
-    build_test_tls_client_hello, extract_http_host, extract_tls_sni,
+    DomainGuardrail, DomainPattern, DomainPolicy, GuardrailStage, GuardrailVerdict,
+    MAX_GUARDRAIL_BUFFER_BYTES, PendingTxTake, build_test_tls_client_hello, extract_http_host,
+    extract_tls_sni,
 };
 
 const NAT_SNAP_MAGIC: [u8; 4] = *b"RVNT";
