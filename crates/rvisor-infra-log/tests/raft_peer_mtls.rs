@@ -627,12 +627,12 @@ fn mtls_zero_downtime_leaf_svid_rotation_continues_replication() {
 }
 
 // ============================================================================
-// 4. mTLS ReplicatedShardLog capability probe (RVCP)
+// 4. mTLS ReplicatedShardLog learner admission & plaintext fail-closed
 // ============================================================================
 
 #[test]
-fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed_in_plaintext() {
-    let dir = TempDirGuard::new("shard-rvcp");
+fn mtls_replicated_shard_log_admits_learner_over_tls_and_fails_closed_in_plaintext() {
+    let dir = TempDirGuard::new("shard-mtls-learner");
     let now = now_unix_secs();
     let auth = bootstrap_authority(TRUST_DOMAIN, now);
     let shard_id: ShardId = 0;
@@ -676,8 +676,7 @@ fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed
         found.expect("shard leader elected")
     };
 
-    // The group runs at V2, so the leader admits a learner only once the "RVCP" probe has told
-    // it the learner supports V2. Both ends of that probe speak mTLS here.
+    // The group runs at CURRENT_SHARD_SM_VERSION (V2); admitting a learner replicates over mTLS.
     assert_eq!(
         shards[leader_idx]
             .applied_state_machine_version()
@@ -697,33 +696,37 @@ fn mtls_replicated_shard_log_capability_probe_succeeds_over_tls_and_fails_closed
         Some(bound4),
     )
     .expect("spawn mTLS learner");
-    // A membership change needs the leader's own first entry committed, and the probe has a
-    // short timeout, so on a busy host it may need another try.
     let deadline = Instant::now() + Duration::from_secs(10);
     while let Err(err) = shards[leader_idx].add_learner(4, addr4) {
-        let another_try = matches!(err, RaftError::ConfChangeInProgress)
-            || matches!(&err, RaftError::StateMachine(m) if m.contains("shard capability unsupported"));
         assert!(
-            another_try && Instant::now() < deadline,
-            "the leader must learn the learner's version over the TLS 1.3 RVCP probe: {err:?}"
+            matches!(err, RaftError::ConfChangeInProgress) && Instant::now() < deadline,
+            "the leader must admit the mTLS learner: {err:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
     shards.push(learner);
 
-    // Fail-closed check: a plaintext "RVCP" probe against an mTLS shard listener must NOT receive
-    // a capability reply.
+    // Fail-closed check: a plaintext RVRF frame against an mTLS shard listener must NOT receive
+    // a Raft frame reply.
+    let probe_frame = rvisor_infra_log::raft::RaftRpc::PreVote {
+        next_term: LeaderTerm(1),
+        candidate_id: 99,
+        last_log_index: 0,
+        last_log_term: LeaderTerm(0),
+    }
+    .encode_frame()
+    .expect("encode RVRF probe frame");
     let target_addr = shards[leader_idx].local_addr();
     let mut plain = TcpStream::connect_timeout(&target_addr, Duration::from_secs(1))
         .expect("tcp connect to mTLS listener");
     let _ = plain.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = plain.set_write_timeout(Some(Duration::from_millis(500)));
-    let _ = plain.write_all(b"RVCP");
-    let mut reply = [0u8; 6];
+    let _ = plain.write_all(&probe_frame);
+    let mut reply = [0u8; 4];
     let res = plain.read_exact(&mut reply);
     assert!(
-        res.is_err() || &reply[0..4] != b"RVCP",
-        "plaintext RVCP probe against mTLS shard listener must fail closed, got {res:?} {reply:?}"
+        res.is_err() || &reply != b"RVRF",
+        "plaintext RVRF frame against mTLS shard listener must fail closed, got {res:?} {reply:?}"
     );
 
     for s in &shards {

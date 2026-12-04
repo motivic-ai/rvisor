@@ -525,7 +525,7 @@ pub enum RaftRpc {
         success: bool,
         match_index: u64,
         /// Next byte offset the follower expects for the in-progress chunked transfer
-        /// (`0` for legacy single-chunk responses or reset-to-start).
+        /// (`0` when completed or reset-to-start).
         next_offset: u64,
     },
 }
@@ -536,8 +536,6 @@ const MSG_REQUEST_VOTE: u16 = 3;
 const MSG_REQUEST_VOTE_RESP: u16 = 4;
 const MSG_APPEND_ENTRIES: u16 = 5;
 const MSG_APPEND_ENTRIES_RESP: u16 = 6;
-const MSG_INSTALL_SNAPSHOT: u16 = 7;
-const MSG_INSTALL_SNAPSHOT_RESP: u16 = 8;
 const MSG_TIMEOUT_NOW: u16 = 9;
 const MSG_FORCE_REQUEST_VOTE: u16 = 10;
 const MSG_INSTALL_SNAPSHOT_CHUNK: u16 = 11;
@@ -759,11 +757,8 @@ impl RaftRpc {
                 out.extend_from_slice(&leader_id.to_le_bytes());
                 out.extend_from_slice(&last_included_index.to_le_bytes());
                 out.extend_from_slice(&last_included_term.0.to_le_bytes());
-                let is_legacy_single = *offset == 0 && *done;
-                if !is_legacy_single {
-                    out.extend_from_slice(&offset.to_le_bytes());
-                    out.push(u8::from(*done));
-                }
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.push(u8::from(*done));
                 let cfg_bytes = config.encode();
                 let cfg_len =
                     u32::try_from(cfg_bytes.len()).map_err(|_| RaftWireError::FrameTooLarge {
@@ -779,11 +774,7 @@ impl RaftRpc {
                     })?;
                 out.extend_from_slice(&data_len.to_le_bytes());
                 out.extend_from_slice(data);
-                if is_legacy_single {
-                    MSG_INSTALL_SNAPSHOT
-                } else {
-                    MSG_INSTALL_SNAPSHOT_CHUNK
-                }
+                MSG_INSTALL_SNAPSHOT_CHUNK
             }
             Self::InstallSnapshotResp {
                 term,
@@ -796,12 +787,8 @@ impl RaftRpc {
                 out.extend_from_slice(&from.to_le_bytes());
                 out.push(u8::from(*success));
                 out.extend_from_slice(&match_index.to_le_bytes());
-                if *next_offset == 0 {
-                    MSG_INSTALL_SNAPSHOT_RESP
-                } else {
-                    out.extend_from_slice(&next_offset.to_le_bytes());
-                    MSG_INSTALL_SNAPSHOT_CHUNK_RESP
-                }
+                out.extend_from_slice(&next_offset.to_le_bytes());
+                MSG_INSTALL_SNAPSHOT_CHUNK_RESP
             }
         };
 
@@ -903,18 +890,13 @@ impl RaftRpc {
                 read_ctx: cur.read_u64()?,
                 stopped: cur.read_bool("append_entries_resp.stopped")?,
             },
-            MSG_INSTALL_SNAPSHOT | MSG_INSTALL_SNAPSHOT_CHUNK => {
+            MSG_INSTALL_SNAPSHOT_CHUNK => {
                 let term = LeaderTerm(cur.read_u64()?);
                 let leader_id = cur.read_u64()?;
                 let last_included_index = cur.read_u64()?;
                 let last_included_term = LeaderTerm(cur.read_u64()?);
-                let (offset, done) = if msg_type == MSG_INSTALL_SNAPSHOT_CHUNK {
-                    let offset = cur.read_u64()?;
-                    let done = cur.read_bool("install_snapshot.done")?;
-                    (offset, done)
-                } else {
-                    (0, true)
-                };
+                let offset = cur.read_u64()?;
+                let done = cur.read_bool("install_snapshot.done")?;
                 let cfg_len = cur.read_u32()? as usize;
                 let cfg_slice = cur.read_slice(cfg_len)?;
                 let config = ClusterConfig::decode(cfg_slice)?;
@@ -931,16 +913,12 @@ impl RaftRpc {
                     data,
                 }
             }
-            MSG_INSTALL_SNAPSHOT_RESP | MSG_INSTALL_SNAPSHOT_CHUNK_RESP => {
+            MSG_INSTALL_SNAPSHOT_CHUNK_RESP => {
                 let term = LeaderTerm(cur.read_u64()?);
                 let from = cur.read_u64()?;
                 let success = cur.read_bool("install_snapshot_resp.success")?;
                 let match_index = cur.read_u64()?;
-                let next_offset = if msg_type == MSG_INSTALL_SNAPSHOT_CHUNK_RESP {
-                    cur.read_u64()?
-                } else {
-                    0
-                };
+                let next_offset = cur.read_u64()?;
                 Self::InstallSnapshotResp {
                     term,
                     from,
@@ -1227,6 +1205,20 @@ mod tests {
             read_raft_frame(&mut &frame[..]),
             Err(RaftWireError::Wire(WireError::UnsupportedVersion(2)))
         ));
+    }
+
+    #[test]
+    fn legacy_single_chunk_install_snapshot_opcodes_are_refused() {
+        for legacy_opcode in [7u16, 8u16] {
+            let err = RaftRpc::decode_payload(legacy_opcode, &[]).unwrap_err();
+            assert!(matches!(
+                err,
+                WireError::InvalidDiscriminant {
+                    field: "raft.msg_type",
+                    value
+                } if value == u64::from(legacy_opcode)
+            ));
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ use rvisor_infra_log::{
 use rvisor_infra_svid::{
     PemSvidReloader, SvidPemPaths, SvidRole, SvidRoleKind, load_svid_from_pem_files,
 };
-use rvisor_protocol::{LeaderTerm, ShardId};
+use rvisor_protocol::{BINARY_VERSION_TAG, LeaderTerm, ShardId};
 
 #[cfg(unix)]
 const PERIODIC_SVID_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
@@ -85,6 +85,11 @@ struct CliArgs {
 enum ParseAction {
     Run(Box<CliArgs>),
     PrintHelp,
+    PrintVersion,
+}
+
+fn version_string() -> String {
+    format!("rvisor-infra-log {BINARY_VERSION_TAG}")
 }
 
 fn usage() -> &'static str {
@@ -94,7 +99,8 @@ fn usage() -> &'static str {
      [--raft-node-id <u64> --raft-listen <host:port> \
      --raft-peer <id>=<raft_host:port>[=<rpc_host:port>] ... [--raft-addr-file <path>]] \
      [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> \
-     --tls-trust-domain <domain> --tls-region <region> [--tls-shard <name>]]\n\
+     --tls-trust-domain <domain> --tls-region <region> [--tls-shard <name>]] \
+     [-h|--help] [-V|--version]\n\
      Note: --sync-mode always (default) fsyncs every record; --sync-mode buffered flushes every 25ms to page cache (non-fsynced, for benchmarks)."
 }
 
@@ -184,6 +190,9 @@ fn parse_args_from(args: &[String]) -> Result<ParseAction, String> {
         let raw = &args[i];
         if raw == "-h" || raw == "--help" {
             return Ok(ParseAction::PrintHelp);
+        }
+        if raw == "-V" || raw == "--version" {
+            return Ok(ParseAction::PrintVersion);
         }
 
         let (flag, inline_val) = match raw.split_once('=') {
@@ -543,6 +552,10 @@ fn run() -> Result<(), String> {
             println!("{}", usage());
             return Ok(());
         }
+        ParseAction::PrintVersion => {
+            println!("{}", version_string());
+            return Ok(());
+        }
         ParseAction::Run(cli) => cli,
     };
 
@@ -830,7 +843,7 @@ mod tests {
             ParseAction::Run(cli) => {
                 assert_eq!(cli.tls.expect("tls").shard, "custom-shard");
             }
-            ParseAction::PrintHelp => panic!("unexpected help"),
+            ParseAction::PrintHelp | ParseAction::PrintVersion => panic!("unexpected help/version"),
         }
     }
 
@@ -865,8 +878,44 @@ mod tests {
     }
 
     #[test]
-    fn parse_help_returns_print_help() {
+    fn parse_help_and_version_flags() {
+        assert_eq!(parse_args_from(&s(&["-h"])), Ok(ParseAction::PrintHelp));
         assert_eq!(parse_args_from(&s(&["--help"])), Ok(ParseAction::PrintHelp));
+        assert_eq!(parse_args_from(&s(&["-V"])), Ok(ParseAction::PrintVersion));
+        assert_eq!(
+            parse_args_from(&s(&["--version"])),
+            Ok(ParseAction::PrintVersion)
+        );
+        assert_eq!(
+            version_string(),
+            format!("rvisor-infra-log {BINARY_VERSION_TAG}")
+        );
+    }
+
+    #[test]
+    fn parse_equals_syntax_for_all_value_flags() {
+        let parsed = parse_args_from(&s(&[
+            "--listen=127.0.0.1:0",
+            "--state-dir=/tmp/log-state",
+            "--addr-file=/tmp/log.addr",
+            "--shard-id=5",
+            "--sync-mode=buffered",
+            "--leader-term=9",
+        ]))
+        .expect("parse --flag=value syntax");
+        assert_eq!(
+            parsed,
+            ParseAction::Run(Box::new(CliArgs {
+                listen: "127.0.0.1:0".into(),
+                state_dir: PathBuf::from("/tmp/log-state"),
+                addr_file: Some(PathBuf::from("/tmp/log.addr")),
+                shard_id: 5,
+                sync_mode: SyncMode::Buffered,
+                leader_term: LeaderTerm(9),
+                tls: None,
+                raft: None,
+            }))
+        );
     }
 
     #[test]

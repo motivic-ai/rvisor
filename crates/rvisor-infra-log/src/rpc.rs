@@ -323,8 +323,6 @@ pub enum ControlMessage {
         owned: bool,
     },
     /// Query the shard's supported and effective state-machine versions.
-    /// An N-1 log server closes the connection on unknown message 29; callers treat
-    /// connection close or wire error as [`crate::SHARD_SM_VERSION_V1`] (fail-closed).
     GetShardCapabilities,
     ShardCapabilitiesReply {
         supported_version: ShardStateMachineVersion,
