@@ -397,6 +397,47 @@ impl WardenFrameReader {
         }
     }
 
+    /// Perform at most one underlying `read` syscall and return a decoded frame if
+    /// the buffer now holds one, or `FrameRead::Timeout` if only partial bytes arrived
+    /// (preserving them in the buffer) or the socket timed out.
+    ///
+    /// Supervising loops use this instead of [`Self::read_next`] so a peer trickling
+    /// bytes faster than the socket read timeout cannot stall deadline checks (#2211).
+    pub fn read_once<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<FrameRead<WardenControlMessage>> {
+        if let Some(frame) = self.try_decode_buffered()? {
+            return Ok(FrameRead::Frame(frame.0, frame.1));
+        }
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return Ok(FrameRead::Eof);
+                    }
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "EOF mid-frame on warden control socket",
+                    ));
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    if let Some(frame) = self.try_decode_buffered()? {
+                        return Ok(FrameRead::Frame(frame.0, frame.1));
+                    }
+                    return Ok(FrameRead::Timeout);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(FrameRead::Timeout);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Attempt to read and decode the next [`WardenControlMessage`] frame.
     pub fn read_next<R: Read>(
         &mut self,
@@ -560,6 +601,56 @@ mod tests {
                         message: "boom".into()
                     }
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn warden_frame_reader_read_once_returns_after_partial_read_and_preserves_bytes() {
+        let mut wire = Vec::new();
+        write_warden_frame(&mut wire, &WardenControlMessage::Ready, 11).unwrap();
+        write_warden_frame(&mut wire, &WardenControlMessage::RenewLeaseAck, 12).unwrap();
+
+        let mut src = ChunkedReader {
+            data: wire,
+            pos: 0,
+            step: 3,
+            timeout_every: 0,
+            calls: 0,
+        };
+        let mut reader = WardenFrameReader::new();
+        let mut frames = Vec::new();
+        let mut partial_ticks = 0usize;
+        loop {
+            let calls_before = src.calls;
+            match reader.read_once(&mut src).unwrap() {
+                FrameRead::Frame(h, m) => {
+                    assert!(
+                        src.calls - calls_before <= 1,
+                        "read_once must perform at most one underlying read per pass"
+                    );
+                    frames.push((h.correlation_id, m));
+                }
+                FrameRead::Timeout => {
+                    assert_eq!(
+                        src.calls - calls_before,
+                        1,
+                        "partial read must return after exactly one read"
+                    );
+                    partial_ticks += 1;
+                }
+                FrameRead::Eof => break,
+            }
+        }
+        assert!(
+            partial_ticks > 0,
+            "expected partial reads to yield control back to caller"
+        );
+        assert_eq!(
+            frames,
+            vec![
+                (11, WardenControlMessage::Ready),
+                (12, WardenControlMessage::RenewLeaseAck),
             ]
         );
     }

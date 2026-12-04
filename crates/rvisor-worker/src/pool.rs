@@ -60,6 +60,23 @@ pub struct PrestartedWarden {
 }
 
 impl PrestartedWarden {
+    /// Construct a pre-started handle directly from a live child and connected stream in tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        child: Child,
+        stream: UnixStream,
+        socket_path: PathBuf,
+        exit_journal_path: PathBuf,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            stream: Some(stream),
+            socket_path,
+            exit_journal_path,
+            console: None,
+        }
+    }
+
     /// Console holding this warden's stdin and stdout pipes, if the worker keeps consoles.
     pub fn console(&self) -> Option<Arc<Console>> {
         self.console.clone()
