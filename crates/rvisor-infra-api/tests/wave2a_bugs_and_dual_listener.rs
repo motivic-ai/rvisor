@@ -160,8 +160,8 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
 
     let bad_route_zero = http_send(
         addr,
-        "GET",
-        "/v1/ingress/routes?tenant_id=0",
+        "DELETE",
+        "/v1/ingress/routes?host=example.com&tenant_id=0",
         &[("Authorization", "Bearer admin-secret")],
         "",
     );
