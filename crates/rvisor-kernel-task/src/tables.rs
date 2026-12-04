@@ -205,7 +205,7 @@ const _: () = {
 
 define_plain! {
     /// Thread-group signal and exit state guarded by `LockLevel::ThreadGroupSignal`
-    /// (80 bytes, zero padding).
+    /// (88 bytes, zero padding).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct GroupSignalState {
         pub pending: PendingSignalQueue,
@@ -215,11 +215,15 @@ define_plain! {
         pub exit_status: i32,
         pub stopped: u32,
         pub stop_signal: i32,
+        /// Monotonic transition counter incremented under `tg_signal_lock` on every
+        /// group-stop start and group-stop end so delayed `report_group_continued`
+        /// calls cannot report a stale running period.
+        pub stop_continue_epoch: u64,
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<GroupSignalState>() == 80);
+    assert!(core::mem::size_of::<GroupSignalState>() == 88);
 };
 
 /// [`GroupSignalState::stopped`]: the group is in a job-control stop.
@@ -255,7 +259,9 @@ define_atomic_row! {
         pub group_exiting: AtomicU32,
         /// Number of currently live tasks in this thread group.
         pub live_tasks: AtomicU32,
-        /// Counts the stop signals generated for the group; written under `tg_signal_lock`.
+        /// Counts events that flush pending `SIGCONT` in the group (stop signals
+        /// generated for the group and `sigaction` setting `SIGCONT` to an ignored
+        /// disposition); written under `tg_signal_lock`.
         pub stop_generation: AtomicU64,
     }
 }
@@ -1083,6 +1089,7 @@ impl TaskTables {
                 exit_status: 0,
                 stopped: 0,
                 stop_signal: 0,
+                stop_continue_epoch: 0,
             },
         );
         self.tg_atomics.init(&tg_draft, |a| {
@@ -2468,6 +2475,11 @@ impl TaskTables {
                         thread,
                         &mut discarded_items,
                     );
+                    if signo == SIGCONT
+                        && let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg)
+                    {
+                        a.stop_generation.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 prev
             } else {
@@ -2690,10 +2702,17 @@ impl TaskTables {
 
         let mut discarded = Vec::new();
         let mut tg_guard = self.signal_guard(tg, task)?;
-        let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
+        // Linux `prepare_signal` drops signals once `SIGNAL_GROUP_EXIT` is set,
+        // before running job-control preparation (so stop signals sent to an
+        // already-exiting group do not flush pending `SIGCONT` or advance
+        // `stop_generation`).
+        if tg_guard.read(&self.tg_sig_state).exiting != 0 && signo != SIGKILL {
+            return Ok(false);
+        }
+        let job_control = is_job_control_signal(signo);
         let mut discarded_since = false;
         if job_control
-            && self.prepare_job_control_signal(
+            && let Some(continue_epoch) = self.prepare_job_control_signal(
                 &mut tg_guard,
                 signo,
                 !from_tracer,
@@ -2707,11 +2726,14 @@ impl TaskTables {
             for item in discarded.drain(..) {
                 let _ = self.signal_items.free(thread, item);
             }
-            self.report_group_continued(tg, thread);
+            self.report_group_continued(tg, continue_epoch, thread);
+            #[cfg(test)]
+            run_after_continue_report_hook();
             tg_guard = self.signal_guard(tg, task)?;
-            // A stop signal generated since the stop ended has discarded this `SIGCONT`,
-            // unless a tracer supplied it.
-            discarded_since = !from_tracer && self.stop_generation(tg) != stops_before;
+            // A stop signal generated, `sigaction` ignoring `SIGCONT`, or group exit
+            // since the stop ended has discarded this `SIGCONT`, unless a tracer supplied it.
+            discarded_since = tg_guard.read(&self.tg_sig_state).exiting != 0
+                || (!from_tracer && self.stop_generation(tg) != stops_before);
         }
         let target_sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
         let queued = if discarded_since {
@@ -3021,8 +3043,9 @@ impl TaskTables {
 
     /// Linux `prepare_signal` for a job-control signal, on the guard that then queues it:
     /// discards the opposite pending signals of the group and of every thread. `SIGCONT`
-    /// also ends a group stop and wakes every thread; `true` then, and the caller reports
-    /// the continue before it queues the signal, unless a stop signal was generated meanwhile.
+    /// also ends a group stop and wakes every thread, returning `Some(continue_epoch)`
+    /// so the caller reports the continue before queueing the signal (unless a stop
+    /// signal, `sigaction` ignore of `SIGCONT`, or group exit intervened meanwhile).
     fn prepare_job_control_signal(
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
@@ -3030,24 +3053,29 @@ impl TaskTables {
         generated: bool,
         thread: &RegisteredThread,
         discarded: &mut Vec<Handle<SignalQueueItem>>,
-    ) -> bool {
+    ) -> Option<u64> {
         let tg = tg_guard.handle();
         if signo != SIGCONT {
             self.discard_signal_in_group_locked(tg_guard, tg, SIGCONT, thread, discarded);
             if generated && let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.stop_generation.fetch_add(1, Ordering::Relaxed);
             }
-            return false;
+            return None;
         }
         for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
             self.discard_signal_in_group_locked(tg_guard, tg, stop, thread, discarded);
         }
         let st = tg_guard.write(&self.tg_sig_state);
-        let was_stopped = st.stopped & GROUP_STOPPED != 0;
+        let continue_epoch = if st.stopped & GROUP_STOPPED != 0 {
+            st.stop_continue_epoch = st.stop_continue_epoch.wrapping_add(1);
+            Some(st.stop_continue_epoch)
+        } else {
+            None
+        };
         st.stopped = 0;
         st.stop_signal = 0;
         self.clear_group_stop_pending_locked(tg_guard, false);
-        if was_stopped {
+        if continue_epoch.is_some() {
             let mut cur = tg_guard.read(&self.tg_tasks).head;
             while cur.is_valid() {
                 let _ = self.waiters.wake_event(cur);
@@ -3057,7 +3085,7 @@ impl TaskTables {
                     .map_or(Handle::INVALID, |l| l.next);
             }
         }
-        was_stopped
+        continue_epoch
     }
 
     /// Clear `task_stop_pending` on every thread in `tg_tasks` under `tg_signal_lock`.
@@ -3919,6 +3947,20 @@ impl TaskTables {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static AFTER_CONTINUE_REPORT_HOOK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        core::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_continue_report_hook() {
+    let hook = AFTER_CONTINUE_REPORT_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
     use std::collections::HashMap;
@@ -4330,6 +4372,380 @@ mod tests {
                 baseline_queues,
                 "concurrent ensure_signalfd_wait_queue vs teardown must never leak a WaitQueue"
             );
+        });
+    }
+
+    #[test]
+    fn sigcont_sig_ign_during_continue_report_discards_in_flight_sigcont() {
+        use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP};
+        use rvisor_kernel_table::held_lock_count;
+
+        use crate::process::GroupStop;
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        let host = HOST.get_or_init(ScopedUnitHost::new);
+        with_scoped_host(host, || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+            let init = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut child = tasks
+                .fork_process(&init.owner, ForkOptions::default(), &thread)
+                .unwrap();
+            let child_tg = child.thread_group;
+
+            // Install a caught SIGCONT handler and block SIGCONT on the child so that
+            // even after SIG_IGN is installed, `queue_group_signal_locked` would still
+            // queue SIGCONT (for `sigwait`) unless `discarded_since` caught the flush.
+            let caught = KernelSigAction {
+                handler: 0x40_1000,
+                ..KernelSigAction::default()
+            };
+            tasks
+                .sigaction(child_tg, SIGCONT, Some(caught), &thread)
+                .unwrap();
+            tasks
+                .sigprocmask(&mut child.owner, SIG_BLOCK, Some(SigSet::of(SIGCONT)))
+                .unwrap();
+
+            assert_eq!(
+                tasks.enter_group_stop(child_tg, SIGSTOP, false, &thread),
+                GroupStop::Started
+            );
+            assert!(tasks.is_group_stopped(child_tg));
+
+            // Hold right after `report_group_continued` and install `SIG_IGN` for `SIGCONT`
+            // from a second thread before the sender re-acquires `tg_guard`.
+            let tasks_clone = Arc::clone(&tasks);
+            let domain_clone = Arc::clone(&domain);
+            super::AFTER_CONTINUE_REPORT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    std::thread::scope(|s| {
+                        s.spawn(move || {
+                            with_scoped_host(host, || {
+                                let t2 = domain_clone.register();
+                                let ign = KernelSigAction {
+                                    handler: SIG_IGN,
+                                    ..KernelSigAction::default()
+                                };
+                                tasks_clone
+                                    .sigaction(child_tg, SIGCONT, Some(ign), &t2)
+                                    .unwrap();
+                            });
+                        });
+                    });
+                }));
+            });
+
+            let queued = tasks
+                .queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &thread)
+                .unwrap();
+            assert!(
+                !queued,
+                "in-flight SIGCONT must be discarded when sigaction installs SIG_IGN between report and queue"
+            );
+            assert!(!tasks.is_group_stopped(child_tg));
+            assert!(
+                !tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGCONT),
+                "SIGCONT must not be left pending after sigaction(SIGCONT, SIG_IGN)"
+            );
+            assert_eq!(held_lock_count(), 0);
+        });
+    }
+
+    #[test]
+    fn stop_signal_to_exiting_group_preserves_pending_sigcont_and_stop_generation() {
+        use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP, SIGTSTP};
+        use rvisor_kernel_table::held_lock_count;
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        with_scoped_host(HOST.get_or_init(ScopedUnitHost::new), || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let init = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut child = tasks
+                .fork_process(&init.owner, ForkOptions::default(), &thread)
+                .unwrap();
+            let child_tg = child.thread_group;
+
+            let caught = KernelSigAction {
+                handler: 0x40_1000,
+                ..KernelSigAction::default()
+            };
+            tasks
+                .sigaction(child_tg, SIGCONT, Some(caught), &thread)
+                .unwrap();
+            tasks
+                .sigprocmask(&mut child.owner, SIG_BLOCK, Some(SigSet::of(SIGCONT)))
+                .unwrap();
+
+            assert_eq!(
+                tasks.queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &thread),
+                Ok(true)
+            );
+            assert!(
+                tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGCONT)
+            );
+
+            let stop_gen_before = tasks.stop_generation(child_tg);
+            tasks.initiate_group_exit(child_tg, 0);
+
+            assert_eq!(
+                tasks.queue_group_signal(child_tg, SIGTSTP, SigInfo::default(), &thread),
+                Ok(false)
+            );
+            assert_eq!(
+                tasks.queue_group_signal(child_tg, SIGSTOP, SigInfo::default(), &thread),
+                Ok(false)
+            );
+
+            let pending = tasks.pending_signals(&child.owner, &thread);
+            assert!(
+                pending.contains(SIGCONT),
+                "stop signals to an exiting group must not discard pending SIGCONT"
+            );
+            assert!(!pending.contains(SIGTSTP));
+            assert!(!pending.contains(SIGSTOP));
+            assert_eq!(
+                tasks.stop_generation(child_tg),
+                stop_gen_before,
+                "stop signals to an exiting group must not advance stop_generation"
+            );
+            assert_eq!(held_lock_count(), 0);
+        });
+    }
+
+    #[test]
+    fn force_task_signal_runs_job_control_preparation() {
+        use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP, SIGTSTP};
+        use rvisor_kernel_table::{DeferredList, held_lock_count};
+
+        use crate::process::{GroupStop, WCONTINUED, WNOHANG, wifcontinued};
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        with_scoped_host(HOST.get_or_init(ScopedUnitHost::new), || {
+            let domain = QuiescenceDomain::new();
+            let mut thread = domain.register();
+            let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let init = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let mut child = tasks
+                .fork_process(&init.owner, ForkOptions::default(), &thread)
+                .unwrap();
+            let child_tg = child.thread_group;
+
+            // 1. Forcing SIGTSTP must flush pending SIGCONT.
+            let caught = KernelSigAction {
+                handler: 0x40_1000,
+                ..KernelSigAction::default()
+            };
+            tasks
+                .sigaction(child_tg, SIGCONT, Some(caught), &thread)
+                .unwrap();
+            tasks
+                .sigprocmask(&mut child.owner, SIG_BLOCK, Some(SigSet::of(SIGCONT)))
+                .unwrap();
+            assert_eq!(
+                tasks.queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &thread),
+                Ok(true)
+            );
+            assert!(
+                tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGCONT)
+            );
+
+            assert_eq!(
+                tasks.force_task_signal(&mut child.owner, SIGTSTP, SigInfo::default(), &thread),
+                Ok(true)
+            );
+            let pending = tasks.pending_signals(&child.owner, &thread);
+            assert!(
+                !pending.contains(SIGCONT),
+                "forced SIGTSTP must discard pending SIGCONT"
+            );
+            assert!(pending.contains(SIGTSTP));
+            let dequeued = tasks
+                .dequeue_deliverable_signal(&child.owner, &thread)
+                .expect("forced SIGTSTP deliverable");
+            assert_eq!(dequeued.signo, SIGTSTP);
+
+            // 2. Forcing SIGCONT on a stopped group with pending SIGTSTP must end the
+            //    group stop, discard pending SIGTSTP, and report WCONTINUED to parent.
+            assert_eq!(
+                tasks.enter_group_stop(child_tg, SIGSTOP, false, &thread),
+                GroupStop::Started
+            );
+            assert_eq!(
+                tasks.queue_group_signal(child_tg, SIGTSTP, SigInfo::default(), &thread),
+                Ok(true)
+            );
+            assert!(
+                tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGTSTP)
+            );
+
+            assert_eq!(
+                tasks.force_task_signal(&mut child.owner, SIGCONT, SigInfo::default(), &thread),
+                Ok(true)
+            );
+            assert!(
+                !tasks.is_group_stopped(child_tg),
+                "forced SIGCONT must end active group stop"
+            );
+            assert!(
+                !tasks
+                    .pending_signals(&child.owner, &thread)
+                    .contains(SIGTSTP),
+                "forced SIGCONT must discard pending SIGTSTP"
+            );
+            let mut deferred = DeferredList::new();
+            let waited = tasks
+                .wait_for_child(
+                    &init.owner,
+                    -1,
+                    WNOHANG | WCONTINUED,
+                    &mut thread,
+                    &mut deferred,
+                )
+                .unwrap()
+                .expect("parent must observe WCONTINUED after forced SIGCONT");
+            assert!(wifcontinued(waited.wstatus));
+            assert_eq!(held_lock_count(), 0);
+        });
+    }
+
+    #[test]
+    fn stale_delayed_continue_report_does_not_resurrect_wcontinued_or_sigchld() {
+        use rvisor_kernel_abi::signal::{SIGCHLD, SIGCONT, SIGSTOP};
+        use rvisor_kernel_table::{DeferredList, held_lock_count};
+
+        use crate::process::{GroupStop, WCONTINUED, WNOHANG, wifcontinued};
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        with_scoped_host(HOST.get_or_init(ScopedUnitHost::new), || {
+            let domain = QuiescenceDomain::new();
+            let mut thread = domain.register();
+            let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+            let init = tasks
+                .spawn_init_process(&thread, TaskHandleSet::default())
+                .unwrap();
+            let child = tasks
+                .fork_process(&init.owner, ForkOptions::default(), &thread)
+                .unwrap();
+            let child_tg = child.thread_group;
+
+            // Install a caught SIGCHLD handler on parent so SIGCHLD is queued and inspectable.
+            let caught = KernelSigAction {
+                handler: 0x40_2000,
+                ..KernelSigAction::default()
+            };
+            tasks
+                .sigaction(init.thread_group, SIGCHLD, Some(caught), &thread)
+                .unwrap();
+
+            // Cycle 1: stop (epoch 1) -> continue (epoch 2).
+            assert_eq!(
+                tasks.enter_group_stop(child_tg, SIGSTOP, false, &thread),
+                GroupStop::Started
+            );
+            let _ = tasks
+                .queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &thread)
+                .unwrap();
+            let epoch_period_1 = tasks
+                .tg_signal_lock
+                .read(&tasks.thread_groups, child_tg)
+                .unwrap()
+                .read(&tasks.tg_sig_state)
+                .stop_continue_epoch;
+            assert_eq!(epoch_period_1, 2);
+
+            // Cycle 2: stop (epoch 3) -> continue (epoch 4).
+            assert_eq!(
+                tasks.enter_group_stop(child_tg, SIGSTOP, false, &thread),
+                GroupStop::Started
+            );
+            let _ = tasks
+                .queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &thread)
+                .unwrap();
+            let epoch_period_2 = tasks
+                .tg_signal_lock
+                .read(&tasks.thread_groups, child_tg)
+                .unwrap()
+                .read(&tasks.tg_sig_state)
+                .stop_continue_epoch;
+            assert_eq!(epoch_period_2, 4);
+
+            // Parent consumes both WCONTINUED and SIGCHLD from cycle 2.
+            let mut deferred = DeferredList::new();
+            let waited = tasks
+                .wait_for_child(
+                    &init.owner,
+                    -1,
+                    WNOHANG | WCONTINUED,
+                    &mut thread,
+                    &mut deferred,
+                )
+                .unwrap()
+                .expect("parent must observe cycle-2 WCONTINUED");
+            assert!(wifcontinued(waited.wstatus));
+            let sig = tasks
+                .dequeue_deliverable_signal(&init.owner, &thread)
+                .expect("parent must receive SIGCHLD");
+            assert_eq!(sig.signo, SIGCHLD);
+            assert!(
+                !tasks
+                    .pending_signals(&init.owner, &thread)
+                    .contains(SIGCHLD)
+            );
+            assert!(
+                tasks
+                    .wait_for_child(
+                        &init.owner,
+                        -1,
+                        WNOHANG | WCONTINUED,
+                        &mut thread,
+                        &mut deferred,
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Delayed continue report from running period 1 arrives now: child is
+            // currently running (`stopped == 0`), but its epoch has moved on to 4.
+            tasks.report_group_continued(child_tg, epoch_period_1, &thread);
+
+            assert!(
+                tasks
+                    .wait_for_child(
+                        &init.owner,
+                        -1,
+                        WNOHANG | WCONTINUED,
+                        &mut thread,
+                        &mut deferred,
+                    )
+                    .unwrap()
+                    .is_none(),
+                "stale delayed continue report must not resurrect WAIT_EVENT_CONTINUED"
+            );
+            assert!(
+                !tasks
+                    .pending_signals(&init.owner, &thread)
+                    .contains(SIGCHLD),
+                "stale delayed continue report must not queue an extra SIGCHLD"
+            );
+            assert_eq!(held_lock_count(), 0);
         });
     }
 }
