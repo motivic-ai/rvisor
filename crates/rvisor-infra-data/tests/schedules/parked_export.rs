@@ -14,7 +14,7 @@ thread_local! {
     pub(super) static AFTER_COLLECT: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_EXPIRY: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(crate) static PANIC_AFTER_KEY: Cell<bool> = const { Cell::new(false) };
-    static DURING_UNWIND: Cell<Option<Hook>> = const { Cell::new(None) };
+    pub(super) static DURING_UNWIND: Cell<Option<Hook>> = const { Cell::new(None) };
 }
 
 pub(crate) struct AfterDictUnlock;
