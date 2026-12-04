@@ -389,3 +389,132 @@ fn panic_during_alias_release_lookup_cleans_up_checked_out_item() {
     assert_eq!(sw.stats().location_hold_expired_drops, 1);
     assert_hold_accounting(&sw);
 }
+
+#[test]
+fn switch_tunnel_rx_rejects_replays_accepts_out_of_order_and_ignores_forged_high_seq() {
+    use crate::address::build_ipv6_udp_packet;
+    use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
+    use crate::location::InMemoryLocationDirectory;
+    use crate::nic::InMemoryNicPort;
+    use crate::policy::EgressPolicy;
+    use crate::tunnel::{
+        TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, encode_tunnel_datagram,
+    };
+    use rvisor_protocol::PlacementEpoch;
+
+    let key = [0x42u8; 32];
+    let cfg = SwitchConfig::new(1, 1, key, [0x11u8; 32]);
+    let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+    let sw_addr = transport.local_addr();
+    let sw = Switch::new(
+        cfg,
+        transport,
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        Arc::new(ManualClock::new(1_000)),
+        None,
+    )
+    .expect("Switch::new");
+
+    let dst_id = JobId::new(1, 700);
+    let src_id = JobId::new(1, 701);
+    let (port, warden) = InMemoryNicPort::pair(32);
+    let dst_ip = sw
+        .register_sandbox(SandboxRegistration {
+            job_id: dst_id,
+            tenant_id: 1,
+            network_id: 42,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: crate::ratelimit::RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .expect("register dst");
+    let src_ip = sw.address_config().sandbox_ipv6(src_id);
+
+    let sender_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let crypto = TunnelCrypto {
+        inter_region_key: key,
+        inter_region_key_id: 0,
+        intra_region_key: None,
+    };
+    let nonce_gen = NonceGenerator::new();
+    let make_frame = |body: &[u8]| {
+        let pkt = build_ipv6_udp_packet(src_ip, dst_ip, 5000, 6000, body);
+        let hdr = TunnelHeader::data(
+            dst_id,
+            42,
+            PlacementEpoch(1),
+            2, // remote region -> inter-region AEAD encrypted
+            1, // local region
+            TunnelFlags::NONE,
+            pkt.len() as u32,
+        );
+        encode_tunnel_datagram(hdr, &pkt, &crypto, &nonce_gen).unwrap()
+    };
+
+    // Generate 3 ordered encrypted frames: f1 (seq S), f2 (seq S+1), f3 (seq S+2).
+    let f1 = make_frame(b"pkt-1");
+    let f2 = make_frame(b"pkt-2");
+    let f3 = make_frame(b"pkt-3");
+
+    // 1. Send forged/tampered f3 with high seq + 1000: must fail AEAD and NOT advance replay state!
+    let mut forged = f3.clone();
+    // Bump seq in AeadEnvelopePrefix (bytes 56..64) by 1000 so tag is invalid.
+    let seq = u64::from_le_bytes(forged[56..64].try_into().unwrap());
+    forged[56..64].copy_from_slice(&(seq + 1000).to_le_bytes());
+    sender_sock.send_to(&forged, sw_addr).unwrap();
+    let mut rx = Vec::new();
+    for _ in 0..20 {
+        sw.poll_tunnel_rx();
+        if sw.stats().crypto_auth_drops >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sw.stats().crypto_auth_drops, 1);
+    assert_eq!(warden.rx_recv_batch(&mut rx, 16), 0);
+
+    // 2. Send f3 first, then out-of-order f1 and f2: all 3 must be accepted!
+    sender_sock.send_to(&f3, sw_addr).unwrap();
+    sender_sock.send_to(&f1, sw_addr).unwrap();
+    sender_sock.send_to(&f2, sw_addr).unwrap();
+    for _ in 0..50 {
+        sw.poll_tunnel_rx();
+        warden.rx_recv_batch(&mut rx, 16);
+        if rx.len() == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        rx.len(),
+        3,
+        "all 3 out-of-order frames within window must be delivered"
+    );
+    assert_eq!(sw.stats().tunnel_rx_datagrams, 3);
+
+    // 3. Replay f1 and f3: both must be dropped by the sliding replay window!
+    rx.clear();
+    let drops_before = sw.stats().crypto_auth_drops;
+    sender_sock.send_to(&f1, sw_addr).unwrap();
+    sender_sock.send_to(&f3, sw_addr).unwrap();
+    for _ in 0..50 {
+        sw.poll_tunnel_rx();
+        if sw.stats().crypto_auth_drops >= drops_before + 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sw.stats().crypto_auth_drops, drops_before + 2);
+    assert_eq!(
+        warden.rx_recv_batch(&mut rx, 16),
+        0,
+        "replayed frames must not be delivered"
+    );
+}

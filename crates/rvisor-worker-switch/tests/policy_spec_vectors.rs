@@ -9,26 +9,8 @@ use rvisor_worker_switch::NetPolicySpec;
 const VECTORS: &str = include_str!("vectors/net_policy_spec_v1.txt");
 
 fn decode_hex(hex: &str, lineno: usize) -> Vec<u8> {
-    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
-    assert!(
-        rem.is_empty(),
-        "line {lineno}: odd-length hex string ({} chars)",
-        hex.len()
-    );
-    let mut out = Vec::with_capacity(chunks.len());
-    for pair in chunks {
-        assert!(
-            pair.iter().all(u8::is_ascii_hexdigit),
-            "line {lineno}: non-hex byte in `{}`",
-            String::from_utf8_lossy(pair)
-        );
-        let s = std::str::from_utf8(pair)
-            .unwrap_or_else(|_| panic!("line {lineno}: non-UTF-8 hex pair"));
-        let byte = u8::from_str_radix(s, 16)
-            .unwrap_or_else(|e| panic!("line {lineno}: invalid hex `{s}`: {e}"));
-        out.push(byte);
-    }
-    out
+    rvisor_common::hex::decode(hex)
+        .unwrap_or_else(|e| panic!("line {lineno}: invalid hex `{hex}`: {e}"))
 }
 
 #[test]

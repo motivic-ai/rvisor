@@ -17,6 +17,16 @@ use super::{DnsMessage, DnsProxy, DnsProxyOutcome, RCODE_SERVFAIL};
 // UDP/53 & TCP/53 Packet-Level DNS Responder (in-switch)
 // ============================================================================
 
+/// Maximum concurrent TCP/53 DNS sessions tracked per sandbox.
+pub const MAX_TCP_DNS_SESSIONS: usize = 64;
+
+/// Maximum per-session TCP/53 receive buffer size in bytes.
+const MAX_TCP_DNS_RX_BUF: usize = 8192;
+
+/// Maximum single DNS-over-TCP message length (excluding the 2-byte length prefix)
+/// that fits in [`MAX_TCP_DNS_RX_BUF`].
+pub const MAX_TCP_DNS_MSG_LEN: usize = MAX_TCP_DNS_RX_BUF - 2;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 struct TcpDnsKey {
     client_ip: IpAddr,
@@ -28,6 +38,7 @@ struct TcpDnsSession {
     server_seq: u32,
     client_next_seq: u32,
     rx_buf: Vec<u8>,
+    last_active: u64,
 }
 
 /// Result of processing one inbound TCP/53 packet through [`TcpDnsTable`].
@@ -50,6 +61,7 @@ pub struct TcpDnsOutcome {
 pub struct TcpDnsTable {
     sessions: HashMap<TcpDnsKey, TcpDnsSession>,
     next_isn: u32,
+    activity_clock: u64,
 }
 
 impl TcpDnsTable {
@@ -57,6 +69,31 @@ impl TcpDnsTable {
         Self {
             sessions: HashMap::new(),
             next_isn: 0x1000_0000,
+            activity_clock: 0,
+        }
+    }
+
+    /// Number of currently tracked active TCP/53 sessions.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn bump_clock(&mut self) -> u64 {
+        self.activity_clock = self.activity_clock.wrapping_add(1);
+        self.activity_clock
+    }
+
+    fn evict_lru_if_full(&mut self, incoming: &TcpDnsKey) {
+        if self.sessions.contains_key(incoming) || self.sessions.len() < MAX_TCP_DNS_SESSIONS {
+            return;
+        }
+        if let Some(&victim) = self
+            .sessions
+            .iter()
+            .min_by_key(|(_, sess)| sess.last_active)
+            .map(|(k, _)| k)
+        {
+            self.sessions.remove(&victim);
         }
     }
 
@@ -152,6 +189,8 @@ impl TcpDnsTable {
         }
 
         if (flags & tcp_flags::SYN) != 0 {
+            self.evict_lru_if_full(&key);
+            let tick = self.bump_clock();
             let isn = self.next_isn;
             self.next_isn = self.next_isn.wrapping_add(64_000);
             let client_next = seq.wrapping_add(1);
@@ -161,6 +200,7 @@ impl TcpDnsTable {
                     server_seq: isn.wrapping_add(1),
                     client_next_seq: client_next,
                     rx_buf: Vec::new(),
+                    last_active: tick,
                 },
             );
             let syn_ack = build_tcp_reply(
@@ -181,19 +221,22 @@ impl TcpDnsTable {
             };
         }
 
+        let tick = self.bump_clock();
         let Some(sess) = self.sessions.get_mut(&key) else {
             return TcpDnsOutcome::default();
         };
+        sess.last_active = tick;
 
         let mut replies = Vec::new();
         let mut all_learned = Vec::new();
         let mut ambiguous_aliases = 0u64;
         let mut pending_servfails = 0u64;
+        let mut reset_session = false;
 
         if payload_len > 0 {
             let data = &raw_pkt[payload_offset..payload_offset + payload_len];
             // Accept in-order bytes (simple stream append for switch-local TCP/53)
-            if seq == sess.client_next_seq && sess.rx_buf.len() + data.len() <= 8192 {
+            if seq == sess.client_next_seq && sess.rx_buf.len() + data.len() <= MAX_TCP_DNS_RX_BUF {
                 sess.rx_buf.extend_from_slice(data);
                 sess.client_next_seq = sess.client_next_seq.wrapping_add(data.len() as u32);
             }
@@ -201,6 +244,21 @@ impl TcpDnsTable {
             // Process all complete 2-byte length-prefixed DNS messages.
             while sess.rx_buf.len() >= 2 {
                 let msg_len = u16::from_be_bytes([sess.rx_buf[0], sess.rx_buf[1]]) as usize;
+                if msg_len > MAX_TCP_DNS_MSG_LEN {
+                    let rst = build_tcp_reply(
+                        parsed.dst_ip,
+                        parsed.src_ip,
+                        53,
+                        src_port,
+                        sess.server_seq,
+                        sess.client_next_seq,
+                        tcp_flags::RST | tcp_flags::ACK,
+                        &[],
+                    );
+                    replies.push(rst);
+                    reset_session = true;
+                    break;
+                }
                 if sess.rx_buf.len() < 2 + msg_len {
                     break;
                 }
@@ -255,7 +313,9 @@ impl TcpDnsTable {
             }
         }
 
-        if (flags & tcp_flags::FIN) != 0 {
+        if reset_session {
+            self.sessions.remove(&key);
+        } else if (flags & tcp_flags::FIN) != 0 {
             sess.client_next_seq = sess.client_next_seq.wrapping_add(1);
             let fin_ack = build_tcp_reply(
                 parsed.dst_ip,
@@ -317,5 +377,149 @@ fn build_tcp_reply(
             build_ipv6_tcp_packet(s, d, src_port, dst_port, seq, ack, flags, 65535, payload)
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::address::{AddressConfig, parse_ip_packet};
+    use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
+
+    #[test]
+    fn tcp_dns_table_caps_sessions_with_lru_eviction() {
+        let mut table = TcpDnsTable::new();
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+        let mesh_names = MeshNames::default();
+
+        let client = Ipv4Addr::new(10, 0, 0, 2);
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+
+        // Open MAX_TCP_DNS_SESSIONS + 16 sessions.
+        for port in 10_000u16..(10_000 + (MAX_TCP_DNS_SESSIONS as u16) + 16) {
+            let syn =
+                build_ipv4_tcp_packet(client, server, port, 53, 1, 0, tcp_flags::SYN, 65535, &[]);
+            let parsed = parse_ip_packet(&syn).unwrap();
+            let out = table.handle_tcp_packet(
+                &parsed,
+                &syn,
+                &proxy,
+                1,
+                0,
+                1,
+                MeshSet::EMPTY,
+                &mesh_names,
+                &policy,
+                1000,
+                |_| None,
+            );
+            assert_eq!(out.replies.len(), 1);
+            assert!(table.session_count() <= MAX_TCP_DNS_SESSIONS);
+        }
+        assert_eq!(table.session_count(), MAX_TCP_DNS_SESSIONS);
+
+        // The earliest ports (10_000..10_016) must have been evicted, while the newest remain.
+        let evicted_key = TcpDnsKey {
+            client_ip: IpAddr::V4(client),
+            server_ip: IpAddr::V4(server),
+            client_port: 10_000,
+        };
+        let retained_key = TcpDnsKey {
+            client_ip: IpAddr::V4(client),
+            server_ip: IpAddr::V4(server),
+            client_port: 10_000 + (MAX_TCP_DNS_SESSIONS as u16) + 15,
+        };
+        assert!(!table.sessions.contains_key(&evicted_key));
+        assert!(table.sessions.contains_key(&retained_key));
+    }
+
+    #[test]
+    fn tcp_dns_oversized_msg_len_emits_rst_and_closes_session() {
+        let mut table = TcpDnsTable::new();
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+        let mesh_names = MeshNames::default();
+
+        let client = Ipv4Addr::new(10, 0, 0, 2);
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+        let port = 42_000u16;
+
+        // 1. Establish session with SYN.
+        let syn =
+            build_ipv4_tcp_packet(client, server, port, 53, 100, 0, tcp_flags::SYN, 65535, &[]);
+        let parsed_syn = parse_ip_packet(&syn).unwrap();
+        let syn_out = table.handle_tcp_packet(
+            &parsed_syn,
+            &syn,
+            &proxy,
+            1,
+            0,
+            1,
+            MeshSet::EMPTY,
+            &mesh_names,
+            &policy,
+            1000,
+            |_| None,
+        );
+        assert_eq!(syn_out.replies.len(), 1);
+        assert_eq!(table.session_count(), 1);
+
+        // 2. Send a 2-byte length prefix claiming 8191 bytes (> MAX_TCP_DNS_MSG_LEN = 8190).
+        let oversized_prefix = ((MAX_TCP_DNS_MSG_LEN as u16) + 1).to_be_bytes();
+        let data_pkt = build_ipv4_tcp_packet(
+            client,
+            server,
+            port,
+            53,
+            101,
+            0,
+            tcp_flags::ACK | tcp_flags::PSH,
+            65535,
+            &oversized_prefix,
+        );
+        let parsed_data = parse_ip_packet(&data_pkt).unwrap();
+        let data_out = table.handle_tcp_packet(
+            &parsed_data,
+            &data_pkt,
+            &proxy,
+            1,
+            0,
+            1,
+            MeshSet::EMPTY,
+            &mesh_names,
+            &policy,
+            1001,
+            |_| None,
+        );
+        assert_eq!(data_out.replies.len(), 1, "expected immediate RST reply");
+        let rst_parsed = parse_ip_packet(&data_out.replies[0]).unwrap();
+        match rst_parsed.transport {
+            TransportMeta::Tcp { flags, .. } => {
+                assert_ne!(flags & tcp_flags::RST, 0, "reply must carry RST flag");
+            }
+            other => panic!("expected TCP reply, got {other:?}"),
+        }
+        assert_eq!(
+            table.session_count(),
+            0,
+            "session must be removed after RST"
+        );
     }
 }

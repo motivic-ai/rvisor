@@ -623,14 +623,6 @@ impl Drop for Veth {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn runsc_version() -> Option<String> {
     let out = Command::new("timeout")
         .args(["10", "runsc", "--version"])
@@ -650,9 +642,10 @@ fn runsc_version() -> Option<String> {
 // ============================================================================
 
 fn run() {
-    let tmp =
-        TempDir(std::env::temp_dir().join(format!("rvisor-uplink-3col-{}", std::process::id())));
-    std::fs::create_dir_all(&tmp.0).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-uplink-3col-")
+        .tempdir()
+        .unwrap();
     let bin = std::env::current_exe().unwrap();
     println!(
         "egress_uplink_3col: {TRIALS} interleaved trials; {CONNECTS} connects, {} MiB each way",
@@ -676,7 +669,7 @@ fn run() {
         world.sandbox_with_ports(EgressPolicy::allow_cidrs([IpCidr::v4(DIALLED, 32)]), 16_384);
 
     let runsc = runsc_version();
-    let mut veth = Veth::spawn(&tmp.0, &bin);
+    let mut veth = Veth::spawn(tmp.path(), &bin);
     if let Err(e) = &veth {
         println!("veth namespace unavailable: {e}");
     }
