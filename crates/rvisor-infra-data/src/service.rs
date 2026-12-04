@@ -1780,6 +1780,13 @@ struct LocalRecovery {
     unattached: HashSet<u64>,
 }
 
+#[derive(Default)]
+struct ResyncState {
+    epoch: u64,
+    ambiguous_term: u64,
+    snapshotless_reset_needed: bool,
+}
+
 /// Core multi-primitive data service.
 pub struct DataService {
     cfg: DataServiceConfig,
@@ -1839,17 +1846,10 @@ pub struct DataService {
     synced_leader_term: AtomicU64,
     // A following follower sync must finish even a recovery abandoned by a former leader.
     force_sync_pending: AtomicBool,
-    /// Set when an ambiguous commit occurs on a snapshotless replicated log so the next
-    /// forced recovery resets serving state and replays from index 1 rather than skipping
-    /// records at or below `applied_index`.
-    snapshotless_resync_pending: AtomicBool,
-    /// Monotonic invalidation counter preventing a concurrent recovery from re-marking the
-    /// leader synced if a newer ambiguous proposal timed out while recovery was in flight.
-    resync_epoch: AtomicU64,
-    /// Term of the latest ambiguous same-term proposal; same-term recovery must use
-    /// `quorum_barrier()` rather than a cached leader lease so timed-out proposals are decided
-    /// and applied before the leader is marked synced again.
-    ambiguous_term: AtomicU64,
+    /// Leaf lock serializing invalidation and same-term recovery state transitions (`epoch`,
+    /// `ambiguous_term`, `snapshotless_reset_needed`) without touching `ensure_leader_synced`'s
+    /// single-atomic-load fast path. Never held across I/O or any other lock.
+    resync_state: Mutex<ResyncState>,
     /// Serializes leader-takeover linearization + state sync across concurrent RPCs.
     failover_sync_mu: Mutex<()>,
     /// Tracks automatic Raft log compaction baseline and serializes background compactions.
@@ -1926,9 +1926,7 @@ impl DataService {
             apply_queues: Arc::default(),
             synced_leader_term: AtomicU64::new(0),
             force_sync_pending: AtomicBool::new(false),
-            snapshotless_resync_pending: AtomicBool::new(false),
-            resync_epoch: AtomicU64::new(0),
-            ambiguous_term: AtomicU64::new(0),
+            resync_state: Mutex::new(ResyncState::default()),
             failover_sync_mu: Mutex::new(()),
             raft_compaction: Mutex::new(RaftCompactionTracker {
                 last_snapshot_index: initial_snap_index,
@@ -2047,19 +2045,30 @@ impl DataService {
         self.recover_leadership_locked(self.log.leader_term().0)
     }
 
-    fn invalidate_replicated_serving_state(&self) {
-        if self.log.is_replicated() {
-            let term = self.log.leader_term().0;
-            self.resync_epoch.fetch_add(1, Ordering::AcqRel);
-            self.ambiguous_term.store(term, Ordering::Release);
-            self.force_sync_pending.store(true, Ordering::Release);
-            self.synced_leader_term.store(0, Ordering::Release);
+    fn invalidate_replicated_serving_state(&self, pre_applied: Option<u64>) {
+        if !self.log.is_replicated() {
+            return;
         }
+        let term = self.log.leader_term().0;
+        let advanced_before = pre_applied.is_some_and(|before| {
+            !self.log.has_state_snapshot()
+                && *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()) > before
+        });
+        let mut st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.epoch = st.epoch.wrapping_add(1);
+        st.ambiguous_term = term;
+        if advanced_before {
+            st.snapshotless_reset_needed = true;
+        }
+        self.force_sync_pending.store(true, Ordering::Release);
+        self.synced_leader_term.store(0, Ordering::Release);
     }
 
     fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
-        let epoch = self.resync_epoch.load(Ordering::Acquire);
-        let same_term_ambiguous = term != 0 && self.ambiguous_term.load(Ordering::Acquire) == term;
+        let (epoch, same_term_ambiguous) = {
+            let st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.epoch, term != 0 && st.ambiguous_term == term)
+        };
         let _barrier = if same_term_ambiguous {
             self.log.quorum_barrier()?
         } else {
@@ -2069,8 +2078,9 @@ impl DataService {
         if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
-        if self.resync_epoch.load(Ordering::Acquire) == epoch {
-            self.ambiguous_term.store(0, Ordering::Release);
+        let mut st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch == epoch && !st.snapshotless_reset_needed {
+            st.ambiguous_term = 0;
             self.synced_leader_term.store(term, Ordering::Release);
         }
         Ok(applied)
@@ -2127,9 +2137,12 @@ impl DataService {
             let _catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             self.apply_queues.live_entries()
         };
-        let retire = replacing
-            && (self.log.has_state_snapshot()
-                || self.snapshotless_resync_pending.load(Ordering::Acquire));
+        let snapshotless_reset = self
+            .resync_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshotless_reset_needed;
+        let retire = replacing && (self.log.has_state_snapshot() || snapshotless_reset);
         for entry in entries {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             if retire {
@@ -2141,10 +2154,13 @@ impl DataService {
     }
 
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
-        let epoch = self.resync_epoch.load(Ordering::Acquire);
-        let snapshotless_reset = force_snapshot_replace
-            && self.log.is_replicated()
-            && self.snapshotless_resync_pending.load(Ordering::Acquire);
+        let (epoch, snapshotless_reset) = {
+            let st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                st.epoch,
+                force_snapshot_replace && self.log.is_replicated() && st.snapshotless_reset_needed,
+            )
+        };
         if force_snapshot_replace && self.log.is_replicated() {
             self.force_sync_pending.store(true, Ordering::Release);
             self.synced_leader_term.store(0, Ordering::Release);
@@ -2219,11 +2235,13 @@ impl DataService {
         }
         *applied_guard = max_applied;
         *ready = true;
-        if self.resync_epoch.load(Ordering::Acquire) == epoch {
-            self.force_sync_pending.store(false, Ordering::Release);
-            if snapshotless_reset {
-                self.snapshotless_resync_pending
-                    .store(false, Ordering::Release);
+        {
+            let mut st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.epoch == epoch && (!st.snapshotless_reset_needed || snapshotless_reset) {
+                self.force_sync_pending.store(false, Ordering::Release);
+                if snapshotless_reset {
+                    st.snapshotless_reset_needed = false;
+                }
             }
         }
         Ok(max_applied)
@@ -3403,6 +3421,8 @@ impl DataService {
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
+        let pre_applied = (self.log.is_replicated() && !self.log.has_state_snapshot())
+            .then(|| *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()));
         let idx = self.order_job_write(|| {
             CONFIRMED.set(true);
             let res = self.timed_commit(|| match ADMITTED_TERM.get() {
@@ -3413,7 +3433,7 @@ impl DataService {
                 Ok(_) => PROPOSED.set(true),
                 Err(err) if err.outcome_unknown() => {
                     PROPOSED.set(true);
-                    self.invalidate_replicated_serving_state();
+                    self.invalidate_replicated_serving_state(pre_applied);
                 }
                 Err(_) => {}
             }
@@ -3603,6 +3623,8 @@ impl DataService {
                 armed: true,
             };
             let expected_term = self.expected_entry_term(entry);
+            let pre_applied = (!self.log.has_state_snapshot())
+                .then(|| *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()));
             let submit_res = self.order_job_write(|| {
                 if wal.prefix.is_empty() {
                     self.log
@@ -3622,7 +3644,7 @@ impl DataService {
                 CONFIRMED.set(true);
                 if err.outcome_unknown() {
                     PROPOSED.set(true);
-                    self.invalidate_replicated_serving_state();
+                    self.invalidate_replicated_serving_state(pre_applied);
                 }
             })?;
             PROPOSED.set(true);
@@ -9709,8 +9731,10 @@ impl DataService {
             && self.log.is_replicated()
             && !self.log.has_state_snapshot()
         {
-            self.snapshotless_resync_pending
-                .store(true, Ordering::Release);
+            let mut st = self.resync_state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.force_sync_pending.load(Ordering::Acquire) {
+                st.snapshotless_reset_needed = true;
+            }
         }
     }
 

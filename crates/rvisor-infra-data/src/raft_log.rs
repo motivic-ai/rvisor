@@ -283,6 +283,7 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     /// term; `quorum_barrier` waits for them to resolve before same-term recovery marks the
     /// leader synced again.
     unresolved_sync_proposals: Mutex<Vec<(LeaderTerm, PendingProposal)>>,
+    has_unresolved_sync: std::sync::atomic::AtomicBool,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -314,6 +315,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             next_pending_token: AtomicU64::new(1),
             pending_proposals: Mutex::new(HashMap::new()),
             unresolved_sync_proposals: Mutex::new(Vec::new()),
+            has_unresolved_sync: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -697,10 +699,13 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         let receipts = match pending.wait_or_keep() {
             Ok(res) => res.map_err(|err| self.map_propose_error(err))?,
             Err(kept) => {
-                self.unresolved_sync_proposals
+                let mut guard = self
+                    .unresolved_sync_proposals
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((term, kept));
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.retain(|(t, _)| *t == term);
+                guard.push((term, kept));
+                self.has_unresolved_sync.store(true, Ordering::Release);
                 return Err(self.map_propose_error(RaftError::Timeout));
             }
         };
@@ -926,6 +931,17 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         } else {
             self.read_index()
         };
+        if self.has_unresolved_sync.load(Ordering::Acquire) {
+            let current_term = self.log.leader_term();
+            let mut guard = self
+                .unresolved_sync_proposals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(t, _)| *t == current_term);
+            if guard.is_empty() {
+                self.has_unresolved_sync.store(false, Ordering::Release);
+            }
+        }
         self.check_state_and_transfer()?;
         index
     }
@@ -939,7 +955,11 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.retain(|(t, _)| *t == current_term);
-                guard.pop()
+                let item = guard.pop();
+                if item.is_none() {
+                    self.has_unresolved_sync.store(false, Ordering::Release);
+                }
+                item
             };
             let Some((term, pending)) = next else {
                 break;
@@ -947,10 +967,16 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             match pending.wait_or_keep() {
                 Ok(_) => {}
                 Err(kept) => {
-                    self.unresolved_sync_proposals
+                    let mut guard = self
+                        .unresolved_sync_proposals
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((term, kept));
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|(t, _)| *t == current_term);
+                    if term == current_term {
+                        guard.push((term, kept));
+                    }
+                    self.has_unresolved_sync
+                        .store(!guard.is_empty(), Ordering::Release);
                     return Err(self.map_propose_error(RaftError::Timeout));
                 }
             }

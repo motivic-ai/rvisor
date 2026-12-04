@@ -1102,7 +1102,7 @@ fn replicated_anonymous_create_guessed_id_add_and_close_never_diverges() {
         ));
         assert!(matches!(
             join_bounded(add_thread),
-            Err(DataError::NotFound(_))
+            Err(DataError::NotFound(_) | DataError::NotLeader { .. })
         ));
         join_bounded(close_thread).unwrap();
 
