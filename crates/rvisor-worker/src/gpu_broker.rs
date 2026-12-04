@@ -919,18 +919,28 @@ impl GpuBrokerManager {
     /// Returns `Ok(true)` if a broker record or active child existed and was cleaned up,
     /// `Ok(false)` if no broker was tracked for `job_id`.
     pub fn cleanup_job(&self, job_id: JobId) -> Result<bool, GpuBrokerError> {
-        let record = self
-            .load_record(job_id)
-            .map_err(GpuBrokerError::StatePersistence)?;
         let path = self.config.cgroup_parent.join(cgroup_name_for_job(job_id));
-        let group_present = path
-            .try_exists()
-            .map_err(GpuBrokerError::StatePersistence)?;
         let child = self
             .active_children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&job_id);
+        let record = match self.load_record(job_id) {
+            Ok(rec) => rec,
+            Err(err) => {
+                // Corrupt broker record (#2480 item 6): still revoke what the canonical
+                // `gpuio-<shard>-<sequence>` cgroup name identifies, while keeping the
+                // corrupt record file, the error, and the slot hold intact.
+                if child.is_some() || path.try_exists().unwrap_or(false) {
+                    let _ = self.revoke_cgroup_and_child(&path, child);
+                    let _ = ignore_missing(fs::remove_file(self.socket_path(job_id)));
+                }
+                return Err(GpuBrokerError::StatePersistence(err));
+            }
+        };
+        let group_present = path
+            .try_exists()
+            .map_err(GpuBrokerError::StatePersistence)?;
         if child.is_none() && record.is_none() && !group_present {
             return Ok(false);
         }
@@ -1114,6 +1124,27 @@ impl GpuBrokerManager {
         }
     }
 
+    fn revoke_cgroup_and_child(&self, path: &Path, child: Option<Child>) -> io::Result<()> {
+        let cg = self.cgroup_factory.adopt(path.to_owned());
+        let kill = cg.kill();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        if let Err(err) = kill
+            && (err.kind() != io::ErrorKind::NotFound || path.try_exists()?)
+        {
+            // Drop can remove the cgroup. Keep its name visible to recovery on failure.
+            cg.into_path();
+            return Err(io::Error::new(
+                err.kind(),
+                format!("cgroup.kill {}: {err}", path.display()),
+            ));
+        }
+        ignore_missing(cg.remove())
+            .map_err(|e| io::Error::new(e.kind(), format!("cgroup.remove {}: {e}", path.display())))
+    }
+
     fn teardown(
         &self,
         job_id: JobId,
@@ -1121,32 +1152,11 @@ impl GpuBrokerManager {
         socket: PathBuf,
         child: Option<Child>,
     ) -> Result<(), GpuBrokerError> {
-        let revoke = |path: &Path, child: Option<Child>| -> io::Result<()> {
-            let cg = self.cgroup_factory.adopt(path.to_owned());
-            let kill = cg.kill();
-            if let Some(mut child) = child {
-                let _ = child.kill();
-                child.wait()?;
-            }
-            if let Err(err) = kill
-                && (err.kind() != io::ErrorKind::NotFound || path.try_exists()?)
-            {
-                // Drop can remove the cgroup. Keep its name visible to recovery on failure.
-                cg.into_path();
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("cgroup.kill {}: {err}", path.display()),
-                ));
-            }
-            ignore_missing(cg.remove()).map_err(|e| {
-                io::Error::new(e.kind(), format!("cgroup.remove {}: {e}", path.display()))
-            })
-        };
         let cleanup = || -> io::Result<()> {
-            revoke(&path, child)?;
+            self.revoke_cgroup_and_child(&path, child)?;
             let named = self.config.cgroup_parent.join(cgroup_name_for_job(job_id));
             if named != path && named.try_exists()? {
-                revoke(&named, None)?;
+                self.revoke_cgroup_and_child(&named, None)?;
             }
             ignore_missing(fs::remove_file(socket))?;
             ignore_missing(self.remove_record_file(job_id))
@@ -1570,5 +1580,130 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cleanup_job_with_corrupt_record_revokes_canonical_cgroup_and_keeps_error_and_record() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rvisor-2480-corrupt-rec-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cg_parent = root.join("cg");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&cg_parent).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let killed = Arc::new(StdMutex::new(Vec::<PathBuf>::new()));
+        let removed = Arc::new(StdMutex::new(Vec::<PathBuf>::new()));
+
+        #[derive(Debug)]
+        struct RecordingCg {
+            path: PathBuf,
+            killed: Arc<StdMutex<Vec<PathBuf>>>,
+            removed: Arc<StdMutex<Vec<PathBuf>>>,
+        }
+        impl DeviceCgroupHandle for RecordingCg {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn confine(&self, _: &mut Command) -> io::Result<()> {
+                Ok(())
+            }
+            fn kill(&self) -> io::Result<()> {
+                self.killed.lock().unwrap().push(self.path.clone());
+                Ok(())
+            }
+            fn remove(self: Box<Self>) -> io::Result<()> {
+                self.removed.lock().unwrap().push(self.path.clone());
+                let _ = fs::remove_dir_all(&self.path);
+                Ok(())
+            }
+            fn into_path(self: Box<Self>) -> PathBuf {
+                self.path
+            }
+        }
+        #[derive(Debug)]
+        struct RecordingFactory {
+            killed: Arc<StdMutex<Vec<PathBuf>>>,
+            removed: Arc<StdMutex<Vec<PathBuf>>>,
+        }
+        impl DeviceCgroupFactory for RecordingFactory {
+            fn create(
+                &self,
+                parent: &Path,
+                name: &str,
+                _: &[DeviceRule],
+            ) -> io::Result<Box<dyn DeviceCgroupHandle>> {
+                let p = parent.join(name);
+                fs::create_dir_all(&p)?;
+                Ok(Box::new(RecordingCg {
+                    path: p,
+                    killed: Arc::clone(&self.killed),
+                    removed: Arc::clone(&self.removed),
+                }))
+            }
+            fn adopt(&self, path: PathBuf) -> Box<dyn DeviceCgroupHandle> {
+                Box::new(RecordingCg {
+                    path,
+                    killed: Arc::clone(&self.killed),
+                    removed: Arc::clone(&self.removed),
+                })
+            }
+        }
+
+        let cfg = GpuBrokerConfig::new(
+            &cg_parent,
+            &state_dir,
+            PathBuf::from("/nonexistent/broker"),
+            1000,
+            1000,
+        );
+        let mgr = GpuBrokerManager::with_cgroup_factory(
+            cfg,
+            Arc::new(RecordingFactory {
+                killed: Arc::clone(&killed),
+                removed: Arc::clone(&removed),
+            }),
+        );
+
+        let job_id = JobId::new(2, 55);
+        let canonical_cg = cg_parent.join(cgroup_name_for_job(job_id));
+        fs::create_dir_all(&canonical_cg).unwrap();
+        let corrupt_record = mgr.record_path(job_id);
+        fs::write(&corrupt_record, b"NOT A VALID RECORD\n").unwrap();
+        let sock = mgr.socket_path(job_id);
+        fs::write(&sock, b"stale").unwrap();
+
+        let err = mgr.cleanup_job(job_id).unwrap_err();
+        assert!(
+            matches!(err, GpuBrokerError::StatePersistence(_)),
+            "expected StatePersistence error, got {err:?}"
+        );
+        assert_eq!(
+            *killed.lock().unwrap(),
+            vec![canonical_cg.clone()],
+            "canonical cgroup must be killed even when broker record is corrupt"
+        );
+        assert_eq!(
+            *removed.lock().unwrap(),
+            vec![canonical_cg.clone()],
+            "canonical cgroup must be removed even when broker record is corrupt"
+        );
+        assert!(
+            !canonical_cg.exists(),
+            "canonical cgroup dir should be gone"
+        );
+        assert!(!sock.exists(), "canonical socket should be removed");
+        assert!(
+            corrupt_record.exists(),
+            "corrupt broker record must stay on disk so recovery keeps the hold"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

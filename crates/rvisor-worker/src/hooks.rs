@@ -1129,6 +1129,49 @@ pub(crate) struct CommandGpuScrubber {
     pub command: PathBuf,
     pub timeout: Duration,
     pub stop: Arc<AtomicBool>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub temp_root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+struct ScrubTempDir(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl ScrubTempDir {
+    fn create(root: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(root)?;
+        if uid.is_some_and(|u| u != 0) && current_process_uid() == 0 {
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o711));
+        }
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("scrub-{}-{seq}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        if (uid.is_some() || gid.is_some()) && current_process_uid() == 0 {
+            rustix::fs::chown(
+                &dir,
+                uid.map(rustix::fs::Uid::from_raw),
+                gid.map(rustix::fs::Gid::from_raw),
+            )
+            .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+        }
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScrubTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1304,24 +1347,32 @@ impl CommandGpuScrubber {
         let (mut reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         let writer = OwnedFd::from(writer);
+        // Declare `_tmpdir` BEFORE `child` so Rust's reverse-drop order always kills and
+        // reaps the scrub process group before removing its per-scrub `TMPDIR` (#2480).
+        let tmpdir = ScrubTempDir::create(&self.temp_root, self.uid, self.gid)?;
         let start = Instant::now();
-        let mut child = ScrubChild(Some(
-            Command::new(&self.worker_binary)
-                .args(["--personality", "bare", "--exec"])
-                .arg(&self.command)
-                .arg(std::process::id().to_string())
-                .arg("--")
-                .arg(&self.command)
-                .arg(slot.uuid.to_string())
-                // With `noexec` in these a shell runs nothing and exits 0.
-                .env_remove("SHELLOPTS")
-                .env_remove("BASHOPTS")
-                .process_group(0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(writer.try_clone()?))
-                .stderr(Stdio::from(writer))
-                .spawn()?,
-        ));
+        let mut cmd = Command::new(&self.worker_binary);
+        cmd.args(["--personality", "bare", "--exec"])
+            .arg(&self.command)
+            .arg(std::process::id().to_string())
+            .arg("--")
+            .arg(&self.command)
+            .arg(slot.uuid.to_string())
+            .env("TMPDIR", tmpdir.path())
+            // With `noexec` in these a shell runs nothing and exits 0.
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(writer.try_clone()?))
+            .stderr(Stdio::from(writer));
+        if let Some(gid) = self.gid {
+            cmd.gid(gid);
+        }
+        if let Some(uid) = self.uid {
+            cmd.uid(uid);
+        }
+        let mut child = ScrubChild(Some(cmd.spawn()?));
         let group = Pid::from_child(child.0.as_ref().unwrap());
         let exited = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         let mut failure = None;
