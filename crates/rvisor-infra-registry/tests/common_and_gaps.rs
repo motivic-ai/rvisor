@@ -3,7 +3,8 @@
 //! Coverage tests for `rvisor-infra-registry` Wave 2A:
 //! 1. Unix `SIGTERM` graceful shutdown (exit 0) + durable state reload across restart.
 //! 2. Subprocess S3 authentication against `MockS3Server` via `--s3-credentials-file`.
-//! 3. Fail-closed rejection of crafted v1 `registry.state` headers and atomic unified v2 reload.
+//! 3. Fail-closed rejection of crafted v1 and v2 `registry.state` headers and atomic unified v3
+//!    reload.
 //! 4. Canonical 66-hex `BlobId` input acceptance across `/v1/templates`, `/v1/builds`, and
 //!    `/v1/snapshots`.
 
@@ -321,53 +322,61 @@ fn subprocess_s3_credentials_file_authenticates_against_mock_s3() {
 }
 
 #[test]
-fn v1_registry_state_rejected_fail_closed_and_v2_unified_reloads_atomically() {
-    let dir = tempdir("state-v1-v2");
-    let v1_dir = dir.path().join("v1");
-    fs::create_dir_all(&v1_dir).expect("create v1 dir");
-
-    // Craft a checksum-valid v1 registry.state file and verify fail-closed rejection on startup.
-    let mut body = Vec::new();
-    body.extend_from_slice(&STATE_MAGIC);
-    body.extend_from_slice(&1u16.to_le_bytes()); // unsupported v1
-    body.extend_from_slice(&0u16.to_le_bytes()); // flags
-    body.extend_from_slice(&1u64.to_le_bytes()); // next_reservation_id
-    for _ in 0..5 {
-        body.extend_from_slice(&0u32.to_le_bytes()); // 5 empty sections
-    }
-    let checksum = hash_data(&body).digest;
-    body.extend_from_slice(&checksum);
-    fs::write(v1_dir.join(STATE_FILE_NAME), &body).expect("write v1 state");
-
+fn v1_and_v2_registry_state_rejected_fail_closed_and_v3_unified_reloads_atomically() {
+    let dir = tempdir("state-v1-v2-v3");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    match ManifestRegistry::open_with_clock(&v1_dir, clock.clone()) {
-        Err(RegistryError::StateFormat(msg)) => {
-            assert!(
-                msg.contains("unsupported state format version 1"),
-                "unexpected v1 error message: {msg}"
-            );
+
+    // Craft checksum-valid v1 and v2 registry.state files and verify fail-closed rejection.
+    for (unsupported_ver, empty_sections) in [(1u16, 5usize), (2u16, 6usize)] {
+        let ver_dir = dir.path().join(format!("v{unsupported_ver}"));
+        fs::create_dir_all(&ver_dir).expect("create version dir");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&STATE_MAGIC);
+        body.extend_from_slice(&unsupported_ver.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // flags
+        body.extend_from_slice(&1u64.to_le_bytes()); // next_reservation_id
+        for _ in 0..empty_sections {
+            body.extend_from_slice(&0u32.to_le_bytes()); // empty sections
         }
-        other => panic!("expected StateFormat error for v1 registry.state, got {other:?}"),
-    }
-    match open_unified_registries(&v1_dir, clock.clone()) {
-        Err(RegistryError::StateFormat(msg)) => {
-            assert!(
-                msg.contains("unsupported state format version 1"),
-                "unexpected unified v1 error message: {msg}"
-            );
+        let checksum = hash_data(&body).digest;
+        body.extend_from_slice(&checksum);
+        fs::write(ver_dir.join(STATE_FILE_NAME), &body).expect("write legacy state");
+
+        let expected_msg = format!("unsupported state format version {unsupported_ver}");
+        match ManifestRegistry::open_with_clock(&ver_dir, clock.clone()) {
+            Err(RegistryError::StateFormat(msg)) => {
+                assert!(
+                    msg.contains(&expected_msg),
+                    "unexpected v{unsupported_ver} error message: {msg}"
+                );
+            }
+            other => panic!(
+                "expected StateFormat error for v{unsupported_ver} registry.state, got {other:?}"
+            ),
         }
-        other => panic!("expected StateFormat error for unified v1 state, got {other:?}"),
+        match open_unified_registries(&ver_dir, clock.clone()) {
+            Err(RegistryError::StateFormat(msg)) => {
+                assert!(
+                    msg.contains(&expected_msg),
+                    "unexpected unified v{unsupported_ver} error message: {msg}"
+                );
+            }
+            other => panic!(
+                "expected StateFormat error for unified v{unsupported_ver} state, got {other:?}"
+            ),
+        }
     }
 
-    // Unified v2 registry.state persists and atomically reloads both manifests and families.
-    let v2_dir = dir.path().join("v2");
+    // Unified v3 registry.state persists and atomically reloads manifests and families.
+    let v3_dir = dir.path().join("v3");
     let tpl_manifest = index_blob(0x41);
     let base_img = index_blob(0x42);
     let fam_snap = index_blob(0x43);
 
     let fam_id = {
         let (manifests, families) =
-            open_unified_registries(&v2_dir, clock.clone()).expect("open unified v2");
+            open_unified_registries(&v3_dir, clock.clone()).expect("open unified v3");
         manifests
             .register_template("unified-tpl", tpl_manifest, 4)
             .expect("register template");
@@ -380,14 +389,14 @@ fn v1_registry_state_rejected_fail_closed_and_v2_unified_reloads_atomically() {
         fid
     };
 
-    assert!(v2_dir.join(STATE_FILE_NAME).exists());
+    assert!(v3_dir.join(STATE_FILE_NAME).exists());
     assert!(
-        !v2_dir.join(FAMILY_STATE_FILE_NAME).exists(),
-        "unified v2 state must embed family state in registry.state"
+        !v3_dir.join(FAMILY_STATE_FILE_NAME).exists(),
+        "unified v3 state must embed family state in registry.state"
     );
 
     let (reloaded_manifests, reloaded_families) =
-        open_unified_registries(&v2_dir, clock).expect("reopen unified v2");
+        open_unified_registries(&v3_dir, clock).expect("reopen unified v3");
     let tpl = reloaded_manifests
         .get_template("unified-tpl")
         .expect("reloaded template");

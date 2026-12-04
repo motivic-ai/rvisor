@@ -1,22 +1,29 @@
 //! Durable manifest registry, template schema-epoch upgrade mapping, and blob reservations.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_blob::split::{WardenBuildTrustStore, verify_warden_build_manifest};
-use rvisor_blob::{BlobError, BlobId, BlobStore};
-use rvisor_protocol::ShapeClassId;
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore};
+use rvisor_protocol::{ShapeClassId, TenantId};
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::RegistryError;
 use crate::family::FamilyRegistry;
 use crate::state::{
-    BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, SnapshotEntry,
-    TemplateEntry, UnifiedStateStore, validate_blob_id,
+    BuildEntry, ManifestMetadata, NamedImageEntry, NamedSnapshotEntry, RegistryState,
+    ReservationEntry, ReservationId, SnapshotEntry, TemplateEntry, UnifiedStateStore,
+    validate_blob_id, validate_object_name,
 };
 
 const LOCK_STRIPES: usize = 64;
+const MAX_NAMED_LABELS: usize = 64;
+const MAX_NAMED_DESCRIPTION_LEN: usize = 1024;
+const MAX_NAMED_LABEL_KEY_LEN: usize = 128;
+const MAX_NAMED_LABEL_VALUE_LEN: usize = 1024;
+const MAX_NAMED_SNAPSHOT_ID_LEN: usize = 256;
 
 struct RegistryInner {
     state: RegistryState,
@@ -502,15 +509,182 @@ impl ManifestRegistry {
         state.snapshots.values().cloned().collect()
     }
 
-    /// Remove expired snapshot entries from persisted registry metadata and return how many
-    /// were removed. Note that GC excludes expired snapshots automatically even without pruning.
+    /// Remove expired snapshot entries (both retained snapshots and tenant-scoped named
+    /// snapshots) from persisted registry metadata and return how many were removed.
+    /// Note that GC excludes expired snapshots automatically even without pruning.
     pub fn prune_expired_snapshots(&self) -> Result<usize, RegistryError> {
         let now = self.clock.now_unix_ms();
         self.mutate_and_persist(|state| {
-            let before = state.snapshots.len();
+            let before = state.snapshots.len() + state.named_snapshots.len();
             state.snapshots.retain(|_, snap| !snap.is_expired(now));
-            Ok(before - state.snapshots.len())
+            state
+                .named_snapshots
+                .retain(|_, snap| !snap.is_expired(now));
+            let after = state.snapshots.len() + state.named_snapshots.len();
+            Ok(before - after)
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Tenant-Scoped Named Images & Snapshots
+    // -------------------------------------------------------------------------
+
+    /// Create or update a tenant-scoped named image entry.
+    ///
+    /// Preserves the existing entry's `created_unix_ms` when updating an existing
+    /// `(tenant_id, name)` if `entry.created_unix_ms == 0`, and populates `updated_unix_ms`
+    /// from the registry clock if `0`.
+    pub fn put_named_image(
+        &self,
+        mut entry: NamedImageEntry,
+    ) -> Result<NamedImageEntry, RegistryError> {
+        validate_object_name(&entry.name, "image name")?;
+        validate_blob_id(&entry.image_blob)?;
+        if entry.image_blob.tag.class() != BlobClass::Index {
+            return Err(RegistryError::InvalidInput(
+                "named image image_blob must be an index blob".into(),
+            ));
+        }
+        if let Some(ref desc) = entry.description
+            && desc.len() > MAX_NAMED_DESCRIPTION_LEN
+        {
+            return Err(RegistryError::InvalidInput(format!(
+                "description exceeds maximum length of {MAX_NAMED_DESCRIPTION_LEN} bytes"
+            )));
+        }
+        validate_labels(&entry.labels)?;
+
+        let now = self.clock.now_unix_ms();
+        self.mutate_and_persist(|state| {
+            let key = (entry.tenant_id, entry.name.clone());
+            if let Some(existing) = state.named_images.get(&key) {
+                if entry.created_unix_ms == 0 {
+                    entry.created_unix_ms = existing.created_unix_ms;
+                }
+            } else if entry.created_unix_ms == 0 {
+                entry.created_unix_ms = now;
+            }
+            if entry.updated_unix_ms == 0 {
+                entry.updated_unix_ms = now;
+            }
+            state.named_images.insert(key, entry.clone());
+            Ok(entry)
+        })
+    }
+
+    /// Fetch a tenant-scoped named image entry by `(tenant_id, name)`.
+    pub fn get_named_image(&self, tenant_id: TenantId, name: &str) -> Option<NamedImageEntry> {
+        let inner = self.lock_inner();
+        inner
+            .state
+            .named_images
+            .get(&(tenant_id, name.to_owned()))
+            .cloned()
+    }
+
+    /// Delete a tenant-scoped named image entry. Returns `true` if it existed.
+    pub fn delete_named_image(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<bool, RegistryError> {
+        let key = (tenant_id, name.to_owned());
+        self.mutate_and_persist(|state| Ok(state.named_images.remove(&key).is_some()))
+    }
+
+    /// List all named images belonging to `tenant_id` in deterministic name order.
+    pub fn list_named_images(&self, tenant_id: TenantId) -> Vec<NamedImageEntry> {
+        let inner = self.lock_inner();
+        inner
+            .state
+            .named_images
+            .range(tenant_name_range(tenant_id))
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// Create or update a tenant-scoped named snapshot entry.
+    ///
+    /// Preserves the existing entry's `created_unix_ms` when updating an existing
+    /// `(tenant_id, name)` if `entry.created_unix_ms == 0`, and populates `updated_unix_ms`
+    /// from the registry clock if `0`.
+    pub fn put_named_snapshot(
+        &self,
+        mut entry: NamedSnapshotEntry,
+    ) -> Result<NamedSnapshotEntry, RegistryError> {
+        validate_object_name(&entry.name, "snapshot name")?;
+        validate_blob_id(&entry.manifest)?;
+        if entry.manifest.tag.class() != BlobClass::Index {
+            return Err(RegistryError::InvalidInput(
+                "named snapshot manifest must be an index blob".into(),
+            ));
+        }
+        if let Some(ref sid) = entry.snapshot_id {
+            if sid.is_empty() {
+                return Err(RegistryError::InvalidInput(
+                    "snapshot_id must not be empty".into(),
+                ));
+            }
+            if sid.len() > MAX_NAMED_SNAPSHOT_ID_LEN {
+                return Err(RegistryError::InvalidInput(format!(
+                    "snapshot_id exceeds maximum length of {MAX_NAMED_SNAPSHOT_ID_LEN} bytes"
+                )));
+            }
+        }
+        validate_labels(&entry.labels)?;
+
+        let now = self.clock.now_unix_ms();
+        self.mutate_and_persist(|state| {
+            let key = (entry.tenant_id, entry.name.clone());
+            if let Some(existing) = state.named_snapshots.get(&key) {
+                if entry.created_unix_ms == 0 {
+                    entry.created_unix_ms = existing.created_unix_ms;
+                }
+            } else if entry.created_unix_ms == 0 {
+                entry.created_unix_ms = now;
+            }
+            if entry.updated_unix_ms == 0 {
+                entry.updated_unix_ms = now;
+            }
+            state.named_snapshots.insert(key, entry.clone());
+            Ok(entry)
+        })
+    }
+
+    /// Fetch a tenant-scoped named snapshot entry by `(tenant_id, name)` (including if expired,
+    /// until pruned or deleted).
+    pub fn get_named_snapshot(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Option<NamedSnapshotEntry> {
+        let inner = self.lock_inner();
+        inner
+            .state
+            .named_snapshots
+            .get(&(tenant_id, name.to_owned()))
+            .cloned()
+    }
+
+    /// Delete a tenant-scoped named snapshot entry. Returns `true` if it existed.
+    pub fn delete_named_snapshot(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<bool, RegistryError> {
+        let key = (tenant_id, name.to_owned());
+        self.mutate_and_persist(|state| Ok(state.named_snapshots.remove(&key).is_some()))
+    }
+
+    /// List all named snapshots belonging to `tenant_id` in deterministic name order.
+    pub fn list_named_snapshots(&self, tenant_id: TenantId) -> Vec<NamedSnapshotEntry> {
+        let inner = self.lock_inner();
+        inner
+            .state
+            .named_snapshots
+            .range(tenant_name_range(tenant_id))
+            .map(|(_, entry)| entry.clone())
+            .collect()
     }
 
     // -------------------------------------------------------------------------
@@ -994,6 +1168,18 @@ fn collect_committed_roots_locked(state: &RegistryState, at_unix_ms: u64) -> Vec
         }
     }
 
+    for img in state.named_images.values() {
+        if seen.insert(img.image_blob) {
+            roots.push(img.image_blob);
+        }
+    }
+
+    for snap in state.named_snapshots.values() {
+        if !snap.is_expired(at_unix_ms) && seen.insert(snap.manifest) {
+            roots.push(snap.manifest);
+        }
+    }
+
     roots
 }
 
@@ -1025,6 +1211,43 @@ fn validate_non_empty(val: &str, field: &'static str) -> Result<(), RegistryErro
         )));
     }
     Ok(())
+}
+
+fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), RegistryError> {
+    if labels.len() > MAX_NAMED_LABELS {
+        return Err(RegistryError::InvalidInput(format!(
+            "labels exceeds maximum count of {MAX_NAMED_LABELS}"
+        )));
+    }
+    for (k, v) in labels {
+        if k.is_empty() {
+            return Err(RegistryError::InvalidInput(
+                "label key must not be empty".into(),
+            ));
+        }
+        if k.len() > MAX_NAMED_LABEL_KEY_LEN {
+            return Err(RegistryError::InvalidInput(format!(
+                "label key exceeds maximum length of {MAX_NAMED_LABEL_KEY_LEN} bytes"
+            )));
+        }
+        if v.len() > MAX_NAMED_LABEL_VALUE_LEN {
+            return Err(RegistryError::InvalidInput(format!(
+                "label value exceeds maximum length of {MAX_NAMED_LABEL_VALUE_LEN} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+type TenantNameRange = (Bound<(TenantId, String)>, Bound<(TenantId, String)>);
+
+fn tenant_name_range(tenant_id: TenantId) -> TenantNameRange {
+    let start = Bound::Included((tenant_id, String::new()));
+    let end = match tenant_id.checked_add(1) {
+        Some(next) => Bound::Excluded((next, String::new())),
+        None => Bound::Unbounded,
+    };
+    (start, end)
 }
 
 fn upsert_pinned(pinned: &mut Vec<(u32, BlobId)>, schema_epoch: u32, manifest: BlobId) {

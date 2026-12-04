@@ -96,8 +96,9 @@ pub use staging::{
     StoreStagingTier, UploaderCheckOutcome,
 };
 pub use state::{
-    BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, STATE_FILE_NAME,
-    STATE_MAGIC, STATE_VERSION, SnapshotEntry, TemplateEntry,
+    BuildEntry, ManifestMetadata, NamedImageEntry, NamedSnapshotEntry, RegistryState,
+    ReservationEntry, ReservationId, STATE_FILE_NAME, STATE_MAGIC, STATE_VERSION, SnapshotEntry,
+    TemplateEntry,
 };
 pub use uploader::{
     FreshnessExistenceCache, UploadOutcome, upload_data_with_dedupe, upload_index_with_dedupe,
