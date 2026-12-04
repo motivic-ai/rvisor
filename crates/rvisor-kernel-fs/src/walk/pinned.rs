@@ -365,6 +365,7 @@ pub(super) fn lookup_path_pinned(
     start: PathHandle,
     path: &[u8],
     mut flags: LookupFlags,
+    cred: crate::perm::DacCred,
 ) -> Result<PinnedPath, Errno> {
     let mut scoped = if flags.is_scoped() {
         Some(ScopedRaceGuard::begin(mounts)?)
@@ -439,12 +440,7 @@ pub(super) fn lookup_path_pinned(
                     return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
                 }
             };
-            if let Err(e) = crate::perm::DacCred::NO_DAC_CAPS.check_inode(
-                meta.mode,
-                meta.uid,
-                meta.gid,
-                crate::perm::MAY_EXEC,
-            ) {
+            if let Err(e) = cred.check_inode(meta.mode, meta.uid, meta.gid, crate::perm::MAY_EXEC) {
                 return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
             }
         }

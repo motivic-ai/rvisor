@@ -117,6 +117,31 @@ pub fn lookup_path(
     flags: LookupFlags,
     stats: Option<&WalkStats>,
 ) -> Result<PinnedPath, Errno> {
+    lookup_path_with_cred(
+        mounts,
+        thread,
+        root,
+        start,
+        path,
+        flags,
+        crate::perm::DacCred::NO_DAC_CAPS,
+        stats,
+    )
+}
+
+/// Resolve `path` starting from `start` (or `root` if absolute), checking intermediate
+/// directory search permissions against `cred` when [`LookupFlags::CHECK_DAC_SEARCH`] is set.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_path_with_cred(
+    mounts: &MountTable,
+    thread: &RegisteredThread,
+    root: PathHandle,
+    start: PathHandle,
+    path: &[u8],
+    flags: LookupFlags,
+    cred: crate::perm::DacCred,
+    stats: Option<&WalkStats>,
+) -> Result<PinnedPath, Errno> {
     validate_raw_path(path)?;
 
     let effective_root = if flags.contains(LookupFlags::SCOPED_IN_ROOT) {
@@ -156,7 +181,15 @@ pub fn lookup_path(
     if let Some(st) = stats {
         st.fallback_executed.fetch_add(1, Ordering::Relaxed);
     }
-    lookup_path_pinned(mounts, thread, effective_root, start, path, effective_flags)
+    lookup_path_pinned(
+        mounts,
+        thread,
+        effective_root,
+        start,
+        path,
+        effective_flags,
+        cred,
+    )
 }
 
 /// Resolve the parent directory and final component name of `path`.
@@ -183,6 +216,32 @@ pub fn lookup_parent_with_flags(
     extra_flags: LookupFlags,
     stats: Option<&WalkStats>,
 ) -> Result<ResolvedParent, Errno> {
+    lookup_parent_with_cred(
+        mounts,
+        thread,
+        root,
+        start,
+        path,
+        extra_flags,
+        crate::perm::DacCred::NO_DAC_CAPS,
+        stats,
+    )
+}
+
+/// Resolve the parent directory and final component name of `path`, checking intermediate
+/// and parent directory search permissions against `cred` when
+/// [`LookupFlags::CHECK_DAC_SEARCH`] is set.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_parent_with_cred(
+    mounts: &MountTable,
+    thread: &RegisteredThread,
+    root: PathHandle,
+    start: PathHandle,
+    path: &[u8],
+    extra_flags: LookupFlags,
+    cred: crate::perm::DacCred,
+    stats: Option<&WalkStats>,
+) -> Result<ResolvedParent, Errno> {
     validate_raw_path(path)?;
     let trailing_slash = path.ends_with(b"/");
     let trimmed = trim_trailing_slashes(path);
@@ -207,13 +266,14 @@ pub fn lookup_parent_with_flags(
     }
 
     let parent = match parent_slice {
-        Some(p) => lookup_path(
+        Some(p) => lookup_path_with_cred(
             mounts,
             thread,
             root,
             start,
             p,
             LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR | extra_flags,
+            cred,
             stats,
         )?,
         None => {
@@ -240,14 +300,7 @@ pub fn lookup_parent_with_flags(
             .get_fs_for_thread(thread, parent.mount)
             .ok_or(Errno::ENOENT)
             .and_then(|fs| fs.read_inode_meta(parent.inode))
-            .and_then(|m| {
-                crate::perm::DacCred::NO_DAC_CAPS.check_inode(
-                    m.mode,
-                    m.uid,
-                    m.gid,
-                    crate::perm::MAY_EXEC,
-                )
-            });
+            .and_then(|m| cred.check_inode(m.mode, m.uid, m.gid, crate::perm::MAY_EXEC));
         if let Err(e) = ok {
             mounts.unpin_path(thread, parent);
             return Err(e);

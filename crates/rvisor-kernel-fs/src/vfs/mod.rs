@@ -33,10 +33,11 @@ use crate::signalfd::SignalFdStore;
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats};
+use crate::watch::{FsWatchEventKind, FsWatchRegistry, join_watch_path};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
-use rvisor_kernel_core::kind::{FsContext, Mount};
+use rvisor_kernel_core::kind::{Dentry, FsContext, Mount};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, TableSet};
 use rvisor_kernel_task::{EpollWakeDrainer, TaskTables, WaitTable};
 use std::collections::HashMap;
@@ -61,6 +62,7 @@ pub struct Vfs {
     signalfds: Arc<SignalFdStore>,
     ptys: Arc<PtyRegistry>,
     locks: Arc<FileLocks>,
+    watches: Arc<FsWatchRegistry>,
     walk_stats: WalkStats,
     proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
     proc_processes: Arc<ProcProcessRegistry>,
@@ -124,6 +126,7 @@ impl Vfs {
         tasks.set_epoll_wake_drainer(Arc::downgrade(&epoll) as Weak<dyn EpollWakeDrainer>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
+        let watches = Arc::new(FsWatchRegistry::new());
 
         files.register_release_hook(Arc::clone(&epoll) as Arc<dyn FileReleaseHook>);
         files.register_release_hook(Arc::clone(&locks) as Arc<dyn FileReleaseHook>);
@@ -171,6 +174,7 @@ impl Vfs {
             signalfds,
             ptys,
             locks,
+            watches,
             walk_stats: WalkStats::default(),
             proc_memory: RwLock::new(None),
             proc_processes: ProcProcessRegistry::new(),
@@ -233,6 +237,12 @@ impl Vfs {
     #[inline]
     pub fn locks(&self) -> &Arc<FileLocks> {
         &self.locks
+    }
+
+    /// Sandbox-wide filesystem mutation watch registry.
+    #[inline]
+    pub fn watches(&self) -> &Arc<FsWatchRegistry> {
+        &self.watches
     }
 
     #[inline]
@@ -446,11 +456,12 @@ impl Vfs {
         path: &[u8],
         cred: DacCred,
     ) -> Result<(), Errno> {
-        let target = self.lookup_path(
+        let target = self.lookup_path_with_cred(
             thread,
             fs_ctx,
             path,
             LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR | cred.lookup_flags(),
+            cred,
         )?;
         if cred.needs_search_check() {
             let ok = self
@@ -762,6 +773,45 @@ impl Vfs {
             return Err(Errno::EACCES);
         }
         Ok(())
+    }
+
+    /// Emit a watch event for an existing `(mount, dentry)` if any watcher is active.
+    pub(super) fn emit_watch_dentry(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        dentry: Handle<Dentry>,
+        kind: FsWatchEventKind,
+        is_dir: bool,
+    ) {
+        if !self.watches.has_watchers() || !mount.is_valid() || !dentry.is_valid() {
+            return;
+        }
+        if let Some(path) = self.mounts.resolve_dentry_path(thread, mount, dentry) {
+            self.watches.emit(kind, path, None, is_dir);
+        }
+    }
+
+    /// Emit a watch event for `(parent_mount, parent_dentry)/child_name` if any watcher is active.
+    pub(super) fn emit_watch_parent_child(
+        &self,
+        thread: &RegisteredThread,
+        parent_mount: Handle<Mount>,
+        parent_dentry: Handle<Dentry>,
+        child_name: &[u8],
+        kind: FsWatchEventKind,
+        is_dir: bool,
+    ) {
+        if !self.watches.has_watchers() || !parent_mount.is_valid() || !parent_dentry.is_valid() {
+            return;
+        }
+        if let Some(parent_path) =
+            self.mounts
+                .resolve_dentry_path(thread, parent_mount, parent_dentry)
+        {
+            let full = join_watch_path(&parent_path, child_name);
+            self.watches.emit(kind, full, None, is_dir);
+        }
     }
 }
 

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod control;
 pub mod cpu_snapshot;
 pub mod direct;
+pub mod direct_fs;
 pub mod error;
 pub mod exec;
 pub mod fs_mount;

@@ -39,6 +39,7 @@ pub mod abi;
 pub mod attr;
 pub mod cgroupfs;
 pub mod devfs;
+pub mod direct_fs;
 pub mod epoll;
 pub mod eventfd;
 pub mod extentfs;
@@ -61,6 +62,7 @@ pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
 pub mod walk;
+pub mod watch;
 
 pub use abi::{
     AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, DT_BLK, DT_CHR, DT_DIR, DT_FIFO,
@@ -83,6 +85,11 @@ pub use cgroupfs::{
 pub use devfs::{
     CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_PTMX, CHAR_DEV_RANDOM, CHAR_DEV_TTY, CHAR_DEV_URANDOM,
     CHAR_DEV_ZERO, CharDevFileOps, DevFs, char_dev_for_rdev,
+};
+pub use direct_fs::{
+    DirectDirEntry, DirectFileKind, DirectFsHandle, DirectFsOptions, DirectMkdirOptions,
+    DirectMvOptions, DirectReadStream, DirectRmOptions, DirectStat, DirectWatchOptions,
+    DirectWriteOptions, DirectWriteStream,
 };
 pub use epoll::{
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLEXCLUSIVE,
@@ -171,5 +178,11 @@ pub use tmpfs::{
 };
 pub use vfs::Vfs;
 pub use walk::{
-    LookupFlags, ResolvedParent, WalkStats, lookup_parent, lookup_parent_with_flags, lookup_path,
+    LookupFlags, ResolvedParent, WalkStats, lookup_parent, lookup_parent_with_cred,
+    lookup_parent_with_flags, lookup_path, lookup_path_with_cred,
+};
+pub use watch::{
+    DEFAULT_WATCH_CAPACITY, FsWatchEvent, FsWatchEventKind, FsWatchRegistry, FsWatchSubscription,
+    MAX_WATCH_CAPACITY, MIN_WATCH_CAPACITY, WatchRecvError, join_watch_path, normalize_watch_path,
+    path_matches_watch,
 };

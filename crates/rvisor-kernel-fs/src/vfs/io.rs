@@ -8,6 +8,7 @@ use crate::ops::{
     CallerFile, FileKind, FileOpContext, FileOps, GuestMemoryIo, IoctlFileContext, MmapRequest,
     ReadinessListener,
 };
+use crate::watch::FsWatchEventKind;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::FileDescription;
@@ -138,7 +139,22 @@ impl Vfs {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.write(ctx, data)
+            let n = ops.write(ctx, data)?;
+            if n > 0
+                && self.watches.has_watchers()
+                && is_watchable_write_kind(ctx.kind)
+                && ctx.mount.is_valid()
+                && ctx.dentry.is_valid()
+            {
+                self.emit_watch_dentry(
+                    thread,
+                    ctx.mount,
+                    ctx.dentry,
+                    FsWatchEventKind::Modified,
+                    false,
+                );
+            }
+            Ok(n)
         })
     }
 
@@ -154,7 +170,22 @@ impl Vfs {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.pwrite(ctx, offset, data)
+            let n = ops.pwrite(ctx, offset, data)?;
+            if n > 0
+                && self.watches.has_watchers()
+                && is_watchable_write_kind(ctx.kind)
+                && ctx.mount.is_valid()
+                && ctx.dentry.is_valid()
+            {
+                self.emit_watch_dentry(
+                    thread,
+                    ctx.mount,
+                    ctx.dentry,
+                    FsWatchEventKind::Modified,
+                    false,
+                );
+            }
+            Ok(n)
         })
     }
 
@@ -633,4 +664,9 @@ impl Vfs {
     ) -> Result<Arc<FdTable>, Errno> {
         fd_table.clone_table(thread, &self.files)
     }
+}
+
+#[inline]
+pub(super) fn is_watchable_write_kind(kind: FileKind) -> bool {
+    matches!(kind, FileKind::REGULAR | FileKind::EXTENT_FILE) || kind.raw() >= FileKind::CUSTOM_BASE
 }

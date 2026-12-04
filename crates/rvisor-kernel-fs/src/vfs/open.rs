@@ -11,7 +11,8 @@ use crate::mount::PinnedPath;
 use crate::ops::FileKind;
 use crate::perm::{DacCred, MAY_EXEC, MAY_READ, MAY_WRITE};
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE};
-use crate::walk::{LookupFlags, lookup_parent_with_flags};
+use crate::walk::{LookupFlags, lookup_parent_with_cred};
+use crate::watch::FsWatchEventKind;
 use core::sync::atomic::Ordering;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
@@ -171,7 +172,20 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
-        match self.open_target(thread, fs_ctx, path, flags, mode_perms, DacCred::ROOT)? {
+        self.open_file_description_with_cred(thread, fs_ctx, path, flags, mode_perms, DacCred::ROOT)
+    }
+
+    /// Open `path` enforcing DAC permissions for `cred` and return a [`PinnedFile`].
+    pub fn open_file_description_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        flags: OpenFlags,
+        mode_perms: u32,
+        cred: DacCred,
+    ) -> Result<PinnedFile, Errno> {
+        match self.open_target(thread, fs_ctx, path, flags, mode_perms, cred)? {
             OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
             OpenTarget::Reopened(file) => Ok(file),
         }
@@ -205,7 +219,7 @@ impl Vfs {
                 const MAX_CREAT_RETRIES: usize = 64;
                 let mut resolved = None;
                 for _ in 0..MAX_CREAT_RETRIES {
-                    match self.lookup_path(thread, fs_ctx, path, follow_flags) {
+                    match self.lookup_path_with_cred(thread, fs_ctx, path, follow_flags, cred) {
                         Ok(existing) => {
                             resolved = Some(existing);
                             break;
@@ -232,12 +246,21 @@ impl Vfs {
                 }
                 match resolved {
                     Some(p) => p,
-                    None => self.lookup_path(thread, fs_ctx, path, follow_flags)?,
+                    None => self.lookup_path_with_cred(thread, fs_ctx, path, follow_flags, cred)?,
                 }
             }
         } else {
-            self.lookup_path(thread, fs_ctx, path, follow_flags)?
+            self.lookup_path_with_cred(thread, fs_ctx, path, follow_flags, cred)?
         };
+        if newly_created {
+            self.emit_watch_dentry(
+                thread,
+                target.mount,
+                target.dentry,
+                FsWatchEventKind::Created,
+                false,
+            );
+        }
         self.open_target_pinned(thread, fs_ctx, target, flags, cred, newly_created)
     }
 
@@ -389,6 +412,15 @@ impl Vfs {
                     self.unpin_path(thread, target);
                     return Err(e);
                 }
+            }
+            if !newly_created {
+                self.emit_watch_dentry(
+                    thread,
+                    target.mount,
+                    target.dentry,
+                    FsWatchEventKind::Modified,
+                    false,
+                );
             }
         }
 
@@ -563,13 +595,14 @@ impl Vfs {
         let mut symlink_depth = 0usize;
 
         let res = loop {
-            let rp = match lookup_parent_with_flags(
+            let rp = match lookup_parent_with_cred(
                 &self.mounts,
                 thread,
                 root.as_handle(),
                 cur_start.as_handle(),
                 &cur_path,
                 cred.lookup_flags(),
+                cred,
                 Some(&self.walk_stats),
             ) {
                 Ok(r) => r,

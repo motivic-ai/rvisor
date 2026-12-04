@@ -465,6 +465,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 pub struct RunningSandbox {
     pub(crate) executor: crate::exec::GuestExecutor,
     exec_manager: crate::exec::ExecManager,
+    direct_fs: crate::direct_fs::SandboxDirectFs,
     quiescence: Arc<QuiescenceDomain>,
     pool: Weak<ExtentPool>,
     guestfs: Arc<GuestFs>,
@@ -2066,6 +2067,23 @@ impl RunningSandbox {
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
         let pool_weak = Arc::downgrade(&pool);
+        let init_creds = tasks.task_credentials(&owner);
+        let default_direct_fs_cred = if init_creds.fsuid == 0 {
+            rvisor_kernel_fs::DacCred::from_caps_and_ids(
+                tasks.caps(owner.handle()),
+                init_creds.fsuid,
+                init_creds.fsgid,
+            )
+        } else {
+            rvisor_kernel_fs::DacCred {
+                fsuid: init_creds.fsuid,
+                fsgid: init_creds.fsgid,
+                cap_dac_override: false,
+                cap_dac_read_search: false,
+                cap_fowner: false,
+                cap_fsetid: false,
+            }
+        };
 
         // RAII guard ensuring that if `thread::Builder::spawn` fails before the closure
         // executes, all kernel objects (Task, ThreadGroup, AddressSpace, lazy FileContents,
@@ -2200,6 +2218,7 @@ impl RunningSandbox {
                     }
                     runner_exited.store(true, Ordering::Release);
                     close_teardown_gate(&runner_gate, &mut thread);
+                    fs.vfs().watches().close_all();
                     // Guest tasks are joined and live snapshots are blocked; export before
                     // teardown releases the page cache and overlay.
                     let root_export = if fs.export_root_at_exit()
@@ -2285,6 +2304,12 @@ impl RunningSandbox {
             Arc::clone(&exited),
         );
         let exec_manager = crate::exec::ExecManager::new(executor.clone());
+        let direct_fs = crate::direct_fs::SandboxDirectFs::new(
+            runner_kernel_weak.clone(),
+            Arc::clone(&quiescence),
+            Arc::clone(&teardown_gate),
+            default_direct_fs_cred,
+        );
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -2312,6 +2337,7 @@ impl RunningSandbox {
         let mut sandbox = Self {
             executor,
             exec_manager,
+            direct_fs,
             quiescence,
             pool: pool_weak,
             guestfs,
@@ -2368,6 +2394,12 @@ impl RunningSandbox {
         options: crate::exec::ExecStartOptions,
     ) -> Result<crate::exec::ExecHandle, crate::exec::ExecError> {
         self.exec_manager.start(request, options)
+    }
+
+    /// Zero-fork, in-process handle to this sandbox's live VFS (`read`, `write`, `stat`,
+    /// `ls`, `mkdir`, `rm`, `mv`, `watch`).
+    pub fn direct_fs(&self) -> crate::direct_fs::SandboxDirectFs {
+        self.direct_fs.clone()
     }
 
     /// Whether this sandbox has a warden-managed console terminal (`--tty`).
