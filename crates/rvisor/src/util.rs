@@ -1,11 +1,12 @@
 //! Shared internal helpers for `rvisor` (signal handling, bind-address normalization,
-//! and mode-`0600` atomic file writes over `rvisor_common::fs`).
+//! and mode-`0600` atomic file writes).
 
 use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Install process-wide Unix `SIGTERM` and `SIGINT` handlers that set the returned
 /// flag to `true`, allowing `rvisor` servers and local stacks to exit cleanly.
@@ -33,7 +34,8 @@ pub(crate) fn connect_addr_for_bind(addr: SocketAddr) -> SocketAddr {
 }
 
 /// Atomically write `content` to `path`, creating parent directories as needed and
-/// restricting permissions to `0o600` on Unix.
+/// creating the staging file directly with mode `0o600` on Unix (never unlinking a
+/// pre-existing file if `create_new` fails).
 pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -41,13 +43,37 @@ pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
     }
-    rvisor_common::fs::atomic_write_file(path, content.as_bytes())
-        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rvisor");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let failed = |e| format!("failed to write `{}`: {e}", tmp_path.display());
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to set permissions on `{}`: {e}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path).map_err(failed)?;
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(failed(e));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically move `{}`: {e}",
+            path.display()
+        ));
     }
     Ok(())
 }

@@ -1038,11 +1038,13 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-image",
  "rvisor-infra-ami",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]
@@ -1456,9 +1458,11 @@ name = "rvisor-sdk"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-common",
  "rvisor-protocol",
  "rvisor-rpc",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

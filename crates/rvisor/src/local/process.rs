@@ -20,9 +20,11 @@ pub struct TempDirGuard {
 
 impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
+        let base = std::env::temp_dir();
+        fs::create_dir_all(&base)?;
         let inner = tempfile::Builder::new()
             .prefix(&format!("{prefix}-"))
-            .tempdir()?;
+            .tempdir_in(&base)?;
         Ok(Self { inner })
     }
 
