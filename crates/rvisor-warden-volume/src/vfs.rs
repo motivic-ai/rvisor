@@ -2828,7 +2828,9 @@ mod tests {
                         })
                         .ok_or(VolumeClientError::NotFound(name))?;
                     st.inodes.remove(&child_ino);
-                    Ok(VolumeResponse::Unit)
+                    Ok(VolumeResponse::Unlinked {
+                        deleted_inode: child_ino,
+                    })
                 }
                 VolumeRequest::Getattr { inode } => {
                     let node = st
@@ -2893,28 +2895,67 @@ mod tests {
                         .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
                     let mut committed_versions = Vec::new();
                     for delta in deltas {
-                        let end = delta.file_offset.saturating_add(delta.len);
-                        if end > node.attr.size {
-                            node.attr.size = end;
+                        let d_start = delta.file_offset;
+                        let d_end = d_start.saturating_add(delta.len);
+                        if d_end > node.attr.size {
+                            node.attr.size = d_end;
                         }
-                        if let Some(existing) = node
-                            .extents
-                            .iter_mut()
-                            .find(|e| e.file_offset == delta.file_offset)
-                        {
-                            existing.len = delta.len;
-                            existing.backing = delta.backing;
-                            existing.version += 1;
-                            committed_versions.push((delta.file_offset, existing.version));
-                        } else {
-                            node.extents.push(crate::proto::Extent {
-                                file_offset: delta.file_offset,
-                                len: delta.len,
-                                backing: delta.backing,
-                                version: 1,
-                            });
-                            committed_versions.push((delta.file_offset, 1));
+                        let mut max_prev_ver = 0u64;
+                        let mut next_extents = Vec::with_capacity(node.extents.len() + 2);
+                        for existing in node.extents.drain(..) {
+                            let e_start = existing.file_offset;
+                            let e_end = e_start.saturating_add(existing.len);
+                            if e_end <= d_start || e_start >= d_end {
+                                next_extents.push(existing);
+                                continue;
+                            }
+                            max_prev_ver = max_prev_ver.max(existing.version);
+                            if e_start < d_start
+                                && let crate::proto::ExtentBacking::Blob(slice) = &existing.backing
+                            {
+                                let left_len = d_start - e_start;
+                                next_extents.push(crate::proto::Extent {
+                                    file_offset: e_start,
+                                    len: left_len,
+                                    backing: crate::proto::ExtentBacking::Blob(
+                                        crate::proto::BlobSlice {
+                                            blob_id: slice.blob_id,
+                                            offset: slice.offset,
+                                            len: left_len as u32,
+                                        },
+                                    ),
+                                    version: existing.version,
+                                });
+                            }
+                            if e_end > d_end
+                                && let crate::proto::ExtentBacking::Blob(slice) = &existing.backing
+                            {
+                                let right_rel = (d_end - e_start) as u32;
+                                let right_len = e_end - d_end;
+                                next_extents.push(crate::proto::Extent {
+                                    file_offset: d_end,
+                                    len: right_len,
+                                    backing: crate::proto::ExtentBacking::Blob(
+                                        crate::proto::BlobSlice {
+                                            blob_id: slice.blob_id,
+                                            offset: slice.offset + right_rel,
+                                            len: right_len as u32,
+                                        },
+                                    ),
+                                    version: existing.version,
+                                });
+                            }
                         }
+                        let new_ver = max_prev_ver + 1;
+                        next_extents.push(crate::proto::Extent {
+                            file_offset: d_start,
+                            len: delta.len,
+                            backing: delta.backing,
+                            version: new_ver,
+                        });
+                        next_extents.sort_by_key(|e| e.file_offset);
+                        node.extents = next_extents;
+                        committed_versions.push((d_start, new_ver));
                     }
                     node.attr.mtime_unix_ms = mtime_unix_ms.max(node.attr.mtime_unix_ms + 1);
                     Ok(VolumeResponse::Publish {
@@ -2973,15 +3014,21 @@ mod tests {
                         .get_mut(&old_parent)
                         .and_then(|d| d.children.remove(&old_name))
                         .ok_or(VolumeClientError::NotFound(old_name))?;
-                    st.inodes
+                    let replaced = st
+                        .inodes
                         .get_mut(&new_parent)
                         .unwrap()
                         .children
-                        .insert(new_name, src_ino);
+                        .insert(new_name, src_ino)
+                        .filter(|&r| r != src_ino);
+                    if let Some(r_ino) = replaced {
+                        st.inodes.remove(&r_ino);
+                    }
                     let src = st.inodes.get_mut(&src_ino).unwrap();
                     src.attr.parent = new_parent;
-                    Ok(VolumeResponse::Attr {
+                    Ok(VolumeResponse::Renamed {
                         attr: src.attr.clone(),
+                        replaced_inode: replaced,
                     })
                 }
                 VolumeRequest::AcquireDirLease {

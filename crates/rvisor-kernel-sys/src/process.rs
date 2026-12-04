@@ -1751,11 +1751,7 @@ struct VfsInterp<'a> {
 
 impl InterpResolver for VfsInterp<'_> {
     fn open_interp(&mut self, path: &[u8]) -> Result<ElfImage<'_>, Errno> {
-        if let Some(old) = self.file.take() {
-            old.close(self.vfs, self.thread);
-        }
-        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path, false)?;
-        Ok(self.file.insert(file).image())
+        self.open_interp_with_origin(path).map(|(img, _)| img)
     }
 
     fn open_interp_with_origin(

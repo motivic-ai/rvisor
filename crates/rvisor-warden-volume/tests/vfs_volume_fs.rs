@@ -19,12 +19,12 @@ use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
 };
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, DirBatchOp, DirEntry, DirLeaseEpoch, DirRecallOutcome, Extent,
-    ExtentConflictPolicy, ExtentDelta, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch,
-    LeaseMode, MountConfig, ROOT_INODE, RecallNotice, RecallOutcome, RecallReason, SessionId,
-    SharedVolumeMount, VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig,
-    VolumeFsHandle, VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope,
-    VolumeResponse, VolumeTransport,
+    BlobReader, BlobSlice, BlobUploader, DirBatchOp, DirEntry, DirLeaseEpoch, DirRecallOutcome,
+    Extent, ExtentBacking, ExtentConflictPolicy, ExtentDelta, ExternalExtentRef, FileKind,
+    HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, MountConfig, ROOT_INODE, RecallNotice,
+    RecallOutcome, RecallReason, SessionId, SharedVolumeMount, VOLUME_FILE_KIND, VolumeClientError,
+    VolumeFs, VolumeFsConfig, VolumeFsHandle, VolumeFsRegistry, VolumeId, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -294,20 +294,97 @@ impl MockVolumeState {
             .unwrap_or(0)
     }
 
+    fn slice_backing(
+        backing: &ExtentBacking,
+        rel_offset: u64,
+        new_len: u64,
+    ) -> Option<ExtentBacking> {
+        if new_len == 0 {
+            return None;
+        }
+        match backing {
+            ExtentBacking::Blob(slice) => {
+                let rel_u32 = u32::try_from(rel_offset).ok()?;
+                let len_u32 = u32::try_from(new_len).ok()?;
+                let new_off = slice.offset.checked_add(rel_u32)?;
+                if rel_u32.checked_add(len_u32)? > slice.len {
+                    return None;
+                }
+                Some(ExtentBacking::Blob(BlobSlice {
+                    blob_id: slice.blob_id,
+                    offset: new_off,
+                    len: len_u32,
+                }))
+            }
+            ExtentBacking::External(ext) => {
+                let new_off = ext.offset.checked_add(rel_offset)?;
+                if rel_offset.checked_add(new_len)? > ext.len {
+                    return None;
+                }
+                Some(ExtentBacking::External(ExternalExtentRef {
+                    grant_id: ext.grant_id,
+                    bucket: ext.bucket.clone(),
+                    key: ext.key.clone(),
+                    offset: new_off,
+                    len: new_len,
+                    pin: ext.pin.clone(),
+                }))
+            }
+        }
+    }
+
     fn apply_extent_delta(extents: &mut BTreeMap<u64, Extent>, delta: ExtentDelta) -> (u64, u64) {
-        let prev_ver = Self::extent_version_at(extents, delta.file_offset);
-        let new_ver = prev_ver + 1;
-        let off = delta.file_offset;
+        let d_start = delta.file_offset;
+        let d_end = d_start.saturating_add(delta.len);
+        let overlapping: Vec<u64> = extents
+            .iter()
+            .filter(|(_, e)| e.file_offset < d_end && e.file_offset + e.len > d_start)
+            .map(|(&k, _)| k)
+            .collect();
+
+        let mut max_prev_ver = 0u64;
+        let mut reinserts = Vec::new();
+        for k in overlapping {
+            let e = extents.remove(&k).expect("key collected from map");
+            max_prev_ver = max_prev_ver.max(e.version);
+            let e_start = e.file_offset;
+            let e_end = e_start.saturating_add(e.len);
+            if e_start < d_start
+                && let Some(left_backing) = Self::slice_backing(&e.backing, 0, d_start - e_start)
+            {
+                reinserts.push(Extent {
+                    file_offset: e_start,
+                    len: d_start - e_start,
+                    backing: left_backing,
+                    version: e.version,
+                });
+            }
+            if e_end > d_end
+                && let Some(right_backing) =
+                    Self::slice_backing(&e.backing, d_end - e_start, e_end - d_end)
+            {
+                reinserts.push(Extent {
+                    file_offset: d_end,
+                    len: e_end - d_end,
+                    backing: right_backing,
+                    version: e.version,
+                });
+            }
+        }
+        for r in reinserts {
+            extents.insert(r.file_offset, r);
+        }
+        let new_ver = max_prev_ver.saturating_add(1);
         extents.insert(
-            off,
+            d_start,
             Extent {
-                file_offset: delta.file_offset,
+                file_offset: d_start,
                 len: delta.len,
                 backing: delta.backing,
                 version: new_ver,
             },
         );
-        (off, new_ver)
+        (d_start, new_ver)
     }
 }
 
@@ -639,7 +716,9 @@ impl SharedMockVolumeServer {
                 p.attr.mtime_unix_ms = now;
                 st.inodes.remove(&child_ino);
                 st.file_leases.remove(&child_ino);
-                Ok(VolumeResponse::Unit)
+                Ok(VolumeResponse::Unlinked {
+                    deleted_inode: child_ino,
+                })
             }
 
             VolumeRequest::Rename {
@@ -693,8 +772,9 @@ impl SharedMockVolumeServer {
                 np.attr.mtime_unix_ms = now;
                 let src = st.inodes.get_mut(&src_ino).unwrap();
                 src.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: src.attr.clone(),
+                    replaced_inode: replaced.filter(|&r| r != src_ino),
                 })
             }
 

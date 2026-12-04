@@ -436,20 +436,33 @@ impl ProcVmaInfo {
 
     /// Convert a live [`NamedVmaInfo`] (plus live unlink status) into a [`ProcVmaInfo`] line.
     pub fn from_named_vma_info(named: &NamedVmaInfo, deleted: bool) -> Self {
+        Self::from_named_vma_info_with_path(named, deleted, None)
+    }
+
+    /// Convert a live [`NamedVmaInfo`] into a [`ProcVmaInfo`] line, optionally using a
+    /// freshly reconstructed `live_path` (e.g. after a `rename(2)`).
+    pub fn from_named_vma_info_with_path(
+        named: &NamedVmaInfo,
+        deleted: bool,
+        live_path: Option<&str>,
+    ) -> Self {
         let vma = &named.vma;
         if let Some(orig) = named.origin.as_deref() {
-            let pathname = if (orig.deleted || deleted) && !orig.path.ends_with(" (deleted)") {
-                format!("{} (deleted)", orig.path)
+            let base_path = live_path.unwrap_or(orig.path.as_ref());
+            let pathname = if (orig.deleted || deleted) && !base_path.ends_with(" (deleted)") {
+                format!("{base_path} (deleted)")
             } else {
-                orig.path.to_string()
+                base_path.to_string()
             };
-            return Self::from_vma_info(
+            let mut info = Self::from_vma_info(
                 vma,
                 major(orig.dev),
                 minor(orig.dev),
                 orig.ino,
                 Some(pathname),
             );
+            info.offset = vma.file_offset.saturating_add(orig.offset_bias);
+            return info;
         }
         let pseudo = match vma.kind {
             MappingKind::Brk => Some("[heap]".to_string()),
@@ -1159,25 +1172,41 @@ impl ProcContext {
         space.is_valid().then(|| memory.named_vmas(space))
     }
 
-    fn resolve_proc_vma(&self, thread: &RegisteredThread, named: &NamedVmaInfo) -> ProcVmaInfo {
-        let deleted = match named.origin.as_deref() {
-            Some(orig) if !orig.deleted && orig.mount.is_valid() && orig.dentry.is_valid() => self
-                .vfs
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some_and(|vfs| {
-                    vfs.is_dentry_unlinked(
-                        thread,
-                        orig.mount,
-                        orig.dentry,
-                        &orig.path,
-                        orig.dev,
-                        orig.ino,
-                    )
-                }),
-            _ => false,
+    fn resolve_proc_vma<'a>(
+        &self,
+        thread: &RegisteredThread,
+        named: &'a NamedVmaInfo,
+        cache: &mut HashMap<(u64, u64, &'a str), (bool, Option<String>)>,
+    ) -> ProcVmaInfo {
+        let (deleted, live_path) = match named.origin.as_deref() {
+            Some(orig) if orig.mount.is_valid() && orig.dentry.is_valid() => {
+                let key = (orig.dev, orig.ino, orig.path.as_ref());
+                let (del, path) = cache.entry(key).or_insert_with(|| {
+                    let Some(vfs) = self.vfs.as_ref().and_then(Weak::upgrade) else {
+                        return (orig.deleted, None);
+                    };
+                    let deleted = if orig.deleted {
+                        true
+                    } else {
+                        vfs.is_dentry_unlinked(
+                            thread,
+                            orig.mount,
+                            orig.dentry,
+                            &orig.path,
+                            orig.dev,
+                            orig.ino,
+                        )
+                    };
+                    let live_path =
+                        vfs.mounts()
+                            .resolve_dentry_path(thread, orig.mount, orig.dentry);
+                    (deleted, live_path)
+                });
+                (*del, path.as_deref())
+            }
+            _ => (false, None),
         };
-        ProcVmaInfo::from_named_vma_info(named, deleted)
+        ProcVmaInfo::from_named_vma_info_with_path(named, deleted, live_path)
     }
 
     fn vm_size_bytes(&self, thread: &RegisteredThread, pid: u32, info: &ProcProcessInfo) -> u64 {
@@ -1699,10 +1728,12 @@ impl ProcContext {
             return Err(Errno::ESRCH);
         }
         let vmas = match self.live_named_vmas(thread, pid) {
-            Some(live) => live
-                .iter()
-                .map(|named| self.resolve_proc_vma(thread, named))
-                .collect(),
+            Some(live) => {
+                let mut cache: HashMap<(u64, u64, &str), (bool, Option<String>)> = HashMap::new();
+                live.iter()
+                    .map(|named| self.resolve_proc_vma(thread, named, &mut cache))
+                    .collect()
+            }
             None => self.proc_info(pid).vmas,
         };
         for v in &vmas {
