@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
@@ -30,6 +31,7 @@ ring = { workspace = true }
 rvisor-infra-api = { workspace = true }
 rvisor-infra-log = { workspace = true }
 rvisor-kernel-net = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }

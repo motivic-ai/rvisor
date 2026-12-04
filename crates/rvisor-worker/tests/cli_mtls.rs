@@ -802,7 +802,7 @@ fn upgrade_handover_sock_mode_exchange_and_cleanup() {
                 blob_dir.to_str().unwrap(),
                 "--journal-dir",
                 journal_dir.to_str().unwrap(),
-                "--upgrade-handover-sock",
+                "--upgrade-handover-socket",
                 handover_sock.to_str().unwrap(),
             ])
             .stdin(Stdio::null())
@@ -1034,7 +1034,7 @@ fn cli_mtls_and_handover_fail_closed_negative_cases() {
             blob_str,
             "--journal-dir",
             journal_str,
-            "--upgrade-handover-sock",
+            "--upgrade-handover-socket",
             bad_handover.to_str().unwrap(),
         ],
         timeout,
@@ -1058,7 +1058,7 @@ fn cli_mtls_and_handover_fail_closed_negative_cases() {
             blob_str,
             "--journal-dir",
             journal_str,
-            "--upgrade-handover-sock",
+            "--upgrade-handover-socket",
             regular_file.to_str().unwrap(),
         ],
         timeout,

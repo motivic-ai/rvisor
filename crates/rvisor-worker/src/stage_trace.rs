@@ -4,6 +4,10 @@
 //! `<stage> <job_id> <unix_ns>` per call. Timestamps are `CLOCK_REALTIME`
 //! (`SystemTime`) so processes on one host share a clock. Unset, each call is one
 //! `OnceLock` load. Same format as `rvisor_infra_log::stage_trace`.
+//!
+//! Note: `rvisor-infra-log` is a dev-only dependency of `rvisor-worker`, so this
+//! tiny helper stays local for now; moving `stage_trace` into `rvisor-common` is
+//! a straightforward follow-up if more runtime crates adopt it.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
