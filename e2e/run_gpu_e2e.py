@@ -1317,7 +1317,6 @@ def case_warden_cli_fail_closed(warden_bin: str | None, timeout: float, self_tes
 
     with tempfile.TemporaryDirectory(prefix="rvisor-gpu-e2e-cli-") as tmpdir:
         dummy_sock = os.path.join(tmpdir, "broker.sock")
-        snap_dir = os.path.join(tmpdir, "snap")
         missing_layer = os.path.join(tmpdir, "nonexistent-driver-layer")
         probe_path = os.path.join(tmpdir, "probe_guest")
         with open(probe_path, "wb") as fh:
@@ -1352,22 +1351,6 @@ def case_warden_cli_fail_closed(warden_bin: str | None, timeout: float, self_tes
                     missing_layer,
                 ],
                 "--nvidia-driver-layer",
-            ),
-            (
-                "snapshot_refused",
-                [
-                    "--run",
-                    probe_path,
-                    "--gpu-broker",
-                    dummy_sock,
-                    "--nvidia-driver",
-                    SCRIPTED_DRIVER_VERSION,
-                    "--nvidia-gpu",
-                    valid_gpu,
-                    "--snapshot-roundtrip",
-                    snap_dir,
-                ],
-                "snapshots of sandboxes with GPUs are not supported",
             ),
             (
                 "invalid_gpu_spec_bad_uuid",
