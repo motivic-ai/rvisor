@@ -39,7 +39,9 @@ pub mod snapshot;
 pub mod transport;
 pub mod vfs;
 
-pub use cache::{ActiveFileLease, DirtyPage, DirtyRange, InodeCacheEntry, PAGE_SIZE};
+pub use cache::{
+    ActiveFileLease, CommittedExtent, DirtyPage, DirtyRange, InodeCacheEntry, PAGE_SIZE,
+};
 pub use dir_lease::{DirLeaseConfig, DirLeaseManager, MAX_SERVER_DIR_BATCH_OPS, SnapshotDirLease};
 pub use error::{VolumeClientError, wire_code};
 pub use locks::LocalLockTable;

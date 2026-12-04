@@ -23,8 +23,8 @@ use rvisor_infra_volume::{
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 use rvisor_ring::MemfdRegion;
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, FileKind, LockKind, LockResult, MountConfig, OpenFlags,
-    RelayVolumeTransport, SharedVolumeMount, VolumeClientError, wire_code,
+    BlobReader, BlobUploader, ExtentConflictPolicy, FileKind, LockKind, LockResult, MountConfig,
+    OpenFlags, RelayVolumeTransport, SharedVolumeMount, VolumeClientError, wire_code,
 };
 use rvisor_worker_pager::{
     PagerClient, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
@@ -1524,6 +1524,242 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     assert!(mount.readdir(dir_b.inode).unwrap().is_empty());
     let dir_b_attr = mount.getattr(dir_b.inode).unwrap();
     assert_eq!(dir_b_attr.nlink, 2);
+}
+
+#[test]
+fn oversized_extents_publish_and_readback_through_pager_relay() {
+    let tmp = TempDir::new("oversized-extents");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn real `rvisor-infra-volume` binary.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let vol_addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=")
+        .parse()
+        .expect("valid SocketAddr");
+
+    let vol_id = 2264u64;
+    let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig {
+                    tenant_id: 42,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 2. Start real `PagerDaemon` with `SocketVolumeRelayBackend` (120 KiB relay frame limit).
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+
+    let job_a = JobId::new(1, 22641);
+    let job_b = JobId::new(1, 22642);
+    for job in [job_a, job_b] {
+        pager
+            .register_sandbox(
+                SandboxRegistration::new(job, 42, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![vol_id]),
+            )
+            .unwrap();
+    }
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let make_mount = |job: JobId, policy: ExtentConflictPolicy| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job, &pager_sock).unwrap(),
+        ));
+        let tx_client = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(vol_id, move |vid, seq, frame| {
+            let mut c = tx_client.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        let blobs = Arc::new(PagerBlobBridge { client });
+        SharedVolumeMount::mount(
+            MountConfig::new(vol_id, job, PlacementEpoch(1)).with_extent_conflict_policy(policy),
+            transport,
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .expect("mount volume through pager relay")
+    };
+
+    let mount_a = make_mount(job_a, ExtentConflictPolicy::FailClosed);
+    let mount_b = make_mount(job_b, ExtentConflictPolicy::FailClosed);
+
+    // Case 1: 2,200-page contiguous leased create (coalesces to 2 blob-cap-bounded ExtentDeltas).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let contig_attr = mount_a
+        .create(ROOT_INODE, "contig_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_contig = mount_a
+        .open(contig_attr.inode, OpenFlags::WRITE_ONLY)
+        .unwrap();
+    let mut contig_data = vec![0u8; 2200 * 4096];
+    for (page, chunk) in contig_data.chunks_mut(4096).enumerate() {
+        chunk.fill((page % 251) as u8);
+    }
+    assert_eq!(
+        mount_a.write(h_contig, 0, &contig_data).unwrap(),
+        contig_data.len()
+    );
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount_a.close(h_contig).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let b_contig = mount_b.lookup(ROOT_INODE, "contig_2200.bin").unwrap();
+    assert_eq!(b_contig.size, contig_data.len() as u64);
+    let hb_contig = mount_b.open(b_contig.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(hb_contig, 0, contig_data.len()).unwrap(),
+        contig_data
+    );
+    mount_b.close(hb_contig).unwrap();
+    mount_b.release_idle_leases().unwrap();
+
+    // Case 2: 2,200-page sparse non-coalescible leased create + trailing truncate.
+    // Publish passes completely through the 120 KiB pager relay (empty CreateFile + frame-bounded
+    // continuation Publish RPCs + trailing Truncate, with 8 MiB blob upload batching).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let sparse_leased_attr = mount_a
+        .create(ROOT_INODE, "sparse_leased_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_sl = mount_a
+        .open(sparse_leased_attr.inode, OpenFlags::WRITE_ONLY)
+        .unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h_sl, off, &[(i % 241) as u8; 4096]).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 8192;
+    mount_a
+        .truncate(sparse_leased_attr.inode, trailing_size)
+        .unwrap();
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount_a.close(h_sl).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    // Verify all 2,200 sparse extents + trailing size on the real VolumeService and read back
+    // every extent's bytes through the real PagerDaemon blob store. (A 2,200-extent Getattr /
+    // LeaseGranted reply itself exceeds the 120 KiB relay reply ceiling, tracked separately.)
+    let verify_pager_blobs = PagerBlobBridge {
+        client: Arc::new(Mutex::new(
+            PagerClient::connect_unix(job_b, &pager_sock).unwrap(),
+        )),
+    };
+    let mut admin_session_client = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let admin_sid = match admin_session_client
+        .call(
+            0,
+            1,
+            VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                tenant_id: 42,
+                job_id: JobId::new(1, 22649),
+                placement_epoch: PlacementEpoch(1),
+                client_instance: 1,
+                held_leases: Vec::new(),
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("unexpected OpenSession response: {other:?}"),
+    };
+    let mut admin_seq = 2u64;
+    let mut verify_sparse_inode = |inode: u64, expected_size: u64, modulus: usize| {
+        let (attr, extents) = match admin_session_client
+            .call(admin_sid, admin_seq, VolumeRequest::Getattr { inode })
+            .unwrap()
+        {
+            VolumeResponse::Getattr { attr, extents } => (attr, extents),
+            other => panic!("unexpected Getattr response: {other:?}"),
+        };
+        admin_seq += 1;
+        assert_eq!(attr.size, expected_size);
+        assert_eq!(extents.len(), num_pages);
+        for (i, ext) in extents.iter().enumerate() {
+            assert_eq!(ext.file_offset, (i as u64) * 8192);
+            assert_eq!(ext.len, 4096);
+            match &ext.backing {
+                rvisor_infra_volume::proto::ExtentBacking::Blob(slice) => {
+                    let data = verify_pager_blobs
+                        .read_extent(&slice.blob_id, slice.offset, slice.len)
+                        .unwrap();
+                    assert_eq!(
+                        data,
+                        vec![(i % modulus) as u8; 4096],
+                        "sparse extent {i} bytes mismatch"
+                    );
+                }
+                other => panic!("expected Blob backing, got {other:?}"),
+            }
+        }
+    };
+    verify_sparse_inode(sparse_leased_attr.inode, trailing_size, 241);
+
+    // Case 3: 2,200-page sparse non-coalescible unleased `publish_dirty` (with expected_base_versions).
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    let sparse_unleased_attr = mount_a
+        .create(ROOT_INODE, "sparse_unleased_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_su = mount_a
+        .open(sparse_unleased_attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h_su, off, &[(i % 239) as u8; 4096]).unwrap();
+    }
+    assert_eq!(
+        mount_a.publish_dirty(sparse_unleased_attr.inode).unwrap(),
+        (num_pages * 4096) as u64
+    );
+    mount_a.close(h_su).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    verify_sparse_inode(sparse_unleased_attr.inode, last_dirty_end, 239);
+
+    drop(mount_b);
+    drop(mount_a);
+    pager.shutdown();
 }
 
 #[repr(C, align(4096))]

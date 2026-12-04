@@ -1031,6 +1031,53 @@ fn an_admission_or_a_ready_event_is_handled_after_the_exits_read_before_it() {
     });
 }
 
+#[test]
+fn a_ready_event_read_after_its_own_jobs_exit_does_not_mark_the_exited_job_ready() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_held_session(&shared, |peer, join, release| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        let job_id = jobs[0];
+        let sentinel_job = jobs[1];
+        let request = track_placement(&shared, &log, join, job_id);
+        let ready = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: request.request_id,
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "unix:///late-ready".into(),
+            },
+        });
+        // Queue job 0's exit ahead of a stale ready event for the same tracked job, followed
+        // by job 1's exit as a strict FIFO session-thread barrier: receiving job 1's ExitAck
+        // deterministically proves the session thread already handled job 0's ready event.
+        exit_report(peer, 10, job_id, join, join.worker_id);
+        write_worker_frame(peer, &ready, 11).unwrap();
+        exit_report(peer, 12, sentinel_job, join, join.worker_id);
+        renew(peer, join);
+        accepted(peer);
+
+        release();
+        exit_ack(peer, 10, job_id);
+        exit_ack(peer, 12, sentinel_job);
+
+        let status = log.wait_ready(job_id, 5_000);
+        assert!(
+            status.exit.is_some(),
+            "exit must be durably recorded: {status:?}"
+        );
+        assert!(
+            !status.ready,
+            "a ready event following the job's exit must not mark the exited job ready: {status:?}"
+        );
+        assert!(
+            status.control_endpoint.is_empty(),
+            "a ready event following the job's exit must not record a control_endpoint: {status:?}"
+        );
+    });
+}
+
 fn track_placement(
     shared: &SchedulerShared,
     log: &SharedShardLog,
