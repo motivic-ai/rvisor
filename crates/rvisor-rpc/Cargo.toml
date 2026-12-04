@@ -1,9 +1,11 @@
 [package]
 name = "rvisor-rpc"
+description = "Multiplexed binary RPC transport (RVRP) and schema code generator for rvisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true
