@@ -1239,6 +1239,101 @@ fn machine_x86_64_guest_sees_the_hypervisor_bit_and_the_kvm_signature() {
     });
 }
 
+/// Hardware PMU CPUID leaves and feature bits are masked out of Vivid x86-64 guests (#2847) so
+/// guest kernels do not program unsaved, host-microarchitecture-specific PMU MSRs across snapshots.
+#[test]
+fn machine_x86_64_guest_does_not_see_pmu_cpuid_leaves() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
+        // Query CPUID leaves 0x1 (ECX), 0xa (EAX|EBX|ECX|EDX), 0x8000_0001 (ECX), and
+        // 0x8000_0022 (EAX|EBX|ECX|EDX), emitting each 32-bit result to port 0x3f8.
+        let code: &[u8] = &[
+            // Leaf 0x0000_0001 -> out ECX
+            0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 0x0000_0001
+            0x66, 0x31, 0xc9, // xor ecx, ecx
+            0x0f, 0xa2, // cpuid
+            0x66, 0x89, 0xc8, // mov eax, ecx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+            // Leaf 0x0000_000a -> out EAX|EBX|ECX|EDX
+            0x66, 0xb8, 0x0a, 0x00, 0x00, 0x00, // mov eax, 0x0000_000a
+            0x66, 0x31, 0xc9, // xor ecx, ecx
+            0x0f, 0xa2, // cpuid
+            0x66, 0x09, 0xd8, // or eax, ebx
+            0x66, 0x09, 0xc8, // or eax, ecx
+            0x66, 0x09, 0xd0, // or eax, edx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+            // Leaf 0x8000_0001 -> out ECX
+            0x66, 0xb8, 0x01, 0x00, 0x00, 0x80, // mov eax, 0x8000_0001
+            0x66, 0x31, 0xc9, // xor ecx, ecx
+            0x0f, 0xa2, // cpuid
+            0x66, 0x89, 0xc8, // mov eax, ecx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+            // Leaf 0x8000_0022 -> out EAX|EBX|ECX|EDX
+            0x66, 0xb8, 0x22, 0x00, 0x00, 0x80, // mov eax, 0x8000_0022
+            0x66, 0x31, 0xc9, // xor ecx, ecx
+            0x0f, 0xa2, // cpuid
+            0x66, 0x09, 0xd8, // or eax, ebx
+            0x66, 0x09, 0xc8, // or eax, ecx
+            0x66, 0x09, 0xd0, // or eax, edx
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0x66, 0xef, // out dx, eax
+        ];
+        ram.write(0x1000, code).expect("ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: None,
+            },
+        )
+        .expect("set_boot_state");
+
+        let mut read_u32 = |label: &str| -> u32 {
+            note(label.into());
+            let VmExit::Pio {
+                port: 0x3f8,
+                size: 4,
+                write: true,
+                data,
+            } = machine.vcpus[0].run().expect(label)
+            else {
+                panic!("guest did not emit {label}");
+            };
+            u32::from_le_bytes(data)
+        };
+
+        let leaf1_ecx = read_u32("leaf 0x1 ECX");
+        let leaf0a_any = read_u32("leaf 0xa EAX|EBX|ECX|EDX");
+        let ext1_ecx = read_u32("leaf 0x8000_0001 ECX");
+        let ext22_any = read_u32("leaf 0x8000_0022 EAX|EBX|ECX|EDX");
+
+        assert_eq!(
+            leaf1_ecx & (1 << 15),
+            0,
+            "CPUID.1:ECX {leaf1_ecx:#010x} must mask PDCM"
+        );
+        assert_eq!(leaf0a_any, 0, "CPUID.0x0a must be zeroed");
+        assert_eq!(
+            ext1_ecx & ((1 << 23) | (1 << 24) | (1 << 28)),
+            0,
+            "CPUID.80000001H:ECX {ext1_ecx:#010x} must mask AMD PerfCtrExt* bits"
+        );
+        assert_eq!(ext22_any, 0, "CPUID.80000022H must be zeroed");
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
 fn copy_ram_bytes(ram: &GuestRam) -> Vec<u8> {
     let mut bytes = vec![0u8; ram.len() as usize];
     ram.read(0, &mut bytes).expect("ram.read all");

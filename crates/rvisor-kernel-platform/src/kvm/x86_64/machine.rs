@@ -18,11 +18,15 @@ use super::machine_state::{
 use super::uapi::{
     KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
     KVM_PIT_SPEAKER_DUMMY, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_TSS_ADDR, KvmDtable, KvmPitConfig, KvmRegs, KvmSegment, KvmSregs,
+    KVM_SET_TSS_ADDR, KvmCpuidEntry2, KvmDtable, KvmPitConfig, KvmRegs, KvmSegment, KvmSregs,
 };
 
+const CPUID_1_ECX_PDCM: u32 = 1 << 15;
 const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
+/// AMD extended performance-monitoring feature bits in `CPUID.80000001H:ECX`:
+/// `PerfCtrExtCore` (23), `PerfCtrExtNB` (24), and `PerfCtrExtL2I` (28).
+const CPUID_EXT1_ECX_PMU_MASK: u32 = (1 << 23) | (1 << 24) | (1 << 28);
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
@@ -156,6 +160,38 @@ const fn long_mode_tr_segment() -> KvmSegment {
     }
 }
 
+/// Adjust a Vivid x86-64 vCPU's CPUID table from `KVM_GET_SUPPORTED_CPUID`:
+/// - set per-vCPU APIC IDs (`0x0000_0001`, `0x0000_000b`, `0x0000_001f`) and hypervisor /
+///   TSC-deadline bits;
+/// - mask hardware PMU advertisement (Intel `0x0000_0001.ECX[PDCM]` + leaf `0x0000_000a`, AMD
+///   `0x8000_0001.ECX[PerfCtrExt*]` + leaf `0x8000_0022`) so guests do not program unsaved,
+///   host-dependent PMU MSRs across snapshots (#2847).
+fn configure_vcpu_cpuid(cpuid: &mut [KvmCpuidEntry2], vcpu_idx: u32, tsc_deadline: u32) {
+    for entry in cpuid {
+        match entry.function {
+            0x0000_0001 => {
+                entry.ebx = (entry.ebx & 0x00ff_ffff) | ((vcpu_idx & 0xff) << 24);
+                // KVM in Linux 6.1 and 6.6 leaves the hypervisor bit out of its supported
+                // set; without it a guest never looks for the KVM leaves.
+                entry.ecx = (entry.ecx & !CPUID_1_ECX_PDCM) | tsc_deadline | CPUID_1_ECX_HYPERVISOR;
+            }
+            0x0000_000a | 0x8000_0022 => {
+                entry.eax = 0;
+                entry.ebx = 0;
+                entry.ecx = 0;
+                entry.edx = 0;
+            }
+            0x0000_000b | 0x0000_001f => {
+                entry.edx = vcpu_idx;
+            }
+            0x8000_0001 => {
+                entry.ecx &= !CPUID_EXT1_ECX_PMU_MASK;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_boot_state(vcpu: &VcpuGuard<'_>, boot: &X86_64BootState) -> Result<(), PlatformError> {
     let mut sregs = KvmSregs::default();
     kvm_ioctl(vcpu.as_raw_fd(), KVM_GET_SREGS, (&raw mut sregs) as c_long)
@@ -280,20 +316,7 @@ impl MachineArch for X86_64 {
                 .map_err(errno_to_platform_error)?;
 
             let mut cpuid = supported_cpuid.clone();
-            for entry in &mut cpuid {
-                match entry.function {
-                    0x0000_0001 => {
-                        entry.ebx = (entry.ebx & 0x00ff_ffff) | ((i & 0xff) << 24);
-                        // KVM in Linux 6.1 and 6.6 leaves the hypervisor bit out of its supported
-                        // set; without it a guest never looks for the KVM leaves.
-                        entry.ecx |= tsc_deadline | CPUID_1_ECX_HYPERVISOR;
-                    }
-                    0x0000_000b | 0x0000_001f => {
-                        entry.edx = i;
-                    }
-                    _ => {}
-                }
-            }
+            configure_vcpu_cpuid(&mut cpuid, i, tsc_deadline);
             set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid)?;
 
             if i == 0 {
@@ -507,5 +530,81 @@ mod tests {
         assert_eq!(weak.strong_count(), 0);
 
         host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn configure_vcpu_cpuid_masks_pmu_and_sets_vcpu_fields() {
+        let mut entries = [
+            KvmCpuidEntry2 {
+                function: 0x0000_0001,
+                ebx: 0xff12_3456,
+                ecx: CPUID_1_ECX_PDCM | (1 << 20), // PDCM + SSE4.2
+                edx: 0x078b_fbff,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x0000_000a,
+                eax: 0x0730_0404,
+                ebx: 0x0000_007f,
+                ecx: 0x0000_000f,
+                edx: 0x0000_0603,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x0000_000b,
+                edx: 99,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x0000_001f,
+                edx: 99,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x8000_0001,
+                ecx: CPUID_EXT1_ECX_PMU_MASK | (1 << 22) | (1 << 0), // PMU bits + TopoExt + LAHF
+                edx: 0x2fd3_fbff,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x8000_0022,
+                eax: 0x0000_0003,
+                ebx: 0x0004_0006,
+                ecx: 0x0000_0001,
+                edx: 0x0000_0002,
+                ..Default::default()
+            },
+        ];
+
+        configure_vcpu_cpuid(&mut entries, 3, CPUID_1_ECX_TSC_DEADLINE);
+
+        assert_eq!(entries[0].ebx, 0x0312_3456);
+        assert_eq!(
+            entries[0].ecx,
+            (1 << 20) | CPUID_1_ECX_TSC_DEADLINE | CPUID_1_ECX_HYPERVISOR
+        );
+        assert_eq!(entries[0].ecx & CPUID_1_ECX_PDCM, 0);
+        assert_eq!(
+            (
+                entries[1].eax,
+                entries[1].ebx,
+                entries[1].ecx,
+                entries[1].edx
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(entries[2].edx, 3);
+        assert_eq!(entries[3].edx, 3);
+        assert_eq!(entries[4].ecx, (1 << 22) | (1 << 0));
+        assert_eq!(entries[4].edx, 0x2fd3_fbff);
+        assert_eq!(
+            (
+                entries[5].eax,
+                entries[5].ebx,
+                entries[5].ecx,
+                entries[5].edx
+            ),
+            (0, 0, 0, 0)
+        );
     }
 }
