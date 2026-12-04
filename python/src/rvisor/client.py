@@ -28,8 +28,14 @@ from .errors import (
     TunnelNotTokenAuthError,
     UnsupportedOperationError,
 )
+from .exec_handle import (
+    ExecHandle,
+    ExecStarted,
+    build_exec_start_payload,
+)
+from .fs import SandboxFs
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
-from .transport import HttpTransport, RawHttpResponse
+from .transport import HttpTransport, RawHttpResponse, StreamHttpResponse
 from .types import (
     AcmeChallenge,
     AliasBinding,
@@ -359,6 +365,69 @@ class Client(WorkflowsMixin):
         if not (200 <= resp.status < 300):
             self._raise_api_error(resp, path=path, is_exec=is_exec)
         return resp
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        idempotent: bool | None = None,
+        retry_on_fresh: bool = False,
+        is_exec: bool = False,
+    ) -> RawHttpResponse:
+        if self._transport is None:
+            raise ConfigurationError(
+                f"{method} {path} needs an HTTP API URL (RVISOR_API_URL); "
+                f"this client only has RVRP endpoint {self.base_url}"
+            )
+        resp = self._transport.request(
+            method,
+            path,
+            body=body,
+            headers=self._base_headers(
+                has_json_body=False,
+                extra=extra_headers,
+            ),
+            timeout=timeout,
+            idempotent=idempotent,
+            retry_on_fresh=retry_on_fresh,
+        )
+        if not (200 <= resp.status < 300):
+            self._raise_api_error(resp, path=path, is_exec=is_exec)
+        return resp
+
+    def _open_stream(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        is_exec: bool = False,
+    ) -> StreamHttpResponse:
+        if self._transport is None:
+            raise ConfigurationError(
+                f"{method} {path} needs an HTTP API URL (RVISOR_API_URL); "
+                f"this client only has RVRP endpoint {self.base_url}"
+            )
+        result = self._transport.open_stream(
+            method,
+            path,
+            body=body,
+            headers=self._base_headers(
+                has_json_body=False,
+                extra=extra_headers,
+            ),
+            timeout=timeout,
+        )
+        if isinstance(result, RawHttpResponse):
+            self._raise_api_error(result, path=path, is_exec=is_exec)
+            raise TransportError(f"unexpected HTTP {result.status} on stream {method} {path}")
+        return result
 
     @staticmethod
     def _decode_text(resp: RawHttpResponse) -> str:
@@ -1904,6 +1973,59 @@ class Client(WorkflowsMixin):
                 f"tunnel rotate response port {info.port} does not match requested port {validated_port}"
             )
         return info
+
+    def fs(self, job_id: str) -> SandboxFs:
+        """Construct a direct sandbox filesystem handle (`SandboxFs`) for `job_id`."""
+        return SandboxFs(self, job_id)
+
+    def exec_start(
+        self,
+        job_id: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout_ms: int | None = None,
+        stdin: str | None = None,
+        detached: bool = False,
+        stream: bool = False,
+        max_output_buffer_bytes: int | None = None,
+    ) -> ExecHandle:
+        """Start a managed background or streaming exec (`POST /v1/sandboxes/{job_id}/exec/start`)."""
+        jid = validate_job_id(job_id)
+        payload = build_exec_start_payload(
+            command,
+            env=env,
+            workdir=workdir,
+            timeout_ms=timeout_ms,
+            stdin=stdin,
+            detached=detached,
+            stream=stream,
+            max_output_buffer_bytes=max_output_buffer_bytes,
+        )
+        path = f"/v1/sandboxes/{jid}/exec/start"
+        resp = self._request(
+            "POST",
+            path,
+            json_body=payload,
+            idempotent=False,
+            is_exec=True,
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, Mapping):
+            raise TransportError("expected JSON object from POST /exec/start")
+        started = ExecStarted.from_dict(parsed)
+        return ExecHandle(
+            self,
+            jid,
+            started.exec_id,
+            pid=started.pid,
+            initial_state=started.state,
+        )
+
+    def exec_handle(self, job_id: str, exec_id: str) -> ExecHandle:
+        """Attach an `ExecHandle` to an existing `exec_id` on `job_id`."""
+        return ExecHandle(self, job_id, exec_id)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

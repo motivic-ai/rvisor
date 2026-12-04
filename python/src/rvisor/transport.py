@@ -27,7 +27,7 @@ import select
 import socket
 import threading
 import urllib.parse
-from typing import Mapping
+from typing import Iterator, Mapping
 
 from .errors import ConfigurationError, TransportError
 from .types import BINARY_VERSION_TAG, X_RVISOR_BINARY_VERSION_HEADER
@@ -89,6 +89,71 @@ class RawHttpResponse:
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
+
+
+class StreamHttpResponse:
+    """Closeable streaming HTTP/1.1 response returned by `HttpTransport.open_stream`."""
+
+    def __init__(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+    ) -> None:
+        self._conn = conn
+        self._resp = resp
+        self.status = resp.status
+        self.reason = resp.reason
+        self.headers = {k.lower(): v for k, v in resp.getheaders()}
+        self._closed = False
+
+    def header(self, name: str) -> str | None:
+        return self.headers.get(name.lower())
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._resp.close()
+        except OSError:
+            pass
+        try:
+            self._conn.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> StreamHttpResponse:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def iter_event_lines(self) -> Iterator[str]:
+        """Yield non-empty JSON payload lines from an NDJSON or SSE stream, closing on exit."""
+        try:
+            while not self._closed:
+                try:
+                    raw = self._resp.readline()
+                except (OSError, http.client.HTTPException) as exc:
+                    raise TransportError(f"HTTP stream read failed: {exc}") from exc
+                if not raw:
+                    break
+                try:
+                    line = raw.decode("utf-8", errors="strict").rstrip("\r\n").strip()
+                except UnicodeDecodeError as exc:
+                    raise TransportError(f"non-UTF-8 bytes in event stream: {exc}") from exc
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if payload:
+                        yield payload
+                    continue
+                if line.startswith(("event:", "id:", "retry:")):
+                    continue
+                yield line
+        finally:
+            self.close()
 
 
 class HttpTransport:
@@ -380,6 +445,87 @@ class HttpTransport:
         raise TransportError(
             f"HTTP {method_up} {target} failed on {self.base_url}: {last_exc}"
         )
+
+    def open_stream(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> StreamHttpResponse | RawHttpResponse:
+        """Open a streaming HTTP/1.1 response on a fresh connection outside the pool.
+
+        Returns `StreamHttpResponse` on HTTP 200, or `RawHttpResponse` (with connection closed)
+        on any non-200 status so callers can raise structured `ApiError`s.
+        """
+        method_up = method.strip().upper()
+        if not method_up or _has_illegal_ctrl(method_up) or any(c.isspace() for c in method_up):
+            raise ConfigurationError(f"invalid HTTP method {method!r}")
+
+        target = self._build_target(path)
+        req_timeout = self._timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        caller_headers = _validate_headers(headers)
+        lower_caller_keys = {k.lower() for k in caller_headers}
+        req_headers: dict[str, str] = {"Connection": "close"}
+        if "user-agent" not in lower_caller_keys:
+            req_headers["User-Agent"] = "rvisor-python-sdk/0.1.0"
+        if X_RVISOR_BINARY_VERSION_HEADER.lower() not in lower_caller_keys:
+            req_headers[X_RVISOR_BINARY_VERSION_HEADER] = BINARY_VERSION_TAG
+        req_headers.update(caller_headers)
+        req_headers["Connection"] = "close"
+
+        try:
+            conn = self._open_connection()
+        except TransportError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            raise TransportError(f"failed to connect to {self.base_url}: {exc}") from exc
+
+        try:
+            if conn.timeout != req_timeout:
+                conn.timeout = req_timeout
+            if conn.sock is not None and conn.sock.gettimeout() != req_timeout:
+                conn.sock.settimeout(req_timeout)
+            conn.request(method_up, target, body=body, headers=req_headers)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            raise TransportError(
+                f"HTTP {method_up} {target} failed on {self.base_url}: {exc}"
+            ) from exc
+        except BaseException:
+            conn.close()
+            raise
+
+        if resp.status != 200:
+            try:
+                raw_body = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                reason = resp.reason
+            except (OSError, http.client.HTTPException) as exc:
+                conn.close()
+                raise TransportError(
+                    f"HTTP {method_up} {target} error body read failed on {self.base_url}: {exc}"
+                ) from exc
+            finally:
+                resp.close()
+                conn.close()
+            return RawHttpResponse(
+                status=status,
+                reason=reason,
+                headers=resp_headers,
+                body=raw_body,
+            )
+
+        if timeout is None and conn.sock is not None:
+            try:
+                conn.sock.settimeout(None)
+            except OSError:
+                pass
+        return StreamHttpResponse(conn, resp)
 
     def upgrade(
         self,

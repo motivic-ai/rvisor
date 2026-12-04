@@ -12,6 +12,8 @@ use crate::client::errors::ensure_exec_success;
 use crate::client::{Client, append_tenant_query, ensure_success};
 use crate::console::{AttachOptions, CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput};
 use crate::error::{Error, Result};
+use crate::exec_handle::{ExecHandle, ExecStartRequest};
+use crate::fs::SandboxFs;
 use crate::http::HttpResponse;
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::rpc::{
@@ -115,6 +117,21 @@ impl<'a> Sandbox<'a> {
     /// Expose a sandbox TCP port via a tunnel (`PUT /v1/sandboxes/<id>/tunnels/<port>`).
     pub fn expose_port(&self, port: u16, auth: TunnelAuth) -> Result<TunnelInfo> {
         self.client.create_tunnel(self.id, port, auth)
+    }
+
+    /// Access direct sandbox filesystem operations (`sb.fs()`).
+    pub fn fs(&self) -> SandboxFs<'a> {
+        self.client.fs(self.id)
+    }
+
+    /// Start a managed background or streaming exec (`POST /v1/sandboxes/<id>/exec/start`).
+    pub fn exec_start(&self, req: &ExecStartRequest) -> Result<ExecHandle<'a>> {
+        self.client.exec_start(self.id, req)
+    }
+
+    /// Attach an [`ExecHandle`] to an existing `exec_id` on this sandbox.
+    pub fn exec_handle(&self, exec_id: impl Into<String>) -> Result<ExecHandle<'a>> {
+        self.client.exec_handle(self.id, exec_id)
     }
 }
 

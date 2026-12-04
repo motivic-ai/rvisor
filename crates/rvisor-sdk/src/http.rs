@@ -11,6 +11,7 @@ const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_POOL_SIZE: usize = 16;
 const READ_BUF_CAPACITY: usize = 8 * 1024;
@@ -455,6 +456,85 @@ impl HttpTransport {
         Ok(Ok((reader, resp)))
     }
 
+    /// Open a streaming HTTP/1.1 response on a fresh connection outside the pool.
+    ///
+    /// Returns `Ok(Ok(stream))` on HTTP 200, or `Ok(Err(resp))` for any non-200 response so
+    /// callers can route structured API errors through `ensure_success`.
+    pub(crate) fn request_stream(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<std::result::Result<HttpStreamReader, HttpResponse>> {
+        if path_and_query
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(Error::InvalidInput(
+                "request path contains invalid control characters".into(),
+            ));
+        }
+        for &(k, v) in extra_headers {
+            if k.bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b':' || b == 0)
+                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return Err(Error::InvalidInput(
+                    "request header contains invalid characters".into(),
+                ));
+            }
+        }
+
+        let target = self.base_url.join_path(path_and_query);
+        let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, "close");
+        let mut reader = self.connect_fresh()?;
+        reader.get_mut().write_all(&req_bytes)?;
+        let head = match read_http_head(&mut reader, false) {
+            Ok(h) => h,
+            Err(ExchangeError::Fatal(err)) => return Err(err),
+            Err(ExchangeError::RetryableStale) => {
+                return Err(Error::Transport(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed connection before sending response",
+                )));
+            }
+        };
+
+        if head.status != 200 {
+            let body = read_http_body(&mut reader, method, &head).map_err(|e| match e {
+                ExchangeError::Fatal(err) => err,
+                ExchangeError::RetryableStale => Error::Transport(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed connection before sending response",
+                )),
+            })?;
+            return Ok(Err(HttpResponse {
+                status: head.status,
+                headers: head.headers,
+                body,
+            }));
+        }
+
+        // Long-lived event streams (watch, exec/stream) may stay idle between events.
+        reader.get_ref().set_read_timeout(None)?;
+        let stream_body = if head.is_chunked {
+            HttpStreamBody::Chunked {
+                reader,
+                remaining_in_chunk: 0,
+                eof: false,
+            }
+        } else if let Some(len) = head.content_length {
+            HttpStreamBody::ContentLength {
+                reader,
+                remaining: len,
+            }
+        } else {
+            HttpStreamBody::CloseDelimited { reader }
+        };
+        Ok(Ok(HttpStreamReader::new(stream_body)))
+    }
+
     fn build_request_bytes(
         &self,
         method: &str,
@@ -465,24 +545,32 @@ impl HttpTransport {
     ) -> Vec<u8> {
         let body_bytes = body.unwrap_or(&[]);
         let mut buf = Vec::with_capacity(256 + body_bytes.len());
-        let _ = write!(
-            buf,
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: rvisor-sdk/0.1.0\r\n",
-            self.base_url.host_header
-        );
-        if let Some(ref key) = self.api_key {
-            let _ = write!(buf, "Authorization: Bearer {key}\r\n");
-        }
+        let mut has_accept = false;
         let mut has_content_type = false;
         let mut has_binary_version = false;
-        for &(k, v) in extra_headers {
-            if k.eq_ignore_ascii_case("content-type") {
+        for &(k, _) in extra_headers {
+            if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            } else if k.eq_ignore_ascii_case("content-type") {
                 has_content_type = true;
             } else if k
                 .eq_ignore_ascii_case(rvisor_protocol::constraints::X_RVISOR_BINARY_VERSION_HEADER)
             {
                 has_binary_version = true;
             }
+        }
+        let _ = write!(
+            buf,
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rvisor-sdk/0.1.0\r\n",
+            self.base_url.host_header
+        );
+        if !has_accept {
+            buf.extend_from_slice(b"Accept: application/json\r\n");
+        }
+        if let Some(ref key) = self.api_key {
+            let _ = write!(buf, "Authorization: Bearer {key}\r\n");
+        }
+        for &(k, v) in extra_headers {
             let _ = write!(buf, "{k}: {v}\r\n");
         }
         if !has_binary_version {
@@ -660,11 +748,221 @@ fn read_exact_incremental<R: BufRead>(
     Ok(())
 }
 
-fn read_http_response<R: BufRead>(
+enum HttpStreamBody {
+    Chunked {
+        reader: BufReader<TcpStream>,
+        remaining_in_chunk: usize,
+        eof: bool,
+    },
+    ContentLength {
+        reader: BufReader<TcpStream>,
+        remaining: usize,
+    },
+    CloseDelimited {
+        reader: BufReader<TcpStream>,
+    },
+}
+
+impl Read for HttpStreamBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Chunked {
+                reader,
+                remaining_in_chunk,
+                eof,
+            } => {
+                if *eof {
+                    return Ok(0);
+                }
+                if *remaining_in_chunk == 0 {
+                    let mut line = Vec::with_capacity(64);
+                    let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading HTTP chunk size",
+                        ));
+                    }
+                    let size_line = std::str::from_utf8(trim_crlf(&line)).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP chunk size line")
+                    })?;
+                    let hex_part = size_line
+                        .split_once(';')
+                        .map_or(size_line, |(h, _)| h)
+                        .trim();
+                    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid HTTP chunk size `{hex_part}`"),
+                        ));
+                    }
+                    let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid HTTP chunk size `{hex_part}`"),
+                        )
+                    })?;
+                    if chunk_len == 0 {
+                        let mut trailer_lines = 0usize;
+                        loop {
+                            line.clear();
+                            let tn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+                            if tn == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF while reading chunked trailer terminator",
+                                ));
+                            }
+                            if trim_crlf(&line).is_empty() {
+                                break;
+                            }
+                            trailer_lines += 1;
+                            if trailer_lines > MAX_HEADER_COUNT {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "too many HTTP chunk trailers",
+                                ));
+                            }
+                        }
+                        *eof = true;
+                        return Ok(0);
+                    }
+                    *remaining_in_chunk = chunk_len;
+                }
+
+                let to_read = buf.len().min(*remaining_in_chunk);
+                let n = reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated HTTP chunk payload",
+                    ));
+                }
+                *remaining_in_chunk -= n;
+                if *remaining_in_chunk == 0 {
+                    let mut crlf = [0u8; 2];
+                    reader.read_exact(&mut crlf[..1]).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("missing line ending after HTTP chunk: {e}"),
+                        )
+                    })?;
+                    if crlf[0] == b'\r' {
+                        reader.read_exact(&mut crlf[1..2]).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("missing LF after CR in HTTP chunk: {e}"),
+                            )
+                        })?;
+                        if crlf[1] != b'\n' {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "malformed CRLF terminator after HTTP chunk",
+                            ));
+                        }
+                    } else if crlf[0] != b'\n' {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing CRLF terminator after HTTP chunk payload",
+                        ));
+                    }
+                }
+                Ok(n)
+            }
+            Self::ContentLength { reader, remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let to_read = buf.len().min(*remaining);
+                let n = reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated HTTP response body",
+                    ));
+                }
+                *remaining -= n;
+                Ok(n)
+            }
+            Self::CloseDelimited { reader } => reader.read(buf),
+        }
+    }
+}
+
+/// Line-oriented NDJSON / SSE stream reader over an HTTP/1.1 response body.
+pub(crate) struct HttpStreamReader {
+    reader: BufReader<HttpStreamBody>,
+    line_buf: Vec<u8>,
+    finished: bool,
+}
+
+impl HttpStreamReader {
+    fn new(body: HttpStreamBody) -> Self {
+        Self {
+            reader: BufReader::with_capacity(READ_BUF_CAPACITY, body),
+            line_buf: Vec::with_capacity(256),
+            finished: false,
+        }
+    }
+
+    /// Read the next non-empty JSON payload line from an NDJSON or SSE stream.
+    ///
+    /// Skips blank lines, SSE comments (`:...`), and SSE control fields (`event:`, `id:`,
+    /// `retry:`), strips `data:` prefixes, and flushes any trailing line without `\n` at EOF.
+    pub(crate) fn next_event_line(&mut self) -> Result<Option<String>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            self.line_buf.clear();
+            let n = read_line_limited(&mut self.reader, &mut self.line_buf, MAX_STREAM_LINE_BYTES)
+                .map_err(map_line_io_err)?;
+            if n == 0 {
+                self.finished = true;
+                return Ok(None);
+            }
+            let raw = std::str::from_utf8(trim_crlf(&self.line_buf))
+                .map_err(|e| Error::Protocol(format!("non-UTF-8 event stream line: {e}")))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                let payload = rest.trim();
+                if payload.is_empty() {
+                    continue;
+                }
+                return Ok(Some(payload.to_owned()));
+            }
+            if trimmed.starts_with("event:")
+                || trimmed.starts_with("id:")
+                || trimmed.starts_with("retry:")
+            {
+                continue;
+            }
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+}
+
+struct HttpHead {
+    http_minor: u8,
+    status: u16,
+    headers: Vec<(String, String)>,
+    is_chunked: bool,
+    has_transfer_encoding: bool,
+    content_length: Option<usize>,
+    conn_close: bool,
+    conn_keep_alive: bool,
+}
+
+fn read_http_head<R: BufRead>(
     reader: &mut R,
-    method: &str,
     retryable: bool,
-) -> std::result::Result<(HttpResponse, bool), ExchangeError> {
+) -> std::result::Result<HttpHead, ExchangeError> {
     let mut line = Vec::with_capacity(128);
     let mut first_read = true;
     let mut interim_count = 0usize;
@@ -794,27 +1092,32 @@ fn read_http_response<R: BufRead>(
         }
     }
 
-    let mut can_reuse = if http_minor >= 1 {
-        !conn_close
-    } else {
-        conn_keep_alive && !conn_close
-    };
+    Ok(HttpHead {
+        http_minor,
+        status,
+        headers,
+        is_chunked,
+        has_transfer_encoding,
+        content_length,
+        conn_close,
+        conn_keep_alive,
+    })
+}
 
-    // Never reuse a connection where both Transfer-Encoding and Content-Length appeared,
-    // or where protocol switching (101) occurred.
-    if (has_transfer_encoding && content_length.is_some()) || status == 101 {
-        can_reuse = false;
-    }
-
-    let body = if method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || status == 204
-        || status == 304
+fn read_http_body<R: BufRead>(
+    reader: &mut R,
+    method: &str,
+    head: &HttpHead,
+) -> std::result::Result<Vec<u8>, ExchangeError> {
+    if method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&head.status)
+        || head.status == 204
+        || head.status == 304
     {
-        Vec::new()
-    } else if is_chunked {
-        read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES).map_err(ExchangeError::Fatal)?
-    } else if let Some(len) = content_length {
+        Ok(Vec::new())
+    } else if head.is_chunked {
+        read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES).map_err(ExchangeError::Fatal)
+    } else if let Some(len) = head.content_length {
         if len > MAX_RESPONSE_BODY_BYTES {
             return Err(ExchangeError::Fatal(Error::Protocol(format!(
                 "HTTP response body length {len} exceeds maximum {MAX_RESPONSE_BODY_BYTES}"
@@ -823,10 +1126,8 @@ fn read_http_response<R: BufRead>(
         let mut body = Vec::new();
         read_exact_incremental(reader, &mut body, len, "HTTP response body")
             .map_err(ExchangeError::Fatal)?;
-        body
+        Ok(body)
     } else {
-        // Close-delimited body: read until EOF and mark non-reusable.
-        can_reuse = false;
         let mut body = Vec::new();
         let mut limited = reader.take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
         limited
@@ -837,13 +1138,44 @@ fn read_http_response<R: BufRead>(
                 "close-delimited HTTP response body exceeded maximum {MAX_RESPONSE_BODY_BYTES} bytes"
             ))));
         }
-        body
+        Ok(body)
+    }
+}
+
+fn read_http_response<R: BufRead>(
+    reader: &mut R,
+    method: &str,
+    retryable: bool,
+) -> std::result::Result<(HttpResponse, bool), ExchangeError> {
+    let head = read_http_head(reader, retryable)?;
+    let mut can_reuse = if head.http_minor >= 1 {
+        !head.conn_close
+    } else {
+        head.conn_keep_alive && !head.conn_close
     };
+
+    // Never reuse a connection where both Transfer-Encoding and Content-Length appeared,
+    // or where protocol switching (101) occurred.
+    if (head.has_transfer_encoding && head.content_length.is_some()) || head.status == 101 {
+        can_reuse = false;
+    }
+
+    let is_close_delimited = !method.eq_ignore_ascii_case("HEAD")
+        && !(100..200).contains(&head.status)
+        && head.status != 204
+        && head.status != 304
+        && !head.is_chunked
+        && head.content_length.is_none();
+    if is_close_delimited {
+        can_reuse = false;
+    }
+
+    let body = read_http_body(reader, method, &head)?;
 
     Ok((
         HttpResponse {
-            status,
-            headers,
+            status: head.status,
+            headers: head.headers,
             body,
         },
         can_reuse,
