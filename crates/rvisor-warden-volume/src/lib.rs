@@ -27,6 +27,7 @@
 //!   serialization, `restore_resume` keeping leases, and `restore_clone` stripping leases
 //!   while preserving strict base-extent version guards.
 
+pub mod bucket;
 pub mod cache;
 pub mod dir_lease;
 pub mod error;
@@ -39,6 +40,13 @@ pub mod snapshot;
 pub mod transport;
 pub mod vfs;
 
+pub use bucket::{
+    BUCKET_FILE_KIND, BUCKET_MOUNT_SNAPSHOT_MAGIC, BUCKET_MOUNT_SNAPSHOT_VERSION, BucketBackend,
+    BucketError, BucketFs, BucketFsConfig, BucketFsHandle, BucketFsRegistry, BucketFsStats,
+    BucketListEntry, BucketListPage, BucketMountSnapshot, BucketObjectMeta, BucketPin,
+    BucketSnapshotError, DEFAULT_BUCKET_FS_TYPE, DEFAULT_BUCKET_METADATA_TTL, MemoryBucketBackend,
+    ResolvedBucketRange, StagedWriteHandle, normalize_bucket_prefix,
+};
 pub use cache::{
     ActiveFileLease, CommittedExtent, DirtyPage, DirtyRange, InodeCacheEntry, PAGE_SIZE,
 };

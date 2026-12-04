@@ -15,9 +15,9 @@ rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 
