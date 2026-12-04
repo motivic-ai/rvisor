@@ -756,6 +756,7 @@ impl TaskTables {
                 ExitStatus::RawWstatus(raw) => raw,
             };
             a.exit_code.store(code_val, Ordering::Release);
+            a.ptrace_resume_sig.store(0, Ordering::Release);
             a.state_flags.store(TASK_FLAG_EXITING, Ordering::SeqCst);
         }
 
@@ -2027,6 +2028,10 @@ impl TaskTables {
                     } else {
                         tg_guard.read(&self.tg_tasks).len().saturating_sub(1)
                     };
+                    if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                        a.stop_task
+                            .store(task.unwrap_or(Handle::INVALID), Ordering::Release);
+                    }
                     let st = tg_guard.write(&self.tg_sig_state);
                     st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
                     st.stop_signal = stop_sig;
@@ -2058,6 +2063,9 @@ impl TaskTables {
             .tg_signal_lock
             .write(&self.thread_groups, tg)
             .is_some_and(|mut tg_guard| {
+                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                    a.stop_task.store(Handle::INVALID, Ordering::Release);
+                }
                 let st = tg_guard.write(&self.tg_sig_state);
                 let prev = st.stopped & GROUP_STOPPED != 0;
                 st.stopped = 0;
@@ -2828,14 +2836,14 @@ impl TaskTables {
     }
 
     /// `ptrace(PTRACE_CONT | PTRACE_DETACH)`: resume a stopped tracee, optionally
-    /// delivering `sig` (or detaching when `detach == true`).
+    /// substituting `sig` on the trapped thread (or detaching when `detach == true`).
     pub fn ptrace_cont(
         &self,
         tracer: Handle<ThreadGroup>,
         target: Handle<ThreadGroup>,
         sig: i32,
         detach: bool,
-        thread: &RegisteredThread,
+        _thread: &RegisteredThread,
     ) -> Result<(), Errno> {
         if sig != 0 && !is_valid_signal(sig) {
             return Err(Errno::EIO);
@@ -2857,24 +2865,23 @@ impl TaskTables {
                 st.stop_event = 0;
             }
         }
-        if sig == SIGCONT {
-            let _ = self.queue_tracer_signal(target, sig, thread);
-            self.ptrace_resume_group(target);
-        } else {
-            let tasks_to_wake = self.ptrace_clear_group_stop(target);
-            if sig != 0 {
-                let _ = self.queue_tracer_signal(target, sig, thread);
-            }
-            for t in tasks_to_wake {
-                self.waiters.wake_event(t);
-            }
+        let tasks_to_wake = self.ptrace_clear_group_stop(target, sig);
+        for t in tasks_to_wake {
+            self.waiters.wake_event(t);
         }
         Ok(())
     }
 
     /// Clear a ptrace-stopped group's stop state, per-task stop-participation
     /// marks, and synthetic sibling `SIGSTOP`s without waking the threads yet.
-    fn ptrace_clear_group_stop(&self, tg: Handle<ThreadGroup>) -> Vec<Handle<Task>> {
+    /// When `substitute_sig != 0`, records it on the trapped task under
+    /// `tg_signal_lock` before clearing `GROUP_STOPPED` so the tracee substitutes
+    /// it on exit from the stop.
+    fn ptrace_clear_group_stop(
+        &self,
+        tg: Handle<ThreadGroup>,
+        substitute_sig: i32,
+    ) -> Vec<Handle<Task>> {
         let mut pt_guard = self.process_tree_lock.write();
         if let Some(lc) = self
             .tg_lifecycle
@@ -2884,6 +2891,26 @@ impl TaskTables {
             lc.wait_event_flags &= !WAIT_EVENT_STOPPED;
         }
         if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            let stop_task = self
+                .tg_atomics
+                .get_guarded(&self.thread_groups, tg)
+                .map_or(Handle::INVALID, |a| {
+                    a.stop_task.swap(Handle::INVALID, Ordering::AcqRel)
+                });
+            if substitute_sig != 0 {
+                let target_task = if stop_task.is_valid()
+                    && self.task_tg_owner.owner_of(&self.tasks, stop_task) == Some(tg)
+                {
+                    stop_task
+                } else {
+                    tg_guard.read(&self.tg_tasks).head
+                };
+                if target_task.is_valid()
+                    && let Some(a) = self.task_atomics.get_guarded(&self.tasks, target_task)
+                {
+                    a.ptrace_resume_sig.store(substitute_sig, Ordering::Release);
+                }
+            }
             let st = tg_guard.write(&self.tg_sig_state);
             st.stopped = 0;
             st.stop_signal = 0;
@@ -2905,7 +2932,7 @@ impl TaskTables {
 
     /// Resume a ptrace-stopped group without emitting a `WCONTINUED` event.
     pub(crate) fn ptrace_resume_group(&self, tg: Handle<ThreadGroup>) {
-        let tasks_to_wake = self.ptrace_clear_group_stop(tg);
+        let tasks_to_wake = self.ptrace_clear_group_stop(tg, 0);
         for t in tasks_to_wake {
             self.waiters.wake_event(t);
         }

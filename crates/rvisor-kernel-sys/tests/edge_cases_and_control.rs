@@ -2366,3 +2366,193 @@ fn run_loop_imprecise_accerr_retries_stale_fault_and_delivers_genuine_sigsegv() 
         env.teardown();
     }
 }
+
+/// Issue #2544: `deliver_ptrace_substitute_signal` delivers unblocked
+/// substitute signals directly according to disposition (ignored `SIGTSTP`,
+/// caught `SIGCONT` even if `SIGTSTP` arrives afterwards, fatal `SIGTERM`,
+/// stop `SIGSTOP`) without job-control generation side effects, and requeues
+/// blocked substitute signals thread-directed with full job-control side effects.
+#[test]
+fn ptrace_substitute_signal_direct_delivery_and_blocked_requeue() {
+    use rvisor_kernel_abi::signal::{SIG_IGN, SIGCONT, SIGSTOP, SIGTSTP};
+    use rvisor_kernel_sys::deliver_ptrace_substitute_signal;
+    use rvisor_kernel_task::{ForkOptions, GroupStop};
+
+    let env = TestKernelEnv::new_stub();
+    let tracer_tg = env.thread_group;
+    let mut child = env
+        .tasks
+        .fork_process(env.owner_ref(), ForkOptions::default(), &env.thread)
+        .unwrap();
+    let child_tg = child.thread_group;
+    // Map a guest stack so caught-signal sigframe copy_out succeeds.
+    env.mm
+        .map_stack(
+            &env.thread,
+            env.as_handle,
+            ARM64_LAYOUT.default_stack_top,
+            DEFAULT_STACK_SIZE,
+        )
+        .unwrap();
+    {
+        let g = env.tasks.general_regs_mut(&mut child.owner);
+        g.sp = ARM64_LAYOUT.default_stack_top - 64;
+        g.pc = 0x40_1000;
+    }
+    env.tasks.ptrace_traceme(child_tg).unwrap();
+
+    let enter_and_cont = |tasks: &rvisor_kernel_task::TaskTables,
+                          sig: i32,
+                          thread: &rvisor_kernel_table::RegisteredThread| {
+        let trap = tasks.ptrace_prepare_exec_stop(child_tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(child_tg, child.task, trap, false, thread),
+            GroupStop::Started
+        );
+        tasks
+            .ptrace_cont(tracer_tg, child_tg, sig, false, thread)
+            .unwrap();
+    };
+
+    // 1. Ignored, unblocked SIGTSTP with SIGCONT pending: dropped directly, SIGCONT preserved.
+    let ignore = KernelSigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    env.tasks
+        .sigaction(child_tg, SIGTSTP, Some(ignore), &env.thread)
+        .unwrap();
+    env.tasks
+        .set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
+    env.tasks
+        .queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &env.thread)
+        .unwrap();
+    enter_and_cont(&env.tasks, SIGTSTP, &env.thread);
+    let res = deliver_ptrace_substitute_signal(
+        &env.mm,
+        &env.tasks,
+        &mut child.owner,
+        child_tg,
+        env.as_handle,
+        &env.thread,
+        None,
+    );
+    assert_eq!(res, SignalDeliveryResult::None);
+    assert!(
+        env.tasks
+            .pending_signals(&child.owner, &env.thread)
+            .contains(SIGCONT),
+        "ignored unblocked substitute SIGTSTP must not discard pending SIGCONT"
+    );
+
+    // 2. Blocked SIGTSTP with SIGCONT pending: requeued privately, discards SIGCONT.
+    env.tasks.set_blocked_mask(
+        &mut child.owner,
+        SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP)),
+    );
+    enter_and_cont(&env.tasks, SIGTSTP, &env.thread);
+    let res = deliver_ptrace_substitute_signal(
+        &env.mm,
+        &env.tasks,
+        &mut child.owner,
+        child_tg,
+        env.as_handle,
+        &env.thread,
+        None,
+    );
+    assert_eq!(res, SignalDeliveryResult::None);
+    let pend = env.tasks.pending_signals(&child.owner, &env.thread);
+    assert!(pend.contains(SIGTSTP));
+    assert!(!pend.contains(SIGCONT));
+
+    // 3. Caught, unblocked SIGCONT: delivered directly to handler even if a stop signal
+    //    is generated after PTRACE_CONT before delivery.
+    let cont_handler = 0x0040_7000u64;
+    env.tasks
+        .sigaction(
+            child_tg,
+            SIGCONT,
+            Some(KernelSigAction {
+                handler: cont_handler,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &env.thread,
+        )
+        .unwrap();
+    env.tasks
+        .set_blocked_mask(&mut child.owner, SigSet::of(SIGTSTP));
+    enter_and_cont(&env.tasks, SIGCONT, &env.thread);
+    // A subsequent SIGTSTP arrives before the tracee delivers the substitute SIGCONT.
+    let _ = env
+        .tasks
+        .queue_group_signal(child_tg, SIGTSTP, SigInfo::default(), &env.thread)
+        .unwrap();
+    let res = deliver_ptrace_substitute_signal(
+        &env.mm,
+        &env.tasks,
+        &mut child.owner,
+        child_tg,
+        env.as_handle,
+        &env.thread,
+        None,
+    );
+    assert!(
+        matches!(
+            res,
+            SignalDeliveryResult::DeliveredHandler { signo: SIGCONT, .. }
+        ),
+        "caught unblocked substitute SIGCONT must be delivered directly, got {res:?}"
+    );
+    assert_eq!(env.tasks.general_regs(&child.owner).pc, cont_handler);
+
+    // 4. Unblocked SIGSTOP with SIGCONT pending: stops directly without discarding SIGCONT.
+    env.tasks
+        .set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
+    env.tasks
+        .queue_group_signal(child_tg, SIGCONT, SigInfo::default(), &env.thread)
+        .unwrap();
+    enter_and_cont(&env.tasks, SIGSTOP, &env.thread);
+    let res = deliver_ptrace_substitute_signal(
+        &env.mm,
+        &env.tasks,
+        &mut child.owner,
+        child_tg,
+        env.as_handle,
+        &env.thread,
+        None,
+    );
+    assert_eq!(res, SignalDeliveryResult::Stopped { signo: SIGSTOP });
+    assert!(
+        env.tasks
+            .pending_signals(&child.owner, &env.thread)
+            .contains(SIGCONT),
+        "direct substitute SIGSTOP must not discard pending SIGCONT"
+    );
+
+    // 5. Fatal SIGTERM terminates the tracee's thread group.
+    env.tasks.set_blocked_mask(&mut child.owner, SigSet::EMPTY);
+    enter_and_cont(&env.tasks, SIGTERM, &env.thread);
+    let res = deliver_ptrace_substitute_signal(
+        &env.mm,
+        &env.tasks,
+        &mut child.owner,
+        child_tg,
+        env.as_handle,
+        &env.thread,
+        None,
+    );
+    assert_eq!(
+        res,
+        SignalDeliveryResult::Terminated {
+            signo: SIGTERM,
+            core_dump: false,
+        }
+    );
+
+    env.tasks.exit_task(child.owner, 0, &env.thread);
+    env.teardown();
+}

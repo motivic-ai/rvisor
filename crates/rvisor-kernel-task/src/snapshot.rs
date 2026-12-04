@@ -99,6 +99,13 @@ impl TaskTables {
         {
             return Err("the process is being killed");
         }
+        if self
+            .task_atomics
+            .get_guarded(&self.tasks, task)
+            .is_some_and(|a| a.ptrace_resume_sig.load(Ordering::Acquire) != 0)
+        {
+            return Err("the process has a pending ptrace substitute signal");
+        }
         let resources = *tg_guard.read(&self.tg_resources);
         let actions = {
             let sh_guard = self
@@ -204,7 +211,7 @@ impl TaskTables {
 }
 
 // ============================================================================
-// Multi-Process & Multi-Thread TaskTables Snapshot (`RVPT0003`)
+// Multi-Process & Multi-Thread TaskTables Snapshot (`RVPT0004`)
 // ============================================================================
 
 use core::fmt;
@@ -236,8 +243,8 @@ const VALID_RESTART_FLAGS: u32 = RESTART_FLAG_ACTIVE
     | RESTART_FLAG_SAVED_SIGMASK
     | RESTART_FLAG_BYPASS_SECCOMP;
 
-/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0003`).
-pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0003";
+/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0004`).
+pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0004";
 
 /// Strict upper bounds enforced before any `Vec::with_capacity` allocation during decode.
 pub const MAX_SNAPSHOT_SIGNAL_HANDLERS: u32 = 65_536;
@@ -265,7 +272,7 @@ pub enum TaskTreeSnapshotError {
     Host(HostError),
     /// Underlying kernel errno during restore.
     Errno(Errno),
-    /// Binary header magic did not match `RVPT0003`.
+    /// Binary header magic did not match `RVPT0004`.
     InvalidMagic,
     /// Input buffer ended before the record was complete.
     Truncated,
@@ -309,18 +316,18 @@ impl fmt::Display for TaskTreeSnapshotError {
             }
             Self::Host(e) => write!(f, "host/table error during task-tree snapshot: {e:?}"),
             Self::Errno(e) => write!(f, "kernel errno during task-tree snapshot: {}", e.raw()),
-            Self::InvalidMagic => write!(f, "invalid RVPT0003 task-tree snapshot magic"),
-            Self::Truncated => write!(f, "truncated RVPT0003 task-tree snapshot"),
+            Self::InvalidMagic => write!(f, "invalid RVPT0004 task-tree snapshot magic"),
+            Self::Truncated => write!(f, "truncated RVPT0004 task-tree snapshot"),
             Self::TrailingBytes(n) => {
-                write!(f, "unexpected {n} trailing bytes after RVPT0003 snapshot")
+                write!(f, "unexpected {n} trailing bytes after RVPT0004 snapshot")
             }
             Self::BoundExceeded { field, value, max } => {
                 write!(
                     f,
-                    "RVPT0003 bound exceeded for {field}: {value} > max {max}"
+                    "RVPT0004 bound exceeded for {field}: {value} > max {max}"
                 )
             }
-            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0003 encoding: {msg}"),
+            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0004 encoding: {msg}"),
             Self::Validation(msg) => write!(f, "task-tree snapshot validation failed: {msg}"),
         }
     }
@@ -447,11 +454,14 @@ pub struct TaskSnapshot {
     pub fp_ext: Option<FpExtState>,
     pub private_state: TaskPrivateState,
     pub restart: RestartRecord,
+    /// Pending signal substituted by a tracer on `PTRACE_CONT` / `PTRACE_DETACH`
+    /// (`0` when none).
+    pub ptrace_resume_sig: i32,
     /// Thread-directed pending signals in queue order.
     pub task_pending: Vec<QueuedSigInfo>,
 }
 
-/// Complete multi-process and multi-thread [`TaskTables`] snapshot (`RVPT0003`).
+/// Complete multi-process and multi-thread [`TaskTables`] snapshot (`RVPT0004`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskTreeSnapshot {
     pub init_tgid: u32,
@@ -864,6 +874,18 @@ impl TaskTreeSnapshot {
                     "non-invalid raw pinned handle in task RestartRecord",
                 ));
             }
+            if task.ptrace_resume_sig != 0 {
+                if !is_valid_signal(task.ptrace_resume_sig) {
+                    return Err(TaskTreeSnapshotError::Validation(
+                        "out-of-range signal number in ptrace_resume_sig",
+                    ));
+                }
+                if task.ptrace_resume_sig == SIGKILL {
+                    return Err(TaskTreeSnapshotError::Validation(
+                        "pending SIGKILL not allowed in ptrace_resume_sig",
+                    ));
+                }
+            }
             check_bound(
                 "task_pending.len",
                 task.task_pending.len() as u64,
@@ -919,10 +941,10 @@ impl TaskTreeSnapshot {
     }
 
     // ------------------------------------------------------------------------
-    // Deterministic `RVPT0003` Binary Codec
+    // Deterministic `RVPT0004` Binary Codec
     // ------------------------------------------------------------------------
 
-    /// Encode this snapshot into the deterministic `RVPT0003` binary wire format.
+    /// Encode this snapshot into the deterministic `RVPT0004` binary wire format.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             60 + self.signal_handlers.len() * 64
@@ -1056,6 +1078,7 @@ impl TaskTreeSnapshot {
             put_u32(&mut out, task.restart.restart_kind);
             put_u32(&mut out, task.restart.phase);
 
+            put_i32(&mut out, task.ptrace_resume_sig);
             put_u32(&mut out, task.task_pending.len() as u32);
             for info in &task.task_pending {
                 encode_siginfo(&mut out, info);
@@ -1065,7 +1088,7 @@ impl TaskTreeSnapshot {
         out
     }
 
-    /// Decode and strictly validate an `RVPT0003` binary snapshot.
+    /// Decode and strictly validate an `RVPT0004` binary snapshot.
     ///
     /// Enforces hard upper bounds and remaining-byte checks BEFORE any
     /// `Vec::with_capacity` allocation and rejects trailing bytes.
@@ -1093,7 +1116,7 @@ impl TaskTreeSnapshot {
         // BEFORE calling `Vec::with_capacity`.
         const MIN_SH_BYTES: usize = 8;
         const MIN_TG_BYTES: usize = 20 + 4 + 16 + RLIM_NLIMITS * 16 + 12;
-        const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 1 + 72 + 128 + 4;
+        const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 1 + 72 + 128 + 4 + 4;
         const SIGACTION_BYTES: usize = 36;
         const SIGINFO_BYTES: usize = 124;
 
@@ -1366,6 +1389,7 @@ impl TaskTreeSnapshot {
                 phase: r.take_u32()?,
             };
 
+            let ptrace_resume_sig = r.take_i32()?;
             let task_pending_count = r.take_u32()?;
             check_bound(
                 "task_pending_count",
@@ -1389,6 +1413,7 @@ impl TaskTreeSnapshot {
                 fp_ext,
                 private_state,
                 restart,
+                ptrace_resume_sig,
                 task_pending,
             });
         }
@@ -1440,6 +1465,7 @@ struct PendingTaskCapture {
     fp_ext: Option<FpExtState>,
     private_state: TaskPrivateState,
     restart: RestartRecord,
+    ptrace_resume_sig: i32,
     task_pending: Vec<QueuedSigInfo>,
 }
 
@@ -1770,20 +1796,25 @@ impl TaskTables {
                             reason: "task metadata missing during capture",
                         },
                     )?;
-                    let task_flags = self
-                        .task_atomics
-                        .get_guarded(&self.tasks, cur)
-                        .ok_or(TaskTreeSnapshotError::UnsupportedState {
+                    let task_atomics = self.task_atomics.get_guarded(&self.tasks, cur).ok_or(
+                        TaskTreeSnapshotError::UnsupportedState {
                             tgid: node.tgid,
                             reason: "task atomics missing during capture",
-                        })?
-                        .state_flags
-                        .load(Ordering::Acquire);
+                        },
+                    )?;
+                    let task_flags = task_atomics.state_flags.load(Ordering::Acquire);
                     if (task_flags & TASK_FLAG_EXITING) != 0 || (task_flags & TASK_FLAG_ALIVE) == 0
                     {
                         return Err(TaskTreeSnapshotError::UnsupportedState {
                             tgid: node.tgid,
                             reason: "task is exiting or not alive",
+                        });
+                    }
+                    let ptrace_resume_sig = task_atomics.ptrace_resume_sig.load(Ordering::Acquire);
+                    if ptrace_resume_sig == SIGKILL {
+                        return Err(TaskTreeSnapshotError::UnsupportedState {
+                            tgid: node.tgid,
+                            reason: "task has pending ptrace SIGKILL",
                         });
                     }
                     let task_queue = *self
@@ -1826,6 +1857,7 @@ impl TaskTables {
                         fp_ext,
                         private_state,
                         restart,
+                        ptrace_resume_sig,
                         task_pending,
                     });
 
@@ -1886,6 +1918,7 @@ impl TaskTables {
                     fp_ext: pt.fp_ext,
                     private_state: pt.private_state,
                     restart: pt.restart,
+                    ptrace_resume_sig: pt.ptrace_resume_sig,
                     task_pending: pt.task_pending,
                 });
             }
@@ -2206,6 +2239,8 @@ fn restore_task_fields(
             .store(snap.private_state.robust_list_head, Ordering::Release);
         a.robust_list_len
             .store(snap.private_state.robust_list_len, Ordering::Release);
+        a.ptrace_resume_sig
+            .store(snap.ptrace_resume_sig, Ordering::Release);
     }
     Ok(())
 }

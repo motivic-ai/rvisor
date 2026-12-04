@@ -182,66 +182,136 @@ pub(crate) fn deliver_pending_signals_sparing(
             return SignalDeliveryResult::None;
         };
 
-        match sig.disposition {
-            SignalDisposition::Default(DefaultSignalAction::Ignore)
-            | SignalDisposition::Default(DefaultSignalAction::Continue) => {
-                continue;
-            }
-            SignalDisposition::Default(DefaultSignalAction::Terminate) => {
-                if sig.signo == SIGKILL && spare_kill() {
-                    return SignalDeliveryResult::None;
-                }
-                tasks.restart_record_mut(owner).clear();
-                tasks
-                    .initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, false));
-                return SignalDeliveryResult::Terminated {
-                    signo: sig.signo,
-                    core_dump: false,
-                };
-            }
-            SignalDisposition::Default(DefaultSignalAction::CoreDump) => {
-                tasks.restart_record_mut(owner).clear();
-                tasks.initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, true));
-                return SignalDeliveryResult::Terminated {
-                    signo: sig.signo,
-                    core_dump: true,
-                };
-            }
-            SignalDisposition::Default(DefaultSignalAction::Stop) => {
-                if let Some(kind) = restart.take() {
-                    arm_syscall_restart_for_arch(arch, tasks, owner, kind);
-                }
-                return SignalDeliveryResult::Stopped { signo: sig.signo };
-            }
-            SignalDisposition::Caught => {
-                let res = match arch {
-                    ArchKind::Arm64 => deliver_caught_arm64(
-                        mm,
-                        tasks,
-                        owner,
-                        thread_group,
-                        address_space,
-                        thread,
-                        &sig,
-                        &mut restart,
-                    ),
-                    ArchKind::X86_64 => deliver_caught_x86_64(
-                        mm,
-                        tasks,
-                        owner,
-                        thread_group,
-                        address_space,
-                        thread,
-                        &sig,
-                        &mut restart,
-                        x86_64_xstate,
-                    ),
-                };
-                if let Some(done) = res {
-                    return done;
-                }
-            }
+        if let Some(done) = deliver_resolved_signal(
+            arch,
+            mm,
+            tasks,
+            owner,
+            thread_group,
+            address_space,
+            thread,
+            &sig,
+            &mut restart,
+            spare_kill,
+            x86_64_xstate,
+        ) {
+            return done;
         }
+    }
+}
+
+/// Consume and deliver any signal substituted for `owner` by a tracer's
+/// `PTRACE_CONT` / `PTRACE_DETACH` (Linux `ptrace_signal()`).
+///
+/// - If `SIGKILL` is already pending, discards the substitute signal and
+///   returns `SignalDeliveryResult::None` so normal delivery handles `SIGKILL`.
+/// - If the substitute signal is blocked by `owner`, requeues it onto `owner`'s
+///   thread-directed queue with full job-control generation side effects and
+///   returns `SignalDeliveryResult::None`.
+/// - If unblocked, delivers it directly for its disposition without touching
+///   pending queues or job-control generation counters.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_ptrace_substitute_signal(
+    mm: &dyn GuestMm,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    address_space: Handle<AddressSpace>,
+    thread: &RegisteredThread,
+    x86_64_xstate: Option<&[u8]>,
+) -> SignalDeliveryResult {
+    if tasks.ptrace_resume_sig(owner) == 0 {
+        return SignalDeliveryResult::None;
+    }
+    if tasks.pending_signals(owner, thread).contains(SIGKILL) {
+        tasks.clear_ptrace_resume_sig(owner);
+        return SignalDeliveryResult::None;
+    }
+    let Some(sig) = tasks.resolve_ptrace_substitute_signal(owner, thread) else {
+        return SignalDeliveryResult::None;
+    };
+    let mut no_restart = None;
+    deliver_resolved_signal(
+        mm.arch(),
+        mm,
+        tasks,
+        owner,
+        thread_group,
+        address_space,
+        thread,
+        &sig,
+        &mut no_restart,
+        &|| false,
+        x86_64_xstate,
+    )
+    .unwrap_or(SignalDeliveryResult::None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_resolved_signal(
+    arch: ArchKind,
+    mm: &dyn GuestMm,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    address_space: Handle<AddressSpace>,
+    thread: &RegisteredThread,
+    sig: &rvisor_kernel_task::DeliveredSignal,
+    restart: &mut Option<RestartKind>,
+    spare_kill: &dyn Fn() -> bool,
+    x86_64_xstate: Option<&[u8]>,
+) -> Option<SignalDeliveryResult> {
+    match sig.disposition {
+        SignalDisposition::Default(DefaultSignalAction::Ignore)
+        | SignalDisposition::Default(DefaultSignalAction::Continue) => None,
+        SignalDisposition::Default(DefaultSignalAction::Terminate) => {
+            if sig.signo == SIGKILL && spare_kill() {
+                return Some(SignalDeliveryResult::None);
+            }
+            tasks.restart_record_mut(owner).clear();
+            tasks.initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, false));
+            Some(SignalDeliveryResult::Terminated {
+                signo: sig.signo,
+                core_dump: false,
+            })
+        }
+        SignalDisposition::Default(DefaultSignalAction::CoreDump) => {
+            tasks.restart_record_mut(owner).clear();
+            tasks.initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, true));
+            Some(SignalDeliveryResult::Terminated {
+                signo: sig.signo,
+                core_dump: true,
+            })
+        }
+        SignalDisposition::Default(DefaultSignalAction::Stop) => {
+            if let Some(kind) = restart.take() {
+                arm_syscall_restart_for_arch(arch, tasks, owner, kind);
+            }
+            Some(SignalDeliveryResult::Stopped { signo: sig.signo })
+        }
+        SignalDisposition::Caught => match arch {
+            ArchKind::Arm64 => deliver_caught_arm64(
+                mm,
+                tasks,
+                owner,
+                thread_group,
+                address_space,
+                thread,
+                sig,
+                restart,
+            ),
+            ArchKind::X86_64 => deliver_caught_x86_64(
+                mm,
+                tasks,
+                owner,
+                thread_group,
+                address_space,
+                thread,
+                sig,
+                restart,
+                x86_64_xstate,
+            ),
+        },
     }
 }
 
