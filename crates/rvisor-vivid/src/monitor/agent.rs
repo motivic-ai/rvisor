@@ -219,7 +219,8 @@ impl Agent {
     }
 
     pub fn enqueue(&mut self, dest: Destination, request: WardenExec, admitted_at: Instant) {
-        let deadline = admitted_at + Duration::from_millis(request.timeout_ms) + RESULT_MARGIN;
+        let span = Duration::from_millis(request.timeout_ms).saturating_add(RESULT_MARGIN);
+        let deadline = super::bounded_deadline(admitted_at, span);
         self.queue.push_back((Pending { dest, deadline }, request));
     }
 

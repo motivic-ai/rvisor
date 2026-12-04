@@ -18,7 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
-use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
+use rvisor_protocol::{
+    ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult, WardenStartColdBoot,
+};
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlConfig,
     WardenControlServer,
@@ -67,6 +69,9 @@ const O_NONBLOCK: i32 = 0o4000;
 ///
 /// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
 /// `rvisor_warden_control::error_codes` `-1..=-7`) and Linux `-EOPNOTSUPP` (`-95`).
+///
+/// TODO(#2907): re-export `-11..=-16` and `-95` from `rvisor_warden_control::error_codes`
+/// once the shared warden/Vivid error-code unification lands there.
 pub mod error_codes {
     /// Kernel, initial RAM disk, or block disk image could not be opened.
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
@@ -247,15 +252,21 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     let (start_req, machine, agent_socket) = loop {
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
             Ok(None) => {}
-            Ok(Some(ControlCommand::StartColdBoot(req))) => match open_and_start_machine(config) {
-                Ok((machine, agent_socket)) => break (req, machine, agent_socket),
-                Err(fail) => {
+            Ok(Some(ControlCommand::StartColdBoot(req))) => {
+                if let Err(fail) = validate_start_cold_boot(config, &req) {
                     let _ = server.notify_start_failed(fail.code, fail.message);
-                    wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
-                    server.shutdown();
-                    return Ok(MonitorOutcome { exit_record: None });
+                    continue;
                 }
-            },
+                match open_and_start_machine(config) {
+                    Ok((machine, agent_socket)) => break (req, machine, agent_socket),
+                    Err(fail) => {
+                        let _ = server.notify_start_failed(fail.code, fail.message);
+                        wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
+                        server.shutdown();
+                        return Ok(MonitorOutcome { exit_record: None });
+                    }
+                }
+            }
             Ok(Some(ControlCommand::StartFromManifest(_))) => {
                 let _ = server.notify_start_failed(
                     error_codes::EOPNOTSUPP,
@@ -280,7 +291,17 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
             })) => {
                 refuse_snapshot(&server.handle(), client_id, correlation_id);
             }
-            Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
+            Ok(Some(ControlCommand::ConsoleResize { rows, cols })) => {
+                eprintln!(
+                    "rvisor-vivid-monitor: ignoring ConsoleResize ({rows}x{cols}) while idle"
+                );
+            }
+            // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
+            Ok(Some(other)) => {
+                eprintln!(
+                    "rvisor-vivid-monitor: unsupported control command while idle: {other:?}"
+                );
+            }
             Err(ControlError::Shutdown) => {
                 server.shutdown();
                 return Ok(MonitorOutcome { exit_record: None });
@@ -299,7 +320,7 @@ fn supervise<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     config: &MonitorConfig,
     server: &WardenControlServer,
-    start_req: rvisor_protocol::WardenStartColdBoot,
+    start_req: WardenStartColdBoot,
     mut machine: HostMachine,
     agent_socket: Option<UnixStream>,
 ) -> Result<MonitorOutcome, MonitorError> {
@@ -307,7 +328,7 @@ fn supervise<'scope>(
     let (mut startup, mut agent) = (None, None);
     match config.agent_timeout.zip(agent_socket) {
         Some((timeout, socket)) => {
-            let deadline = Instant::now() + timeout;
+            let deadline = bounded_deadline(Instant::now(), timeout);
             match Agent::start(scope, socket, machine.console_output(), deadline) {
                 Ok(started) => (startup, agent) = (Some(deadline), Some(started)),
                 Err(err) => return failed_agent_start(server, &mut machine, &err.to_string()),
@@ -317,14 +338,24 @@ fn supervise<'scope>(
     }
 
     let mut lease_expired = false;
+    let mut terminate_deadline: Option<Instant> = None;
     let machine_exit = loop {
         let mut stop_now = false;
         for _ in 0..COMMAND_BATCH {
             match server.try_recv_command() {
-                Ok(Some(ControlCommand::Terminate(_))) => {
-                    // Terminate always stops immediately, regardless of grace_ms.
-                    stop_now = true;
-                    break;
+                Ok(Some(ControlCommand::Terminate(term))) => {
+                    if term.grace_ms == 0 || startup.is_some() {
+                        stop_now = true;
+                        break;
+                    }
+                    let candidate = bounded_deadline(
+                        Instant::now(),
+                        Duration::from_millis(u64::from(term.grace_ms)),
+                    );
+                    terminate_deadline = Some(match terminate_deadline {
+                        Some(existing) => existing.min(candidate),
+                        None => candidate,
+                    });
                 }
                 Ok(Some(ControlCommand::Exec {
                     request,
@@ -353,7 +384,26 @@ fn supervise<'scope>(
                     client_id,
                     correlation_id,
                 }),
-                Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
+                Ok(Some(ControlCommand::ConsoleResize { rows, cols })) => {
+                    // `rvisor-vivid-monitor` does not attach an interactive PTY or negotiate
+                    // `VIRTIO_CONSOLE_F_SIZE`, and `ConsoleResize` is a fire-and-forget wire
+                    // notification with no reply correlation ID. Log rather than silently drop.
+                    eprintln!(
+                        "rvisor-vivid-monitor: ignoring unsupported ConsoleResize ({rows}x{cols})"
+                    );
+                }
+                Ok(Some(ControlCommand::StartColdBoot(_))) => {
+                    eprintln!("rvisor-vivid-monitor: unexpected StartColdBoot while running");
+                }
+                Ok(Some(ControlCommand::StartFromManifest(_))) => {
+                    eprintln!("rvisor-vivid-monitor: unexpected StartFromManifest while running");
+                }
+                // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
+                Ok(Some(other)) => {
+                    eprintln!(
+                        "rvisor-vivid-monitor: unsupported control command while running: {other:?}"
+                    );
+                }
                 Ok(None) => break,
                 Err(_) => {
                     stop_now = true;
@@ -361,7 +411,7 @@ fn supervise<'scope>(
                 }
             }
         }
-        if stop_now || server.terminate_requested() {
+        if stop_now {
             break machine.stop();
         }
 
@@ -373,6 +423,16 @@ fn supervise<'scope>(
                 break machine.stop();
             }
             wait = wait.min(fence.remaining_at(now));
+        }
+        if let Some(deadline) = terminate_deadline {
+            if now >= deadline {
+                break machine.stop();
+            }
+            wait = wait.min(deadline - now);
+        } else if server.terminate_requested() {
+            // A `Terminate` is queued behind the current command batch; re-poll immediately so
+            // we observe its `grace_ms` without waiting a full `SUPERVISE_SLICE`.
+            wait = Duration::ZERO;
         }
 
         if let Some(session) = &mut agent {
@@ -480,9 +540,54 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
                 client_id,
                 correlation_id,
             }),
-            _ => {}
+            ControlCommand::Terminate(_)
+            | ControlCommand::ConsoleResize { .. }
+            | ControlCommand::StartColdBoot(_)
+            | ControlCommand::StartFromManifest(_) => {}
+            // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
+            other => {
+                eprintln!(
+                    "rvisor-vivid-monitor: unsupported control command during shutdown drain: {other:?}"
+                );
+            }
         }
     }
+}
+
+/// Validates every field of a [`WardenStartColdBoot`] payload before booting a machine.
+///
+/// `job_id`, `worker_id`, `attempt`, and `epoch` are carried into the terminal [`ExitRecord`].
+/// `lease_deadline_ms` must be non-zero (enforced by [`WardenControlServer::lease_fence`]).
+/// `rvisor-vivid-monitor` has no blob store of its own: a non-zero `spec_blob` is accepted only
+/// when `rvisor-worker` has already materialized the image into `--lower-disk`/`--upper-disk`
+/// overlay disks.
+fn validate_start_cold_boot(
+    config: &MonitorConfig,
+    req: &WardenStartColdBoot,
+) -> Result<(), StartFailure> {
+    let WardenStartColdBoot {
+        job_id: _,
+        worker_id: _,
+        attempt: _,
+        epoch: _,
+        spec_blob,
+        lease_deadline_ms,
+    } = req;
+    if *lease_deadline_ms == 0 {
+        return Err(StartFailure {
+            code: error_codes::RUNTIME_INIT_FAILED,
+            message: String::from("StartColdBoot lease_deadline_ms must be non-zero"),
+        });
+    }
+    if !spec_blob.is_zero() && config.overlay.is_none() {
+        return Err(StartFailure {
+            code: error_codes::EOPNOTSUPP,
+            message: String::from(
+                "StartColdBoot with non-zero spec_blob requires pre-resolved --lower-disk/--upper-disk overlay disks",
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn failed_agent_start(
@@ -496,12 +601,21 @@ fn failed_agent_start(
         "guest agent did not answer hello ({reason}); console: {}",
         String::from_utf8_lossy(&tail)
     );
-    server
-        .notify_start_failed(error_codes::RUNTIME_INIT_FAILED, message)
-        .map_err(MonitorError::Control)?;
+    if let Err(err) = server.notify_start_failed(error_codes::RUNTIME_INIT_FAILED, message) {
+        server.shutdown();
+        return Err(MonitorError::Control(err));
+    }
     wait_for_clients_to_drain(server, START_FAILED_FLUSH_WAIT);
     server.shutdown();
     Ok(MonitorOutcome { exit_record: None })
+}
+
+/// Cap deadline arithmetic so an extreme CLI/wire timeout cannot overflow `Instant` and panic.
+fn bounded_deadline(base: Instant, timeout: Duration) -> Instant {
+    // 10 years is far beyond any real monitor timeout and safely below Linux/macOS `Instant` limits.
+    const MAX_DEADLINE_SPAN: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+    base.checked_add(timeout)
+        .unwrap_or_else(|| base + MAX_DEADLINE_SPAN)
 }
 
 fn open_and_start_machine(
@@ -668,14 +782,23 @@ fn read_initrd(path: &Path, ram_bytes: u64) -> Result<Vec<u8>, StartFailure> {
     if meta.len() > ram_bytes {
         return Err(start_failure_from_vivid(Error::InitrdTooLarge));
     }
-    read_at_most(file, ram_bytes).map_err(|err| fail(&err))
+    match read_at_most(file, ram_bytes).map_err(|err| fail(&err))? {
+        Some(bytes) => Ok(bytes),
+        None => Err(start_failure_from_vivid(Error::InitrdTooLarge)),
+    }
 }
 
-/// The file can grow after its length was checked; what is read cannot.
-fn read_at_most(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+/// Reads at most `limit` bytes. Returns `Ok(None)` if the reader grows past `limit`
+/// so a growing initrd fails cleanly instead of booting a silently truncated cpio archive.
+fn read_at_most(reader: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    reader.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 fn start_failure_from_vivid(err: Error) -> StartFailure {
@@ -851,10 +974,17 @@ mod tests {
     }
 
     #[test]
-    fn an_initial_ram_disk_that_grew_is_read_up_to_its_limit() {
+    fn an_initial_ram_disk_that_grew_past_its_limit_is_rejected() {
         let grown = [7u8; 65536];
-        assert_eq!(read_at_most(&grown[..], 4096).unwrap(), [7u8; 4096]);
-        assert_eq!(read_at_most(&grown[..1], 4096).unwrap(), [7u8]);
+        assert_eq!(read_at_most(&grown[..], 4096).unwrap(), None);
+        assert_eq!(
+            read_at_most(&grown[..4096], 4096).unwrap().as_deref(),
+            Some(&[7u8; 4096][..])
+        );
+        assert_eq!(
+            read_at_most(&grown[..1], 4096).unwrap().as_deref(),
+            Some(&[7u8][..])
+        );
     }
 
     #[test]
@@ -934,5 +1064,66 @@ mod tests {
             classify_vivid_error(Error::SnapshotBadMagic).0,
             error_codes::SNAPSHOT_FAILED
         );
+    }
+
+    #[test]
+    fn validate_start_cold_boot_checks_lease_and_spec_blob() {
+        use rvisor_protocol::{Attempt, BlobId, JobId, PlacementEpoch};
+
+        let base_config = MonitorConfig {
+            control_socket: PathBuf::new(),
+            exit_journal: PathBuf::new(),
+            kernel: PathBuf::new(),
+            initrd: None,
+            root_disk: None,
+            overlay: None,
+            vcpus: DEFAULT_VCPUS,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            cmdline: String::new(),
+            agent_timeout: None,
+        };
+        let req = WardenStartColdBoot {
+            job_id: JobId::new(1, 1),
+            worker_id: 7,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(2),
+            spec_blob: BlobId::ZERO,
+            lease_deadline_ms: 60_000,
+        };
+
+        assert!(validate_start_cold_boot(&base_config, &req).is_ok());
+
+        let zero_lease = WardenStartColdBoot {
+            lease_deadline_ms: 0,
+            ..req
+        };
+        let Err(fail) = validate_start_cold_boot(&base_config, &zero_lease) else {
+            panic!("expected zero lease_deadline_ms to fail");
+        };
+        assert_eq!(fail.code, error_codes::RUNTIME_INIT_FAILED);
+        assert!(
+            fail.message.contains("lease_deadline_ms"),
+            "{}",
+            fail.message
+        );
+
+        let nonzero_spec = WardenStartColdBoot {
+            spec_blob: BlobId::new(rvisor_protocol::BlobTag(1), [0xab; 32]),
+            ..req
+        };
+        let Err(fail) = validate_start_cold_boot(&base_config, &nonzero_spec) else {
+            panic!("expected non-zero spec_blob without overlay disks to fail");
+        };
+        assert_eq!(fail.code, error_codes::EOPNOTSUPP);
+        assert!(fail.message.contains("spec_blob"), "{}", fail.message);
+
+        let overlay_config = MonitorConfig {
+            overlay: Some(OverlayDisks {
+                lower: PathBuf::from("lower.erofs"),
+                upper: PathBuf::from("upper.ext4"),
+            }),
+            ..base_config
+        };
+        assert!(validate_start_cold_boot(&overlay_config, &nonzero_spec).is_ok());
     }
 }
