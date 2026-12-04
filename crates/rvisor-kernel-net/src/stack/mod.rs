@@ -23,6 +23,7 @@ use crate::icmp::{IcmpEngine, IcmpIngressAction, IcmpRxMessage, IcmpSocketId};
 use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::nat::{
     DomainGuardrail, DomainPolicy, EgressPortBlock, GuardrailStage, NatOutcome, NatTable,
+    PendingTxTake,
 };
 use crate::procfs::{
     InterfaceCounters, SysctlConfig, format_proc_net_dev, format_proc_net_route,
@@ -329,7 +330,8 @@ impl NetStack {
     ///
     /// Returns `Ok(true)` if the entire buffered prefix was accepted by TCP, `Ok(false)` if
     /// TCP stopped early (e.g. `EAGAIN`) with the unsent remainder re-queued inside the
-    /// guardrail flow state, or `Err(e)` on a fatal TCP error.
+    /// guardrail flow state (or another thread is currently flushing `h`), or `Err(e)` on a
+    /// fatal TCP error.
     fn flush_guardrail_pending(
         &self,
         sock: TcpSocketId,
@@ -337,8 +339,10 @@ impl NetStack {
         now_us: u64,
         all_actions: &mut DeferredActions,
     ) -> Result<bool, Errno> {
-        let Some(buf) = self.guardrail.lock().unwrap().take_pending_tx(h) else {
-            return Ok(true);
+        let buf = match self.guardrail.lock().unwrap().take_pending_tx(h) {
+            PendingTxTake::Empty => return Ok(true),
+            PendingTxTake::InProgress => return Ok(false),
+            PendingTxTake::Taken(buf) => buf,
         };
         let mut sent = 0usize;
         let mut last_err = None;
@@ -365,10 +369,34 @@ impl NetStack {
             self.guardrail
                 .lock()
                 .unwrap()
-                .restore_pending_tx(h, buf[sent..].to_vec());
+                .finish_pending_tx(h, buf[sent..].to_vec());
             return Ok(false);
         }
+        self.guardrail
+            .lock()
+            .unwrap()
+            .finish_pending_tx(h, Vec::new());
         Ok(true)
+    }
+
+    /// Attempt to flush any guardrail-buffered outbound prefixes for `Allowed` flows whose
+    /// initial flush stopped early on TCP `EAGAIN` (e.g. small `SO_SNDBUF`).
+    ///
+    /// Fast path is `O(1)` when no flow holds pending bytes. Never holds the guardrail lock
+    /// across TCP shard locks.
+    pub fn flush_all_guardrail_pending(&self, now_us: u64) -> DeferredActions {
+        let handles = {
+            let g = self.guardrail.lock().unwrap();
+            if !g.has_pending_tx() {
+                return DeferredActions::new();
+            }
+            g.pending_tx_handles()
+        };
+        let mut actions = DeferredActions::new();
+        for h in handles {
+            let _ = self.flush_guardrail_pending(TcpSocketId::Conn(h), h, now_us, &mut actions);
+        }
+        actions
     }
 
     /// Remove guardrail state for TCP flows that have transitioned to `Closed` or been freed
@@ -534,9 +562,12 @@ impl NetStack {
         if level == crate::abi::SOL_SOCKET && optname == 7
         /* SO_SNDBUF */
         {
-            actions.push_wake(sock.wait_token(), Readiness::OUT);
             if let Some(h) = self.tcp.resolve_conn(sock) {
+                let _ = self.flush_guardrail_pending(sock, h, now_us, &mut actions);
+                actions.push_wake(sock.wait_token(), Readiness::OUT);
                 actions.push_wake(TcpSocketId::Conn(h).wait_token(), Readiness::OUT);
+            } else {
+                actions.push_wake(sock.wait_token(), Readiness::OUT);
             }
         }
         Ok(actions)
@@ -921,6 +952,10 @@ impl NetStack {
             actions
         });
 
+        // Flush any guardrail-buffered outbound prefixes that previously hit TCP EAGAIN
+        // now that peer ACKs / window updates may have freed SO_SNDBUF.
+        actions.extend(self.flush_all_guardrail_pending(now_us));
+
         // Advance rx_consumer_idx cleanly at batch boundary.
         self.rx_consumer_idx
             .fetch_add(frames.len() as u64, Ordering::Release);
@@ -997,6 +1032,7 @@ impl NetStack {
             actions
         });
         self.prune_closed_guardrail_flows();
+        actions.extend(self.flush_all_guardrail_pending(now_us));
         actions.extend(tx_actions);
         if self.has_pending_loopback() {
             actions.extend(self.drain_loopback(now_us));

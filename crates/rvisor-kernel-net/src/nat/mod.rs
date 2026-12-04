@@ -22,7 +22,8 @@ use crate::wire::nic::{NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_TX_CSUM, NicFrameMet
 
 pub use guardrail::{
     DomainGuardrail, DomainPattern, DomainPolicy, GuardrailStage, GuardrailVerdict,
-    MAX_GUARDRAIL_BUFFER_BYTES, build_test_tls_client_hello, extract_http_host, extract_tls_sni,
+    MAX_GUARDRAIL_BUFFER_BYTES, PendingTxTake, build_test_tls_client_hello, extract_http_host,
+    extract_tls_sni,
 };
 
 const NAT_SNAP_MAGIC: [u8; 4] = *b"RVNT";

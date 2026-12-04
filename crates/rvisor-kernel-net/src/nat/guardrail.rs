@@ -123,10 +123,24 @@ pub enum GuardrailStage {
     Denied(Option<String>),
 }
 
+/// Result of claiming a flow's buffered outbound bytes for TCP flush.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PendingTxTake {
+    /// No buffered bytes pending and no flush currently in progress.
+    Empty,
+    /// Another thread is currently flushing this flow's buffered prefix;
+    /// callers must not transmit ahead of it.
+    InProgress,
+    /// Caller now owns the buffered prefix and must complete via
+    /// [`DomainGuardrail::finish_pending_tx`] (or [`DomainGuardrail::remove_flow`]).
+    Taken(Vec<u8>),
+}
+
 #[derive(Clone, Debug)]
 struct FlowInspectState {
     buf: Vec<u8>,
     pending_tx: Vec<u8>,
+    flushing: bool,
     verdict: GuardrailVerdict,
 }
 
@@ -135,6 +149,7 @@ struct FlowInspectState {
 pub struct DomainGuardrail {
     policy: DomainPolicy,
     flows: HashMap<ConnHandle, FlowInspectState>,
+    pending_tx_flows: usize,
 }
 
 impl DomainGuardrail {
@@ -142,6 +157,7 @@ impl DomainGuardrail {
         Self {
             policy,
             flows: HashMap::new(),
+            pending_tx_flows: 0,
         }
     }
 
@@ -152,6 +168,7 @@ impl DomainGuardrail {
     pub fn set_policy(&mut self, policy: DomainPolicy) {
         self.policy = policy;
         self.flows.clear();
+        self.pending_tx_flows = 0;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -159,12 +176,23 @@ impl DomainGuardrail {
     }
 
     pub fn remove_flow(&mut self, h: ConnHandle) {
-        self.flows.remove(&h);
+        if let Some(removed) = self.flows.remove(&h)
+            && !removed.pending_tx.is_empty()
+        {
+            self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+        }
     }
 
     /// Number of flows currently tracked in the guardrail table.
     pub fn flow_count(&self) -> usize {
         self.flows.len()
+    }
+
+    /// Returns `true` if at least one `Allowed` flow still has buffered outbound bytes
+    /// awaiting TCP flush (`O(1)` fast path).
+    #[inline]
+    pub fn has_pending_tx(&self) -> bool {
+        self.pending_tx_flows > 0
     }
 
     /// Snapshot of tracked flow handles (for pruning closed TCP connections without
@@ -173,36 +201,58 @@ impl DomainGuardrail {
         self.flows.keys().copied().collect()
     }
 
+    /// Snapshot of flow handles that currently hold buffered outbound bytes awaiting
+    /// TCP flush (so callers never hold the guardrail lock across TCP shard locks).
+    pub fn pending_tx_handles(&self) -> Vec<ConnHandle> {
+        if self.pending_tx_flows == 0 {
+            return Vec::new();
+        }
+        self.flows
+            .iter()
+            .filter_map(|(&h, s)| (!s.pending_tx.is_empty() && !s.flushing).then_some(h))
+            .collect()
+    }
+
     /// Clear per-flow inspection buffers while preserving the configured [`DomainPolicy`].
     pub fn clear_flows(&mut self) {
         self.flows.clear();
+        self.pending_tx_flows = 0;
     }
 
     pub fn verdict(&self, h: ConnHandle) -> Option<&GuardrailVerdict> {
         self.flows.get(&h).map(|s| &s.verdict)
     }
 
-    /// Take any buffered outbound bytes awaiting TCP flush for an `Allowed` flow.
-    pub fn take_pending_tx(&mut self, h: ConnHandle) -> Option<Vec<u8>> {
-        let state = self.flows.get_mut(&h)?;
-        if state.pending_tx.is_empty() {
-            return None;
+    /// Claim any buffered outbound bytes awaiting TCP flush for an `Allowed` flow.
+    pub fn take_pending_tx(&mut self, h: ConnHandle) -> PendingTxTake {
+        let Some(state) = self.flows.get_mut(&h) else {
+            return PendingTxTake::Empty;
+        };
+        if state.flushing {
+            return PendingTxTake::InProgress;
         }
-        Some(core::mem::take(&mut state.pending_tx))
+        if state.pending_tx.is_empty() {
+            return PendingTxTake::Empty;
+        }
+        self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+        state.flushing = true;
+        PendingTxTake::Taken(core::mem::take(&mut state.pending_tx))
     }
 
-    /// Put unsent remainder bytes back at the front of `h`'s pending flush buffer
-    /// after a partial `TcpEngine::send` or `EAGAIN`.
-    pub fn restore_pending_tx(&mut self, h: ConnHandle, mut unsent: Vec<u8>) {
-        if unsent.is_empty() {
-            return;
-        }
+    /// Complete an in-flight flush claimed by [`Self::take_pending_tx`], restoring any
+    /// unsent remainder bytes at the front of `h`'s pending flush buffer after a partial
+    /// `TcpEngine::send` or `EAGAIN`.
+    pub fn finish_pending_tx(&mut self, h: ConnHandle, mut unsent: Vec<u8>) {
         if let Some(state) = self.flows.get_mut(&h) {
-            if state.pending_tx.is_empty() {
-                state.pending_tx = unsent;
-            } else {
-                unsent.extend_from_slice(&state.pending_tx);
-                state.pending_tx = unsent;
+            state.flushing = false;
+            if !unsent.is_empty() {
+                if state.pending_tx.is_empty() {
+                    self.pending_tx_flows += 1;
+                    state.pending_tx = unsent;
+                } else {
+                    unsent.extend_from_slice(&state.pending_tx);
+                    state.pending_tx = unsent;
+                }
             }
         }
     }
@@ -221,7 +271,7 @@ impl DomainGuardrail {
         if let Some(state) = self.flows.get(&h) {
             match &state.verdict {
                 GuardrailVerdict::Allowed(_) => {
-                    return if state.pending_tx.is_empty() {
+                    return if state.pending_tx.is_empty() && !state.flushing {
                         GuardrailStage::PassThrough
                     } else {
                         GuardrailStage::FlushPendingBeforeSend
@@ -229,6 +279,11 @@ impl DomainGuardrail {
                 }
                 GuardrailVerdict::Denied(_) => {
                     let removed = self.flows.remove(&h);
+                    if let Some(ref s) = removed
+                        && !s.pending_tx.is_empty()
+                    {
+                        self.pending_tx_flows = self.pending_tx_flows.saturating_sub(1);
+                    }
                     let host = match removed.map(|s| s.verdict) {
                         Some(GuardrailVerdict::Denied(host)) => host,
                         _ => None,
@@ -246,6 +301,7 @@ impl DomainGuardrail {
         let state = self.flows.entry(h).or_insert_with(|| FlowInspectState {
             buf: Vec::new(),
             pending_tx: Vec::new(),
+            flushing: false,
             verdict: GuardrailVerdict::Pending,
         });
 
@@ -258,13 +314,17 @@ impl DomainGuardrail {
             GuardrailVerdict::Pending => GuardrailStage::BufferedPending(take),
             GuardrailVerdict::Allowed(host) => {
                 state.verdict = GuardrailVerdict::Allowed(host);
+                let was_empty = state.pending_tx.is_empty();
                 state.pending_tx = core::mem::take(&mut state.buf);
+                if was_empty && !state.pending_tx.is_empty() {
+                    self.pending_tx_flows += 1;
+                }
                 GuardrailStage::AllowedWithBuffered {
                     staged_from_chunk: take,
                 }
             }
             GuardrailVerdict::Denied(host) => {
-                self.flows.remove(&h);
+                self.remove_flow(h);
                 GuardrailStage::Denied(host)
             }
         }
@@ -278,6 +338,7 @@ impl DomainGuardrail {
         let state = self.flows.entry(h).or_insert_with(|| FlowInspectState {
             buf: Vec::new(),
             pending_tx: Vec::new(),
+            flushing: false,
             verdict: GuardrailVerdict::Pending,
         });
 

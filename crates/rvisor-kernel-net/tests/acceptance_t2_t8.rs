@@ -1291,3 +1291,99 @@ fn guardrail_cleans_up_flows_on_deny_close_rst_and_failed_connect() {
         "disconnect_failed_connect must remove flow from guardrail"
     );
 }
+
+#[test]
+fn guardrail_flushes_stranded_pending_tx_on_peer_ack_without_followup_send() {
+    let policy = DomainPolicy::allowlist_only(&["api.allowed.dev"]);
+    let mut net = TestNet::new_default();
+    net.stack.set_domain_policy(policy);
+    let (sock, mut peer) = net.create_active_established_v4(443, 0x5000, TcpOptions::default());
+    let _ = net.drain_all_tx();
+
+    // Request SO_SNDBUF = 2048 (Linux doubles and clamps to MIN_SO_SNDBUF = 4608 bytes),
+    // so flushing a >5 KiB allowed ClientHello hits TCP EAGAIN and leaves the tail in pending_tx.
+    let sndbuf: i32 = 2048;
+    net.stack
+        .tcp_setsockopt(
+            sock,
+            rvisor_kernel_net::abi::SOL_SOCKET,
+            7, /* SO_SNDBUF */
+            &sndbuf.to_ne_bytes(),
+            net.now_us,
+        )
+        .unwrap();
+
+    // Build an allowed >5 KiB TLS ClientHello (< 8 KiB guardrail cap, > 4608 B effective SO_SNDBUF).
+    let hello = build_test_tls_client_hello("api.allowed.dev", 5000);
+    assert!(hello.len() > 5000);
+
+    // Send the entire ClientHello in one write; caller now blocks in recv() with NO follow-up tcp_send.
+    let (written, _) = net.stack.tcp_send(sock, &hello, net.now_us).unwrap();
+    assert_eq!(
+        written,
+        hello.len(),
+        "guardrail must accept the entire ClientHello into pending_tx"
+    );
+    assert!(
+        net.stack.guardrail().lock().unwrap().has_pending_tx(),
+        "partial flush under effective SO_SNDBUF=4608 must leave unsent tail in guardrail.pending_tx"
+    );
+
+    // Pump peer ACKs via process_rx_batch ONLY (no follow-up tcp_send calls!).
+    let mut received = Vec::new();
+    for round in 0..8 {
+        let frames = net.drain_all_tx();
+        let mut got_new = false;
+        for f in frames {
+            let seg = parse_ip_tcp(&f.bytes, ChecksumMode::Software).unwrap();
+            if !seg.payload.is_empty() {
+                assert_eq!(
+                    seg.seq, peer.peer_ack,
+                    "segments must arrive strictly in order without gaps or duplicates"
+                );
+                received.extend_from_slice(seg.payload);
+                peer.peer_ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+                got_new = true;
+            }
+        }
+        if received.len() >= hello.len() {
+            break;
+        }
+        assert!(
+            got_new,
+            "stalled at {}/{} bytes on round {round} with no further outbound segments",
+            received.len(),
+            hello.len()
+        );
+        let ack_pkt = build_ip_tcp_vec(
+            &TcpTxParams {
+                src_ip: &peer.peer_ip,
+                dst_ip: &peer.local_ip,
+                src_port: peer.peer_port,
+                dst_port: peer.local_port,
+                seq: peer.peer_seq,
+                ack: peer.peer_ack,
+                flags: TCP_ACK,
+                window: 65535,
+                ttl: 64,
+                ipv4_id: 300 + round as u16,
+                dscp_ecn: 0,
+                options: &TcpOptions::default(),
+                csum: ChecksumMode::Software,
+            },
+            &[],
+        );
+        let meta = NicFrameMeta::new(0, 0, ack_pkt.len() as u32);
+        net.stack
+            .process_rx_batch(&[(meta, ack_pkt.as_slice())], net.now_us);
+    }
+
+    assert_eq!(
+        received, hello,
+        "peer must receive the entire >5 KiB ClientHello after ACKs with zero follow-up tcp_send calls"
+    );
+    assert!(
+        !net.stack.guardrail().lock().unwrap().has_pending_tx(),
+        "guardrail pending_tx must be completely drained after peer ACKs"
+    );
+}
