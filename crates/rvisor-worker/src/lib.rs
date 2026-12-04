@@ -20,6 +20,7 @@ pub mod bare;
 pub mod cgroup;
 pub mod cli;
 pub mod console;
+pub mod drain_control;
 pub mod exposure;
 pub mod family_hook;
 pub mod gpu_broker;
@@ -49,8 +50,12 @@ pub use cgroup::{
     parse_cpu_stat_usage_usec, parse_psi_pressure, read_cgroup_telemetry,
 };
 pub use cli::{
-    CliAction, Personality, VividConfig, WorkerConfig, WorkerTlsConfig, main_entry, parse_args,
+    CliAction, Personality, VividConfig, WorkerConfig, WorkerTlsConfig, WorkerTomlConfig,
+    load_worker_toml, main_entry, parse_args, parse_worker_toml,
 };
+pub use drain_control::{DrainChangeHook, DrainControl, DrainSnapshot, dispatch_drain_command};
+#[cfg(unix)]
+pub use drain_control::{DrainControlServer, send_drain_command};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,

@@ -205,6 +205,8 @@ fn run_broker_job(case: BrokerJob) {
         vivid: None,
         tls: None,
         upgrade_handover_sock: None,
+        drain_sock: None,
+        drain_control: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),

@@ -106,6 +106,8 @@ fn stop_whose_warden_ended_while_the_commit_is_published(
         vivid: None,
         tls: None,
         upgrade_handover_sock: None,
+        drain_sock: None,
+        drain_control: None,
         spec_validator: None,
         snapshot_committed_hook: Some(hook as Arc<dyn SnapshotCommittedHook>),
         job_lifecycle_hooks: Vec::new(),

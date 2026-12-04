@@ -4,6 +4,7 @@
 
 mod config;
 mod parse;
+pub mod toml_config;
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,7 @@ use std::path::Path;
 
 pub use config::{VividConfig, WorkerConfig, WorkerTlsConfig};
 pub use parse::parse_args;
+pub use toml_config::{WorkerTomlConfig, load_worker_toml, parse_worker_toml};
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -81,6 +83,8 @@ impl Personality {
                    --blob-dir <dir>              Local content-addressed blob directory\n\
                    --journal-dir <dir>           Restart-surviving worker journal directory\n\n\
                  Optional options:\n\
+                   --config <path>               Load worker defaults from a TOML file (e.g. /etc/rvisor/worker.toml); CLI flags override\n\
+                   --drain-sock <path>           Local admin Unix socket (mode 0600) for runtime drain/uncordon commands\n\
                    --warden-bin <path>           Path to rvisor-warden binary (default: sibling rvisor-warden)\n\
                    --identity <name>             Worker identity reported on join (default: local hostname)\n\
                    --reclaimable                 Mark host as reclaimable (spot) capacity\n\

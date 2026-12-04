@@ -11,6 +11,7 @@ pub mod attest;
 pub mod base64url;
 pub mod ca;
 pub mod data_grant;
+pub mod enrollment;
 pub mod gcp_attest;
 pub mod identity;
 pub mod pem;
@@ -34,6 +35,14 @@ pub use ca::{
 pub use data_grant::{
     DataGrantError, DataGrantIssuer, DataGrantKeyPair, DataGrantPublicKey, DataGrantVerifier,
     parse_data_grant_key_file,
+};
+pub use enrollment::{
+    AttestationPayload, ControlPlaneEndpoints, DEFAULT_JOIN_TOKEN_CAPACITY,
+    DEFAULT_JOIN_TOKEN_TTL_SECS, ENROLLMENT_SCHEMA_VERSION, EnrollRequest, EnrollResponse,
+    EnrollmentConfig, EnrollmentError, EnrollmentHttpConfig, EnrollmentHttpServer, IssuedJoinToken,
+    JOIN_TOKEN_PREFIX, JoinTokenClaim, JoinTokenError, JoinTokenRecord, JoinTokenSpec,
+    JoinTokenStore, MAX_JOIN_TOKEN_TTL_SECS, MIN_JOIN_TOKEN_TTL_SECS, RenewResponse,
+    WorkerEnrollmentService,
 };
 pub use gcp_attest::{
     DEFAULT_GCP_ISSUER, DEFAULT_GCP_MAX_CLOCK_SKEW_SECS, GcpIdTokenAttestor, GcpIdTokenConfig,
