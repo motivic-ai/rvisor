@@ -109,7 +109,6 @@ describe('App polling and detail fetch hardening', () => {
       deferred.resolve(
         jsonResponse(
           JSON.stringify({
-            surface: 'frontend_readonly_v1',
             sandboxes: [{ job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
             summary: { total: 1, pending: 0, placed: 0, running: 1, exited: 0, shard_count: 1 },
           }),
@@ -159,13 +158,12 @@ describe('App polling and detail fetch hardening', () => {
     globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (init?.signal) signals.push(init.signal);
-      if (url === '/v1/frontend/sandboxes') {
+      if (url === '/v1/sandboxes') {
         return firstPoll.promise;
       }
       return Promise.resolve(
         jsonResponse(
           JSON.stringify({
-            surface: 'frontend_readonly_v1',
             workers: [{ worker_id: 'worker-0000000000001', state: 'ready' }],
             summary: { total: 1, ready: 1, draining: 0, reclaimable: 0 },
           }),
@@ -196,7 +194,6 @@ describe('App polling and detail fetch hardening', () => {
       firstPoll.resolve(
         jsonResponse(
           JSON.stringify({
-            surface: 'frontend_readonly_v1',
             sandboxes: [{ job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
             summary: { total: 1, pending: 0, placed: 0, running: 1, exited: 0, shard_count: 1 },
           }),
@@ -212,17 +209,16 @@ describe('App polling and detail fetch hardening', () => {
 
   it('percent-encodes jobId in sandbox detail fetches', async () => {
     const requestedUrls: string[] = [];
-    window.history.replaceState(null, '', '/?id=0:1%3Fx%3D1');
+    window.history.replaceState(null, '', '/?id=job-0000000000000001%3Fx%3D1');
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
       requestedUrls.push(url);
-      if (url.startsWith('/v1/frontend/sandboxes/')) {
+      if (url.startsWith('/v1/sandboxes/')) {
         return jsonResponse(JSON.stringify({ error: 'invalid_job_id', message: 'bad id' }), 400);
       }
       return jsonResponse(
         JSON.stringify({
-          surface: 'frontend_readonly_v1',
           sandboxes: [],
           summary: { total: 0, pending: 0, placed: 0, running: 0, exited: 0, shard_count: 1 },
         }),
@@ -237,6 +233,44 @@ describe('App polling and detail fetch hardening', () => {
       await Promise.resolve();
     });
 
-    expect(requestedUrls).toContain('/v1/frontend/sandboxes/0%3A1%3Fx%3D1');
+    expect(requestedUrls).toContain('/v1/sandboxes/job-0000000000000001%3Fx%3D1');
+  });
+
+  it('follows next_cursor pagination on /v1/sandboxes and derives summary when omitted', async () => {
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrls.push(url);
+      if (url === '/v1/sandboxes') {
+        return jsonResponse(
+          JSON.stringify({
+            sandboxes: [{ job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
+            next_cursor: 'page-2',
+          }),
+          200,
+        );
+      }
+      if (url === '/v1/sandboxes?cursor=page-2') {
+        return jsonResponse(
+          JSON.stringify({
+            sandboxes: [{ job_id: 'job-0000000000000002', state: 'stopped', runtime: 'vivid', tenant_id: 1 }],
+          }),
+          200,
+        );
+      }
+      return jsonResponse(JSON.stringify({ error: 'not_found' }), 404);
+    }) as typeof fetch;
+
+    await act(async () => {
+      root.render(<App autoPoll />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(requestedUrls).toEqual(['/v1/sandboxes', '/v1/sandboxes?cursor=page-2']);
+    expect(container.querySelector('#status-meta')?.textContent).toContain('2 sandboxes');
   });
 });

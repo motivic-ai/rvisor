@@ -1,8 +1,8 @@
 # rvisor Dashboard Prototype
 
-A read-only React + TypeScript inventory dashboard prototype for inspecting `rvisor-infra-api`'s `/v1/frontend/*` JSON routes at scale (100,000+ sandboxes).
+A read-only React + TypeScript inventory dashboard prototype for inspecting `rvisor-infra-api`'s `/v1/*` JSON routes at scale (100,000+ sandboxes).
 
-The app is built with Vite into `dashboard/dist/` and paired with a Python 3.10+ standard-library development server (`dev_server.py`) that serves the built bundle and either proxies read-only `/v1/*` requests to a local API or generates deterministic synthetic cluster data.
+The app is built with Vite into `dashboard/dist/` and paired with either the native Rust proxy (`rvisor local dashboard`) or a Python 3.10+ standard-library development server (`dev_server.py` + `synthetic.py`) that serves the built bundle and either proxies read-only `/v1/*` requests to a local API or generates deterministic synthetic cluster data.
 
 ## Stack and Pinned Dependencies
 
@@ -25,10 +25,10 @@ All package versions in `package.json` are pinned without ranges. React tracks t
 
 The browser page issues same-origin relative `GET` requests only:
 
-- `GET /v1/frontend/sandboxes` — sandbox inventory and summary counts
-- `GET /v1/frontend/sandboxes/<job_id>` — full detail for one sandbox
-- `GET /v1/frontend/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
-- `GET /v1/frontend/quotas` — tenant tier quota configuration and active usage
+- `GET /v1/sandboxes` — paginated sandbox inventory (`?limit=&cursor=&state=`) and summary counts
+- `GET /v1/sandboxes/<job_id>` — full detail for one sandbox
+- `GET /v1/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
+- `GET /v1/quotas` — tenant tier quota configuration and active usage
 
 The page never holds, accepts, or transmits an API key. A same-origin proxy in front of it injects `Authorization: Bearer ...` and enforces read-only (`GET`/`HEAD`) access.
 
@@ -46,17 +46,17 @@ npm run build
 
 ## Running
 
-### Native `rvisor dashboard` CLI proxy
+### Native `rvisor local dashboard` CLI proxy
 
 Once `dashboard/dist/` is built, you can serve the static bundle and proxy read-only `/v1/*` requests directly with the native Rust CLI (no Python required):
 
 ```sh
-rvisor dashboard \
+rvisor local dashboard \
   --url http://127.0.0.1:8080 \
   --api-key-file /path/to/api.key
 ```
 
-`rvisor dashboard` also reads `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_API_KEY_FILE` from the environment, binds `127.0.0.1:0` by default, prints the listening URL to stdout, and enforces the same read-only (`GET`/`HEAD`), path-validation, no-redirect, body-size (`--max-upstream-bytes`), deadline (`--upstream-deadline-secs`), and key-redaction guarantees as `dev_server.py`. Pass `--dist <DIR>` to override `dashboard/dist`, `--addr-file <PATH>` to write the bound URL atomically, and `--exit-on-stdin-eof` for supervised lifecycles.
+`rvisor local dashboard` also reads `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_API_KEY_FILE` from the environment, binds `127.0.0.1:0` by default, prints the listening URL to stdout, and enforces the same read-only (`GET`/`HEAD`), path-validation, no-redirect, body-size (`--max-upstream-bytes`), deadline (`--upstream-deadline`), and key-redaction guarantees as `dev_server.py`. Pass `--dist <DIR>` to override `dashboard/dist`, `--addr-file <PATH>` to write the bound URL atomically, and `--exit-on-stdin-eof` for supervised lifecycles.
 
 ### Against a local `rvisor-infra-api` stack (`dev_server.py`)
 
@@ -78,7 +78,7 @@ python3 dashboard/dev_server.py --synthetic 100000 --churn 100
 
 Options:
 
-- `--synthetic N` — generate `N` sandboxes in the exact JSON shapes emitted by `/v1/frontend/*`.
+- `--synthetic N` — generate `N` sandboxes in the JSON shapes emitted by `/v1/*` (including `rvisor`, `vivid`, and `bare` runtimes and cursor pagination).
 - `--churn R` — apply `R` deterministic creation/transition/exit events per second.
 - `--seed S` — seed for deterministic initial state and churn (default `1`).
 - `--shards K` — shard count (default `4`).
@@ -126,7 +126,7 @@ All view state lives in the URL query string (nothing is stored in `localStorage
 Example:
 
 ```text
-/?q=running&states=running,pending&sort=state:asc&id=0:42&t0=2026-12-01T10:00:00Z&t1=2026-12-01T11:00:00Z
+/?q=running&states=running,pending&sort=state:asc&id=job-000000000000002a&t0=2026-12-01T10:00:00Z&t1=2026-12-01T11:00:00Z
 ```
 
 ## Instrumentation Hooks (`window.__dash`)
@@ -147,7 +147,6 @@ Always-on, low-overhead instrumentation is exposed on `window.__dash` for browse
 This is a read-only inventory prototype. The following capabilities are intentionally absent:
 
 - Project and environment scoping
-- Server-side cursor pagination against the control API
 - Live or historical sandbox logs
 - Time-series metrics (the `t0`/`t1` time range is carried in the URL and displayed as a placeholder only)
 - Interactive console or exec terminal

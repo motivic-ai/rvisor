@@ -18,7 +18,6 @@ const DETAIL_FIELD_ORDER: readonly string[] = [
   'batch_start_deadline_unix_ms',
   'spec_digest',
   'last_snapshot',
-  'surface',
 ];
 
 const TIME_PRESETS: readonly { minutes: number; label: string }[] = [

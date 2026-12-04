@@ -279,7 +279,7 @@ export class SandboxStore {
   }
 
   /**
-   * Apply a full `/v1/frontend/sandboxes` payload as one keyed diff and emit one
+   * Apply a full `/v1/sandboxes` payload as one keyed diff and emit one
    * store notification. Unchanged rows keep their exact `SandboxRecord` reference.
    */
   applySnapshot(
