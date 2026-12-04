@@ -107,14 +107,18 @@ impl MockWorker {
                 if stream.read_exact(&mut hdr_buf).is_err() {
                     continue;
                 }
-                let hdr = FrameHeader::decode(&hdr_buf).expect("frame header");
+                let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                    continue;
+                };
                 let mut full = hdr_buf.to_vec();
                 let mut payload = vec![0u8; hdr.payload_len as usize];
                 if stream.read_exact(&mut payload).is_err() {
                     continue;
                 }
                 full.extend_from_slice(&payload);
-                let (_, msg) = WorkerMessage::decode_frame(&full).expect("worker message");
+                let Ok((_, msg)) = WorkerMessage::decode_frame(&full) else {
+                    continue;
+                };
                 let reply = match msg {
                     WorkerMessage::SnapshotRequest(req) => {
                         snaps.lock().unwrap().push(req);
@@ -3614,4 +3618,42 @@ fn vivid_terminate_and_exit_release_tenant_quota() {
     let (status, body) = create();
     assert_eq!(status, 201, "{body}");
     assert_ne!(job_id_of(&body), id);
+}
+
+#[test]
+fn mock_worker_survives_stray_non_worker_connections() {
+    let stack = Stack::start();
+    let id = stack.create_running("{}");
+
+    // Stray Raft-magic bytes (`RVRF`) matching #2274's sighting, a truncated header,
+    // and a valid worker header with an undecodable payload must all be dropped without
+    // panicking the stand-in worker thread.
+    let bad_hdr = FrameHeader {
+        version: rvisor_protocol::PROTOCOL_VERSION,
+        msg_type: 0xFFFF,
+        payload_len: 4,
+        correlation_id: 99,
+    }
+    .encode();
+    let mut bad_payload_frame = Vec::with_capacity(FrameHeader::WIRE_LEN + 4);
+    bad_payload_frame.extend_from_slice(&bad_hdr);
+    bad_payload_frame.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    for stray in [
+        b"RVRF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_slice(),
+        b"RV".as_slice(),
+        bad_payload_frame.as_slice(),
+    ] {
+        let mut conn = TcpStream::connect(stack.worker.addr).expect("connect stray to mock worker");
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = conn.write_all(stray);
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let mut sink = [0u8; 32];
+        while matches!(conn.read(&mut sink), Ok(n) if n > 0) {}
+    }
+
+    // The stand-in worker must still be alive and answer subsequent API snapshot/fork calls.
+    let (status, body) = stack.post(&format!("/v1/sandboxes/{id}/fork"), "{}");
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(stack.worker.snapshots.lock().unwrap().len(), 1);
 }

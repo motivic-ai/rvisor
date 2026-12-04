@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -11,14 +11,18 @@ use rvisor_infra_api::mtls::{
     ApiMtlsConfig, ApiMtlsConnector, ApiMtlsError, ApiMtlsListener, VerifiedApiPeer,
     verify_api_peer,
 };
-use rvisor_infra_log::mtls::{LogMtlsConfig, LogMtlsListener, LogPeerRole};
+use rvisor_infra_log::mtls::{
+    LogMtlsConfig, LogMtlsError, LogMtlsListener, LogPeerRole, VerifiedLogPeer,
+};
 use rvisor_infra_membership::mtls::{
-    MembershipMtlsConfig, MembershipMtlsListener, MembershipPeerRole,
+    MembershipMtlsConfig, MembershipMtlsError, MembershipMtlsListener, MembershipPeerRole,
+    VerifiedMembershipPeer,
 };
 use rvisor_infra_svid::{
-    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafRotationSchedule, MtlsTcpAcceptor,
-    MtlsTcpConnector, PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind,
-    TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config, now_unix_secs,
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafRotationSchedule, MtlsServerStream,
+    MtlsTcpAcceptor, MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore, SvidId,
+    SvidRole, SvidRoleKind, TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config,
+    now_unix_secs,
 };
 
 fn loopback_ephemeral() -> SocketAddr {
@@ -92,6 +96,102 @@ fn make_client_connector(
         .with_handshake_timeout(Duration::from_secs(5))
 }
 
+fn is_stray_transport_err(err: &MtlsTransportError, allow_early_eof: bool) -> bool {
+    if err.is_non_tls_protocol_error() {
+        return true;
+    }
+    allow_early_eof
+        && matches!(
+            err,
+            MtlsTransportError::Io(io_err)
+                if matches!(
+                    io_err.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                )
+        )
+}
+
+fn accept_tcp_mtls_skipping_strays(
+    listener: &TcpListener,
+    acceptor: &MtlsTcpAcceptor,
+    allow_early_eof: bool,
+) -> Result<MtlsServerStream, MtlsTransportError> {
+    loop {
+        let (tcp, _) = listener.accept().expect("accept tcp");
+        match acceptor.accept(tcp) {
+            Err(err) if is_stray_transport_err(&err, allow_early_eof) => continue,
+            other => return other,
+        }
+    }
+}
+
+fn accept_log_mtls_skipping_strays(
+    listener: &LogMtlsListener,
+) -> Result<(MtlsServerStream, VerifiedLogPeer, SocketAddr), LogMtlsError> {
+    loop {
+        match listener.accept() {
+            Err(LogMtlsError::Transport(ref err)) if is_stray_transport_err(err, true) => continue,
+            other => return other,
+        }
+    }
+}
+
+fn accept_membership_mtls_skipping_strays(
+    listener: &MembershipMtlsListener,
+) -> Result<(MtlsServerStream, VerifiedMembershipPeer), MembershipMtlsError> {
+    loop {
+        match listener.accept() {
+            Err(MembershipMtlsError::Transport(ref err)) if is_stray_transport_err(err, true) => {
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn accept_api_internal_skipping_strays(
+    listener: &ApiMtlsListener,
+    allow_early_eof: bool,
+) -> Result<(MtlsServerStream, VerifiedApiPeer), ApiMtlsError> {
+    loop {
+        match listener.accept_internal_peer() {
+            Err(ApiMtlsError::Transport(ref err))
+                if is_stray_transport_err(err, allow_early_eof) =>
+            {
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn accept_api_edge_skipping_strays(
+    listener: &ApiMtlsListener,
+    allow_early_eof: bool,
+) -> Result<(MtlsServerStream, VerifiedApiPeer), ApiMtlsError> {
+    loop {
+        match listener.accept_edge() {
+            Err(ApiMtlsError::Transport(ref err))
+                if is_stray_transport_err(err, allow_early_eof) =>
+            {
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn send_stray_non_tls_probe(addr: SocketAddr, bytes: &[u8]) {
+    let mut stream = TcpStream::connect(addr).expect("connect stray non-TLS probe");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.write_all(bytes);
+    let _ = stream.flush();
+    // Wait until the server rejects and closes the stray connection so ordering with
+    // the next real test client is deterministic.
+    let mut drain = [0u8; 64];
+    while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+}
+
 // ============================================================================
 // 1. ApiMtlsConnector dialing Log, Membership, Worker, Scheduler, Edge peers
 // ============================================================================
@@ -130,7 +230,8 @@ fn api_connector_dials_all_five_authorized_peer_roles_and_echoes_payloads() {
     let log_addr = log_listener.local_addr().unwrap();
 
     let log_thread = thread::spawn(move || {
-        let (mut stream, peer, _) = log_listener.accept().expect("log accept api");
+        let (mut stream, peer, _) =
+            accept_log_mtls_skipping_strays(&log_listener).expect("log accept api");
         assert_eq!(peer.role, LogPeerRole::Api);
         assert_eq!(peer.peer_id, "api-01");
         let msg = read_framed(&mut stream);
@@ -173,7 +274,8 @@ fn api_connector_dials_all_five_authorized_peer_roles_and_echoes_payloads() {
     let mem_addr = mem_listener.local_addr().unwrap();
 
     let mem_thread = thread::spawn(move || {
-        let (mut stream, peer) = mem_listener.accept().expect("membership accept api");
+        let (mut stream, peer) =
+            accept_membership_mtls_skipping_strays(&mem_listener).expect("membership accept api");
         assert_eq!(peer.role, MembershipPeerRole::Api);
         assert_eq!(peer.peer_id, "api-01");
         let msg = read_framed(&mut stream);
@@ -216,8 +318,8 @@ fn api_connector_dials_all_five_authorized_peer_roles_and_echoes_payloads() {
         let addr = tcp_listener.local_addr().unwrap();
         let expected_payload = payload.to_vec();
         let srv = thread::spawn(move || {
-            let (tcp, _) = tcp_listener.accept().unwrap();
-            let mut stream = acceptor.accept(tcp).expect("server accept api");
+            let mut stream = accept_tcp_mtls_skipping_strays(&tcp_listener, &acceptor, true)
+                .expect("server accept api");
             assert_eq!(
                 stream.peer_svid().to_spiffe_uri(),
                 "spiffe://rvisor.internal/region/us-west/api/api-01"
@@ -275,10 +377,8 @@ fn api_connector_rejects_wrong_server_role_and_wrong_region() {
         now,
     );
     let worker_addr = worker_tcp.local_addr().unwrap();
-    let srv_a = thread::spawn(move || {
-        let (tcp, _) = worker_tcp.accept().unwrap();
-        worker_acc.accept(tcp)
-    });
+    let srv_a =
+        thread::spawn(move || accept_tcp_mtls_skipping_strays(&worker_tcp, &worker_acc, false));
     let err = connector
         .connect_log(worker_addr, td)
         .expect_err("connect_log must reject a Worker server SVID");
@@ -294,10 +394,8 @@ fn api_connector_rejects_wrong_server_role_and_wrong_region() {
         now,
     );
     let sched_addr = sched_tcp.local_addr().unwrap();
-    let srv_b = thread::spawn(move || {
-        let (tcp, _) = sched_tcp.accept().unwrap();
-        sched_acc.accept(tcp)
-    });
+    let srv_b =
+        thread::spawn(move || accept_tcp_mtls_skipping_strays(&sched_tcp, &sched_acc, false));
     let err = connector
         .connect_edge(sched_addr, td)
         .expect_err("connect_edge must reject a Scheduler server SVID");
@@ -313,10 +411,7 @@ fn api_connector_rejects_wrong_server_role_and_wrong_region() {
         now,
     );
     let east_addr = east_tcp.local_addr().unwrap();
-    let srv_c = thread::spawn(move || {
-        let (tcp, _) = east_tcp.accept().unwrap();
-        east_acc.accept(tcp)
-    });
+    let srv_c = thread::spawn(move || accept_tcp_mtls_skipping_strays(&east_tcp, &east_acc, false));
     let err = connector
         .connect_log(east_addr, td)
         .expect_err("connect_log must reject wrong-region Log SVID");
@@ -383,20 +478,20 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
     let east_conn = make_client_connector(&auth, &east_edge_id, td, bundle, now);
 
     let srv = thread::spawn(move || {
-        // 1. Accept 4 authorized internal peers
+        // 1. Accept 4 authorized internal peers (skipping any stray non-TLS probes)
         let mut accepted_roles = Vec::new();
         for _ in 0..4 {
-            let (mut s, peer) = listener
-                .accept_internal_peer()
+            let (mut s, peer) = accept_api_internal_skipping_strays(&listener, true)
                 .expect("accept authorized internal peer");
             let msg = read_framed(&mut s);
             write_framed(&mut s, &msg);
             accepted_roles.push((peer.role, peer.peer_id));
         }
 
-        // 2. Reject 3 unauthorized internal peers (Log, foreign trust domain, wrong region)
+        // 2. Reject 3 unauthorized internal peers (Log, foreign trust domain, wrong region),
+        // skipping non-TLS strays so they are never miscounted as TLS peer rejections.
         for label in ["log", "foreign-td", "wrong-region"] {
-            let res = listener.accept_internal_peer();
+            let res = accept_api_internal_skipping_strays(&listener, false);
             assert!(
                 res.is_err(),
                 "accept_internal_peer must reject unauthorized peer ({label})"
@@ -405,7 +500,7 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
 
         // 3. accept_edge accepts Edge peer
         let (mut edge_stream, edge_peer) =
-            listener.accept_edge().expect("accept_edge accepts Edge");
+            accept_api_edge_skipping_strays(&listener, true).expect("accept_edge accepts Edge");
         assert_eq!(edge_peer.role, SvidRoleKind::Edge);
         assert_eq!(edge_peer.peer_id, "edge-1");
         let msg = read_framed(&mut edge_stream);
@@ -413,7 +508,7 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
         write_framed(&mut edge_stream, b"edge-ack");
 
         // 4. accept_edge rejects Worker peer (even though Worker is in internal allowed_roles)
-        let worker_on_edge_res = listener.accept_edge();
+        let worker_on_edge_res = accept_api_edge_skipping_strays(&listener, false);
         assert!(
             worker_on_edge_res.is_err(),
             "accept_edge must reject non-Edge peer (Worker)"
@@ -421,6 +516,9 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
 
         accepted_roles
     });
+
+    // Inject a stray non-TLS Raft-magic probe before authorized accepts (#2274).
+    send_stray_non_tls_probe(addr, b"RVRF\x00\x00\x00\x00\x00\x00\x00\x00");
 
     // Dial 4 authorized internal peers
     for (conn, payload) in [
@@ -434,6 +532,10 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
         assert_eq!(read_framed(&mut stream), payload);
     }
 
+    // Inject another stray non-TLS probe right before unauthorized TLS rejections (#2274):
+    // it must be ignored and NOT steal one of the 3 unauthorized peer refusal slots.
+    send_stray_non_tls_probe(addr, b"RVRF\x01\x02\x03\x04\x05\x06\x07\x08");
+
     // Dial 3 unauthorized internal peers
     for bad_conn in [&log_conn, &foreign_conn, &east_conn] {
         if let Ok(mut s) = bad_conn.connect(addr, td) {
@@ -441,6 +543,9 @@ fn api_listener_accepts_authorized_internal_and_edge_peers_and_rejects_unauthori
             let _ = s.read(&mut b);
         }
     }
+
+    // Inject a stray non-TLS probe right before accept_edge as well.
+    send_stray_non_tls_probe(addr, b"RVRF\x09\x0a\x0b\x0c");
 
     // Dial accept_edge with authorized Edge peer
     let mut edge_client = edge_conn.connect(addr, td).expect("edge connects");
@@ -576,19 +681,22 @@ fn hot_leaf_rotation_on_listener_and_connector_preserves_open_streams() {
     let listener_srv = Arc::clone(&listener);
     let srv_thread = thread::spawn(move || {
         // Persistent connection 1 established BEFORE rotation
-        let (mut s1, p1) = listener_srv.accept_edge().expect("accept edge s1");
+        let (mut s1, p1) =
+            accept_api_edge_skipping_strays(&listener_srv, true).expect("accept edge s1");
         assert_eq!(p1.peer_id, "edge-rot");
         assert_eq!(read_framed(&mut s1), b"s1-pre-rotate");
         write_framed(&mut s1, b"s1-ok-pre");
         tx1.send(()).unwrap();
 
         // Connection 2 established AFTER SvidRotationWorker rotates leaf
-        let (mut s2, _) = listener_srv.accept_edge().expect("accept edge s2");
+        let (mut s2, _) =
+            accept_api_edge_skipping_strays(&listener_srv, true).expect("accept edge s2");
         assert_eq!(read_framed(&mut s2), b"s2-post-worker-rotate");
         write_framed(&mut s2, b"s2-ok");
 
         // Connection 3 established AFTER direct rotate_leaf
-        let (mut s3, _) = listener_srv.accept_edge().expect("accept edge s3");
+        let (mut s3, _) =
+            accept_api_edge_skipping_strays(&listener_srv, true).expect("accept edge s3");
         assert_eq!(read_framed(&mut s3), b"s3-post-direct-rotate");
         write_framed(&mut s3, b"s3-ok");
 
@@ -713,8 +821,8 @@ fn hot_leaf_rotation_on_listener_and_connector_preserves_open_streams() {
     let observer_thread = thread::spawn(move || -> Vec<Vec<u8>> {
         let mut seen_client_certs = Vec::with_capacity(3);
         for _ in 0..3 {
-            let (tcp, _) = worker_tcp.accept().unwrap();
-            let mut stream = worker_acc.accept(tcp).expect("worker accept api");
+            let mut stream = accept_tcp_mtls_skipping_strays(&worker_tcp, &worker_acc, true)
+                .expect("worker accept api");
             let msg = read_framed(&mut stream);
             write_framed(&mut stream, &msg);
             let (tls, _) = stream.into_inner();
