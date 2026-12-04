@@ -1,375 +1,40 @@
-//! Core in-memory scheduler state, worker tracking, exclusions, and placement batch preparation.
+//! Placement batch preparation, hook-chain context building, batch-tier fill, and dispatch assembly.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rvisor_infra_log::rpc::WorkerSummary;
-
 use rvisor_protocol::{
-    Attempt, CancelStatus, DrainResponse, ExitReason, ExitRecord, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobRuntime, JobTier, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, PlacementRecord, RECORD_VERSION, RequestId, ShapeClassId, ShardId, SpawnItem,
-    TerminateResponse, WorkerId,
+    Attempt, ExitReason, ExitRecord, JobId, JobKind, JobLimits, JobRuntime, JobTier,
+    PROTOCOL_VERSION, PlacementEpoch, PlacementRecord, RECORD_VERSION, WorkerId,
 };
 
-use crate::batch::{BatchBacklog, FleetRoom};
-use crate::blackout::RegionBlackoutCoordinator;
+use crate::batch::FleetRoom;
 use crate::bursting::{
     DEFAULT_DISK_MIB, EqPeakHoldEstimator, JobPlacementConstraints, MIN_RAM_MIB, MIN_VCPUS_MILLIS,
     WorkerCapacityLedger, WorkerHardwareProfile,
 };
-use crate::diagnostics::Diagnostics;
 use crate::hook_chain::{BurstPlacementContext, HookChainHandle};
 use crate::plugin::{BatchPlacementRequest, PluginHost};
-use crate::reservations::ReservationTracker;
-use crate::table::{WorkerLocality, WorkerTable};
-use crate::wire::WorkerOutbound;
 
 #[cfg(test)]
-use super::SLOW_RENEWAL_PATH;
-use super::config::{RefusalKind, SpawnBuildError, validate_create_request_for_placement};
-use super::shared::compute_retry_backoff;
-use super::{
-    BATCH_FILL_BACKOFF, DEFAULT_ALL_EXCLUDED_TIMEOUT_MS, DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
-    DEFAULT_EXCLUSION_MAX_BACKOFF_MS, MAX_PENDING_EXITS, MAX_REFUSED_JOBS_HISTORY,
-    MAX_REMEMBERED_IDENTITIES, MAX_SPAWN_BATCH_ITEMS, build_spawn_item, unix_ms, unix_now_ms,
+use super::super::SLOW_RENEWAL_PATH;
+use super::super::config::{RefusalKind, SpawnBuildError, validate_create_request_for_placement};
+use super::super::{
+    BATCH_FILL_BACKOFF, MAX_SPAWN_BATCH_ITEMS, build_spawn_item, unix_ms, unix_now_ms,
+};
+use super::SchedulerState;
+#[cfg(test)]
+use super::types::PlacementEvent;
+use super::types::{
+    ActivePlacement, CandidateJob, DispatchItem, ExclusionKind, JobPhase, TrackedJob,
 };
 
-pub(super) struct SlotState<T> {
-    pub(super) value: Option<T>,
-    pub(super) disconnected: bool,
-}
-
-pub(super) struct ReplySlot<T> {
-    pub(super) state: Mutex<SlotState<T>>,
-    pub(super) cv: Condvar,
-}
-
-impl<T> ReplySlot<T> {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(SlotState {
-                value: None,
-                disconnected: false,
-            }),
-            cv: Condvar::new(),
-        })
-    }
-
-    pub(super) fn deliver(&self, value: T) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.value = Some(value);
-        self.cv.notify_all();
-    }
-
-    pub(super) fn disconnect(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.disconnected = true;
-        self.cv.notify_all();
-    }
-
-    pub(super) fn wait_until(&self, deadline: Instant, stop: &AtomicBool) -> Option<T> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(val) = guard.value.take() {
-                return Some(val);
-            }
-            if guard.disconnected || stop.load(Ordering::Acquire) {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
-            let (next, _) = self
-                .cv
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-        }
-    }
-}
-
-pub(super) struct PendingCancel {
-    pub(super) request_id: RequestId,
-    pub(super) attempt: Attempt,
-    pub(super) slot: Arc<ReplySlot<CancelStatus>>,
-}
-
-pub(super) type RpcWaiterKey = (WorkerId, LeaseTerm, u64);
-
-pub(super) struct WorkerEntry {
-    pub(super) worker_id: WorkerId,
-    pub(super) identity: String,
-    pub(super) listen_addr: String,
-    pub(super) tunnel_addr: String,
-    pub(super) probe: HostProbe,
-    pub(super) shape_class: ShapeClassId,
-    pub(super) locality: WorkerLocality,
-    pub(super) lease_term: LeaseTerm,
-    pub(super) lease_expires_at: Instant,
-    pub(super) lease_reap_signaled: bool,
-    pub(super) draining: bool,
-    /// Per-connection wire frame sequence number of the latest accepted `LeaseRenewRequest`.
-    /// A `TelemetryBatch` read from the wire before that sequence must not overwrite `draining`.
-    pub(super) last_renew_frame_seq: u64,
-    pub(super) outbound: Arc<WorkerOutbound>,
-}
-
-impl WorkerEntry {
-    pub(super) fn to_summary(
-        &self,
-        table: &WorkerTable,
-        reservations: &ReservationTracker,
-    ) -> WorkerSummary {
-        let (base_cpu, base_mem, base_active, draining) =
-            if let Some(row) = table.row_by_id(self.worker_id) {
-                (
-                    row.free_cpu_millis,
-                    row.free_memory_mib,
-                    row.active_jobs,
-                    row.is_draining(),
-                )
-            } else {
-                (
-                    self.probe.total_cpu_millis,
-                    self.probe.total_memory_mib,
-                    0,
-                    self.draining,
-                )
-            };
-        let (free_cpu, free_mem, active_jobs) =
-            reservations.apply_to_capacity(self.worker_id, base_cpu, base_mem, base_active);
-        WorkerSummary {
-            worker_id: self.worker_id,
-            identity: self.identity.clone(),
-            listen_addr: self.listen_addr.clone(),
-            tunnel_addr: self.tunnel_addr.clone(),
-            arch: self.probe.arch,
-            lease_term: self.lease_term,
-            total_cpu_millis: self.probe.total_cpu_millis,
-            free_cpu_millis: free_cpu,
-            total_memory_mib: self.probe.total_memory_mib,
-            free_memory_mib: free_mem,
-            reclaimable: self.probe.reclaimable,
-            draining,
-            active_jobs,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum JobPhase {
-    Pending,
-    Placed,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ActivePlacement {
-    pub(super) worker_id: WorkerId,
-    pub(super) lease_term: LeaseTerm,
-    pub(super) leader_term: LeaderTerm,
-    pub(super) attempt: Attempt,
-    pub(super) epoch: PlacementEpoch,
-    pub(super) reserved: bool,
-    pub(super) reservation_seq: Option<u64>,
-    /// `true` while `append_placement` is in flight so `cancel_placement` waits
-    /// until the commit finishes before deciding whether to cancel or re-place.
-    pub(super) committing: bool,
-    pub(super) admitted: bool,
-    pub(super) ready: bool,
-    pub(super) control_endpoint: Option<String>,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum ExclusionKind {
-    /// Transient capacity refusal (`NoCapacity`); cleared early when fresh telemetry
-    /// reports sufficient free capacity for the job, or when `expires_at` elapses.
-    NoCapacity,
-    /// Permanent spec refusal (`InvalidSpec`); never cleared by capacity telemetry and never
-    /// expires. Terminal once every live worker has refused with `InvalidSpec`.
-    InvalidSpec,
-    /// Other transient refusal (`Draining`, `StaleLeaseTerm`, `StaleLeaderTerm`,
-    /// or `UnsupportedBuild`); expires after exponential backoff `expires_at`.
-    Transient,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub(super) struct ExclusionEntry {
-    pub(super) kind: ExclusionKind,
-    /// `None` for permanent exclusions (`InvalidSpec`); `Some(instant)` for expiring exclusions.
-    pub(super) expires_at: Option<Instant>,
-    /// Number of consecutive exclusions recorded for this worker (for exponential backoff).
-    pub(super) strikes: u32,
-}
-
-impl ExclusionEntry {
-    pub(super) fn is_active(&self, now: Instant) -> bool {
-        self.expires_at.is_none_or(|exp| now < exp)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PendingExit {
-    pub(super) record: ExitRecord,
-    pub(super) ready_failure_message: Option<String>,
-    pub(super) ready_reported: bool,
-    pub(super) retry_after: Instant,
-    pub(super) attempts: u32,
-}
-
-pub(super) struct TrackedJob {
-    pub(super) create_log_index: u64,
-    pub(super) request: JobCreateRequest,
-    pub(super) next_attempt: u32,
-    pub(super) next_epoch: PlacementEpoch,
-    pub(super) excluded_workers: HashMap<WorkerId, ExclusionEntry>,
-    /// When this job first observed every live worker actively excluded.
-    pub(super) all_excluded_since: Option<Instant>,
-    /// Most recent committed placement `(worker_id, attempt, epoch)` in the request log,
-    /// retained while `Pending` after a refusal/cancel so an all-excluded timeout exit
-    /// can target the log's current placement.
-    pub(super) last_committed_placement: Option<(WorkerId, Attempt, PlacementEpoch)>,
-    pub(super) phase: JobPhase,
-    pub(super) queued: bool,
-    /// `true` once a scheduler-initiated terminal exit is in flight or queued for retry.
-    pub(super) exiting: bool,
-    pub(super) retry_after: Option<Instant>,
-    pub(super) consecutive_failures: u32,
-    pub(super) active_placement: Option<ActivePlacement>,
-    pub(super) batch_promote_at: Option<Instant>,
-}
-
-pub(super) struct DispatchItem {
-    pub(super) job_id: JobId,
-    pub(super) worker_id: WorkerId,
-    pub(super) lease_term: LeaseTerm,
-    pub(super) leader_term: LeaderTerm,
-    pub(super) outbound: Arc<WorkerOutbound>,
-    pub(super) placement_record: PlacementRecord,
-    pub(super) spawn_item: SpawnItem,
-}
-
-pub(super) struct DisconnectedRpcs {
-    pub(super) cancels: Vec<Arc<ReplySlot<CancelStatus>>>,
-    pub(super) drains: Vec<Arc<ReplySlot<DrainResponse>>>,
-    pub(super) terminates: Vec<Arc<ReplySlot<TerminateResponse>>>,
-}
-
-impl DisconnectedRpcs {
-    pub(super) fn notify_all(self) {
-        for slot in self.cancels {
-            slot.disconnect();
-        }
-        for slot in self.drains {
-            slot.disconnect();
-        }
-        for slot in self.terminates {
-            slot.disconnect();
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-pub(super) enum PlacementEvent {
-    Pass,
-    WaitReturned((Instant, &'static Location<'static>), bool),
-}
-
-pub(super) struct SchedulerState {
-    pub(super) diagnostics: Diagnostics,
-    pub(super) leader_term: LeaderTerm,
-    pub(super) shutdown: bool,
-    pub(super) workers: HashMap<WorkerId, WorkerEntry>,
-    /// Lease term of each worker's most recent session, kept after it ends.
-    pub(super) latest_session: HashMap<WorkerId, LeaseTerm>,
-    pub(super) worker_table: WorkerTable,
-    pub(super) reservations: ReservationTracker,
-    pub(super) placement_seed: u64,
-    pub(super) identity_to_worker_id: HashMap<String, WorkerId>,
-    pub(super) jobs: HashMap<JobId, TrackedJob>,
-    pub(super) refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
-    pub(super) refused_job_order: VecDeque<JobId>,
-    pub(super) pending_queue: VecDeque<JobId>,
-    #[cfg(test)]
-    pub(super) pause_dispatches: Option<mpsc::Receiver<()>>,
-    #[cfg(test)]
-    pub(super) placement_events: Option<mpsc::Sender<PlacementEvent>>,
-    /// When and where this state was last locked, for a lease renewal that had to wait for it.
-    pub(super) taken: (Instant, &'static Location<'static>),
-    pub(super) batch_backlog: BatchBacklog,
-    pub(super) batch_room_shards: u16,
-    pub(super) batch_fill_after: Option<Instant>,
-    pub(super) pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
-    pub(super) pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
-    pub(super) pending_terminates: HashMap<RpcWaiterKey, Arc<ReplySlot<TerminateResponse>>>,
-    pub(super) session_leases: HashMap<(WorkerId, LeaseTerm), Instant>,
-    pub(super) exclusion_initial_backoff_ms: u64,
-    pub(super) exclusion_max_backoff_ms: u64,
-    pub(super) all_excluded_timeout_ms: u64,
-    pub(super) exits_in_flight: HashSet<JobId>,
-    pub(super) pending_exits: HashMap<(JobId, PlacementEpoch), PendingExit>,
-    pub(super) pending_exit_order: VecDeque<(JobId, PlacementEpoch)>,
-    pub(super) local_region: Option<String>,
-    pub(super) blackout_coordinator: Option<RegionBlackoutCoordinator>,
-}
-
 impl SchedulerState {
-    pub(super) fn new(
-        shard_id: ShardId,
-        initial_leader_term: LeaderTerm,
-        diagnostics: Diagnostics,
-    ) -> Self {
-        Self {
-            diagnostics,
-            leader_term: initial_leader_term,
-            shutdown: false,
-            workers: HashMap::new(),
-            latest_session: HashMap::new(),
-            worker_table: WorkerTable::new(),
-            reservations: ReservationTracker::new(shard_id),
-            placement_seed: 0,
-            identity_to_worker_id: HashMap::new(),
-            jobs: HashMap::new(),
-            refused_jobs: HashMap::new(),
-            refused_job_order: VecDeque::new(),
-            pending_queue: VecDeque::new(),
-            #[cfg(test)]
-            pause_dispatches: None,
-            #[cfg(test)]
-            placement_events: None,
-            taken: (Instant::now(), Location::caller()),
-            batch_backlog: BatchBacklog::new(),
-            batch_room_shards: 1,
-            batch_fill_after: None,
-            pending_cancels: HashMap::new(),
-            pending_drains: HashMap::new(),
-            pending_terminates: HashMap::new(),
-            session_leases: HashMap::new(),
-            exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
-            exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
-            all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
-            exits_in_flight: HashSet::new(),
-            pending_exits: HashMap::new(),
-            pending_exit_order: VecDeque::new(),
-            local_region: None,
-            blackout_coordinator: None,
-        }
-    }
-
     /// Returns `true` when `job_id`'s target region is configured in
     /// [`Self::blackout_coordinator`] and currently cordoned (`Degraded`, `Blackout`, or
     /// `Recovering`).
-    pub(super) fn is_job_region_cordoned(&self, job_id: JobId) -> bool {
+    pub(in crate::scheduler) fn is_job_region_cordoned(&self, job_id: JobId) -> bool {
         let Some(ref coord) = self.blackout_coordinator else {
             return false;
         };
@@ -485,201 +150,7 @@ impl SchedulerState {
         }
     }
 
-    /// Record a worker exclusion on `job_id` with exponential backoff for transient refusals
-    /// or permanent exclusion for `InvalidSpec`.
-    pub(super) fn exclude_worker_for_job(
-        &mut self,
-        job_id: JobId,
-        worker_id: WorkerId,
-        kind: ExclusionKind,
-        now: Instant,
-    ) {
-        let initial_ms = self.exclusion_initial_backoff_ms;
-        let max_ms = self.exclusion_max_backoff_ms;
-        let all_live_excluded = {
-            let Some(job) = self.jobs.get_mut(&job_id) else {
-                return;
-            };
-            let prev = job.excluded_workers.get(&worker_id).copied();
-            let entry = if kind == ExclusionKind::InvalidSpec
-                || prev.is_some_and(|e| e.kind == ExclusionKind::InvalidSpec)
-            {
-                ExclusionEntry {
-                    kind: ExclusionKind::InvalidSpec,
-                    expires_at: None,
-                    strikes: prev.map_or(1, |e| e.strikes.saturating_add(1)),
-                }
-            } else {
-                let strikes = prev.map_or(1, |e| e.strikes.saturating_add(1));
-                let shift = strikes.saturating_sub(1).min(10);
-                let backoff_ms = initial_ms.saturating_mul(1u64 << shift).min(max_ms);
-                ExclusionEntry {
-                    kind,
-                    expires_at: Some(now + Duration::from_millis(backoff_ms)),
-                    strikes,
-                }
-            };
-            job.excluded_workers.insert(worker_id, entry);
-            !self.workers.is_empty()
-                && self.workers.keys().all(|wid| {
-                    job.excluded_workers
-                        .get(wid)
-                        .is_some_and(|e| e.is_active(now))
-                })
-        };
-        if all_live_excluded && let Some(job) = self.jobs.get_mut(&job_id) {
-            job.all_excluded_since.get_or_insert(now);
-        }
-    }
-
-    /// Queue a scheduler-written exit for bounded retry on the log poller's cadence (`Issue #523`).
-    pub(super) fn enqueue_pending_exit(
-        &mut self,
-        record: ExitRecord,
-        ready_failure_message: Option<String>,
-        ready_reported: bool,
-        now: Instant,
-    ) {
-        let key = (record.job_id, record.epoch);
-        let attempts = self
-            .pending_exits
-            .get(&key)
-            .map_or(1, |e| e.attempts.saturating_add(1));
-        let retry_after = now + compute_retry_backoff(attempts);
-        let newly_inserted = self
-            .pending_exits
-            .insert(
-                key,
-                PendingExit {
-                    record,
-                    ready_failure_message,
-                    ready_reported,
-                    retry_after,
-                    attempts,
-                },
-            )
-            .is_none();
-        if newly_inserted {
-            self.pending_exit_order.push_back(key);
-        }
-        while self.pending_exits.len() > MAX_PENDING_EXITS {
-            let Some(oldest) = self.pending_exit_order.pop_front() else {
-                break;
-            };
-            self.pending_exits.remove(&oldest);
-        }
-    }
-
-    pub(super) fn remove_pending_exit(&mut self, job_id: JobId, epoch: PlacementEpoch) {
-        self.pending_exits.remove(&(job_id, epoch));
-        if self.pending_exit_order.len() > self.pending_exits.len().saturating_mul(2).max(64) {
-            self.pending_exit_order
-                .retain(|k| self.pending_exits.contains_key(k));
-        }
-    }
-
-    pub(super) fn prune_superseded_pending_exits(
-        &mut self,
-        job_id: JobId,
-        min_live_epoch: PlacementEpoch,
-    ) {
-        self.pending_exits
-            .retain(|&(jid, ep), _| jid != job_id || ep >= min_live_epoch);
-    }
-
-    pub(super) fn earliest_pending_exit_retry(&self) -> Option<Instant> {
-        self.pending_exits
-            .values()
-            .filter(|e| !self.exits_in_flight.contains(&e.record.job_id))
-            .map(|e| e.retry_after)
-            .min()
-    }
-
-    /// When the lease of session `(worker_id, lease_term)` ends; `None` once it has.
-    pub(super) fn session_lease_expires_at(
-        &self,
-        worker_id: WorkerId,
-        lease_term: LeaseTerm,
-    ) -> Option<Instant> {
-        self.session_leases.get(&(worker_id, lease_term)).copied()
-    }
-
-    pub(super) fn extend_session_lease(
-        &mut self,
-        worker_id: WorkerId,
-        lease_term: LeaseTerm,
-        expires_at: Instant,
-    ) {
-        let entry = self
-            .session_leases
-            .entry((worker_id, lease_term))
-            .or_insert(expires_at);
-        *entry = (*entry).max(expires_at);
-    }
-
-    /// Record a permanently refused job in the bounded FIFO refusal history
-    /// (separate from live `self.jobs`), returning `true` if this `(job_id, create_log_index)`
-    /// was newly refused (and `false` if already recorded at `>= create_log_index`).
-    pub(super) fn record_refused_job(
-        &mut self,
-        job_id: JobId,
-        create_log_index: u64,
-        reason: RefusalKind,
-    ) -> bool {
-        if let Some(&(prev_idx, _)) = self.refused_jobs.get(&job_id)
-            && create_log_index <= prev_idx
-        {
-            return false;
-        }
-        self.jobs.remove(&job_id);
-        let newly_inserted = self
-            .refused_jobs
-            .insert(job_id, (create_log_index, reason))
-            .is_none();
-        if newly_inserted {
-            self.refused_job_order.push_back(job_id);
-        }
-        while self.refused_jobs.len() > MAX_REFUSED_JOBS_HISTORY {
-            let Some(oldest) = self.refused_job_order.pop_front() else {
-                break;
-            };
-            self.refused_jobs.remove(&oldest);
-        }
-        true
-    }
-
-    pub(super) fn worker_summary(&self, worker_id: WorkerId) -> Option<WorkerSummary> {
-        self.workers
-            .get(&worker_id)
-            .map(|w| w.to_summary(&self.worker_table, &self.reservations))
-    }
-
-    pub(super) fn enqueue_pending_back(&mut self, job_id: JobId) {
-        self.enqueue_pending(job_id, false);
-    }
-
-    pub(super) fn enqueue_pending_front(&mut self, job_id: JobId) {
-        self.enqueue_pending(job_id, true);
-    }
-
-    pub(super) fn enqueue_pending(&mut self, job_id: JobId, front: bool) {
-        let Some(job) = self.jobs.get_mut(&job_id) else {
-            return;
-        };
-        if job.phase != JobPhase::Pending || job.queued || job.exiting {
-            return;
-        }
-        job.queued = true;
-        match job.batch_promote_at {
-            Some(at) => {
-                self.batch_backlog.insert(at, job_id);
-            }
-            None if front => self.pending_queue.push_front(job_id),
-            None => self.pending_queue.push_back(job_id),
-        }
-    }
-
-    pub(super) fn candidate(
+    pub(in crate::scheduler) fn candidate(
         &self,
         job_id: JobId,
         job: &TrackedJob,
@@ -702,7 +173,7 @@ impl SchedulerState {
         CandidateJob::new(job_id, job, excluded)
     }
 
-    pub(super) fn promote_due_batch_jobs(&mut self, now: Instant) {
+    pub(in crate::scheduler) fn promote_due_batch_jobs(&mut self, now: Instant) {
         while let Some((at, job_id)) = self.batch_backlog.pop_due(now) {
             if let Some(job) = self.jobs.get_mut(&job_id)
                 && job.phase == JobPhase::Pending
@@ -714,13 +185,13 @@ impl SchedulerState {
         }
     }
 
-    pub(super) fn batch_fill_due(&self, now: Instant) -> bool {
+    pub(in crate::scheduler) fn batch_fill_due(&self, now: Instant) -> bool {
         !self.batch_backlog.is_empty() && self.batch_fill_after.is_none_or(|at| now >= at)
     }
 
     /// One window of waiting batch jobs, cut to this shard's share of the fleet's room above
     /// [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
-    pub(super) fn batch_fill_candidates(
+    pub(in crate::scheduler) fn batch_fill_candidates(
         &mut self,
         membership_shards: u16,
         now: Instant,
@@ -759,78 +230,6 @@ impl SchedulerState {
         out
     }
 
-    /// Release an unreflected shard reservation from `worker_id` regardless of whether
-    /// the worker rejoined with a newer `LeaseTerm`.
-    pub(super) fn release_active_reservation(
-        &mut self,
-        worker_id: WorkerId,
-        reservation_seq: Option<u64>,
-        job_id: JobId,
-    ) -> Option<WorkerSummary> {
-        let released = match reservation_seq {
-            Some(seq) => self.reservations.release_by_seq(worker_id, seq),
-            None => false,
-        };
-        if !released {
-            let _ = self.reservations.release_by_job(worker_id, job_id);
-        }
-        self.worker_summary(worker_id)
-    }
-
-    pub(super) fn drain_rpcs_for_session(
-        &mut self,
-        worker_id: WorkerId,
-        lease_term: LeaseTerm,
-    ) -> DisconnectedRpcs {
-        let cancel_keys: Vec<RpcWaiterKey> = self
-            .pending_cancels
-            .keys()
-            .copied()
-            .filter(|(wid, lt, _)| *wid == worker_id && *lt == lease_term)
-            .collect();
-        let cancels = cancel_keys
-            .into_iter()
-            .filter_map(|k| self.pending_cancels.remove(&k).map(|p| p.slot))
-            .collect();
-
-        let drain_keys: Vec<RpcWaiterKey> = self
-            .pending_drains
-            .keys()
-            .copied()
-            .filter(|(wid, lt, _)| *wid == worker_id && *lt == lease_term)
-            .collect();
-        let drains = drain_keys
-            .into_iter()
-            .filter_map(|k| self.pending_drains.remove(&k))
-            .collect();
-
-        let term_keys: Vec<RpcWaiterKey> = self
-            .pending_terminates
-            .keys()
-            .copied()
-            .filter(|(wid, lt, _)| *wid == worker_id && *lt == lease_term)
-            .collect();
-        let terminates = term_keys
-            .into_iter()
-            .filter_map(|k| self.pending_terminates.remove(&k))
-            .collect();
-
-        DisconnectedRpcs {
-            cancels,
-            drains,
-            terminates,
-        }
-    }
-
-    pub(super) fn prune_inactive_identities_if_needed(&mut self) {
-        if self.identity_to_worker_id.len() <= MAX_REMEMBERED_IDENTITIES {
-            return;
-        }
-        let active_ids: HashSet<WorkerId> = self.workers.keys().copied().collect();
-        self.identity_to_worker_id
-            .retain(|_, wid| active_ids.contains(wid));
-    }
-
     /// Walk `pending_queue` once in bounded Wasm batches (`<= MAX_SPAWN_BATCH_ITEMS`),
     /// run the active WebAssembly plugin (with Repo Rule 6 built-in stage validation &
     /// deterministic fallback), record watermarked shard reservations, and prepare dispatches.
@@ -839,7 +238,7 @@ impl SchedulerState {
     ///
     /// Returns `(dispatches, earliest_retry_after, timed_out_exits)`. Jobs waiting for workers or
     /// in backoff stay in `pending_queue` without head-of-line blocking later jobs.
-    pub(super) fn prepare_dispatches(
+    pub(in crate::scheduler) fn prepare_dispatches(
         &mut self,
         plugin_host: &PluginHost,
         placement_hook_chain: Option<&HookChainHandle<BurstPlacementContext, Option<WorkerId>>>,
@@ -1056,7 +455,7 @@ impl SchedulerState {
         (dispatches, earliest_retry, timed_out_exits)
     }
 
-    pub(super) fn refresh_gpu_jobs(&mut self, candidates: &[CandidateJob]) -> bool {
+    pub(in crate::scheduler) fn refresh_gpu_jobs(&mut self, candidates: &[CandidateJob]) -> bool {
         if !candidates.iter().any(|c| c.request.gpu_count > 0) {
             return false;
         }
@@ -1076,7 +475,7 @@ impl SchedulerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn place_candidates(
+    pub(in crate::scheduler) fn place_candidates(
         &mut self,
         chunk: &[CandidateJob],
         plugin_host: &PluginHost,
@@ -1239,29 +638,5 @@ impl SchedulerState {
                 spawn_item,
             });
         }
-    }
-}
-
-pub(super) struct CandidateJob {
-    pub(super) job_id: JobId,
-    pub(super) request: JobCreateRequest,
-    pub(super) next_attempt: u32,
-    pub(super) following_attempt: u32,
-    pub(super) next_epoch: PlacementEpoch,
-    pub(super) following_epoch: u64,
-    pub(super) batch_req: BatchPlacementRequest,
-}
-
-impl CandidateJob {
-    pub(super) fn new(job_id: JobId, job: &TrackedJob, excluded: Vec<WorkerId>) -> Option<Self> {
-        Some(Self {
-            job_id,
-            request: job.request,
-            next_attempt: job.next_attempt,
-            following_attempt: job.next_attempt.checked_add(1)?,
-            next_epoch: job.next_epoch,
-            following_epoch: job.next_epoch.0.checked_add(1)?,
-            batch_req: BatchPlacementRequest::new(job_id, job.request).with_excluded(excluded),
-        })
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
-use std::time::Duration;
+use rvisor_protocol::HostArch;
+use std::time::{Duration, Instant};
 
 #[test]
 fn worker_row_is_exact_64_bytes_and_roundtrips() {
