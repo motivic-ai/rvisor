@@ -23,10 +23,11 @@ mod context;
 mod tests;
 mod types;
 
+use rvisor_kernel_core::HostError;
+
 use crate::abi::{S_IFDIR, S_IFLNK, S_IFREG};
 use crate::attr::{AttrFileStore, AttrOps, ReadOnlyAttr};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking, FsBudget};
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 use backing::{
     FdInfoAttrNode, NrOpenAttr, PID_ATTR_KINDS, PidAttrNode, ProcFsBacking, TASK_ATTR_KINDS,
@@ -317,7 +318,7 @@ impl ProcFs {
             fs_cfg,
             Some(Arc::clone(&backing) as Arc<dyn FsBacking>),
         )
-        .map_err(host_to_errno)?;
+        .map_err(HostError::to_errno)?;
         fs.ensure_next_ino_at_least(STATIC_INO_FIRST);
         let _ = fs.update_inode_meta(fs.root_inode(), |m| m.mode = S_IFDIR | 0o555);
 

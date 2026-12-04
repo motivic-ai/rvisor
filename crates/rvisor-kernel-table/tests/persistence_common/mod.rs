@@ -308,7 +308,6 @@ pub mod linux_host {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     const PAGEMAP_SCAN: u64 = 0xC060_6610; // _IOWR('f', 16, struct pm_scan_arg)
@@ -348,31 +347,6 @@ pub mod linux_host {
         category_mask: u64,
         category_anyof_mask: u64,
         return_mask: u64,
-    }
-
-    pub struct TempDirGuard {
-        path: PathBuf,
-    }
-
-    impl TempDirGuard {
-        pub fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(1);
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("rvisor-s2-{label}-{}-{seq}", std::process::id()));
-            std::fs::create_dir_all(&path).expect("create unique temp dir");
-            Self { path }
-        }
-
-        pub fn path(&self) -> &PathBuf {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
     }
 
     struct LinuxRegion {
@@ -438,7 +412,7 @@ pub mod linux_host {
             (entry & PM_PRESENT) != 0
         }
 
-        pub fn register_temp_file(&self, dir: &TempDirGuard, name: &str, bytes: &[u8]) -> u64 {
+        pub fn register_temp_file(&self, dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> u64 {
             let p = dir.path().join(name);
             let mut f = OpenOptions::new()
                 .create(true)

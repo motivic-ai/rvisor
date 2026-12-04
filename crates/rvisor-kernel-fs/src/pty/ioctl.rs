@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIG_IGN, SIGCONT, SIGHUP, SIGTTIN, SIGTTOU};
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::Task;
 use rvisor_kernel_table::{DeferredList, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::{OpenFlags, PollEvents};
-use crate::name::host_to_errno;
 use crate::ops::ReadinessListener;
 use crate::pipe::TaskWaitGuard;
 
@@ -462,7 +462,7 @@ impl PtyRegistry {
                 .tasks
                 .wait_table()
                 .attach(pty.master_wq, WakeKind::Task { task }, 0, 0, thread)
-                .map_err(host_to_errno)?;
+                .map_err(HostError::to_errno)?;
             let guard = TaskWaitGuard::new(&self.tasks, pty.master_wq, entry);
             let res = loop {
                 let ticket = self.tasks.prepare_wait(task);
@@ -511,7 +511,7 @@ impl PtyRegistry {
                 .tasks
                 .wait_table()
                 .attach(pty.slave_wq, WakeKind::Task { task }, 0, 0, thread)
-                .map_err(host_to_errno)?;
+                .map_err(HostError::to_errno)?;
             let guard = TaskWaitGuard::new(&self.tasks, pty.slave_wq, entry);
             let res = loop {
                 let ticket = self.tasks.prepare_wait(task);
@@ -593,7 +593,7 @@ impl PtyRegistry {
             .tasks
             .wait_table()
             .attach(wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(&self.tasks, wq, entry);
 
         let res = loop {

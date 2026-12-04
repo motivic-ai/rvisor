@@ -42,7 +42,6 @@ use rvisor_kernel_table::{
 
 use crate::abi::{OpenFlags, SETFL_MASK};
 use crate::mount::MountTable;
-use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOpsRegistry};
 
 const EXT_PIN_MASK: u64 = 0x7FFF_FFFF;
@@ -276,7 +275,10 @@ impl FileDescriptionTable {
         thread: &RegisteredThread,
         spec: FileDescSpec,
     ) -> Result<Handle<FileDescription>, Errno> {
-        let mut draft = self.table.alloc_draft(thread).map_err(host_to_errno)?;
+        let mut draft = self
+            .table
+            .alloc_draft(thread)
+            .map_err(HostError::to_errno)?;
         let access_mode = if spec.flags.contains(OpenFlags::PATH) {
             3u16
         } else {

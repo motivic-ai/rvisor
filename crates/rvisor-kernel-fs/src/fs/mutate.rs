@@ -5,7 +5,7 @@ use super::{
     DIR_STATE_PENDING_MASK, DentryDirState, Filesystem, INODE_FLAG_EVICTABLE,
 };
 use crate::abi::{is_dir, validate_component_name};
-use crate::name::{hash_name, hash_parent_name, host_to_errno};
+use crate::name::{hash_name, hash_parent_name};
 use core::sync::atomic::Ordering;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
@@ -381,7 +381,7 @@ impl Filesystem {
             Ok(d) => d,
             Err(e) => {
                 self.strings.free(thread, name_h);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         self.dentry_cold.init(&draft, |c| {

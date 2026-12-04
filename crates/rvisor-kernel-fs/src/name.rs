@@ -119,7 +119,10 @@ impl FrozenStrTable {
                 bytes: [0u8; FROZEN_CHUNK_INLINE],
             };
             chunk.bytes[..bytes.len()].copy_from_slice(bytes);
-            let mut draft = self.table.alloc_draft(thread).map_err(host_to_errno)?;
+            let mut draft = self
+                .table
+                .alloc_draft(thread)
+                .map_err(HostError::to_errno)?;
             self.chunks.init(&mut draft, chunk);
             return Ok(draft.publish());
         }
@@ -149,7 +152,7 @@ impl FrozenStrTable {
                     for h in published_tail {
                         let _ = self.table.free(thread, h);
                     }
-                    return Err(host_to_errno(e));
+                    return Err(e.to_errno());
                 }
             };
             self.chunks.init(&mut draft, chunk);
@@ -257,9 +260,4 @@ impl FrozenStrTable {
         let s = self.table.stats();
         s.header_bytes + s.column_bytes
     }
-}
-
-#[inline]
-pub(crate) fn host_to_errno(err: HostError) -> Errno {
-    err.to_errno()
 }

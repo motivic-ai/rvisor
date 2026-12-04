@@ -19,15 +19,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::FileDescription;
+use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{
     AtomicHandle, GlobalLock, Handle, RegisteredThread, SparseRadixArray, define_atomic_row,
 };
 
 use crate::abi::{FD_CLOEXEC, O_CLOEXEC};
 use crate::file::{ExternalPin, FileDescriptionTable, PinnedFile};
-use crate::name::host_to_errno;
 
 /// Leaf chunk shift (`2^8 = 256` slots * `16 B` = 1 exact 4 KiB page per populated chunk).
 const FD_CHUNK_SHIFT: u32 = 8;
@@ -240,7 +239,7 @@ impl FdTable {
         }
         let start = min_fd.max(meta.min_free_hint);
         let fd = self.find_free_fd_locked(start, meta.nofile_limit)?;
-        let slot = self.slots.get_or_alloc(fd).map_err(host_to_errno)?;
+        let slot = self.slots.get_or_alloc(fd).map_err(HostError::to_errno)?;
         let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
         slot.fd_flags.store(fd_flags, Ordering::Relaxed);
         slot.file.store(file, Ordering::Release);
@@ -268,7 +267,10 @@ impl FdTable {
         if target_fd >= meta.nofile_limit {
             return Err(Errno::EBADF);
         }
-        let slot = self.slots.get_or_alloc(target_fd).map_err(host_to_errno)?;
+        let slot = self
+            .slots
+            .get_or_alloc(target_fd)
+            .map_err(HostError::to_errno)?;
         let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
         let prev = slot.file.load(Ordering::Relaxed);
         slot.fd_flags.store(fd_flags, Ordering::Relaxed);
@@ -322,7 +324,7 @@ impl FdTable {
             Err(e) => {
                 let pin = thread.pin();
                 let _ = files.unpin_external(&pin, file);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         new_slot
@@ -423,7 +425,7 @@ impl FdTable {
             Err(e) => {
                 let pin = thread.pin();
                 let _ = files.unpin_external(&pin, file);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         let prev = new_slot.file.load(Ordering::Relaxed);
@@ -599,7 +601,7 @@ impl FdTable {
                         for prev in pinned_so_far {
                             let _ = files.unpin_external(&pin, prev);
                         }
-                        return Err(host_to_errno(e));
+                        return Err(e.to_errno());
                     }
                 };
                 dst_slot.fd_flags.store(fd_flags, Ordering::Relaxed);

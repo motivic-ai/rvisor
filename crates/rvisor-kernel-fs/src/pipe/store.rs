@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Task, WaitQueue};
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::{O_CLOEXEC, O_DIRECT, O_NONBLOCK, OpenFlags, PollEvents, S_IFIFO, Stat};
 use crate::epoll::EpollRegistry;
-use crate::name::host_to_errno;
 use crate::ops::{FileOpContext, FileOps};
 use crate::pty::FIONREAD;
 
@@ -75,12 +75,12 @@ impl PipeStore {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let write_wq = match self.tasks.wait_table().create_queue(thread) {
             Ok(q) => q,
             Err(e) => {
                 self.tasks.wait_table().destroy_queue(read_wq, thread);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -145,7 +145,7 @@ impl PipeStore {
             .tasks
             .wait_table()
             .attach(queue, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno);
+            .map_err(HostError::to_errno);
         let interrupted = match entry {
             Err(e) => e,
             Ok(entry) => {

@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGCONT, SIGHUP};
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_table::{DeferredList, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
 use crate::abi::{PollEvents, S_ALLPERMS, makedev};
 use crate::epoll::EpollRegistry;
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig};
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 
 use super::pair::{CapturedPtyState, Pty, deliver_signals_unlocked, kernel_siginfo};
@@ -33,7 +33,7 @@ impl DevPtsFs {
         pty_registry: &PtyRegistry,
     ) -> Result<Self, Errno> {
         let config = FilesystemConfig::compact("devpts");
-        let fs = Filesystem::new(quiescence, thread, config, None).map_err(host_to_errno)?;
+        let fs = Filesystem::new(quiescence, thread, config, None).map_err(HostError::to_errno)?;
         pty_registry.attach_devpts(thread, &fs)?;
         Ok(Self { fs })
     }
@@ -242,12 +242,12 @@ impl PtyRegistry {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let slave_wq = match self.tasks.wait_table().create_queue(thread) {
             Ok(q) => q,
             Err(e) => {
                 self.tasks.wait_table().destroy_queue(master_wq, thread);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
 
@@ -330,12 +330,12 @@ impl PtyRegistry {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let slave_wq = match self.tasks.wait_table().create_queue(thread) {
             Ok(q) => q,
             Err(e) => {
                 self.tasks.wait_table().destroy_queue(master_wq, thread);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
 

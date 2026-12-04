@@ -10,7 +10,6 @@ use rvisor_kernel_task::WakeKind;
 
 use crate::abi::PollEvents;
 use crate::fd_table::FdTable;
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 use crate::vfs::Vfs;
 
@@ -225,7 +224,7 @@ impl EpollRegistry {
                             let _ = self.tasks.wait_table().detach(oq, oe, thread);
                         }
                         self.rollback_interest(ep, fd, target_file, key, target_epoll_id);
-                        return Err(host_to_errno(e));
+                        return Err(e.to_errno());
                     }
                 }
             }

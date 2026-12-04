@@ -26,7 +26,6 @@ use rvisor_kernel_table::{
 
 use crate::abi::MountFlags;
 use crate::fs::Filesystem;
-use crate::name::host_to_errno;
 
 const MOUNT_PIN_MASK: u32 = 0x3FFF_FFFF;
 const MOUNT_FLAG_DEAD: u32 = 1 << 30;
@@ -237,7 +236,7 @@ impl MountTable {
             Err(e) => {
                 self.remove_fs_mirror(fs_slot);
                 fs.unpin_dentry(thread, root_dentry);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         self.pin
@@ -351,7 +350,7 @@ impl MountTable {
                 child_fs.unpin_dentry(thread, child_root);
                 parent_fs.unpin_dentry(thread, mountpoint_dentry);
                 self.unpin_mount(parent_mount);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         self.pin.init(&draft, |p| p.store(0, Ordering::Relaxed));

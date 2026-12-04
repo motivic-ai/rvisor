@@ -12,7 +12,6 @@ use rvisor_kernel_table::{
 };
 
 use crate::mount::{MountTable, PathHandle, PinnedPath};
-use crate::name::host_to_errno;
 
 const FSCTX_PIN_MASK: u32 = 0x7FFF_FFFF;
 const FSCTX_DEAD_BIT: u32 = 1 << 31;
@@ -94,7 +93,7 @@ impl FsContextTable {
             Err(e) => {
                 mounts.unpin_path(thread, root);
                 mounts.unpin_path(thread, cwd);
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         self.pin.init(&draft, |p| p.store(1, Ordering::Relaxed));
