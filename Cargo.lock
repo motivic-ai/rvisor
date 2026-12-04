@@ -1240,9 +1240,11 @@ dependencies = [
 name = "rvisor-infra-membership"
 version = "0.1.0"
 dependencies = [
+ "rvisor-common",
  "rvisor-infra-log",
  "rvisor-infra-svid",
  "rvisor-protocol",
+ "tempfile",
 ]
 
 [[package]]
