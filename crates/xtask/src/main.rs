@@ -13,7 +13,7 @@
 //!   `bench hooks [args...]` runs `cargo bench -p rvisor-infra-scheduler --bench hook_chain`;
 //!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`;
 //!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
-//!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
+//!   `snapshot_runsc_bench` (snapshot), and `volume_workload_bench` (shared-volume) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
 //! - `dashboard-test [--python-only] [--js-only]`: runs the dashboard Python unit tests and

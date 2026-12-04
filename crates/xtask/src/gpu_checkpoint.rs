@@ -13,7 +13,6 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{run_checked, unique_tmp_path};
 
@@ -473,31 +472,13 @@ fn verify_built_binary(
     }
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create_under(parent: &Path, prefix: &str) -> Result<Self, String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-        let dir = parent.join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn create_temp_dir_under(parent: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir_in(parent)
+        .map_err(|e| format!("failed to create temp dir under {}: {e}", parent.display()))
 }
 
 #[cfg(unix)]
@@ -694,7 +675,7 @@ pub(crate) fn cmd_gpu_checkpoint(root: &Path, args: &[String]) -> Result<(), Str
 
     // 2. Compile `rvisor-gpu-checkpoint` in an isolated temp target dir; mount workspace read-only.
     let target_root = root.join("target");
-    let tmp_target = TempDirGuard::create_under(&target_root, "gpu-checkpoint-build")?;
+    let tmp_target = create_temp_dir_under(&target_root, "gpu-checkpoint-build")?;
     let cargo_cache = target_root.join("gpu-checkpoint-cargo-cache");
     fs::create_dir_all(&cargo_cache)
         .map_err(|e| format!("failed to create {}: {e}", cargo_cache.display()))?;

@@ -9,8 +9,22 @@ use crate::util::{flag_value, run_checked};
 pub(crate) const STORAGE_BENCHES: [(&str, &str); 3] = [
     ("rvisor-image", "storage_runsc_bench"),
     ("rvisor-warden", "snapshot_runsc_bench"),
-    ("rvisor-infra-volume", "v7_workload_bench"),
+    ("rvisor-infra-volume", "volume_workload_bench"),
 ];
+
+pub(crate) fn build_storage_bench_cargo_args(pkg: &str, bench: &str, no_run: bool) -> Vec<String> {
+    let mut args = vec![
+        "bench".to_owned(),
+        "-p".to_owned(),
+        pkg.to_owned(),
+        "--bench".to_owned(),
+        bench.to_owned(),
+    ];
+    if no_run {
+        args.push("--no-run".to_owned());
+    }
+    args
+}
 
 pub(crate) fn build_bench_cargo_args(args: &[String]) -> Vec<String> {
     let mut cargo_args: Vec<String> = match args.first().map(String::as_str) {
@@ -150,27 +164,26 @@ pub(crate) fn select_storage_benches(
 fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
     let benches = select_storage_benches(args)?;
     let mut failed = Vec::new();
-    for (pkg, test) in benches {
-        let target = ["test", "--release", "-p", pkg, "--test", test];
+    for (pkg, bench) in benches {
+        let build_args = build_storage_bench_cargo_args(pkg, bench, true);
+        let run_args = build_storage_bench_cargo_args(pkg, bench, false);
         let mut build = Command::new("cargo");
-        build.current_dir(root).args(target).arg("--no-run");
+        build.current_dir(root).args(&build_args);
         let mut run = Command::new("timeout");
         run.current_dir(root)
             .args(["1800", "cargo"])
-            .args(target)
-            .args(["--", "--ignored", "--nocapture", "--test-threads=1"]);
-        let result =
-            run_checked(&mut build, &format!("build {test} (--release)")).and_then(|()| match run
-                .status()
-            {
+            .args(&run_args);
+        let result = run_checked(&mut build, &format!("build {bench} (--bench)")).and_then(|()| {
+            match run.status() {
                 Ok(s) if s.success() => Ok(()),
-                Ok(s) if s.code() == Some(124) => Err(format!("{test} timed out after 1800 s")),
-                Ok(s) => Err(format!("{test} failed ({s})")),
-                Err(e) => Err(format!("failed to spawn `timeout` for {test}: {e}")),
-            });
+                Ok(s) if s.code() == Some(124) => Err(format!("{bench} timed out after 1800 s")),
+                Ok(s) => Err(format!("{bench} failed ({s})")),
+                Err(e) => Err(format!("failed to spawn `timeout` for {bench}: {e}")),
+            }
+        });
         if let Err(e) = result {
             eprintln!("{e}");
-            failed.push(test);
+            failed.push(bench);
         }
     }
     if failed.is_empty() {

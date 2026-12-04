@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,26 +27,11 @@ use rvisor_protocol::{
 const WAIT: Duration = Duration::from_secs(20);
 const WALL: u64 = 1_800_000_000_123_456_789;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-agent-client-{}-{label}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-agent-client-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// A guest that records what the agent did to it. `hold_flush` makes the next flush wait
@@ -91,13 +76,13 @@ struct Session {
     events: PathBuf,
     host: Option<UnixStream>,
     served: Option<thread::JoinHandle<Result<(), AgentError>>>,
-    tmp: TempDir,
+    tmp: tempfile::TempDir,
 }
 
 impl Session {
     fn start(label: &str, guest: FakeGuest) -> Self {
-        let tmp = TempDir::new(label);
-        let events = tmp.0.join("run").join("events");
+        let tmp = temp_dir(label);
+        let events = tmp.path().join("run").join("events");
         let (agent, host) = UnixStream::pair().expect("socket pair");
         for timeout in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
             timeout(&host, Some(WAIT)).expect("set timeout");
@@ -135,7 +120,7 @@ impl Session {
     /// Have the guest append a byte to a file. False when the agent refuses because the guest
     /// is quiesced, and then the file has not grown.
     fn writes(&self, client: &mut Client<UnixStream, UnixStream>) -> bool {
-        let file = self.tmp.0.join("written");
+        let file = self.tmp.path().join("written");
         let len = || fs::read(&file).map_or(0, |bytes| bytes.len());
         let before = len();
         let ran = match client.exec(sh(&format!("printf w >> '{}'", file.display()))) {
@@ -514,7 +499,7 @@ fn a_new_stream_attaches_to_the_session_and_the_agent_introduces_itself_once() {
 
 /// A command that prints its name once a file of that name exists.
 fn held(session: &Session, name: &str) -> WardenExec {
-    let gate = session.tmp.0.join(name);
+    let gate = session.tmp.path().join(name);
     sh(&format!(
         "until [ -e '{0}' ]; do sleep 0.02; done; printf {name}; : > '{0}.done'",
         gate.display()
@@ -523,8 +508,8 @@ fn held(session: &Session, name: &str) -> WardenExec {
 
 /// Let a [`held`] command go and wait until it has printed.
 fn let_go(session: &Session, name: &str) {
-    fs::write(session.tmp.0.join(name), b"").expect("open the gate");
-    let done = session.tmp.0.join(format!("{name}.done"));
+    fs::write(session.tmp.path().join(name), b"").expect("open the gate");
+    let done = session.tmp.path().join(format!("{name}.done"));
     let until = Instant::now() + WAIT;
     while !done.exists() {
         assert!(Instant::now() < until, "{name} did not finish");

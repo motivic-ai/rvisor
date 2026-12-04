@@ -305,21 +305,11 @@ pub fn run(config: AgentConfig) -> ! {
 mod tests {
     use super::*;
 
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("rvisor-init-{label}-{}", std::process::id()));
-            fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-init-{label}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]
@@ -444,8 +434,8 @@ mod tests {
 
     #[test]
     fn mountpoint_requires_an_existing_directory() {
-        let tmp = TempDir::new("mountpoint");
-        let path = tmp.0.join("upper");
+        let tmp = temp_dir("mountpoint");
+        let path = tmp.path().join("upper");
         let path = path.to_str().unwrap();
         assert_eq!(
             require_directory(path),
@@ -455,7 +445,7 @@ mod tests {
         let expected = Err(format!("mountpoint: {path}: expected a directory"));
         assert_eq!(require_directory(path), expected);
         fs::remove_file(path).unwrap();
-        std::os::unix::fs::symlink(&tmp.0, path).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), path).unwrap();
         assert_eq!(require_directory(path), expected);
         fs::remove_file(path).unwrap();
         fs::create_dir(path).unwrap();
@@ -464,8 +454,8 @@ mod tests {
 
     #[test]
     fn console_skips_a_file_and_a_fifo_without_a_reader() {
-        let tmp = TempDir::new("console");
-        let path = tmp.0.join("console");
+        let tmp = temp_dir("console");
+        let path = tmp.path().join("console");
         fs::write(&path, "").unwrap();
         assert!(open_console(&path).is_none());
         assert!(open_console(Path::new("/dev/null")).is_none());
@@ -484,8 +474,8 @@ mod tests {
 
     #[test]
     fn report_does_not_wait_for_a_full_stderr() {
-        let tmp = TempDir::new("report");
-        let not_a_console = tmp.0.join("console");
+        let tmp = temp_dir("report");
+        let not_a_console = tmp.path().join("console");
         fs::write(&not_a_console, "").unwrap();
         let (reader, writer) = io::pipe().unwrap();
         let blocking = fcntl_getfl(&writer).unwrap();

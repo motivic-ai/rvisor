@@ -5,9 +5,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -19,25 +17,11 @@ use rvisor_protocol::{WardenExec, WardenExecResult};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-guest-channel-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-guest-channel-")
+        .tempdir()
+        .unwrap()
 }
 
 struct ChildGuard(Child);
@@ -100,7 +84,7 @@ impl Read for PtyReader {
 
 #[test]
 fn channel_pty_is_binary_clean() {
-    let tmp = TempDir::new();
+    let tmp = temp_dir();
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
@@ -110,7 +94,7 @@ fn channel_pty_is_binary_clean() {
         Command::new(env!("CARGO_BIN_EXE_rvisor-vivid-agent"))
             .arg("--channel")
             .arg(path)
-            .current_dir(&tmp.0)
+            .current_dir(tmp.path())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -145,14 +129,14 @@ fn channel_pty_is_binary_clean() {
 fn channel_unix_socket_serves_without_termios() {
     use std::os::unix::net::UnixListener;
 
-    let tmp = TempDir::new();
-    let path = tmp.0.join("channel.sock");
+    let tmp = temp_dir();
+    let path = tmp.path().join("channel.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let _agent = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_rvisor-vivid-agent"))
             .arg("--channel")
             .arg(&path)
-            .current_dir(&tmp.0)
+            .current_dir(tmp.path())
             .spawn()
             .unwrap(),
     );
@@ -169,13 +153,13 @@ fn channel_unix_socket_serves_without_termios() {
 
 #[test]
 fn channel_refuses_what_is_not_a_device_or_a_socket() {
-    let tmp = TempDir::new();
-    let path = tmp.0.join("plain");
+    let tmp = temp_dir();
+    let path = tmp.path().join("plain");
     fs::write(&path, b"not a channel").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rvisor-vivid-agent"))
         .arg("--channel")
         .arg(&path)
-        .current_dir(&tmp.0)
+        .current_dir(tmp.path())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

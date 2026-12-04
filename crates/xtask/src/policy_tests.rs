@@ -1,6 +1,5 @@
 //! Unit tests for repository policy checks (`policy.rs`).
 
-use std::env;
 use std::fs;
 use std::path::Path;
 
@@ -97,8 +96,11 @@ fn forbid_unsafe_scanner_handles_long_headers_and_comments() {
 
 #[test]
 fn collect_crate_roots_discovers_subdir_main_and_skips_helpers() {
-    let dir = env::temp_dir().join(format!("xtask-roots-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let scratch = tempfile::Builder::new()
+        .prefix("xtask-roots-test-")
+        .tempdir()
+        .unwrap();
+    let dir = scratch.path();
     fs::create_dir_all(dir.join("src/bin/tool")).unwrap();
     fs::create_dir_all(dir.join("tests/common")).unwrap();
     fs::create_dir_all(dir.join("tests/suite")).unwrap();
@@ -108,12 +110,11 @@ fn collect_crate_roots_discovers_subdir_main_and_skips_helpers() {
     fs::write(dir.join("tests/suite/main.rs"), "").unwrap();
     fs::write(dir.join("tests/basic.rs"), "").unwrap();
 
-    let roots = collect_crate_roots(&dir).unwrap();
+    let roots = collect_crate_roots(dir).unwrap();
     let rels: Vec<String> = roots
         .iter()
-        .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+        .map(|p| p.strip_prefix(dir).unwrap().to_string_lossy().into_owned())
         .collect();
-    let _ = fs::remove_dir_all(&dir);
 
     assert!(rels.contains(&"src/lib.rs".to_owned()));
     assert!(rels.contains(&"src/bin/tool/main.rs".to_owned()));

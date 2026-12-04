@@ -2,9 +2,8 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,8 +21,6 @@ pub(crate) const SHORT_TIMEOUT_MS: u64 = 1_500;
 pub(crate) const WAIT_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn require_sh() -> bool {
     if Path::new("/bin/sh").is_file() {
         true
@@ -33,27 +30,20 @@ pub(crate) fn require_sh() -> bool {
     }
 }
 
-pub(crate) struct TempDir(PathBuf);
+pub(crate) struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub(crate) fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-agent-{}-{label}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-vivid-agent-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
