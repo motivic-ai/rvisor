@@ -199,7 +199,7 @@ pub(crate) enum MockCgroupOp {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MockCgroupFactory {
     pub(crate) crash_before_spawn: bool,
-    ops: Arc<Mutex<Vec<MockCgroupOp>>>,
+    pub(crate) ops: Arc<Mutex<Vec<MockCgroupOp>>>,
 }
 
 impl MockCgroupFactory {
