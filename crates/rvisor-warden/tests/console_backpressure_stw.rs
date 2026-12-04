@@ -12,10 +12,9 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,24 +24,20 @@ use rvisor_protocol::{
     WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenTerminate,
 };
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create tempdir");
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create tempdir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -488,8 +483,8 @@ fn guest_elf() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         let tmp = TempDir::new("rvisor-build-console-bp-guest");
-        let src = tmp.0.join("guest.rs");
-        let out = tmp.0.join("guest");
+        let src = tmp.path().join("guest.rs");
+        let out = tmp.path().join("guest");
         fs::write(&src, GUEST_SRC).expect("write guest.rs");
         let status = Command::new("rustc")
             .args([
@@ -592,7 +587,7 @@ struct PipedWarden {
 impl PipedWarden {
     fn spawn_and_start(mode: &str, job_seq: u64) -> Self {
         let tmp = TempDir::new(&format!("rvisor-console-bp-{mode}"));
-        let blob_dir = tmp.0.join("blobs");
+        let blob_dir = tmp.path().join("blobs");
         fs::create_dir_all(&blob_dir).unwrap();
         let store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
         let (image, _) = store.put_data(guest_elf()).expect("put elf");
@@ -606,8 +601,8 @@ impl PipedWarden {
             })
             .expect("put spec");
 
-        let sock = tmp.0.join("warden.sock");
-        let journal = tmp.0.join("exit.journal");
+        let sock = tmp.path().join("warden.sock");
+        let journal = tmp.path().join("exit.journal");
         let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
             .arg("--control-socket")
             .arg(&sock)

@@ -8,9 +8,7 @@
 //! snapshots it mid-sleep, SIGKILLs it, restores it on the same or the other
 //! backend and expects exit 0, a single `READY` and no leaked frames.
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,21 +25,20 @@ use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
 const CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -307,7 +304,7 @@ fn snapshot_kill_restore(launch: PlatformBackend, restore: PlatformBackend, seq:
     let console = ConsoleGuard::install();
     let dir = TempDir::new("rvisor-arm64-snap");
     let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
 
     let mut orig = RunningSandbox::launch_on_backend(launch, boot(canary_guest_elf(1500)))
         .expect("launch canary guest");

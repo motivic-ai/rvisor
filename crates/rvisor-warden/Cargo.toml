@@ -51,6 +51,7 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rvisor-warden-gpuio = { workspace = true }

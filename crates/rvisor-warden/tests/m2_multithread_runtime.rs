@@ -16,7 +16,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,24 +24,20 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-m2-mt-runtime-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-m2-mt-runtime-")
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -56,7 +51,7 @@ fn build_mt_runtime(dir: &TempDir) -> (PathBuf, Vec<u8>) {
     } else {
         "aarch64-unknown-linux-musl"
     };
-    let out = dir.0.join("mt-runtime");
+    let out = dir.path().join("mt-runtime");
     let status = Command::new("rustc")
         .args([
             "--edition=2024",
@@ -144,7 +139,7 @@ fn multithreaded_rust_std_runtime_matches_native_linux() {
     let dir = TempDir::new();
     let (bin_path, elf_bytes) = build_mt_runtime(&dir);
 
-    let native_stdout = run_native(&bin_path, &dir.0.join("native-tmp"));
+    let native_stdout = run_native(&bin_path, &dir.path().join("native-tmp"));
     let native_text = String::from_utf8_lossy(&native_stdout);
     for phase in [
         "phase1=ok",

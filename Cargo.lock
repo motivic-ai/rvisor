@@ -1540,6 +1540,7 @@ dependencies = [
  "sha2 0.11.2",
  "signal-hook",
  "tar",
+ "tempfile",
 ]
 
 [[package]]
@@ -1549,6 +1550,7 @@ dependencies = [
  "rustix",
  "rvisor-kernel-core",
  "rvisor-protocol",
+ "tempfile",
 ]
 
 [[package]]

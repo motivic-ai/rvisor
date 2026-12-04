@@ -11,7 +11,6 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,24 +29,20 @@ use rvisor_warden_control::{ExitJournal, WardenJobDir};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-guest-ready-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-guest-ready-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -168,8 +163,8 @@ fn guest_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let dir = TempDir::new("guest-build");
-        let out = dir.0.join("ready_guest");
-        let err_path = dir.0.join("rustc.stderr");
+        let out = dir.path().join("ready_guest");
+        let err_path = dir.path().join("rustc.stderr");
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests/ready_guest.rs");
         let target = if cfg!(target_arch = "aarch64") {
             "aarch64-unknown-linux-musl"
@@ -319,12 +314,12 @@ fn start_manifest(
 #[test]
 fn guest_ready_sent_once_only_after_guest_writes_node() {
     let tmp = TempDir::new("basic");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["wait-then-ready"]);
 
-    let job_dir = tmp.0.join("job");
+    let job_dir = tmp.path().join("job");
     let layout = WardenJobDir::new(&job_dir);
     let mut warden = spawn_job_warden(&job_dir, &blob_dir);
     let mut stdin = warden.take_stdin();
@@ -377,7 +372,7 @@ fn guest_ready_sent_once_only_after_guest_writes_node() {
 #[test]
 fn early_exit_without_write_sends_ready_then_exited_no_guest_ready() {
     let tmp = TempDir::new("early-exit");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
 
@@ -393,7 +388,7 @@ fn early_exit_without_write_sends_ready_then_exited_no_guest_ready() {
 
     for (idx, (label, args, want_reason, want_code)) in cases.into_iter().enumerate() {
         let spec_blob = put_spec(&store, image, args);
-        let job_dir = tmp.0.join(format!("job-{label}"));
+        let job_dir = tmp.path().join(format!("job-{label}"));
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let stdout = StdoutWatcher::spawn(warden.take_stdout());
@@ -429,13 +424,13 @@ fn early_exit_without_write_sends_ready_then_exited_no_guest_ready() {
 #[test]
 fn immediate_write_and_exit_never_sends_guest_ready_after_exited() {
     let tmp = TempDir::new("immediate-exit");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["ready-then-exit"]);
 
     for iter in 0..20u64 {
-        let job_dir = tmp.0.join(format!("iter-{iter}"));
+        let job_dir = tmp.path().join(format!("iter-{iter}"));
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let stdout = StdoutWatcher::spawn(warden.take_stdout());
@@ -480,12 +475,12 @@ fn immediate_write_and_exit_never_sends_guest_ready_after_exited() {
 #[test]
 fn reattach_replays_guest_ready_once_and_never_after_exit() {
     let tmp = TempDir::new("reattach");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["wait-then-ready"]);
 
-    let job_dir = tmp.0.join("job");
+    let job_dir = tmp.path().join("job");
     let layout = WardenJobDir::new(&job_dir);
     let mut warden = spawn_job_warden(&job_dir, &blob_dir);
     let mut stdin = warden.take_stdin();
@@ -651,12 +646,12 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
 #[test]
 fn terminate_with_grace_suppresses_guest_ready_from_sigterm_handler() {
     let tmp = TempDir::new("term-sigterm");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["sigterm-writes-ready"]);
 
-    let job_dir = tmp.0.join("job");
+    let job_dir = tmp.path().join("job");
     let layout = WardenJobDir::new(&job_dir);
     let mut warden = spawn_job_warden(&job_dir, &blob_dir);
     let stdout = StdoutWatcher::spawn(warden.take_stdout());
@@ -692,7 +687,7 @@ fn terminate_with_grace_suppresses_guest_ready_from_sigterm_handler() {
 #[test]
 fn manifest_resume_and_clone_preserve_guest_ready_state() {
     let tmp = TempDir::new("manifest");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let two_step_spec = put_spec(&store, image, &["two-step-wait"]);
@@ -701,7 +696,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
     // 1. Capture a snapshot BEFORE the guest writes `/run/rvisor/ready`.
     let unready_job = JobId::new(2, 1);
     let unready_manifest = {
-        let job_dir = tmp.0.join("tpl-unready");
+        let job_dir = tmp.path().join("tpl-unready");
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let _stdin = warden.take_stdin();
@@ -759,7 +754,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         ("resume-unready", unready_job, SpawnMode::Resume),
         ("clone-unready", JobId::new(2, 2), SpawnMode::Clone),
     ] {
-        let job_dir = tmp.0.join(label);
+        let job_dir = tmp.path().join(label);
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let mut stdin = warden.take_stdin();
@@ -815,7 +810,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
     // 2. Capture a snapshot AFTER the guest wrote `/run/rvisor/ready`.
     let ready_job = JobId::new(2, 10);
     let ready_manifest = {
-        let job_dir = tmp.0.join("tpl-ready");
+        let job_dir = tmp.path().join("tpl-ready");
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let mut stdin = warden.take_stdin();
@@ -877,7 +872,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         ("resume-ready", ready_job, SpawnMode::Resume),
         ("clone-ready", JobId::new(2, 11), SpawnMode::Clone),
     ] {
-        let job_dir = tmp.0.join(label);
+        let job_dir = tmp.path().join(label);
         let layout = WardenJobDir::new(&job_dir);
         let mut warden = spawn_job_warden(&job_dir, &blob_dir);
         let _stdin = warden.take_stdin();
@@ -925,13 +920,13 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
 #[test]
 fn pre_sink_write_sends_ready_then_guest_ready_once() {
     let tmp = TempDir::new("pre-sink-race");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["ready-immediately-then-wait"]);
 
-    let sock_path = tmp.0.join("warden.sock");
-    let journal_path = tmp.0.join("exit.journal");
+    let sock_path = tmp.path().join("warden.sock");
+    let journal_path = tmp.path().join("exit.journal");
     let args = ControlSocketArgs {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
@@ -1010,12 +1005,12 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
 #[test]
 fn stalled_client_does_not_block_guest_ready_or_terminate() {
     let tmp = TempDir::new("stalled-client");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let store = LocalDirStore::open(&blob_dir).expect("open store");
     let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
     let spec_blob = put_spec(&store, image, &["wait-then-ready"]);
 
-    let job_dir = tmp.0.join("job");
+    let job_dir = tmp.path().join("job");
     let layout = WardenJobDir::new(&job_dir);
     let mut warden = spawn_job_warden(&job_dir, &blob_dir);
     let mut stdin = warden.take_stdin();

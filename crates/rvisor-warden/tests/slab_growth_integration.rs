@@ -9,8 +9,7 @@
 //! logarithmically few backing regions (`live_regions <= 6`, vs >= 16 at fixed
 //! 2 MiB slabs) and tears down cleanly with `live_frames_after_teardown == 0`.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,24 +18,20 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-slab-growth-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-slab-growth-")
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -67,8 +62,8 @@ fn build_touch_32m_guest(dir: &TempDir) -> Vec<u8> {
     } else {
         ("aarch64-unknown-linux-musl", "rust-lld")
     };
-    let src = dir.0.join("touch_32m.rs");
-    let out = dir.0.join("touch_32m");
+    let src = dir.path().join("touch_32m.rs");
+    let out = dir.path().join("touch_32m");
     std::fs::write(&src, TOUCH_32M_GUEST_SRC).unwrap();
     let status = std::process::Command::new("rustc")
         .args([

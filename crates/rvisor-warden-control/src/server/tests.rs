@@ -1,34 +1,15 @@
-use std::fs;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{WardenControlConfig, WardenControlServer};
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn accepted_sndbuf(send_buffer_size: Option<usize>) -> usize {
-    let tmp = TempDir::new("rvisor-wc-sndbuf");
-    let sock_path = tmp.0.join("warden.sock");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-wc-sndbuf-")
+        .tempdir()
+        .expect("create temp dir");
+    let sock_path = tmp.path().join("warden.sock");
     let cfg = WardenControlConfig {
         send_buffer_size,
         ..WardenControlConfig::default()

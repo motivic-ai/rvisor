@@ -5,9 +5,8 @@
 //! `HostCgroupBridge::refresh`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{FdTable, OpenFlags, PollEvents, StandaloneFileContentHost};
@@ -17,29 +16,20 @@ use rvisor_warden::error::WardenError;
 use rvisor_warden::fs_mount::{SandboxFs, SandboxFsConfig};
 use rvisor_warden::runtime::ensure_host_initialized;
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-warden-cgroup-e2e-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self(path)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-warden-cgroup-e2e-{tag}-"))
+                .tempdir()
+                .expect("create isolated temp dir"),
+        )
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

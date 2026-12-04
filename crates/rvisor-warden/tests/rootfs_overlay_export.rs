@@ -8,9 +8,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobId, BlobStore, LocalDirStore};
 use rvisor_image::{ImageConfig, ImageReader, IngestOptions, OverlayCommitResult, ingest_dir};
@@ -32,22 +31,20 @@ use sha2::{Digest, Sha256};
 const BIG_LEN: usize = 16 * 1024 * 1024;
 const BIG_OFF: u64 = 5 * 1024 * 1024 + 8192;
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-export-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-export-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -59,7 +56,7 @@ fn pattern(len: usize) -> Vec<u8> {
 
 /// The base tree every fidelity case starts from.
 fn ingest_base(tmp: &TempDir, with_mountpoints: bool) -> (Arc<dyn BlobStore>, ImageReader) {
-    let root = tmp.0.join("rootfs");
+    let root = tmp.path().join("rootfs");
     let mut dirs = vec![
         "etc",
         "data",
@@ -104,7 +101,8 @@ fn ingest_base(tmp: &TempDir, with_mountpoints: bool) -> (Arc<dyn BlobStore>, Im
     fs::hard_link(root.join("etc/pair_a"), root.join("etc/pair_b")).unwrap();
     symlink("greeting", root.join("etc/link")).unwrap();
     symlink("busybox", root.join("bin/sh")).unwrap();
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let ingested = ingest_dir(
         store.as_ref(),
         &root,

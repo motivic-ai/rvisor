@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_control::cgroup::{
@@ -12,30 +11,20 @@ use rvisor_warden_control::cgroup::{
     parse_proc_self_cgroup_v2, read_bounded_cgroup_file, read_cgroup_pids,
 };
 
-struct TempDirGuard {
-    path: PathBuf,
-}
+struct TempDirGuard(tempfile::TempDir);
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-warden-cgroup-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-warden-cgroup-test-{label}-"))
+                .tempdir()
+                .expect("create unique temp dir"),
+        )
     }
 
     fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path()
     }
 }
 

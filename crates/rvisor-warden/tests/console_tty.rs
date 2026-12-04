@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -68,7 +68,7 @@ fn job_control_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let dir = TempDir::new();
-        let out = dir.0.join("job_control");
+        let out = dir.path().join("job_control");
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests/job_control.rs");
         let target = if cfg!(target_arch = "aarch64") {
             "aarch64-unknown-linux-musl"
@@ -95,18 +95,20 @@ fn job_control_elf() -> &'static [u8] {
     })
 }
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-console-tty-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-console-tty-")
+                .tempdir()
+                .unwrap(),
+        )
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 
     /// `root/bin/busybox` with the applets as symlinks, plus a file for the
@@ -128,17 +130,11 @@ impl TempDir {
     }
 
     fn root(&self) -> PathBuf {
-        self.0.join("root")
+        self.0.path().join("root")
     }
 
     fn stderr(&self) -> PathBuf {
-        self.0.join("warden.stderr")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path().join("warden.stderr")
     }
 }
 
@@ -591,8 +587,8 @@ fn stdout_write_errors_neither_kill_nor_block_the_guest() {
 #[test]
 fn control_socket_mode_leaves_stdio_alone_before_start() {
     let dir = TempDir::new();
-    let socket = dir.0.join("w.sock");
-    let blobs = dir.0.join("blobs");
+    let socket = dir.path().join("w.sock");
+    let blobs = dir.path().join("blobs");
     std::fs::create_dir_all(&blobs).unwrap();
     let (reader, mut writer) = std::io::pipe().unwrap();
     let mut ours = reader.try_clone().unwrap();
@@ -603,7 +599,7 @@ fn control_socket_mode_leaves_stdio_alone_before_start() {
         .arg("--blob-dir")
         .arg(&blobs)
         .arg("--exit-journal")
-        .arg(dir.0.join("exit.journal"))
+        .arg(dir.path().join("exit.journal"))
         .stdin(Stdio::from(reader))
         .stdout(Stdio::piped())
         .stderr(File::create(dir.stderr()).unwrap())
@@ -864,9 +860,9 @@ fn control_socket_cold_boot_tty_and_console_resize() {
 
     let Some(elf) = busybox() else { return };
     let dir = TempDir::new();
-    let blobs = dir.0.join("blobs");
-    let socket = dir.0.join("warden.sock");
-    let journal = dir.0.join("exit.journal");
+    let blobs = dir.path().join("blobs");
+    let socket = dir.path().join("warden.sock");
+    let journal = dir.path().join("exit.journal");
     std::fs::create_dir_all(&blobs).unwrap();
 
     let store = LocalDirStore::open(&blobs).unwrap();

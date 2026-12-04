@@ -17,9 +17,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -244,22 +243,20 @@ fn ubuntu_expected_output_is_linux() {
     }
 }
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-ubuntu-{label}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-ubuntu-{label}-"))
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -293,7 +290,8 @@ const IMAGE_OUT: &str = "24.04 42\n/usr/bin/bash\n";
 /// The Ubuntu root ingested as an `RVIM` image into a fresh blob directory.
 fn ubuntu_image(tmp: &TempDir) -> Option<(Arc<dyn BlobStore>, BlobId)> {
     let root = ubuntu_root()?;
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let image = ingest_dir(
         store.as_ref(),
         &root,
@@ -341,7 +339,7 @@ fn ubuntu_image_root_boots_dynamic_bash() {
         .arg("--image")
         .arg(hex(&image))
         .arg("--blob-dir")
-        .arg(tmp.0.join("blobs"))
+        .arg(tmp.path().join("blobs"))
         .arg("--")
         .args(bash_argv())
         .env_remove("RVISOR_PLATFORM")
@@ -368,14 +366,14 @@ fn ubuntu_image_root_boots_dynamic_bash() {
             options: Default::default(),
         })
         .unwrap();
-    let sock = tmp.0.join("w.sock");
+    let sock = tmp.path().join("w.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
         .arg("--control-socket")
         .arg(&sock)
         .arg("--blob-dir")
-        .arg(tmp.0.join("blobs"))
+        .arg(tmp.path().join("blobs"))
         .arg("--exit-journal")
-        .arg(tmp.0.join("exit.journal"))
+        .arg(tmp.path().join("exit.journal"))
         .env_remove("RVISOR_PLATFORM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

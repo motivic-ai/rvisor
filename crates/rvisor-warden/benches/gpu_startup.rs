@@ -21,15 +21,6 @@ const TARGET: &str = if cfg!(target_arch = "aarch64") {
 };
 const EVENTS: &str = "instructions:u,page-faults:u,task-clock:u";
 
-/// Removes the bench's scratch directory however the bench ends.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn probe_elf(dir: &Path) -> PathBuf {
     let out = dir.join("gpu_probe");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_probe.rs");
@@ -108,11 +99,11 @@ fn main() {
     let sandbox_runs = args.get(1).copied().unwrap_or(100);
     let rounds = args.get(2).copied().unwrap_or(3);
 
-    let scratch = Scratch(
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("gpu-startup-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(&scratch.0).unwrap();
-    let elf = probe_elf(&scratch.0);
+    let scratch = tempfile::Builder::new()
+        .prefix("gpu-startup-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("create scratch dir");
+    let elf = probe_elf(scratch.path());
     let elf = elf.to_str().unwrap();
 
     let mut wardens = vec![(
