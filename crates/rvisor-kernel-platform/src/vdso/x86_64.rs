@@ -13,20 +13,19 @@
 //! `rsp`), touching zero XMM/FP state, and reaching `vvar` via RIP-relative
 //! `lea r9, [rip + disp32]` (`vvar == vdso - 4096`).
 
-use rvisor_kernel_abi::elf::{
-    ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, EV_CURRENT, PF_R, PF_X, PT_DYNAMIC,
-    PT_LOAD,
-};
+use rvisor_kernel_abi::elf::EM_X86_64;
 use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
-use rvisor_kernel_core::{
-    ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform, Prot, SpaceId,
-};
+use rvisor_kernel_core::{Host, HostError, HostRegion, Platform, SpaceId};
 
 pub use super::VdsoInstallError;
+use super::common::{
+    InstalledVdsoInner, STB_GLOBAL, STB_WEAK, VdsoElfSpec, VdsoSymSpec, build_vdso_elf64_image,
+    install_vdso_common, validate_vdso_elf_spec,
+};
 use super::{
     VDSO_CODE_PAGE_OFFSET, VDSO_PAGE_SIZE, VDSO_VVAR_PAGE_OFFSET, VVAR_OFF_CNTVCT_BASE,
     VVAR_OFF_MONO_BASE_NS, VVAR_OFF_MULT, VVAR_OFF_REAL_BASE_NS, VVAR_OFF_SEQ, VVAR_OFF_SHIFT,
-    VvarError, VvarUpdater, elf_sysv_hash, vdso_page_for_layout, vvar_page_for_layout,
+    VvarUpdater, vdso_page_for_layout, vvar_page_for_layout,
 };
 
 /// Fixed guest virtual address of the read-only x86-64 `vvar` data page inside
@@ -310,28 +309,10 @@ const X86_64_VDSO_TEXT_BYTES: [u8; 521] = [
 const TEXT_LEN: usize = X86_64_VDSO_TEXT_BYTES.len();
 
 // ============================================================================
-// ELF64 ET_DYN Image Layout (fits inside 1 × 4 KiB page)
+// x86-64 ELF64 ET_DYN Image Specification (fits inside 1 × 4 KiB page)
 // ============================================================================
 
-const EHDR_OFF: usize = 0x000;
-const EHDR_SIZE: usize = 64;
-
-const PHDR_OFF: usize = 0x040;
-const PHDR_SIZE: usize = 56;
-const PHDR_COUNT: usize = 2; // PT_LOAD, PT_DYNAMIC
-
-const HASH_OFF: usize = 0x0B0;
-const HASH_NBUCKET: usize = 11;
-const DYNSYM_COUNT: usize = 10; // UND, LINUX_2.6, 4 __vdso_* globals + 4 weak aliases
-const HASH_SIZE: usize = (2 + HASH_NBUCKET + DYNSYM_COUNT) * 4; // 92 bytes (0x0B0..0x10C)
-
-const DYNSYM_OFF: usize = 0x110; // 8-byte aligned
-const DYNSYM_ENTSIZE: usize = 24;
-const DYNSYM_SIZE: usize = DYNSYM_COUNT * DYNSYM_ENTSIZE; // 240 bytes (0x110..0x200)
-
 const DYNSTR_BYTES: &[u8] = b"\0linux-vdso.so.1\0LINUX_2.6\0__vdso_clock_gettime\0clock_gettime\0__vdso_gettimeofday\0gettimeofday\0__vdso_time\0time\0__vdso_clock_getres\0clock_getres\0";
-const DYNSTR_OFF: usize = 0x200;
-const DYNSTR_SIZE: usize = DYNSTR_BYTES.len(); // 145 bytes (0x200..0x291)
 
 const STR_OFF_SONAME: u32 = 1;
 const STR_OFF_VER: u32 = 17;
@@ -344,80 +325,87 @@ const STR_OFF_TIME: u32 = 107;
 const STR_OFF_VDSO_CLOCK_GETRES: u32 = 112;
 const STR_OFF_CLOCK_GETRES: u32 = 132;
 
-const VERSYM_OFF: usize = 0x2A0; // 2-byte aligned
-const VERSYM_SIZE: usize = DYNSYM_COUNT * 2; // 20 bytes (0x2A0..0x2B4)
-
-const VERDEF_OFF: usize = 0x2B8; // 8-byte aligned
-const VERDEF_SIZE: usize = 56; // 2 * (20-byte Verdef + 8-byte Verdaux) (0x2B8..0x2F0)
-
-const DYNAMIC_OFF: usize = 0x2F0; // 8-byte aligned
-const DYNAMIC_COUNT: usize = 11;
-const DYNAMIC_SIZE: usize = DYNAMIC_COUNT * 16; // 176 bytes (0x2F0..0x3A0)
-
 const TEXT_OFF: usize = 0x400; // 64-byte aligned (0x400..0x609)
 
-const SHSTRTAB_BYTES: &[u8] =
-    b"\0.hash\0.dynsym\0.dynstr\0.gnu.version\0.gnu.version_d\0.dynamic\0.text\0.shstrtab\0";
-const SHSTRTAB_OFF: usize = 0x700;
-const SHSTRTAB_SIZE: usize = SHSTRTAB_BYTES.len(); // 76 bytes (0x700..0x74C)
+const X86_64_VDSO_SYMBOLS: &[VdsoSymSpec] = &[
+    VdsoSymSpec {
+        name: SYM_VDSO_CLOCK_GETTIME,
+        str_off: STR_OFF_VDSO_CLOCK_GETTIME,
+        bind: STB_GLOBAL,
+        text_off: TEXT_OFF_CLOCK_GETTIME,
+        size: TEXT_SIZE_CLOCK_GETTIME,
+    },
+    VdsoSymSpec {
+        name: SYM_CLOCK_GETTIME,
+        str_off: STR_OFF_CLOCK_GETTIME,
+        bind: STB_WEAK,
+        text_off: TEXT_OFF_CLOCK_GETTIME,
+        size: TEXT_SIZE_CLOCK_GETTIME,
+    },
+    VdsoSymSpec {
+        name: SYM_VDSO_GETTIMEOFDAY,
+        str_off: STR_OFF_VDSO_GETTIMEOFDAY,
+        bind: STB_GLOBAL,
+        text_off: TEXT_OFF_GETTIMEOFDAY,
+        size: TEXT_SIZE_GETTIMEOFDAY,
+    },
+    VdsoSymSpec {
+        name: SYM_GETTIMEOFDAY,
+        str_off: STR_OFF_GETTIMEOFDAY,
+        bind: STB_WEAK,
+        text_off: TEXT_OFF_GETTIMEOFDAY,
+        size: TEXT_SIZE_GETTIMEOFDAY,
+    },
+    VdsoSymSpec {
+        name: SYM_VDSO_TIME,
+        str_off: STR_OFF_VDSO_TIME,
+        bind: STB_GLOBAL,
+        text_off: TEXT_OFF_TIME,
+        size: TEXT_SIZE_TIME,
+    },
+    VdsoSymSpec {
+        name: SYM_TIME,
+        str_off: STR_OFF_TIME,
+        bind: STB_WEAK,
+        text_off: TEXT_OFF_TIME,
+        size: TEXT_SIZE_TIME,
+    },
+    VdsoSymSpec {
+        name: SYM_VDSO_CLOCK_GETRES,
+        str_off: STR_OFF_VDSO_CLOCK_GETRES,
+        bind: STB_GLOBAL,
+        text_off: TEXT_OFF_CLOCK_GETRES,
+        size: TEXT_SIZE_CLOCK_GETRES,
+    },
+    VdsoSymSpec {
+        name: SYM_CLOCK_GETRES,
+        str_off: STR_OFF_CLOCK_GETRES,
+        bind: STB_WEAK,
+        text_off: TEXT_OFF_CLOCK_GETRES,
+        size: TEXT_SIZE_CLOCK_GETRES,
+    },
+];
 
-const SHNAME_HASH: u32 = 1;
-const SHNAME_DYNSYM: u32 = 7;
-const SHNAME_DYNSTR: u32 = 15;
-const SHNAME_VERSYM: u32 = 23;
-const SHNAME_VERDEF: u32 = 36;
-const SHNAME_DYNAMIC: u32 = 51;
-const SHNAME_TEXT: u32 = 60;
-const SHNAME_SHSTRTAB: u32 = 66;
-
-const SHDR_OFF: usize = 0x780; // 8-byte aligned
-const SHDR_SIZE: usize = 64;
-const SHDR_COUNT: usize = 9;
-
-// ELF constants for section/dynamic/symbol/version tables.
-const DT_NULL: u64 = 0;
-const DT_HASH: u64 = 4;
-const DT_STRTAB: u64 = 5;
-const DT_SYMTAB: u64 = 6;
-const DT_STRSZ: u64 = 10;
-const DT_SYMENT: u64 = 11;
-const DT_SONAME: u64 = 14;
-const DT_FLAGS: u64 = 30;
-const DT_VERSYM: u64 = 0x6FFF_FFF0;
-const DT_VERDEF: u64 = 0x6FFF_FFFC;
-const DT_VERDEFNUM: u64 = 0x6FFF_FFFD;
-const DF_SYMBOLIC: u64 = 0x2;
-
-const SHT_PROGBITS: u32 = 1;
-const SHT_STRTAB: u32 = 3;
-const SHT_HASH: u32 = 5;
-const SHT_DYNAMIC: u32 = 6;
-const SHT_DYNSYM: u32 = 11;
-const SHT_GNU_VERDEF: u32 = 0x6FFF_FFFD;
-const SHT_GNU_VERSYM: u32 = 0x6FFF_FFFF;
-
-const SHF_ALLOC: u64 = 0x2;
-const SHF_EXECINSTR: u64 = 0x4;
-
-const SHN_ABS: u16 = 0xFFF1;
-const SHNDX_TEXT: u16 = 7;
-
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
-const STT_OBJECT: u8 = 1;
-const STT_FUNC: u8 = 2;
-const VER_FLG_BASE: u16 = 1;
-
-const fn assert_cstr_at(table: &[u8], off: u32, expected: &[u8]) {
-    let start = off as usize;
-    assert!(start > 0 && table[start - 1] == 0);
-    let mut i = 0;
-    while i < expected.len() {
-        assert!(table[start + i] == expected[i]);
-        i += 1;
-    }
-    assert!(table[start + expected.len()] == 0);
-}
+const X86_64_VDSO_SPEC: VdsoElfSpec<'static> = VdsoElfSpec {
+    e_machine: EM_X86_64,
+    hash_off: 0x0B0,
+    hash_nbucket: 11,
+    dynsym_off: 0x110,
+    dynstr_off: 0x200,
+    versym_off: 0x2A0,
+    verdef_off: 0x2B8,
+    dynamic_off: 0x2F0,
+    text_off: TEXT_OFF,
+    shstrtab_off: 0x700,
+    shdr_off: 0x780,
+    soname: X86_64_VDSO_SONAME,
+    version: X86_64_VDSO_VERSION,
+    str_off_soname: STR_OFF_SONAME,
+    str_off_ver: STR_OFF_VER,
+    dynstr_bytes: DYNSTR_BYTES,
+    symbols: X86_64_VDSO_SYMBOLS,
+    text_bytes: &X86_64_VDSO_TEXT_BYTES,
+};
 
 const fn assert_lea_r9_vvar(text_off_in_code: usize) {
     // Expect `4C 8D 0D <disp32>` (`lea r9, [rip + disp32]`) targeting `-VDSO_PAGE_SIZE`.
@@ -435,18 +423,6 @@ const fn assert_lea_r9_vvar(text_off_in_code: usize) {
 }
 
 const _: () = {
-    assert!(EHDR_OFF + EHDR_SIZE == PHDR_OFF);
-    assert!(PHDR_OFF + PHDR_COUNT * PHDR_SIZE <= HASH_OFF);
-    assert!(HASH_OFF + HASH_SIZE <= DYNSYM_OFF);
-    assert!(DYNSYM_OFF + DYNSYM_SIZE <= DYNSTR_OFF);
-    assert!(DYNSTR_OFF + DYNSTR_SIZE <= VERSYM_OFF);
-    assert!(VERSYM_OFF + VERSYM_SIZE <= VERDEF_OFF);
-    assert!(VERDEF_OFF + VERDEF_SIZE <= DYNAMIC_OFF);
-    assert!(DYNAMIC_OFF + DYNAMIC_SIZE <= TEXT_OFF);
-    assert!(TEXT_OFF + TEXT_LEN <= SHSTRTAB_OFF);
-    assert!(SHSTRTAB_OFF + SHSTRTAB_SIZE <= SHDR_OFF);
-    assert!(SHDR_OFF + SHDR_COUNT * SHDR_SIZE <= VDSO_PAGE_SIZE);
-
     assert!(TEXT_OFF_CLOCK_GETTIME + TEXT_SIZE_CLOCK_GETTIME <= TEXT_OFF_GETTIMEOFDAY);
     assert!(TEXT_OFF_GETTIMEOFDAY + TEXT_SIZE_GETTIMEOFDAY <= TEXT_OFF_TIME);
     assert!(TEXT_OFF_TIME + TEXT_SIZE_TIME <= TEXT_OFF_CLOCK_GETRES);
@@ -457,168 +433,8 @@ const _: () = {
     assert_lea_r9_vvar(0x0A5);
     assert_lea_r9_vvar(0x140);
 
-    // Verify exact `.dynstr` and `.shstrtab` offsets and NUL terminators.
-    assert_cstr_at(DYNSTR_BYTES, STR_OFF_SONAME, X86_64_VDSO_SONAME.as_bytes());
-    assert_cstr_at(DYNSTR_BYTES, STR_OFF_VER, X86_64_VDSO_VERSION.as_bytes());
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_VDSO_CLOCK_GETTIME,
-        SYM_VDSO_CLOCK_GETTIME.as_bytes(),
-    );
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_CLOCK_GETTIME,
-        SYM_CLOCK_GETTIME.as_bytes(),
-    );
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_VDSO_GETTIMEOFDAY,
-        SYM_VDSO_GETTIMEOFDAY.as_bytes(),
-    );
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_GETTIMEOFDAY,
-        SYM_GETTIMEOFDAY.as_bytes(),
-    );
-    assert_cstr_at(DYNSTR_BYTES, STR_OFF_VDSO_TIME, SYM_VDSO_TIME.as_bytes());
-    assert_cstr_at(DYNSTR_BYTES, STR_OFF_TIME, SYM_TIME.as_bytes());
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_VDSO_CLOCK_GETRES,
-        SYM_VDSO_CLOCK_GETRES.as_bytes(),
-    );
-    assert_cstr_at(
-        DYNSTR_BYTES,
-        STR_OFF_CLOCK_GETRES,
-        SYM_CLOCK_GETRES.as_bytes(),
-    );
-
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_HASH, b".hash");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_DYNSYM, b".dynsym");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_DYNSTR, b".dynstr");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_VERSYM, b".gnu.version");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_VERDEF, b".gnu.version_d");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_DYNAMIC, b".dynamic");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_TEXT, b".text");
-    assert_cstr_at(SHSTRTAB_BYTES, SHNAME_SHSTRTAB, b".shstrtab");
+    validate_vdso_elf_spec(&X86_64_VDSO_SPEC);
 };
-
-#[inline]
-const fn put_u16(buf: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-}
-
-#[inline]
-const fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-const fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-    buf[off + 4] = b[4];
-    buf[off + 5] = b[5];
-    buf[off + 6] = b[6];
-    buf[off + 7] = b[7];
-}
-
-#[inline]
-const fn copy_bytes(buf: &mut [u8], off: usize, src: &[u8]) {
-    let mut i = 0;
-    while i < src.len() {
-        buf[off + i] = src[i];
-        i += 1;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-const fn put_phdr(
-    buf: &mut [u8],
-    index: usize,
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-) {
-    let off = PHDR_OFF + index * PHDR_SIZE;
-    put_u32(buf, off, p_type);
-    put_u32(buf, off + 4, p_flags);
-    put_u64(buf, off + 8, p_offset);
-    put_u64(buf, off + 16, p_vaddr);
-    put_u64(buf, off + 24, p_vaddr); // p_paddr == p_vaddr
-    put_u64(buf, off + 32, p_filesz);
-    put_u64(buf, off + 40, p_memsz);
-    put_u64(buf, off + 48, p_align);
-}
-
-#[inline]
-const fn put_sym(
-    buf: &mut [u8],
-    index: usize,
-    st_name: u32,
-    st_info: u8,
-    st_shndx: u16,
-    st_value: u64,
-    st_size: u64,
-) {
-    let off = DYNSYM_OFF + index * DYNSYM_ENTSIZE;
-    put_u32(buf, off, st_name);
-    buf[off + 4] = st_info;
-    buf[off + 5] = 0; // STV_DEFAULT
-    put_u16(buf, off + 6, st_shndx);
-    put_u64(buf, off + 8, st_value);
-    put_u64(buf, off + 16, st_size);
-}
-
-#[inline]
-const fn put_dyn(buf: &mut [u8], index: usize, tag: u64, val: u64) {
-    let off = DYNAMIC_OFF + index * 16;
-    put_u64(buf, off, tag);
-    put_u64(buf, off + 8, val);
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-const fn put_shdr(
-    buf: &mut [u8],
-    index: usize,
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
-) {
-    let off = SHDR_OFF + index * SHDR_SIZE;
-    put_u32(buf, off, sh_name);
-    put_u32(buf, off + 4, sh_type);
-    put_u64(buf, off + 8, sh_flags);
-    put_u64(buf, off + 16, sh_addr);
-    put_u64(buf, off + 24, sh_offset);
-    put_u64(buf, off + 32, sh_size);
-    put_u32(buf, off + 40, sh_link);
-    put_u32(buf, off + 44, sh_info);
-    put_u64(buf, off + 48, sh_addralign);
-    put_u64(buf, off + 56, sh_entsize);
-}
 
 /// Build the complete 4 KiB x86-64 Linux vDSO (`linux-vdso.so.1`) ELF64 `ET_DYN` image.
 ///
@@ -630,351 +446,7 @@ const fn put_shdr(
 ///
 /// Zero external dependencies and deterministic across all host platforms.
 pub const fn build_x86_64_vdso_image() -> [u8; VDSO_PAGE_SIZE] {
-    let mut img = [0u8; VDSO_PAGE_SIZE];
-
-    // 1. Elf64_Ehdr (0x000..0x040)
-    copy_bytes(&mut img, 0, &ELF_MAGIC);
-    img[4] = ELFCLASS64;
-    img[5] = ELFDATA2LSB;
-    img[6] = EV_CURRENT;
-    img[7] = 0; // ELFOSABI_NONE (System V)
-    put_u16(&mut img, 16, ET_DYN);
-    put_u16(&mut img, 18, EM_X86_64);
-    put_u32(&mut img, 20, EV_CURRENT as u32);
-    put_u64(&mut img, 24, 0); // e_entry
-    put_u64(&mut img, 32, PHDR_OFF as u64);
-    put_u64(&mut img, 40, SHDR_OFF as u64);
-    put_u32(&mut img, 48, 0); // e_flags
-    put_u16(&mut img, 52, EHDR_SIZE as u16);
-    put_u16(&mut img, 54, PHDR_SIZE as u16);
-    put_u16(&mut img, 56, PHDR_COUNT as u16);
-    put_u16(&mut img, 58, SHDR_SIZE as u16);
-    put_u16(&mut img, 60, SHDR_COUNT as u16);
-    put_u16(&mut img, 62, 8); // e_shstrndx = .shstrtab
-
-    // 2. Program headers (0x040..0x0B0)
-    put_phdr(
-        &mut img,
-        0,
-        PT_LOAD,
-        PF_R | PF_X,
-        0,
-        0,
-        VDSO_PAGE_SIZE as u64,
-        VDSO_PAGE_SIZE as u64,
-        VDSO_PAGE_SIZE as u64,
-    );
-    put_phdr(
-        &mut img,
-        1,
-        PT_DYNAMIC,
-        PF_R,
-        DYNAMIC_OFF as u64,
-        DYNAMIC_OFF as u64,
-        DYNAMIC_SIZE as u64,
-        DYNAMIC_SIZE as u64,
-        8,
-    );
-
-    // 3. SysV ELF `.hash` table (0x0B0..0x10C)
-    let mut buckets = [0u32; HASH_NBUCKET];
-    let mut chains = [0u32; DYNSYM_COUNT];
-    let sym_names: [&[u8]; DYNSYM_COUNT] = [
-        b"",
-        X86_64_VDSO_VERSION.as_bytes(),
-        SYM_VDSO_CLOCK_GETTIME.as_bytes(),
-        SYM_CLOCK_GETTIME.as_bytes(),
-        SYM_VDSO_GETTIMEOFDAY.as_bytes(),
-        SYM_GETTIMEOFDAY.as_bytes(),
-        SYM_VDSO_TIME.as_bytes(),
-        SYM_TIME.as_bytes(),
-        SYM_VDSO_CLOCK_GETRES.as_bytes(),
-        SYM_CLOCK_GETRES.as_bytes(),
-    ];
-    let mut sym_idx = 1usize;
-    while sym_idx < DYNSYM_COUNT {
-        let b = (elf_sysv_hash(sym_names[sym_idx]) as usize) % HASH_NBUCKET;
-        chains[sym_idx] = buckets[b];
-        buckets[b] = sym_idx as u32;
-        sym_idx += 1;
-    }
-    put_u32(&mut img, HASH_OFF, HASH_NBUCKET as u32);
-    put_u32(&mut img, HASH_OFF + 4, DYNSYM_COUNT as u32);
-    let mut bi = 0usize;
-    while bi < HASH_NBUCKET {
-        put_u32(&mut img, HASH_OFF + 8 + bi * 4, buckets[bi]);
-        bi += 1;
-    }
-    let mut ci = 0usize;
-    while ci < DYNSYM_COUNT {
-        put_u32(
-            &mut img,
-            HASH_OFF + 8 + HASH_NBUCKET * 4 + ci * 4,
-            chains[ci],
-        );
-        ci += 1;
-    }
-
-    // 4. `.dynsym` (0x110..0x200)
-    // Entry 0: STN_UNDEF (already zeroed)
-    put_sym(
-        &mut img,
-        1,
-        STR_OFF_VER,
-        (STB_GLOBAL << 4) | STT_OBJECT,
-        SHN_ABS,
-        0,
-        0,
-    );
-    put_sym(
-        &mut img,
-        2,
-        STR_OFF_VDSO_CLOCK_GETTIME,
-        (STB_GLOBAL << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_CLOCK_GETTIME) as u64,
-        TEXT_SIZE_CLOCK_GETTIME as u64,
-    );
-    put_sym(
-        &mut img,
-        3,
-        STR_OFF_CLOCK_GETTIME,
-        (STB_WEAK << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_CLOCK_GETTIME) as u64,
-        TEXT_SIZE_CLOCK_GETTIME as u64,
-    );
-    put_sym(
-        &mut img,
-        4,
-        STR_OFF_VDSO_GETTIMEOFDAY,
-        (STB_GLOBAL << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_GETTIMEOFDAY) as u64,
-        TEXT_SIZE_GETTIMEOFDAY as u64,
-    );
-    put_sym(
-        &mut img,
-        5,
-        STR_OFF_GETTIMEOFDAY,
-        (STB_WEAK << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_GETTIMEOFDAY) as u64,
-        TEXT_SIZE_GETTIMEOFDAY as u64,
-    );
-    put_sym(
-        &mut img,
-        6,
-        STR_OFF_VDSO_TIME,
-        (STB_GLOBAL << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_TIME) as u64,
-        TEXT_SIZE_TIME as u64,
-    );
-    put_sym(
-        &mut img,
-        7,
-        STR_OFF_TIME,
-        (STB_WEAK << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_TIME) as u64,
-        TEXT_SIZE_TIME as u64,
-    );
-    put_sym(
-        &mut img,
-        8,
-        STR_OFF_VDSO_CLOCK_GETRES,
-        (STB_GLOBAL << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_CLOCK_GETRES) as u64,
-        TEXT_SIZE_CLOCK_GETRES as u64,
-    );
-    put_sym(
-        &mut img,
-        9,
-        STR_OFF_CLOCK_GETRES,
-        (STB_WEAK << 4) | STT_FUNC,
-        SHNDX_TEXT,
-        (TEXT_OFF + TEXT_OFF_CLOCK_GETRES) as u64,
-        TEXT_SIZE_CLOCK_GETRES as u64,
-    );
-
-    // 5. `.dynstr` (0x200..0x291)
-    copy_bytes(&mut img, DYNSTR_OFF, DYNSTR_BYTES);
-
-    // 6. `.gnu.version` (0x2A0..0x2B4): index 0 = local (0), indices 1..9 = LINUX_2.6 (2)
-    put_u16(&mut img, VERSYM_OFF, 0);
-    let mut vi = 1usize;
-    while vi < DYNSYM_COUNT {
-        put_u16(&mut img, VERSYM_OFF + vi * 2, 2);
-        vi += 1;
-    }
-
-    // 7. `.gnu.version_d` (0x2B8..0x2F0): base "linux-vdso.so.1" (ndx 1) + "LINUX_2.6" (ndx 2)
-    put_u16(&mut img, VERDEF_OFF, 1); // vd_version
-    put_u16(&mut img, VERDEF_OFF + 2, VER_FLG_BASE); // vd_flags
-    put_u16(&mut img, VERDEF_OFF + 4, 1); // vd_ndx
-    put_u16(&mut img, VERDEF_OFF + 6, 1); // vd_cnt
-    put_u32(
-        &mut img,
-        VERDEF_OFF + 8,
-        elf_sysv_hash(X86_64_VDSO_SONAME.as_bytes()),
-    ); // vd_hash
-    put_u32(&mut img, VERDEF_OFF + 12, 20); // vd_aux
-    put_u32(&mut img, VERDEF_OFF + 16, 28); // vd_next
-    put_u32(&mut img, VERDEF_OFF + 20, STR_OFF_SONAME); // vda_name
-    put_u32(&mut img, VERDEF_OFF + 24, 0); // vda_next
-
-    let vd1 = VERDEF_OFF + 28;
-    put_u16(&mut img, vd1, 1); // vd_version
-    put_u16(&mut img, vd1 + 2, 0); // vd_flags
-    put_u16(&mut img, vd1 + 4, 2); // vd_ndx
-    put_u16(&mut img, vd1 + 6, 1); // vd_cnt
-    put_u32(
-        &mut img,
-        vd1 + 8,
-        elf_sysv_hash(X86_64_VDSO_VERSION.as_bytes()),
-    ); // vd_hash
-    put_u32(&mut img, vd1 + 12, 20); // vd_aux
-    put_u32(&mut img, vd1 + 16, 0); // vd_next
-    put_u32(&mut img, vd1 + 20, STR_OFF_VER); // vda_name
-    put_u32(&mut img, vd1 + 24, 0); // vda_next
-
-    // 8. `.dynamic` (0x2F0..0x3A0)
-    put_dyn(&mut img, 0, DT_SONAME, STR_OFF_SONAME as u64);
-    put_dyn(&mut img, 1, DT_HASH, HASH_OFF as u64);
-    put_dyn(&mut img, 2, DT_STRTAB, DYNSTR_OFF as u64);
-    put_dyn(&mut img, 3, DT_SYMTAB, DYNSYM_OFF as u64);
-    put_dyn(&mut img, 4, DT_STRSZ, DYNSTR_SIZE as u64);
-    put_dyn(&mut img, 5, DT_SYMENT, DYNSYM_ENTSIZE as u64);
-    put_dyn(&mut img, 6, DT_VERSYM, VERSYM_OFF as u64);
-    put_dyn(&mut img, 7, DT_VERDEF, VERDEF_OFF as u64);
-    put_dyn(&mut img, 8, DT_VERDEFNUM, 2);
-    put_dyn(&mut img, 9, DT_FLAGS, DF_SYMBOLIC);
-    put_dyn(&mut img, 10, DT_NULL, 0);
-
-    // 9. `.text` (0x400..0x609)
-    copy_bytes(&mut img, TEXT_OFF, &X86_64_VDSO_TEXT_BYTES);
-
-    // 10. `.shstrtab` (0x700..0x74C)
-    copy_bytes(&mut img, SHSTRTAB_OFF, SHSTRTAB_BYTES);
-
-    // 11. Section headers (0x780..0x9C0)
-    // [0] NULL (already zeroed)
-    put_shdr(
-        &mut img,
-        1,
-        SHNAME_HASH,
-        SHT_HASH,
-        SHF_ALLOC,
-        HASH_OFF as u64,
-        HASH_OFF as u64,
-        HASH_SIZE as u64,
-        2, // .dynsym
-        0,
-        4,
-        4,
-    );
-    put_shdr(
-        &mut img,
-        2,
-        SHNAME_DYNSYM,
-        SHT_DYNSYM,
-        SHF_ALLOC,
-        DYNSYM_OFF as u64,
-        DYNSYM_OFF as u64,
-        DYNSYM_SIZE as u64,
-        3, // .dynstr
-        1, // first non-local symbol index
-        8,
-        DYNSYM_ENTSIZE as u64,
-    );
-    put_shdr(
-        &mut img,
-        3,
-        SHNAME_DYNSTR,
-        SHT_STRTAB,
-        SHF_ALLOC,
-        DYNSTR_OFF as u64,
-        DYNSTR_OFF as u64,
-        DYNSTR_SIZE as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-    put_shdr(
-        &mut img,
-        4,
-        SHNAME_VERSYM,
-        SHT_GNU_VERSYM,
-        SHF_ALLOC,
-        VERSYM_OFF as u64,
-        VERSYM_OFF as u64,
-        VERSYM_SIZE as u64,
-        2, // .dynsym
-        0,
-        2,
-        2,
-    );
-    put_shdr(
-        &mut img,
-        5,
-        SHNAME_VERDEF,
-        SHT_GNU_VERDEF,
-        SHF_ALLOC,
-        VERDEF_OFF as u64,
-        VERDEF_OFF as u64,
-        VERDEF_SIZE as u64,
-        3, // .dynstr
-        2, // number of version definitions
-        8,
-        0,
-    );
-    put_shdr(
-        &mut img,
-        6,
-        SHNAME_DYNAMIC,
-        SHT_DYNAMIC,
-        SHF_ALLOC,
-        DYNAMIC_OFF as u64,
-        DYNAMIC_OFF as u64,
-        DYNAMIC_SIZE as u64,
-        3, // .dynstr
-        0,
-        8,
-        16,
-    );
-    put_shdr(
-        &mut img,
-        7,
-        SHNAME_TEXT,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        TEXT_OFF as u64,
-        TEXT_OFF as u64,
-        TEXT_LEN as u64,
-        0,
-        0,
-        16,
-        0,
-    );
-    put_shdr(
-        &mut img,
-        8,
-        SHNAME_SHSTRTAB,
-        SHT_STRTAB,
-        0,
-        0,
-        SHSTRTAB_OFF as u64,
-        SHSTRTAB_SIZE as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-
-    img
+    build_vdso_elf64_image(&X86_64_VDSO_SPEC)
 }
 
 // ============================================================================
@@ -1246,9 +718,7 @@ pub use linux_tsc::{calibrate_tsc_freq_hz, detect_tsc_freq_hz, has_invariant_tsc
 /// [`Self::uninstall`] to unmap from a live address space and release both backing
 /// regions, or [`Self::release`] after the guest address space has already been dropped.
 pub struct InstalledX86_64Vdso {
-    vvar_region: HostRegion,
-    vdso_region: HostRegion,
-    updater: VvarUpdater,
+    inner: InstalledVdsoInner,
 }
 
 impl InstalledX86_64Vdso {
@@ -1258,13 +728,13 @@ impl InstalledX86_64Vdso {
     /// [`InstalledX86_64Vdso`] is alive; use [`Self::uninstall`] or [`Self::release`].
     #[inline]
     pub const fn vvar_region(&self) -> HostRegion {
-        self.vvar_region
+        self.inner.vvar_region
     }
 
     /// Backing [`HostRegion`] of the ELF64 vDSO code page.
     #[inline]
     pub const fn vdso_region(&self) -> HostRegion {
-        self.vdso_region
+        self.inner.vdso_region
     }
 
     /// Guest virtual address of the read-only `vvar` page ([`X86_64_VVAR_PAGE`]).
@@ -1283,14 +753,14 @@ impl InstalledX86_64Vdso {
     /// Borrow the warden-side [`VvarUpdater`] (for snapshots / inspection).
     #[inline]
     pub fn updater(&self) -> &VvarUpdater {
-        &self.updater
+        &self.inner.updater
     }
 
     /// Mutably borrow the warden-side [`VvarUpdater`] (for calibration, clone generation
     /// bumps, snapshot freezing, or syscall-fallback toggling).
     #[inline]
     pub fn updater_mut(&mut self) -> &mut VvarUpdater {
-        &mut self.updater
+        &mut self.inner.updater
     }
 
     /// Unmap both `vdso` and `vvar` pages from a still-live `space`, consume `updater`,
@@ -1301,26 +771,8 @@ impl InstalledX86_64Vdso {
         platform: &P,
         space: SpaceId,
     ) -> Result<(), VdsoInstallError> {
-        let Self {
-            vvar_region,
-            vdso_region,
-            updater: _,
-        } = self;
-        let u1 = platform.unmap(
-            space,
-            GuestRange::new(X86_64_VDSO_PAGE, VDSO_PAGE_SIZE as u64),
-        );
-        let u2 = platform.unmap(
-            space,
-            GuestRange::new(X86_64_VVAR_PAGE, VDSO_PAGE_SIZE as u64),
-        );
-        let r1 = host.release_region(vvar_region.id);
-        let r2 = host.release_region(vdso_region.id);
-        u1?;
-        u2?;
-        r1?;
-        r2?;
-        Ok(())
+        self.inner
+            .uninstall(host, platform, space, X86_64_VVAR_PAGE, X86_64_VDSO_PAGE)
     }
 
     /// Release both backing [`HostRegion`]s back to `host` after consuming the updater.
@@ -1328,14 +780,7 @@ impl InstalledX86_64Vdso {
     /// Use this when the guest address space has already been dropped; for a live
     /// address space, prefer [`Self::uninstall`].
     pub fn release(self, host: &dyn Host) -> Result<(), HostError> {
-        let Self {
-            vvar_region,
-            vdso_region,
-            updater: _,
-        } = self;
-        let r1 = host.release_region(vvar_region.id);
-        let r2 = host.release_region(vdso_region.id);
-        r1.and(r2)
+        self.inner.release(host)
     }
 }
 
@@ -1360,98 +805,30 @@ pub unsafe fn install_x86_64_vdso<H: Host, P: Platform + ?Sized>(
     platform: &P,
     space: SpaceId,
 ) -> Result<InstalledX86_64Vdso, VdsoInstallError> {
-    let vvar_region = host.alloc_backing(VDSO_PAGE_SIZE)?;
-    let vdso_region = match host.alloc_backing(VDSO_PAGE_SIZE) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = host.release_region(vvar_region.id);
-            return Err(e.into());
-        }
-    };
-
-    if vdso_region.base == 0 {
-        let _ = host.release_region(vvar_region.id);
-        let _ = host.release_region(vdso_region.id);
-        return Err(VvarError::NullBase.into());
-    }
-    if vdso_region.len < VDSO_PAGE_SIZE {
-        let _ = host.release_region(vvar_region.id);
-        let _ = host.release_region(vdso_region.id);
-        return Err(VvarError::RegionTooSmall.into());
-    }
-
     let image = build_x86_64_vdso_image();
-    // SAFETY: `vdso_region.base` was checked non-null and `vdso_region.len >= VDSO_PAGE_SIZE`,
-    // pointing to freshly allocated RW memory owned by `host`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(image.as_ptr(), vdso_region.base as *mut u8, VDSO_PAGE_SIZE);
-    }
-
-    // SAFETY: Caller guarantees `host` outlives `InstalledX86_64Vdso` and `vvar_region` is
-    // not released or aliased while `InstalledX86_64Vdso` is alive.
-    #[allow(unused_mut)]
-    let mut updater = match unsafe { VvarUpdater::from_host_region(&vvar_region) } {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = host.release_region(vvar_region.id);
-            let _ = host.release_region(vdso_region.id);
-            return Err(e.into());
-        }
-    };
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if has_invariant_tsc() {
-        if let Err(e) = updater.calibrate_from_host(host) {
-            let _ = updater;
-            let _ = host.release_region(vvar_region.id);
-            let _ = host.release_region(vdso_region.id);
-            return Err(e.into());
-        }
-    } else {
-        updater.set_fallback_required();
-    }
-
-    if let Err(e) = platform.map(
-        space,
-        GuestRange::new(X86_64_VVAR_PAGE, VDSO_PAGE_SIZE as u64),
-        MapSource::Extents(ExtentRun {
-            region: vvar_region.id,
-            offset: 0,
-            len: VDSO_PAGE_SIZE as u64,
-        }),
-        Prot::READ,
-    ) {
-        let _ = updater;
-        let _ = host.release_region(vvar_region.id);
-        let _ = host.release_region(vdso_region.id);
-        return Err(e.into());
-    }
-
-    if let Err(e) = platform.map(
-        space,
-        GuestRange::new(X86_64_VDSO_PAGE, VDSO_PAGE_SIZE as u64),
-        MapSource::Extents(ExtentRun {
-            region: vdso_region.id,
-            offset: 0,
-            len: VDSO_PAGE_SIZE as u64,
-        }),
-        Prot::READ.union(Prot::EXEC),
-    ) {
-        let _ = platform.unmap(
+    // SAFETY: Caller upholds the `host` lifetime and `vvar` non-aliasing invariants
+    // documented on this function.
+    #[allow(unused_variables)]
+    let inner = unsafe {
+        install_vdso_common(
+            host,
+            platform,
             space,
-            GuestRange::new(X86_64_VVAR_PAGE, VDSO_PAGE_SIZE as u64),
-        );
-        let _ = updater;
-        let _ = host.release_region(vvar_region.id);
-        let _ = host.release_region(vdso_region.id);
-        return Err(e.into());
-    }
-
-    Ok(InstalledX86_64Vdso {
-        vvar_region,
-        vdso_region,
-        updater,
-    })
+            X86_64_VVAR_PAGE,
+            X86_64_VDSO_PAGE,
+            &image,
+            |updater| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if has_invariant_tsc() {
+                    updater.calibrate_from_host(host)?;
+                } else {
+                    updater.set_fallback_required();
+                }
+                Ok(())
+            },
+        )?
+    };
+    Ok(InstalledX86_64Vdso { inner })
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
