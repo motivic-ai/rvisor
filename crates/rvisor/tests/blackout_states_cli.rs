@@ -103,8 +103,8 @@ fn cli_surfaces_region_blackout_and_missing_across_ls_inspect_wait_and_frontend(
         .admin()
         .frontend_sandbox(sb_blackout.job_id)
         .expect("frontend_sandbox");
-    assert_eq!(fe_one.sandbox.state, "region_blackout");
-    assert_eq!(fe_one.sandbox.region.as_deref(), Some("us-east-1"));
+    assert_eq!(fe_one.sandbox.info.state, "region_blackout");
+    assert_eq!(fe_one.sandbox.info.region.as_deref(), Some("us-east-1"));
 
     // 4. `rvisor sandbox wait` default returns immediately with exit code 1 + stderr warning + valid stdout
     let wait_blackout = run_cli(
