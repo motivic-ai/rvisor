@@ -21,6 +21,9 @@ rvisor-kernel-mm = { workspace = true }
 [dev-dependencies]
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dev-dependencies]
+rvisor-kernel-platform = { workspace = true }
+
 [lints]
 workspace = true
 
@@ -30,4 +33,8 @@ harness = false
 
 [[bench]]
 name = "snapshot_s3_nvme_sweep"
+harness = false
+
+[[bench]]
+name = "fault_path"
 harness = false
