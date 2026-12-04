@@ -29,3 +29,19 @@ workspace = true
 [[bench]]
 name = "registration_closure"
 harness = false
+
+[[bench]]
+name = "gc_bench"
+harness = false
+
+[[bench]]
+name = "fork_tree_gc_bench"
+harness = false
+
+[[bench]]
+name = "real_s3_gc_bench"
+harness = false
+
+[[bench]]
+name = "registry_durability_bench"
+harness = false

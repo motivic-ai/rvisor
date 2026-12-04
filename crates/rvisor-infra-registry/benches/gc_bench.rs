@@ -6,12 +6,13 @@
 //!
 //! Run in release mode (3 back-to-back runs in one invocation):
 //! ```sh
-//! cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-registry --bench gc_bench
 //! ```
 //!
-//! Marked `#[ignore]` so default `cargo test --workspace` stays fast. Under `debug_assertions`,
-//! blob counts, lookup counts, and injected RTT scale down so `cargo xtask test rvisor-infra-registry`
-//! (`--include-ignored`) verifies every benchmark path cleanly in ~1–2 seconds without bitrot.
+//! Optional positional arguments filter which benchmarks run by substring (e.g.
+//! `cargo bench -p rvisor-infra-registry --bench gc_bench -- sweep_cost`). Under
+//! `debug_assertions`, blob counts, lookup counts, and injected RTT scale down so debug runs
+//! verify every benchmark path cleanly in ~1–2 seconds.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,8 +31,6 @@ use rvisor_infra_registry::{
     InMemoryVolumeRootSource, LocalStagingTier, ManifestRegistry, ManualClock, StagingBlobStore,
     StagingGarbageCollector, StagingGcConfig, StoreStagingTier, SystemClock, upload_with_dedupe,
 };
-
-const BENCH_IGNORE_MSG: &str = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1";
 
 // -----------------------------------------------------------------------------
 // Isolation, Stats & Deterministic Payload Helpers
@@ -306,10 +305,7 @@ fn populate_live_and_dead(
 // Dimension 1: Sweep Cost (LocalDirStore + MockS3Server 0 ms & 2 ms RTT)
 // -----------------------------------------------------------------------------
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_1_sweep_cost() {
-    let _ = BENCH_IGNORE_MSG;
     let runs = repeats();
     let (live_64k, dead_64k) = if cfg!(debug_assertions) {
         (20usize, 10usize)
@@ -719,8 +715,6 @@ fn bench_1_sweep_cost() {
 // Dimension 2: Fetch Latency (main hit, staging hit + resurrect, true 404 miss)
 // -----------------------------------------------------------------------------
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_2_fetch_latency() {
     let runs = repeats();
     let lookups = if cfg!(debug_assertions) {
@@ -1107,8 +1101,6 @@ fn bench_2_fetch_latency() {
 // Dimension 3: Uploader Existence-Check + Upload Cost
 // -----------------------------------------------------------------------------
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_3_uploader_cost() {
     let runs = repeats();
     let (n_hits, n_cold, n_stg_hits) = if cfg!(debug_assertions) {
@@ -1586,8 +1578,6 @@ fn bench_3_uploader_cost() {
 // Dimension 4: Condemned Storage Footprint & Dwell Time (Measured Lifecycle)
 // -----------------------------------------------------------------------------
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_4_footprint_and_dwell() {
     let n_dead = if cfg!(debug_assertions) {
         10usize
@@ -1734,8 +1724,6 @@ fn bench_4_footprint_and_dwell() {
 // Dimension 5: Code & Operational Complexity Summary
 // -----------------------------------------------------------------------------
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_5_complexity_summary() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let count_lines = |rel: &str| -> (usize, usize) {
@@ -1777,4 +1765,35 @@ fn bench_5_complexity_summary() {
         "{:<34} | {:>10} | {:>10}",
         "src/staging.rs (staging tier + GC)", stg_tot, stg_code
     );
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+
+    let benches: &[(&str, fn())] = &[
+        ("bench_1_sweep_cost", bench_1_sweep_cost),
+        ("bench_2_fetch_latency", bench_2_fetch_latency),
+        ("bench_3_uploader_cost", bench_3_uploader_cost),
+        ("bench_4_footprint_and_dwell", bench_4_footprint_and_dwell),
+        ("bench_5_complexity_summary", bench_5_complexity_summary),
+    ];
+
+    let mut ran = 0usize;
+    for &(name, func) in benches {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            println!("=== running {name} ===");
+            func();
+            ran += 1;
+        }
+    }
+    if ran == 0 {
+        eprintln!(
+            "no benchmarks matched filter(s) {filters:?}; available: {:?}",
+            benches.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        );
+        std::process::exit(1);
+    }
 }
