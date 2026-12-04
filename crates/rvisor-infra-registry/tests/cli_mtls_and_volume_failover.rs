@@ -34,37 +34,16 @@ use rvisor_infra_volume::{
     VolumeServerHandle, VolumeService, VolumeServiceConfig, WireVolumeError,
 };
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use tempfile::TempDir;
 
 const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION: &str = "us-east-1";
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rv-reg-mtls-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rv-reg-mtls-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -448,7 +427,7 @@ fn wait_addr_file(path: &Path, timeout: Duration) -> SocketAddr {
 
 #[test]
 fn mtls_pem_loading_and_config_fail_closed() {
-    let dir = TempDir::new("pem-validation");
+    let dir = tempdir("pem-validation");
     let now = now_unix_secs();
     let auth1 = new_authority(now);
     let auth2 = new_authority(now);
@@ -535,12 +514,12 @@ fn mtls_pem_loading_and_config_fail_closed() {
 
 #[test]
 fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
-    let dir = TempDir::new("vol-failover-mtls");
+    let dir = tempdir("vol-failover-mtls");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let trust_bundle = authority.trust_bundle_store();
 
-    let store = Arc::new(LocalDirStore::open(dir.join("blobs")).unwrap());
+    let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
     let sni = parse_server_name(DEFAULT_VOLUME_TLS_SERVER_NAME).unwrap();
 
     // Registry's API SVID client TLS targeting `vol-shard-0`.
@@ -569,7 +548,7 @@ fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
     // Shard A: real mTLS VolumeServer leader (vol-shard-0) + 2 mock mTLS followers + 1 dead port.
     let shard_a_leader_tls = make_volume_server_tls(&authority, now, "vol-shard-0", "node-2");
     let (svc_a, _srv_a, leader_a_addr) = start_real_volume_leader(
-        dir.join("wal-a"),
+        dir.path().join("wal-a"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         Some(shard_a_leader_tls),
     );
@@ -608,7 +587,7 @@ fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
     // Shard B: second independent volume shard (`vol-shard-1`) with its own roots.
     let shard_b_leader_tls = make_volume_server_tls(&authority, now, "vol-shard-1", "node-0");
     let (svc_b, _srv_b, leader_b_addr) = start_real_volume_leader(
-        dir.join("wal-b"),
+        dir.path().join("wal-b"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         Some(shard_b_leader_tls),
     );
@@ -670,7 +649,7 @@ fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
 
     // 4. Plaintext VolumeServer is rejected when mTLS client is configured.
     let (_svc_plain, _srv_plain, plain_addr) = start_real_volume_leader(
-        dir.join("wal-plain"),
+        dir.path().join("wal-plain"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         None,
     );
@@ -683,7 +662,7 @@ fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
 
     // 5. Unix endpoint fails closed when mTLS is enabled.
     let unix_src = VolumeServiceRootSource::new(
-        vec![format!("unix://{}", dir.join("vol.sock").display())],
+        vec![format!("unix://{}", dir.path().join("vol.sock").display())],
         Duration::from_secs(3),
     )
     .with_tls_config(sni, vol_client_tls_shard0);
@@ -700,20 +679,20 @@ fn volume_service_root_source_raft_failover_ssrf_and_mtls() {
 
 #[test]
 fn registry_cli_binary_mtls_and_raft_volume_gc_end_to_end() {
-    let dir = TempDir::new("cli-e2e-mtls-gc");
+    let dir = tempdir("cli-e2e-mtls-gc");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let trust_bundle = authority.trust_bundle_store();
 
-    let blob_dir = dir.join("blobs");
-    let state_dir = dir.join("state");
-    let addr_file = dir.join("registry.addr");
+    let blob_dir = dir.path().join("blobs");
+    let state_dir = dir.path().join("state");
+    let addr_file = dir.path().join("registry.addr");
     let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
 
     // Start a real mTLS VolumeServer leader (vol-shard-0) + mock mTLS follower + dead port.
     let leader_tls = make_volume_server_tls(&authority, now, "vol-shard-0", "node-1");
     let (svc, _srv, leader_addr) = start_real_volume_leader(
-        dir.join("vol-wal"),
+        dir.path().join("vol-wal"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         Some(leader_tls),
     );
@@ -905,7 +884,7 @@ fn registry_cli_binary_mtls_and_raft_volume_gc_end_to_end() {
 
 #[test]
 fn cli_registry_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
-    let dir = TempDir::new("cli-live-reload");
+    let dir = tempdir("cli-live-reload");
     let now = now_unix_secs();
     let mut authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,
@@ -962,9 +941,9 @@ fn cli_registry_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotati
         direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
         "reload_from_pem_files must reject changed SPIFFE identity"
     );
-    let blob_dir = dir.join("blobs");
-    let state_dir = dir.join("state");
-    let addr_file = dir.join("reg.addr");
+    let blob_dir = dir.path().join("blobs");
+    let state_dir = dir.path().join("state");
+    let addr_file = dir.path().join("reg.addr");
 
     let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
         .args([
@@ -1138,14 +1117,14 @@ fn wait_stderr_occurrences(stderr_path: &Path, needle: &str, min_count: usize, t
 #[cfg(unix)]
 #[test]
 fn cli_registry_mtls_sighup_rotation_inbound_and_outbound_volume() {
-    let dir = TempDir::new("cli-sighup-rot");
+    let dir = tempdir("cli-sighup-rot");
     let now = now_unix_secs();
     let mut authority = new_authority(now);
 
-    let blob_dir = dir.join("blobs");
-    let state_dir = dir.join("state");
-    let addr_file = dir.join("reg.addr");
-    let stderr_file = dir.join("reg.stderr");
+    let blob_dir = dir.path().join("blobs");
+    let state_dir = dir.path().join("state");
+    let addr_file = dir.path().join("reg.addr");
+    let stderr_file = dir.path().join("reg.stderr");
     let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
 
     let reg_svid =
@@ -1180,7 +1159,7 @@ fn cli_registry_mtls_sighup_rotation_inbound_and_outbound_volume() {
     .build_rvvm_server_tls([SvidRoleKind::Api, SvidRoleKind::Worker])
     .expect("build volume server TLS");
     let (svc, _srv, vol_addr) = start_real_volume_leader(
-        dir.join("vol-wal"),
+        dir.path().join("vol-wal"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         Some(vol_server_tls),
     );

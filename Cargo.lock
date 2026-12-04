@@ -1263,12 +1263,14 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-svid",
  "rvisor-infra-volume",
  "rvisor-protocol",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

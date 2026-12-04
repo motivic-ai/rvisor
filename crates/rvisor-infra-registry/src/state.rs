@@ -1,13 +1,14 @@
 //! Durable registry state types and crash-safe atomic binary persistence.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobId, hash_data};
+use rvisor_common::bin::BinReader;
+use rvisor_common::fs::atomic_write_file;
 use rvisor_protocol::{ShapeClassId, TenantId};
 
 use crate::error::RegistryError;
@@ -342,7 +343,7 @@ impl RegistryState {
             )));
         }
 
-        let mut cur = Decoder::new(&body[STATE_HEADER_LEN..]);
+        let mut cur = StateDecoder::new(&body[STATE_HEADER_LEN..]);
         let next_reservation_id = cur.read_u64()?.max(1);
 
         // Templates
@@ -551,55 +552,59 @@ fn write_str(out: &mut Vec<u8>, s: &str, field: &'static str) -> Result<(), Regi
     Ok(())
 }
 
-struct Decoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
+pub(crate) struct StateDecoder<'a>(BinReader<'a>);
 
-impl<'a> Decoder<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+impl<'a> StateDecoder<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self(BinReader::new(buf))
     }
 
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.remaining()
     }
 
-    fn is_empty(&self) -> bool {
-        self.pos == self.buf.len()
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.remaining() == 0
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], RegistryError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| RegistryError::StateFormat("state cursor overflow".into()))?;
-        if end > self.buf.len() {
-            return Err(RegistryError::StateFormat(format!(
-                "unexpected EOF: needed {len} bytes, {} remaining",
-                self.remaining()
-            )));
+    pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], RegistryError> {
+        self.0
+            .get_slice(len)
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))
+    }
+
+    pub(crate) fn read_u8(&mut self) -> Result<u8, RegistryError> {
+        self.0
+            .get_u8()
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32, RegistryError> {
+        self.0
+            .get_u32()
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))
+    }
+
+    pub(crate) fn read_u64(&mut self) -> Result<u64, RegistryError> {
+        self.0
+            .get_u64()
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))
+    }
+
+    pub(crate) fn read_opt_u64(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<u64>, RegistryError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_u64()?)),
+            other => Err(RegistryError::StateFormat(format!(
+                "invalid optional u64 tag {other} for {field}"
+            ))),
         }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, RegistryError> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32, RegistryError> {
-        let b: [u8; 4] = self.read_bytes(4)?.try_into().expect("4 bytes");
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, RegistryError> {
-        let b: [u8; 8] = self.read_bytes(8)?.try_into().expect("8 bytes");
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn read_count(&mut self, min_item_bytes: usize) -> Result<usize, RegistryError> {
+    pub(crate) fn read_count(&mut self, min_item_bytes: usize) -> Result<usize, RegistryError> {
         let count = self.read_u32()? as usize;
         if min_item_bytes > 0 && count > self.remaining() / min_item_bytes {
             return Err(RegistryError::StateFormat(format!(
@@ -610,81 +615,32 @@ impl<'a> Decoder<'a> {
         Ok(count)
     }
 
-    fn read_str(&mut self) -> Result<String, RegistryError> {
-        let len = self.read_u32()? as usize;
-        let bytes = self.read_bytes(len)?;
-        std::str::from_utf8(bytes)
+    pub(crate) fn read_str(&mut self) -> Result<String, RegistryError> {
+        self.0
+            .get_str_u32(usize::MAX)
             .map(str::to_owned)
-            .map_err(|_| RegistryError::StateFormat("invalid UTF-8 string in state file".into()))
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))
     }
 
-    fn read_blob_id(&mut self) -> Result<BlobId, RegistryError> {
-        let arr: [u8; BlobId::WIRE_LEN] = self
-            .read_bytes(BlobId::WIRE_LEN)?
-            .try_into()
-            .expect("33 bytes");
+    pub(crate) fn read_blob_id(&mut self) -> Result<BlobId, RegistryError> {
+        let arr = self
+            .0
+            .get_exact::<{ BlobId::WIRE_LEN }>()
+            .map_err(|err| RegistryError::StateFormat(err.to_string()))?;
         let id = BlobId::from_bytes(arr);
         validate_blob_id(&id).map_err(|e| RegistryError::StateFormat(e.to_string()))?;
         Ok(id)
     }
 }
 
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-/// Atomically write `data` to `final_path` via a unique temp file in `dir`, syncing the file
-/// before `rename(2)` and best-effort syncing the parent directory afterwards.
+/// Atomically write `data` to `final_path` via [`rvisor_common::fs::atomic_write_file`] and
+/// best-effort sync the parent directory afterwards.
 pub(crate) fn write_atomic_synced(
     dir: &Path,
     final_path: &Path,
     data: &[u8],
 ) -> Result<(), RegistryError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-
-    let (mut file, tmp_path, mut guard) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(".registry-tmp-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                let guard = TempFileGuard::new(tmp_path.clone());
-                break (file, tmp_path, guard);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(RegistryError::Io(err)),
-        }
-    };
-
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-
-    fs::rename(&tmp_path, final_path)?;
-    guard.disarm();
-
+    atomic_write_file(final_path, data)?;
     if let Ok(dir_file) = File::open(dir) {
         let _ = dir_file.sync_all();
     }

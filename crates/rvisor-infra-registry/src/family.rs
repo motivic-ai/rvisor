@@ -48,7 +48,7 @@ use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
 use crate::region::SweepGate;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 use crate::staging::{CondemnOutcome, StagingTier};
-use crate::state::{UnifiedStateStore, validate_blob_id, write_atomic_synced};
+use crate::state::{StateDecoder, UnifiedStateStore, validate_blob_id, write_atomic_synced};
 
 /// Magic header identifying a serialized [`FamilyRegistry`] state file (`"RVFM"`).
 pub const FAMILY_STATE_MAGIC: [u8; 4] = *b"RVFM";
@@ -393,7 +393,7 @@ impl FamilyRegistryState {
             )));
         }
 
-        let mut cur = FamilyDecoder::new(&body[FAMILY_STATE_HEADER_LEN..]);
+        let mut cur = StateDecoder::new(&body[FAMILY_STATE_HEADER_LEN..]);
         let next_family_id = cur.read_u64()?;
         if next_family_id == 0 {
             return Err(RegistryError::StateFormat(
@@ -2502,93 +2502,5 @@ fn write_opt_u64(out: &mut Vec<u8>, val: Option<u64>) {
             out.push(1);
             out.extend_from_slice(&v.to_le_bytes());
         }
-    }
-}
-
-struct FamilyDecoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> FamilyDecoder<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos == self.buf.len()
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], RegistryError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| RegistryError::StateFormat("family state cursor overflow".into()))?;
-        if end > self.buf.len() {
-            return Err(RegistryError::StateFormat(format!(
-                "unexpected EOF in family state: needed {len} bytes, {} remaining",
-                self.remaining()
-            )));
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, RegistryError> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32, RegistryError> {
-        let b: [u8; 4] = self.read_bytes(4)?.try_into().expect("4 bytes");
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, RegistryError> {
-        let b: [u8; 8] = self.read_bytes(8)?.try_into().expect("8 bytes");
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn read_opt_u64(&mut self, field: &'static str) -> Result<Option<u64>, RegistryError> {
-        match self.read_u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_u64()?)),
-            other => Err(RegistryError::StateFormat(format!(
-                "invalid optional u64 tag {other} for {field}"
-            ))),
-        }
-    }
-
-    fn read_count(&mut self, min_item_bytes: usize) -> Result<usize, RegistryError> {
-        let count = self.read_u32()? as usize;
-        if min_item_bytes > 0 && count > self.remaining() / min_item_bytes {
-            return Err(RegistryError::StateFormat(format!(
-                "count {count} exceeds remaining family state payload ({} bytes)",
-                self.remaining()
-            )));
-        }
-        Ok(count)
-    }
-
-    fn read_str(&mut self) -> Result<String, RegistryError> {
-        let len = self.read_u32()? as usize;
-        let bytes = self.read_bytes(len)?;
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| RegistryError::StateFormat("invalid UTF-8 string in family state".into()))
-    }
-
-    fn read_blob_id(&mut self) -> Result<BlobId, RegistryError> {
-        let arr: [u8; BlobId::WIRE_LEN] = self
-            .read_bytes(BlobId::WIRE_LEN)?
-            .try_into()
-            .expect("33 bytes");
-        let id = BlobId::from_bytes(arr);
-        validate_blob_id(&id).map_err(|e| RegistryError::StateFormat(e.to_string()))?;
-        Ok(id)
     }
 }

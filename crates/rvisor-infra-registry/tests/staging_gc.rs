@@ -6,8 +6,6 @@
 //! (`GarbageCollector`).
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -24,35 +22,17 @@ use rvisor_infra_registry::{
     StoreStagingTier, SystemClock, UploaderCheckOutcome, VolumeRoots, verify_reachable_closure,
 };
 use rvisor_protocol::JobId;
+use tempfile::TempDir;
 
 // -----------------------------------------------------------------------------
 // Test Isolation Helpers
 // -----------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-staging-gc-{prefix}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-staging-gc-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 fn put_index_opaque(
@@ -294,12 +274,12 @@ fn staging_lifecycle_local_rename_and_store_tier() {
     assert!(StagingGcConfig::new(0, 5_000, 1_000, 0, 6_001).is_ok());
 
     for use_local_rename in [true, false] {
-        let dir = TempDir::new(if use_local_rename {
+        let dir = tempdir(if use_local_rename {
             "lifecycle-local"
         } else {
             "lifecycle-store"
         });
-        let t0 = SystemClock::current_unix_ms();
+        let t0 = SystemClock.now_unix_ms();
         let clock = Arc::new(ManualClock::new(t0));
         let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         let live_roots = Arc::new(InMemoryLiveRootSource::new());
@@ -470,8 +450,8 @@ fn staging_lifecycle_local_rename_and_store_tier() {
 
 #[test]
 fn deterministic_unversioned_condemn_vs_concurrent_reupload() {
-    let dir = TempDir::new("det-reupload");
-    let t0 = SystemClock::current_unix_ms();
+    let dir = tempdir("det-reupload");
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
 
     let main_raw = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
@@ -627,8 +607,8 @@ fn deterministic_unversioned_condemn_vs_concurrent_reupload() {
 
 #[test]
 fn deterministic_unversioned_condemn_vs_dedupe_head_hit_and_commit() {
-    let dir = TempDir::new("det-dedupe-head");
-    let t0 = SystemClock::current_unix_ms();
+    let dir = tempdir("det-dedupe-head");
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
 
     let main_raw = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
@@ -720,8 +700,8 @@ fn deterministic_unversioned_condemn_vs_dedupe_head_hit_and_commit() {
 
 #[test]
 fn deterministic_phase2_staging_delete_vs_concurrent_resurrect() {
-    let dir = TempDir::new("det-phase2-race");
-    let t0 = SystemClock::current_unix_ms();
+    let dir = tempdir("det-phase2-race");
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
 
     let main_raw = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
@@ -871,12 +851,12 @@ fn deterministic_phase2_staging_delete_vs_concurrent_resurrect() {
 #[test]
 fn deterministic_phase2_resurrects_marked_blobs_and_lazy_cleanup() {
     for eager_delete in [true, false] {
-        let dir = TempDir::new(if eager_delete {
+        let dir = tempdir(if eager_delete {
             "marked-staging-eager"
         } else {
             "marked-staging-lazy"
         });
-        let t0 = SystemClock::current_unix_ms();
+        let t0 = SystemClock.now_unix_ms();
         let clock = Arc::new(ManualClock::new(t0));
 
         let main_raw = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
@@ -985,7 +965,7 @@ fn deterministic_phase2_resurrects_marked_blobs_and_lazy_cleanup() {
 
 #[test]
 fn local_atomic_rename_concurrent_reupload_and_read_stress() {
-    let dir = TempDir::new("local-rename-stress");
+    let dir = tempdir("local-rename-stress");
     let main_dir = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
     let staging_dir = Arc::new(LocalDirStore::open(dir.path().join("staging")).unwrap());
     let clock = Arc::new(SystemClock);
@@ -1235,7 +1215,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
 fn unversioned_concurrent_stress_current_vs_staging() {
     // 7a. Current GarbageCollector (requires reserve_blobs / release_reservation on unversioned store)
     {
-        let dir = TempDir::new("unv-stress-current");
+        let dir = tempdir("unv-stress-current");
         let raw = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
         let store = Arc::new(UnversionedStore::new(raw));
         let clock = Arc::new(SystemClock);
@@ -1363,7 +1343,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
 
     // 7b. StagingGarbageCollector on UnversionedStore with ZERO reservations (default lazy-del)!
     {
-        let dir = TempDir::new("unv-stress-staging");
+        let dir = tempdir("unv-stress-staging");
         let main_unv = Arc::new(UnversionedStore::new(Arc::new(
             LocalDirStore::open(dir.path().join("main")).unwrap(),
         )));
@@ -1841,10 +1821,10 @@ fn store_staging_tier_eager_delete_uses_staging_version_id() {
 
 #[test]
 fn local_staging_tier_migrates_and_purges_leaf_manifest_sidecars() {
-    let dir = TempDir::new("lm-sidecar");
+    let dir = tempdir("lm-sidecar");
     let main_dir = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
     let staging_dir = Arc::new(LocalDirStore::open(dir.path().join("staging")).unwrap());
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let tier = Arc::new(LocalStagingTier::with_clock(
         main_dir.clone(),
@@ -2019,7 +1999,7 @@ fn s3_staging_tier_copy_object_zero_payload_version_race_and_lifecycle() {
 
     // Full StagingGarbageCollector Phase 1 condemn via server-side CopyObject:
     // ZERO payload bytes sent or received for the 256 KiB dead blob!
-    let now = SystemClock::current_unix_ms() + 100_000;
+    let now = SystemClock.now_unix_ms() + 100_000;
     let clock = Arc::new(ManualClock::new(now));
     let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
     let manifest_env = IndexEnvelope::new(IndexKind::Manifest, vec![live_id], b"m".to_vec());

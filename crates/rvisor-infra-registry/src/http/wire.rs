@@ -1,9 +1,9 @@
 //! HTTP/1.1 wire parsing, URL/query decoding, error mapping, and flat JSON parsing helpers.
 
-use std::collections::BTreeMap;
 use std::io::Read;
 
-use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, hex_decode_32, parse_key};
+use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, parse_blob_id_hex, parse_key};
+use rvisor_common::json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::RegistryError;
 use crate::family::{ProfileHintKey, validate_workload_key};
@@ -167,62 +167,19 @@ pub(crate) fn parse_family_id_segment(seg: &str) -> Result<FamilyId, String> {
 pub(crate) fn parse_blob_id_param(raw: &str) -> Result<BlobId, String> {
     let id = if raw.starts_with("d/") || raw.starts_with("i/") {
         parse_key(raw).map_err(|err| format!("invalid blob key: {err}"))?
-    } else if raw.len() == 66 {
-        let bytes = raw.as_bytes();
-        let tag_hi = decode_lower_hex_nibble(bytes[0])?;
-        let tag_lo = decode_lower_hex_nibble(bytes[1])?;
-        let digest = hex_decode_32(&raw[2..]).map_err(|err| format!("invalid blob hex: {err}"))?;
-        let mut wire = [0u8; BlobId::WIRE_LEN];
-        wire[0] = (tag_hi << 4) | tag_lo;
-        wire[1..].copy_from_slice(&digest);
-        BlobId::from_bytes(wire)
+    } else if raw.len() == BlobId::WIRE_LEN * 2 {
+        parse_blob_id_hex(raw).map_err(|err| format!("invalid blob hex: {err}"))?
     } else {
         return Err(format!(
-            "invalid blob id {raw:?}: expected 'd/<64-hex>', 'i/<64-hex>', or 66 lowercase hex chars"
+            "invalid blob id {raw:?}: expected 'd/<64-hex>', 'i/<64-hex>', or 66 hex chars"
         ));
     };
     validate_blob_id(&id).map_err(|err| err.to_string())?;
     Ok(id)
 }
 
-fn decode_lower_hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(format!(
-            "invalid lowercase hex byte {b:#04x} (expected '0'-'9' or 'a'-'f')"
-        )),
-    }
-}
-
-fn decode_any_hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("invalid hex escape byte {b:#04x}")),
-    }
-}
-
 pub(crate) fn percent_decode(raw: &str) -> Result<String, String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("truncated percent-escape in URL".into());
-            }
-            let hi = decode_any_hex_nibble(bytes[i + 1])?;
-            let lo = decode_any_hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "percent-decoded URL component is not valid UTF-8".into())
+    rvisor_common::http1::percent_decode(raw).map_err(|err| err.to_string())
 }
 
 pub(crate) enum TemplateGetQuery {
@@ -297,7 +254,7 @@ pub(crate) fn parse_template_get_query(query: Option<&str>) -> Result<TemplateGe
 
 #[allow(clippy::result_large_err)]
 pub(crate) fn reject_unknown_json_keys(
-    obj: &BTreeMap<String, JsonVal>,
+    obj: &JsonMap<String, JsonValue>,
     allowed: &[&str],
 ) -> Result<(), HttpResponse> {
     for key in obj.keys() {
@@ -314,13 +271,24 @@ pub(crate) fn reject_unknown_json_keys(
 
 #[allow(clippy::result_large_err)]
 pub(crate) fn parse_required_u32_field(
-    obj: &BTreeMap<String, JsonVal>,
+    obj: &JsonMap<String, JsonValue>,
     field: &str,
 ) -> Result<u32, HttpResponse> {
     match obj.get(field) {
-        Some(JsonVal::Num(n)) => u32::try_from(*n).map_err(|_| {
-            HttpResponse::json_error(400, "Bad Request", &format!("field '{field}' exceeds u32"))
-        }),
+        Some(JsonValue::Number(n)) => match n.as_u64() {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    &format!("field '{field}' exceeds u32"),
+                )
+            }),
+            None => Err(HttpResponse::json_error(
+                400,
+                "Bad Request",
+                &format!("field '{field}' must be an unsigned integer"),
+            )),
+        },
         Some(_) => Err(HttpResponse::json_error(
             400,
             "Bad Request",
@@ -336,11 +304,11 @@ pub(crate) fn parse_required_u32_field(
 
 #[allow(clippy::result_large_err)]
 pub(crate) fn parse_template_body(
-    obj: &BTreeMap<String, JsonVal>,
+    obj: &JsonMap<String, JsonValue>,
     require_schema_epoch: bool,
 ) -> Result<(BlobId, u32, Option<u32>, Option<String>), HttpResponse> {
     let manifest_str = match obj.get("manifest") {
-        Some(JsonVal::Str(s)) => s.as_str(),
+        Some(JsonValue::String(s)) => s.as_str(),
         _ => {
             return Err(HttpResponse::json_error(
                 400,
@@ -349,14 +317,13 @@ pub(crate) fn parse_template_body(
             ));
         }
     };
-    let manifest = parse_key(manifest_str).map_err(|err| {
+    let manifest = parse_blob_id_param(manifest_str).map_err(|err| {
         HttpResponse::json_error(
             400,
             "Bad Request",
             &format!("invalid manifest blob key: {err}"),
         )
     })?;
-    validate_blob_id(&manifest).map_err(map_registry_error)?;
     if manifest.tag.class() != BlobClass::Index {
         return Err(HttpResponse::json_error(
             400,
@@ -370,9 +337,18 @@ pub(crate) fn parse_template_body(
     } else {
         match obj.get("schema_epoch") {
             None => 0u32,
-            Some(JsonVal::Num(n)) => u32::try_from(*n).map_err(|_| {
-                HttpResponse::json_error(400, "Bad Request", "field 'schema_epoch' exceeds u32")
-            })?,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => u32::try_from(v).map_err(|_| {
+                    HttpResponse::json_error(400, "Bad Request", "field 'schema_epoch' exceeds u32")
+                })?,
+                None => {
+                    return Err(HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'schema_epoch' must be an unsigned integer",
+                    ));
+                }
+            },
             Some(_) => {
                 return Err(HttpResponse::json_error(
                     400,
@@ -384,10 +360,19 @@ pub(crate) fn parse_template_body(
     };
 
     let shape_class = match obj.get("shape_class") {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Num(n)) => Some(u32::try_from(*n).map_err(|_| {
-            HttpResponse::json_error(400, "Bad Request", "field 'shape_class' exceeds u32")
-        })?),
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Number(n)) => match n.as_u64() {
+            Some(v) => Some(u32::try_from(v).map_err(|_| {
+                HttpResponse::json_error(400, "Bad Request", "field 'shape_class' exceeds u32")
+            })?),
+            None => {
+                return Err(HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'shape_class' must be an unsigned integer",
+                ));
+            }
+        },
         Some(_) => {
             return Err(HttpResponse::json_error(
                 400,
@@ -398,15 +383,15 @@ pub(crate) fn parse_template_body(
     };
 
     let min_build = match obj.get("min_build") {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Str(s)) if s.is_empty() => {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if s.is_empty() => {
             return Err(HttpResponse::json_error(
                 400,
                 "Bad Request",
                 "field 'min_build' must not be empty",
             ));
         }
-        Some(JsonVal::Str(s)) => Some(s.clone()),
+        Some(JsonValue::String(s)) => Some(s.clone()),
         Some(_) => {
             return Err(HttpResponse::json_error(
                 400,
@@ -527,196 +512,90 @@ pub(crate) fn format_string_array_json(items: &[String]) -> String {
 }
 
 pub(crate) fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    let quoted = rvisor_common::json::to_string(&JsonValue::String(input.to_owned()));
+    quoted[1..quoted.len() - 1].to_owned()
 }
 
-// -----------------------------------------------------------------------------
-// Minimal flat JSON object parser (zero external dependencies)
-// -----------------------------------------------------------------------------
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum JsonVal {
-    Str(String),
-    Num(u64),
-    Bool(bool),
-    Null,
+pub(crate) fn parse_json_object(body: &[u8]) -> Result<JsonMap<String, JsonValue>, String> {
+    let val = rvisor_common::json::parse_slice(body, MAX_BODY_BYTES).map_err(|e| e.to_string())?;
+    reject_duplicate_json_keys(body)?;
+    match val {
+        JsonValue::Object(map) => Ok(map),
+        _ => Err("JSON root must be an object".to_owned()),
+    }
 }
 
-pub(crate) fn parse_json_object(body: &[u8]) -> Result<BTreeMap<String, JsonVal>, String> {
-    let input =
-        std::str::from_utf8(body).map_err(|_| "request body is not valid UTF-8".to_owned())?;
-    let mut p = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    p.skip_ws();
-    p.expect_byte(b'{')?;
-    p.skip_ws();
-
-    let mut map = BTreeMap::new();
-    if p.peek() == Some(b'}') {
-        p.pos += 1;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err("trailing characters after JSON object".into());
-        }
-        return Ok(map);
-    }
-
-    loop {
-        p.skip_ws();
-        let key = p.parse_string()?;
-        p.skip_ws();
-        p.expect_byte(b':')?;
-        p.skip_ws();
-        let val = p.parse_value()?;
-        if map.contains_key(&key) {
-            return Err(format!("duplicate JSON key {key:?}"));
-        }
-        map.insert(key, val);
-        p.skip_ws();
-        match p.peek() {
-            Some(b',') => {
-                p.pos += 1;
+/// Reject duplicate object keys anywhere in a previously RFC-8259-validated JSON payload.
+fn reject_duplicate_json_keys(body: &[u8]) -> Result<(), String> {
+    let mut stack: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+    let mut expect_key = false;
+    let mut i = 0usize;
+    while i < body.len() {
+        match body[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                stack.push(Some(std::collections::HashSet::new()));
+                expect_key = true;
+                i += 1;
             }
-            Some(b'}') => {
-                p.pos += 1;
-                break;
+            b'[' => {
+                stack.push(None);
+                expect_key = false;
+                i += 1;
             }
-            _ => return Err("expected ',' or '}' in JSON object".into()),
-        }
-    }
-
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err("trailing characters after JSON object".into());
-    }
-    Ok(map)
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+                i += 1;
             }
-        }
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
+            b',' => {
+                expect_key = matches!(stack.last(), Some(Some(_)));
+                i += 1;
             }
-            _ => Err(format!(
-                "expected '{}' at offset {}",
-                expected as char, self.pos
-            )),
-        }
-    }
-
-    /// `self.bytes` is valid UTF-8 and every delimiter is ASCII, so copying raw bytes between
-    /// delimiters keeps `out` valid UTF-8 in one pass.
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect_byte(b'"')?;
-        let mut out = Vec::new();
-        loop {
-            let b = self.peek().ok_or("unterminated JSON string")?;
-            self.pos += 1;
-            match b {
-                b'"' => break,
-                b'\\' => {
-                    let esc = self.peek().ok_or("unterminated escape in JSON string")?;
-                    self.pos += 1;
-                    let ch = match esc {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000C}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let code = self
-                                .bytes
-                                .get(self.pos..self.pos + 4)
-                                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-                                .and_then(|h| std::str::from_utf8(h).ok())
-                                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                                .ok_or("invalid \\u escape in JSON string")?;
-                            self.pos += 4;
-                            char::from_u32(code).ok_or("invalid unicode scalar in \\u escape")?
-                        }
-                        other => {
-                            return Err(format!(
-                                "invalid escape character '\\{}' in JSON string",
-                                other as char
-                            ));
-                        }
-                    };
-                    out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                let mut has_escape = false;
+                while i < body.len() {
+                    let b = body[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                        has_escape = true;
+                    } else if b == b'"' {
+                        break;
+                    }
                 }
-                c if c < 0x20 => return Err("unescaped control character in JSON string".into()),
-                c => out.push(c),
+                if expect_key {
+                    let key = if has_escape {
+                        match rvisor_common::json::parse_slice(&body[start..i], MAX_BODY_BYTES)
+                            .map_err(|e| e.to_string())?
+                        {
+                            JsonValue::String(s) => s,
+                            _ => return Err("invalid JSON object key".to_owned()),
+                        }
+                    } else {
+                        std::str::from_utf8(&body[start + 1..i - 1])
+                            .map_err(|_| "invalid UTF-8 in JSON key".to_owned())?
+                            .to_owned()
+                    };
+                    if let Some(Some(keys)) = stack.last_mut()
+                        && !keys.insert(key.clone())
+                    {
+                        return Err(format!("duplicate JSON key '{key}'"));
+                    }
+                    expect_key = false;
+                }
             }
-        }
-        String::from_utf8(out).map_err(|_| "invalid UTF-8 in JSON string".into())
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, String> {
-        match self.peek() {
-            Some(b'"') => self.parse_string().map(JsonVal::Str),
-            Some(b'0'..=b'9') => self.parse_u64().map(JsonVal::Num),
-            Some(b't') if self.consume_literal(b"true") => Ok(JsonVal::Bool(true)),
-            Some(b'f') if self.consume_literal(b"false") => Ok(JsonVal::Bool(false)),
-            Some(b'n') if self.consume_literal(b"null") => Ok(JsonVal::Null),
-            _ => Err(format!("unexpected JSON value at offset {}", self.pos)),
+            _ => i += 1,
         }
     }
-
-    fn parse_u64(&mut self) -> Result<u64, String> {
-        let start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-        }
-        let digits = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid integer".to_owned())?;
-        digits
-            .parse::<u64>()
-            .map_err(|_| format!("invalid unsigned integer '{digits}'"))
-    }
-
-    fn consume_literal(&mut self, lit: &[u8]) -> bool {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            true
-        } else {
-            false
-        }
-    }
+    Ok(())
 }

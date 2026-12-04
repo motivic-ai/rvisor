@@ -1,11 +1,12 @@
 //! HTTP route handlers for templates, retained snapshots, and warden builds.
 
-use rvisor_blob::{BlobClass, BlobId, format_key, parse_key};
+use rvisor_blob::{BlobClass, BlobId, format_key};
+use rvisor_common::json::Value as JsonValue;
 
 use crate::state::{BuildEntry, ManifestMetadata, SnapshotEntry, TemplateEntry};
 
 use super::wire::{
-    JsonVal, TemplateGetQuery, is_valid_segment, json_escape, map_registry_error,
+    TemplateGetQuery, is_valid_segment, json_escape, map_registry_error, parse_blob_id_param,
     parse_decimal_u32, parse_json_object, parse_required_u32_field, parse_template_body,
     parse_template_get_query, reject_unknown_json_keys, strict_query,
 };
@@ -344,7 +345,7 @@ impl RegistryHttpHandler {
         }
 
         let build_index_str = match obj.get("build_index") {
-            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(JsonValue::String(s)) => s.as_str(),
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -353,7 +354,7 @@ impl RegistryHttpHandler {
                 );
             }
         };
-        let build_index = match parse_key(build_index_str) {
+        let build_index = match parse_blob_id_param(build_index_str) {
             Ok(id) => id,
             Err(err) => {
                 return HttpResponse::json_error(
@@ -367,7 +368,7 @@ impl RegistryHttpHandler {
             return HttpResponse::json_error(
                 400,
                 "Bad Request",
-                "field 'build_index' must be an index blob key ('i/<64-hex>')",
+                "field 'build_index' must be an index blob key ('i/<64-hex>' or 66-hex)",
             );
         }
 
@@ -389,7 +390,7 @@ impl RegistryHttpHandler {
 
         let active = match obj.get("active") {
             None => true,
-            Some(JsonVal::Bool(b)) => *b,
+            Some(JsonValue::Bool(b)) => *b,
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -430,7 +431,7 @@ impl RegistryHttpHandler {
         }
 
         let active = match obj.get("active") {
-            Some(JsonVal::Bool(b)) => *b,
+            Some(JsonValue::Bool(b)) => *b,
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -478,7 +479,7 @@ impl RegistryHttpHandler {
         };
 
         let manifest_str = match obj.get("manifest") {
-            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(JsonValue::String(s)) => s.as_str(),
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -487,7 +488,7 @@ impl RegistryHttpHandler {
                 );
             }
         };
-        let manifest = match parse_key(manifest_str) {
+        let manifest = match parse_blob_id_param(manifest_str) {
             Ok(blob_id) => blob_id,
             Err(err) => {
                 return HttpResponse::json_error(
@@ -500,7 +501,16 @@ impl RegistryHttpHandler {
 
         let tenant_id = match obj.get("tenant_id") {
             None => 0u64,
-            Some(JsonVal::Num(n)) => *n,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => v,
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'tenant_id' must be an unsigned integer",
+                    );
+                }
+            },
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -512,7 +522,16 @@ impl RegistryHttpHandler {
 
         let created_unix_ms = match obj.get("created_unix_ms") {
             None => self.registry.clock().now_unix_ms(),
-            Some(JsonVal::Num(n)) => *n,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => v,
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'created_unix_ms' must be an unsigned integer",
+                    );
+                }
+            },
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -523,8 +542,17 @@ impl RegistryHttpHandler {
         };
 
         let expires_unix_ms = match obj.get("expires_unix_ms") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Num(n)) => Some(*n),
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => Some(v),
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'expires_unix_ms' must be an unsigned integer or null",
+                    );
+                }
+            },
             Some(_) => {
                 return HttpResponse::json_error(
                     400,

@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use rvisor_blob::{FamilyId, format_key};
+use rvisor_common::json::Value as JsonValue;
 
 use crate::family::{
     FamilyRecord, FamilyRegistry, LeasedProfileHint, ProfileHintKey, SnapshotLease,
 };
 
 use super::wire::{
-    JsonVal, format_opt_blob_json, format_opt_u64_json, json_escape, map_registry_error,
+    format_opt_blob_json, format_opt_u64_json, json_escape, map_registry_error,
     parse_blob_id_param, parse_family_id_segment, parse_json_object, parse_profile_key_query,
     percent_decode,
 };
@@ -37,8 +38,8 @@ impl RegistryHttpHandler {
                 Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
             };
             match obj.get("base_image") {
-                None | Some(JsonVal::Null) => None,
-                Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) => match parse_blob_id_param(s) {
                     Ok(id) => Some(id),
                     Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
                 },
@@ -143,7 +144,7 @@ impl RegistryHttpHandler {
         };
 
         let snapshot_str = match obj.get("snapshot_id") {
-            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(JsonValue::String(s)) => s.as_str(),
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -159,7 +160,7 @@ impl RegistryHttpHandler {
 
         let pinned = match obj.get("pinned") {
             None => false,
-            Some(JsonVal::Bool(b)) => *b,
+            Some(JsonValue::Bool(b)) => *b,
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -170,8 +171,17 @@ impl RegistryHttpHandler {
         };
 
         let ttl_ms = match obj.get("ttl_ms") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Num(n)) => Some(*n),
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => Some(v),
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'ttl_ms' must be an unsigned integer",
+                    );
+                }
+            },
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -183,7 +193,16 @@ impl RegistryHttpHandler {
 
         let added_delta_bytes = match obj.get("added_delta_bytes") {
             None => 0u64,
-            Some(JsonVal::Num(n)) => *n,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => v,
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'added_delta_bytes' must be an unsigned integer",
+                    );
+                }
+            },
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -286,7 +305,7 @@ impl RegistryHttpHandler {
         };
 
         let target_blob = match obj.get("target_blob") {
-            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+            Some(JsonValue::String(s)) => match parse_blob_id_param(s) {
                 Ok(id) => id,
                 Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
             },
@@ -300,7 +319,7 @@ impl RegistryHttpHandler {
         };
 
         let workload_key = match obj.get("workload_key") {
-            Some(JsonVal::Str(s)) => s.clone(),
+            Some(JsonValue::String(s)) => s.clone(),
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -311,7 +330,16 @@ impl RegistryHttpHandler {
         };
 
         let tenant_id = match obj.get("tenant_id") {
-            Some(JsonVal::Num(n)) => *n,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => v,
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "missing unsigned integer field 'tenant_id'",
+                    );
+                }
+            },
             _ => {
                 return HttpResponse::json_error(
                     400,
@@ -322,7 +350,7 @@ impl RegistryHttpHandler {
         };
 
         let profile_blob_id = match obj.get("profile_blob_id") {
-            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+            Some(JsonValue::String(s)) => match parse_blob_id_param(s) {
                 Ok(id) => id,
                 Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
             },
@@ -336,8 +364,8 @@ impl RegistryHttpHandler {
         };
 
         let hot_set_hint_blob_id = match obj.get("hot_set_hint_blob_id") {
-            None | Some(JsonVal::Null) => None,
-            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => match parse_blob_id_param(s) {
                 Ok(id) => Some(id),
                 Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
             },
@@ -352,13 +380,22 @@ impl RegistryHttpHandler {
 
         let generation = match obj.get("generation") {
             None => 1u32,
-            Some(JsonVal::Num(n)) => match u32::try_from(*n) {
-                Ok(v) => v,
-                Err(_) => {
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => match u32::try_from(v) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return HttpResponse::json_error(
+                            400,
+                            "Bad Request",
+                            "field 'generation' exceeds u32",
+                        );
+                    }
+                },
+                None => {
                     return HttpResponse::json_error(
                         400,
                         "Bad Request",
-                        "field 'generation' exceeds u32",
+                        "field 'generation' must be an unsigned integer",
                     );
                 }
             },
@@ -372,7 +409,16 @@ impl RegistryHttpHandler {
         };
 
         let ttl_ms = match obj.get("ttl_ms") {
-            Some(JsonVal::Num(n)) => *n,
+            Some(JsonValue::Number(n)) => match n.as_u64() {
+                Some(v) => v,
+                None => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "missing unsigned integer field 'ttl_ms'",
+                    );
+                }
+            },
             _ => {
                 return HttpResponse::json_error(
                     400,

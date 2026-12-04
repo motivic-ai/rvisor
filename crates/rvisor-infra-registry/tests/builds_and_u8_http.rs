@@ -6,12 +6,9 @@
 //! (`/v1/templates/<name>/upgrade`, `/v1/templates/<name>/pin`,
 //! `GET /v1/templates/<name>?min_epoch=...&max_epoch=...`).
 
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,30 +19,13 @@ use rvisor_infra_registry::{
     GarbageCollector, GcConfig, HttpRequest, InMemoryLiveRootSource, InMemoryVolumeRootSource,
     ManifestRegistry, ManualClock, RegistryHttpHandler, RegistryHttpServer,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-reg-builds-u8-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-builds-u8-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn http_request(addr: SocketAddr, method: &str, target: &str, body: &str) -> (u16, String) {
@@ -121,7 +101,7 @@ fn spawn_test_server(
 
 #[test]
 fn m8_u6_warden_builds_http_gc_and_restart_lifecycle() {
-    let dir = TempDir::new("u6-builds");
+    let dir = tempdir("u6-builds");
     let blob_dir = dir.path().join("blobs");
     let state_dir = dir.path().join("state");
 
@@ -303,7 +283,7 @@ fn m8_u6_warden_builds_http_gc_and_restart_lifecycle() {
 
 #[test]
 fn m8_u8_template_upgrade_pin_range_gc_and_restart_lifecycle() {
-    let dir = TempDir::new("u8-templates");
+    let dir = tempdir("u8-templates");
     let blob_dir = dir.path().join("blobs");
     let state_dir = dir.path().join("state");
 
@@ -473,7 +453,7 @@ fn m8_u8_template_upgrade_pin_range_gc_and_restart_lifecycle() {
 
 #[test]
 fn builds_and_u8_http_input_hardening() {
-    let dir = TempDir::new("hardening");
+    let dir = tempdir("hardening");
     let blob_dir = dir.path().join("blobs");
     let clock = Arc::new(ManualClock::new(now_unix_ms()));
     let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
@@ -749,7 +729,7 @@ fn builds_and_u8_http_input_hardening() {
 
 #[test]
 fn template_empty_min_build_and_zero_manifest_rejected_without_mutation() {
-    let dir = TempDir::new("empty-min-build");
+    let dir = tempdir("empty-min-build");
     let blob_dir = dir.path().join("blobs");
     let clock = Arc::new(ManualClock::new(now_unix_ms()));
     let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
@@ -837,7 +817,7 @@ fn template_empty_min_build_and_zero_manifest_rejected_without_mutation() {
 
 #[test]
 fn template_data_blob_manifest_rejected_without_mutation() {
-    let dir = TempDir::new("data-blob-manifest");
+    let dir = tempdir("data-blob-manifest");
     let blob_dir = dir.path().join("blobs");
     let clock = Arc::new(ManualClock::new(now_unix_ms()));
     let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
@@ -932,7 +912,7 @@ fn http_version_endpoint_header_and_binary_version_flag() {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected_cli);
     }
 
-    let tmp = TempDir::new("version-http");
+    let tmp = tempdir("version-http");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_unix_ms()));
     let registry = Arc::new(
