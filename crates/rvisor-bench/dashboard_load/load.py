@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic dashboard read-path load harness for rvisor /v1/frontend/* routes."""
+"""Synthetic dashboard read-path load harness for rvisor /v1/sandboxes* and /internal/v1/workers routes."""
 
 from __future__ import annotations
 
@@ -985,7 +985,7 @@ def _resolve_in_doubt_raw(
     delay = _IN_DOUBT_RETRY_BASE_S
     used = 0
     last_error: Exception | None = None
-    payload = {"request_id": request_id, "mode": "create", "tier": "on-demand"}
+    payload = {"tier": "on-demand"}
     for idx in range(attempts):
         if stop_event is not None and stop_event.is_set():
             break
@@ -1323,7 +1323,7 @@ def run_load(
                 tracker.register_in_doubt(req_id, why="seed")
                 registered = True
             try:
-                return req_id, client.create_sandbox(request_id=req_id).job_id
+                return req_id, client.create_sandbox(idempotency_key=req_id).job_id
             except Exception as exc:
                 if isinstance(exc, ApiError):
                     _note_status(exc.status)
@@ -1469,18 +1469,18 @@ def run_load(
                 l_res: tuple[int, bytes, int, float, float, tuple[str, str, str] | None] | None = None
 
                 if config.list_mode == "full":
-                    l_res = vclient.get("/v1/frontend/sandboxes")
+                    l_res = vclient.get("/v1/sandboxes")
                 else:
                     next_cur: str | None = None
                     for page_idx in range(config.pages_per_poll):
                         if page_idx > 0 and stop_event.is_set():
                             break
                         if page_idx == 0:
-                            ppath = f"/v1/frontend/sandboxes?limit={config.page_limit}"
+                            ppath = f"/v1/sandboxes?limit={config.page_limit}"
                         else:
                             assert next_cur is not None
                             ppath = (
-                                f"/v1/frontend/sandboxes?limit={config.page_limit}"
+                                f"/v1/sandboxes?limit={config.page_limit}"
                                 f"&cursor={urllib.parse.quote(next_cur, safe='')}"
                             )
                         p_res = vclient.get(ppath)
@@ -1516,21 +1516,21 @@ def run_load(
                     with workers_skip_lock:
                         skip_workers = workers_skipped
                     if not skip_workers:
-                        w_res = vclient.get("/v1/frontend/workers")
+                        w_res = vclient.get("/internal/v1/workers")
                         w_err_code = _record_viewer_res("workers_list", w_res)
                         writer.write(
                             _make_request_record(
                                 viewer_idx,
                                 poll_idx,
                                 "workers_list",
-                                "/v1/frontend/workers",
+                                "/internal/v1/workers",
                                 intended_t,
                                 w_res,
                                 error_code=w_err_code,
                                 api_key=resolved_key,
                             )
                         )
-                        if w_res[0] == 403:
+                        if w_res[0] in (403, 404):
                             should_log_skip = False
                             with workers_skip_lock:
                                 if not workers_skipped:
@@ -1541,8 +1541,12 @@ def run_load(
                                     {
                                         "type": "route_skip",
                                         "route": "workers_list",
-                                        "status": 403,
-                                        "reason": "http_403_forbidden",
+                                        "status": w_res[0],
+                                        "reason": (
+                                            "http_403_forbidden"
+                                            if w_res[0] == 403
+                                            else "http_404_not_found"
+                                        ),
                                         "time_s": w_res[4],
                                     }
                                 )
@@ -1554,7 +1558,7 @@ def run_load(
                     jid = tracker.pick_live_id(rng)
                     if jid is None:
                         break
-                    dpath = f"/v1/frontend/sandboxes/{jid}"
+                    dpath = f"/v1/sandboxes/{jid}"
                     d_res = vclient.get(dpath)
                     d_err_code = _record_viewer_res("sandbox_detail", d_res)
                     writer.write(
@@ -1583,7 +1587,7 @@ def run_load(
                         break
                     t1_ms = int(time.time() * 1000)
                     t0_ms = max(0, t1_ms - _METRICS_WINDOW_MS)
-                    mpath = f"/v1/frontend/sandboxes/{jid}/metrics?t0={t0_ms}&t1={t1_ms}"
+                    mpath = f"/v1/sandboxes/{jid}/metrics?t0={t0_ms}&t1={t1_ms}"
                     m_res = vclient.get(mpath)
                     m_err_code = _record_viewer_res("sandbox_metrics", m_res)
                     writer.write(
@@ -1632,7 +1636,7 @@ def run_load(
                         viewer_idx,
                         poll_idx,
                         "sandboxes_list",
-                        "/v1/frontend/sandboxes",
+                        "/v1/sandboxes",
                         intended_t,
                         l_res,
                         primary=True,
@@ -1896,7 +1900,7 @@ def run_load(
                 tracker.register_in_doubt(req_id, why="in_flight")
                 actual_send_s = time.monotonic()
                 try:
-                    info = client.create_sandbox(request_id=req_id)
+                    info = client.create_sandbox(idempotency_key=req_id)
                     done_s = time.monotonic()
                     job_id = info.job_id
                 except Exception as exc:
@@ -2505,7 +2509,7 @@ def _float_arg(min_val: float, *, strict: bool = False) -> Callable[[str], float
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
-            "Measure dashboard read-path load on /v1/frontend/* against a live rvisor API "
+            "Measure dashboard read-path load on /v1/sandboxes* against a live rvisor API "
             "(URL from RVISOR_API_URL, bearer key from RVISOR_API_KEY / RVISOR_API_KEY_FILE)."
         )
     )

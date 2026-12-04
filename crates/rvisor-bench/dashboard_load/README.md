@@ -1,6 +1,6 @@
 # Dashboard Read-Path Load Harness
 
-Synthetic load harness for the rvisor dashboard read-only JSON routes (`/v1/frontend/*`), supporting both full and cursor-paginated sandbox listing, per-second write/read diagnostics, error classification, off-path in-doubt create resolution, optional metrics reads, and churn calibration. No new benchmark result is recorded by this change.
+Synthetic load harness for the rvisor dashboard read-only JSON routes (`/v1/sandboxes*` and optional `/internal/v1/workers`), supporting both full and cursor-paginated sandbox listing, per-second write/read diagnostics, error classification, off-path in-doubt create resolution, optional metrics reads, and churn calibration. No new benchmark result is recorded by this change.
 
 ## What It Measures
 
@@ -8,10 +8,10 @@ Synthetic load harness for the rvisor dashboard read-only JSON routes (`/v1/fron
 
 - Seeds `--resources N` live sandboxes (and optionally creates + terminates `--history H` exited sandboxes beforehand) via the Python SDK (`python/src/rvisor`). Transient HTTP 503 and transport errors during seeding/history creation are retried up to 5 times with exponential backoff (reusing the same `request_id` and `Idempotency-Key`); non-retryable errors abort immediately, and retryable errors abort once retries are exhausted.
 - Runs `--viewers K` open-loop viewer threads for `--duration S` seconds over dedicated keep-alive `http.client` connections (one connection per viewer, no silent retries on transport errors). Each poll tick sends all of its HTTP requests first and parses/checks list bodies only after the poll's last HTTP response has been read (except in `paged` mode for every page that may have a successor within `--pages-per-poll`, i.e. `page_idx + 1 < pages_per_poll`, including a page whose `next_cursor` turns out to be `null`, where `next_cursor` is extracted to decide whether to fetch the next page):
-  - `GET /v1/frontend/sandboxes` in `--list-mode full` (default, unpaginated list + summary), or `GET /v1/frontend/sandboxes?limit=<L>[&cursor=<tok>]` for up to `--pages-per-poll P` pages in `--list-mode paged`
-  - `GET /v1/frontend/workers` (admin key only; skipped with a recorded reason on HTTP 403)
-  - `--detail-per-poll D` reads of `GET /v1/frontend/sandboxes/<id>` selected from a seeded RNG
-  - `--metrics-per-poll M` (default `0`) reads of `GET /v1/frontend/sandboxes/<id>/metrics?t0=<unix ms>&t1=<unix ms>` selected like detail reads; on HTTP 404 or 405 at the first read, records `route_skip` with `"metrics route not available"` once and sends no further metrics reads in that run
+  - `GET /v1/sandboxes` in `--list-mode full` (default, unpaginated list + summary), or `GET /v1/sandboxes?limit=<L>[&cursor=<tok>]` for up to `--pages-per-poll P` pages in `--list-mode paged`
+  - `GET /internal/v1/workers` (internal/admin listener only; skipped with a recorded reason on HTTP 403 or 404)
+  - `--detail-per-poll D` reads of `GET /v1/sandboxes/<id>` selected from a seeded RNG
+  - `--metrics-per-poll M` (default `0`) reads of `GET /v1/sandboxes/<id>/metrics?t0=<unix ms>&t1=<unix ms>` selected like detail reads; on HTTP 404 or 405 at the first read, records `route_skip` with `"metrics route not available"` once and sends no further metrics reads in that run
 - Runs open-loop write churn at `--event-rate R` events/s (alternating create and terminate so the live count stays near `N`, falling back to create if no live sandboxes exist), with an optional midpoint burst via `--burst-factor B` or `--burst-rate R` (mutually exclusive) for `--burst-seconds T` seconds. Churn requests are never retried on the timing path; the Python SDK transport may still retry once on a fresh connection if a reused keep-alive socket fails for idempotent requests.
 - With `--resolve-in-doubt`, resolves in-doubt churn creates (creates whose answer was lost or non-definitively failed) off the timing path on a dedicated background thread using its own SDK client connection, re-sending the same `request_id` / `Idempotency-Key`; only after resolution completes may a recovered sandbox be chosen for a terminate. Without `--resolve-in-doubt` (the default), in-doubt creates are resolved at cleanup only.
 - Records exact HTTP/1.1 wire bytes (status line + headers + body), separated error breakdowns and bounded structured samples, a per-second series for the entire run, harness CPU over the measurement window, dropped polls (`dropped_polls`), seeding retry/failure counts, achieved vs. intended churn rate, exited entries observed on the first checked list read, consistency violations and paged anomalies, in-doubt resolution records, interruption status, and cleanup completion into a JSONL file.
@@ -29,11 +29,11 @@ Running `load.py` with only the flags of the first grid sends the same HTTP requ
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--list-mode {full,paged}` | `full` | `full` calls unpaginated `GET /v1/frontend/sandboxes`; `paged` passes `limit` and follows `next_cursor`. |
+| `--list-mode {full,paged}` | `full` | `full` calls unpaginated `GET /v1/sandboxes`; `paged` passes `limit` and follows `next_cursor`. |
 | `--page-limit L` | `100` | Page size (`limit=L`) in `paged` mode (matches `DEFAULT_PAGE_LIMIT = 100` in `rvisor-infra-api`). |
 | `--pages-per-poll P` | `1` | Maximum pages to follow per poll via `cursor=<next_cursor>` in `paged` mode. |
 | `--burst-rate R` | none | Absolute churn rate (events/s) during the midpoint burst window; mutually exclusive with `--burst-factor`. |
-| `--metrics-per-poll M` | `0` | Number of `GET /v1/frontend/sandboxes/<id>/metrics?t0=<ms>&t1=<ms>` reads per poll (`60 000 ms` window). Disabled once on `404`/`405` at the first read. |
+| `--metrics-per-poll M` | `0` | Number of `GET /v1/sandboxes/<id>/metrics?t0=<ms>&t1=<ms>` reads per poll (`60 000 ms` window). Disabled once on `404`/`405` at the first read. |
 | `--resolve-in-doubt` | off | Resolve in-doubt churn creates off the timing path during the run on a dedicated SDK client connection (default: resolve at cleanup only). |
 | `--calibrate` | off | Run with zero viewers, ramping churn rate in steps until achieved rate `< 90%` of intended or any write fails; records held rate `min(intended, achieved)` alongside intended rate, prints failing step and its per-second series, and cleans up created sandboxes. Exited sandboxes from earlier calibration steps remain in history during later steps. |
 | `--calibrate-start R` | `50.0` | Starting churn rate (events/s) for `--calibrate`. |
@@ -154,7 +154,7 @@ For every stack it starts, `grid.sh` passes `--log-dir <out>/<cell>.<rep>.logs` 
 
 ## Consistency Check Scope
 
-- **Full mode (`--list-mode full`):** On every checked `GET /v1/frontend/sandboxes` HTTP 200 response, any sandbox whose create completed strictly before `actual_send_s` and whose terminate had not started before `done_s` must appear exactly once among non-exited entries, and no `job_id` may appear more than once (live or exited).
+- **Full mode (`--list-mode full`):** On every checked `GET /v1/sandboxes` HTTP 200 response, any sandbox whose create completed strictly before `actual_send_s` and whose terminate had not started before `done_s` must appear exactly once among non-exited entries, and no `job_id` may appear more than once (live or exited).
 - **Paged mode (`--list-mode paged`):** Across the fetched pages of one poll, checks for repeated `job_id`s across or within pages (`repeated_entry`), live sandboxes unchanged across `[first_send, last_done]` missing within the covered `(sequence, shard)` range or full walk (`skipped_entry`), and cursors refused by the API (`cursor_refused`, HTTP 400/410 or `invalid_cursor` / `cursor_unavailable`). Counts and the first five samples of each anomaly are recorded in `complete.paged_anomalies`.
 
 ## Out of Scope Here
@@ -163,7 +163,7 @@ This harness measures HTTP API read-path cost and list consistency only. Browser
 
 ## Output Tailer (`tail.py`)
 
-`tail.py` is a standard-library-only open-loop reader for `GET /v1/sandboxes/<id>/output?offset=<next>` that feeds `ChatterChecker` (`chatter_check.py`) to verify stream continuity and measure read latency. It opens one HTTP/1.1 keep-alive connection (`http.client`, no SDK, no silent retry: a failed read is recorded without advancing the offset, and the next poll reconnects) and reads credentials from the same environment variables as `load.py` (`RVISOR_API_URL`, and `RVISOR_API_KEY` or `RVISOR_API_KEY_FILE`; the key is never written to any output).
+`tail.py` is a standard-library-only open-loop reader for `GET /v1/sandboxes/<id>/logs?offset=<next>` that feeds `ChatterChecker` (`chatter_check.py`) to verify stream continuity and measure read latency. It opens one HTTP/1.1 keep-alive connection (`http.client`, no SDK, no silent retry: a failed read is recorded without advancing the offset, and the next poll reconnects) and reads credentials from the same environment variables as `load.py` (`RVISOR_API_URL`, and `RVISOR_API_KEY` or `RVISOR_API_KEY_FILE`; the key is never written to any output).
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/dashboard_load/tail.py \
@@ -225,7 +225,7 @@ At the end of the run, `tail.py` emits one `type: "complete"` record:
 
 ### What `tail.py` Cannot Tell Today
 
-- **No gap reason:** `GET /v1/sandboxes/<id>/output` returns only `X-Rvisor-Output-Offset` and `X-Rvisor-Output-Next`; it does not state why a gap occurred (ring eviction vs. another cause).
+- **No gap reason:** `GET /v1/sandboxes/<id>/logs` returns only `X-Rvisor-Output-Offset` and `X-Rvisor-Output-Next`; it does not state why a gap occurred (ring eviction vs. another cause).
 - **No end-of-stream signal:** `Console::read` (`crates/rvisor-worker/src/console.rs`) returns only `(offset, bytes)`, `ConsoleReadResponse` carries no EOF, exit, or total-length field, and `handle_output` (`crates/rvisor-infra-api/src/console.rs`) emits no completion header. An empty `200 OK` at the current offset after exit is indistinguishable from a live sandbox that is temporarily quiet. `tail.py` therefore ends on `--duration` only (or `SIGINT`/`SIGTERM`) and calls `checker.finish(complete=False)`.
 - **No "not yet" answer:** Asking past the worker's current end (`offset > inner.end`) is clamped back to `inner.end` by `Console::read`, returning `200 OK` with an empty body and `X-Rvisor-Output-Offset < offset_asked` (recorded as `served_before_asked`). A reader gets there with `--from-offset` beyond the end, or when the attempt it follows was replaced by a new one whose console starts again at 0.
 - **A new attempt is not announced:** once the new attempt has written past the offset the reader is at, the route serves the new attempt's bytes at that offset (no gap), or from a later offset (a gap), and nothing says they belong to another attempt. Only the checker can notice, from the lines themselves.

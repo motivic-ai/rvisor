@@ -14,9 +14,73 @@ JOB_ID_PREFIX = "job-"
 JOB_ID_TEXT_LEN = 20
 WORKER_ID_PREFIX = "worker-"
 WORKER_ID_TEXT_LEN = 20
+OPAQUE_ID_BODY_LEN = 20
+
+ID_PREFIX_SNAP = "snap-"
+ID_PREFIX_IMAGE = "image-"
+ID_PREFIX_BUILD = "build-"
+ID_PREFIX_BUILD_CTX = "build-ctx-"
+ID_PREFIX_FUNC = "func-"
+ID_PREFIX_WF = "wf-"
+ID_PREFIX_WF_RUN = "wf-run-"
+ID_PREFIX_CRON = "cron-"
+ID_PREFIX_TUNNEL = "tunnel-"
+ID_PREFIX_CERT = "cert-"
+ID_PREFIX_KEY = "key-"
+ID_PREFIX_TOK = "tok-"
+ID_PREFIX_WS = "ws-"
+ID_PREFIX_ROUTER_TOK = "router-tok-"
+
 _OTHER_PREFIXES = {"worker-": "worker"}
 _ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 _DECODE = {c: i for i, c in enumerate(_ALPHABET)}
+
+
+def format_opaque_id_u64(prefix: str, value: int) -> str:
+    """Format a u64 as `<prefix><20-char lowercase Crockford base32>`."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < (1 << 64):
+        raise ValueError(f"opaque id value out of range for prefix {prefix!r}")
+    return prefix + "".join(
+        _ALPHABET[(value >> (5 * i)) & 31] for i in range(OPAQUE_ID_BODY_LEN - 1, -1, -1)
+    )
+
+
+def validate_opaque_id(prefix: str, text: str) -> str:
+    """Validate `<prefix><20-char lowercase Crockford base32>` and return `text`."""
+    if not isinstance(text, str):
+        raise ValueError(f"expected a {prefix}... id string")
+    if not text.startswith(prefix):
+        raise ValueError(f'missing id prefix "{prefix}"')
+    body = text[len(prefix) :]
+    if len(body) != OPAQUE_ID_BODY_LEN:
+        raise ValueError(
+            f"invalid id length: expected {len(prefix) + OPAQUE_ID_BODY_LEN} bytes, got {len(text)}"
+        )
+    for idx, ch in enumerate(body):
+        if ch not in _DECODE:
+            raise ValueError(f"invalid id character at byte {len(prefix) + idx}")
+    return text
+
+
+def parse_opaque_id_u64(prefix: str, text: str) -> int:
+    """Decode `<prefix><20-char lowercase Crockford base32>` into a u64."""
+    validate_opaque_id(prefix, text)
+    value = 0
+    for ch in text[len(prefix) :]:
+        value = (value << 5) | _DECODE[ch]
+    if value >= (1 << 64):
+        raise ValueError("id value overflows 64 bits")
+    return value
+
+
+def format_workspace_id(tenant_id: int) -> str:
+    """Return the `ws-...` opaque workspace ID for `tenant_id`."""
+    return format_opaque_id_u64(ID_PREFIX_WS, tenant_id)
+
+
+def parse_workspace_id(text: str) -> int:
+    """Decode a `ws-...` opaque workspace ID into its numeric `tenant_id`."""
+    return parse_opaque_id_u64(ID_PREFIX_WS, text)
 
 
 def format_job_id(shard: int, sequence: int) -> str:

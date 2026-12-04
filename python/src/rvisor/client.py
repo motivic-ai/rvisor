@@ -34,7 +34,6 @@ from .types import (
     AcmeChallenge,
     AliasBinding,
     AliasListResponse,
-    ApiDeletedSnapshot,
     ApiKeyMetadata,
     AttachTargetKind,
     AttachTicket,
@@ -49,13 +48,10 @@ from .types import (
     DeleteCronTriggerResponse,
     DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
+    DeletedResponse,
     DEFAULT_EXEC_TIMEOUT_MS,
     DeleteTunnelResponse,
     ExecResult,
-    FrontendQuotasResponse,
-    FrontendSandboxResponse,
-    FrontendSandboxesResponse,
-    FrontendWorkersResponse,
     FunctionAdmission,
     FunctionPool,
     FunctionPoolList,
@@ -78,9 +74,11 @@ from .types import (
     MIN_DISK_MIB,
     MIN_RAM_MIB,
     PreemptionOutcome,
+    PublicQuotaSnapshot,
     RetireFunctionRevisionResponse,
     RevokedServiceToken,
     SandboxInfo,
+    SandboxList,
     ScaleFunctionResponse,
     SchedulingConstraints,
     ServiceAuthMode,
@@ -102,6 +100,7 @@ from .types import (
     WorkerInfo,
     X_RVISOR_BINARY_VERSION_HEADER,
     parse_kv_lines,
+    validate_cron_id,
     validate_cron_trigger_name,
     validate_digest,
     validate_function_name,
@@ -109,7 +108,7 @@ from .types import (
     validate_job_id,
     validate_path_segment,
     validate_request_id,
-    validate_snapshot_manifest_digest,
+    validate_snapshot_id,
     validate_tunnel_id,
     validate_tunnel_port,
 )
@@ -382,27 +381,27 @@ class Client(WorkflowsMixin):
         return None
 
     @staticmethod
-    def _extract_conflict_next_revision(
+    def _extract_conflict_current_revision(
         payload: Mapping[str, Any] | None,
         message: str,
     ) -> int | None:
         u64_max = 0xFFFF_FFFF_FFFF_FFFF
         if payload is not None:
-            for key in ("next_revision", "actual_revision", "revision"):
+            for key in ("current_revision", "actual_revision", "revision"):
                 val = payload.get(key)
                 if not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= u64_max:
                     return val
-        marker = "next revision is "
-        idx = message.find(marker)
-        if idx != -1:
-            rest = message[idx + len(marker) :]
-            end = 0
-            while end < len(rest) and rest[end].isascii() and rest[end].isdigit():
-                end += 1
-            if 0 < end <= 20 and (end == len(rest) or not (rest[end].isalnum() or rest[end] == "_")):
-                parsed = int(rest[:end])
-                if 1 <= parsed <= u64_max:
-                    return parsed
+        for marker in ("current revision is ", "revision is "):
+            idx = message.find(marker)
+            if idx != -1:
+                rest = message[idx + len(marker) :]
+                end = 0
+                while end < len(rest) and rest[end].isascii() and rest[end].isdigit():
+                    end += 1
+                if 0 < end <= 20 and (end == len(rest) or not (rest[end].isalnum() or rest[end] == "_")):
+                    parsed = int(rest[:end])
+                    if 1 <= parsed <= u64_max:
+                        return parsed
         return None
 
     @classmethod
@@ -477,13 +476,13 @@ class Client(WorkflowsMixin):
         if resp.status == 404:
             raise NotFoundError(resp.status, message, code=code, body=raw_text)
         if resp.status == 409 and code == "revision_conflict":
-            next_rev = cls._extract_conflict_next_revision(payload_dict, message)
+            cur_rev = cls._extract_conflict_current_revision(payload_dict, message)
             raise RevisionConflictError(
                 resp.status,
                 message,
                 code=code,
                 body=raw_text,
-                next_revision=next_rev,
+                current_revision=cur_rev,
             )
         if resp.status == 409 and code == "tunnel_conflict":
             raw_current = payload_dict.get("current") if payload_dict is not None else None
@@ -537,22 +536,13 @@ class Client(WorkflowsMixin):
                 return HealthStatus(status=kv["status"])
         return HealthStatus(status=text or "ok")
 
-    def version(self) -> VersionInfo:
-        """Call `GET /v1/version` and return server binary version metadata."""
-        resp = self._request("GET", VERSION_ENDPOINT_PATH)
-        raw_hdr = resp.header(X_RVISOR_BINARY_VERSION_HEADER)
-        header_tag = raw_hdr.strip() if raw_hdr and raw_hdr.strip() else None
+    def quotas(self) -> PublicQuotaSnapshot:
+        """Fetch public workspace quotas (`GET /v1/quotas`)."""
+        resp = self._request("GET", "/v1/quotas")
         parsed = self._try_parse_json(resp)
-        if isinstance(parsed, dict):
-            try:
-                return VersionInfo.from_dict(parsed, header_tag=header_tag)
-            except ValueError as exc:
-                raise TransportError(f"invalid /v1/version JSON payload: {exc}") from exc
-        text = self._decode_text(resp).strip()
-        try:
-            return VersionInfo.from_text(text, header_tag=header_tag)
-        except ValueError as exc:
-            raise TransportError(str(exc)) from exc
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/quotas")
+        return PublicQuotaSnapshot.from_dict(parsed)
 
     def issue_attach_ticket(
         self,
@@ -587,27 +577,19 @@ class Client(WorkflowsMixin):
     def create_sandbox(
         self,
         *,
-        request_id: str | None = None,
-        mode: str | CreateMode = CreateMode.CREATE,
+        idempotency_key: str | None = None,
         runtime: str | JobRuntime | None = None,
-        job_id: str | None = None,
-        manifest_digest: str | None = None,
         spec_digest: str | None = None,
-        image_digest: str | None = None,
         image: str | None = None,
-        argv: Sequence[str] | None = None,
+        command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tty: bool | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        shape_class: int | None = None,
         deadline_unix_ms: int | None = None,
         wait: bool | None = None,
-        wait_ready: bool | None = None,
-        name: str | None = None,
+        wait_timeout_ms: int | None = None,
         constraints: SchedulingConstraints | None = None,
         arch: str | GuestArch | None = None,
         os: str | GuestOs | None = None,
@@ -623,17 +605,8 @@ class Client(WorkflowsMixin):
         disk_mib: int | None = None,
         sensitive: bool | None = None,
     ) -> SandboxInfo:
-        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`.
-
-        If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
-        returned info holds what the readiness wait observed (pending without a wait) and its
-        `last_snapshot` is `None` even if one exists; `get_sandbox` gives the current value.
-        """
-        eff_wait = wait if wait is not None else wait_ready
-        if wait is not None and wait_ready is not None:
-            raise ValueError("pass either `wait` or `wait_ready`, not both")
-        req_id = validate_request_id(request_id) if request_id else generate_request_id()
-        mode_enum = CreateMode.coerce(mode)
+        """Cold-create a sandbox via `POST /v1/sandboxes` or `RVRP`."""
+        idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
         runtime_enum: JobRuntime | None = None
         if runtime is not None:
             if not isinstance(runtime, (str, JobRuntime)):
@@ -652,10 +625,6 @@ class Client(WorkflowsMixin):
             else None
         )
 
-        if mode_enum == CreateMode.CLONE and not manifest_digest:
-            raise ValueError("manifest_digest is required when mode='clone'")
-        if mode_enum == CreateMode.RESUME and not job_id:
-            raise ValueError("job_id is required when mode='resume'")
         if within_ms is not None:
             if (
                 not isinstance(within_ms, int)
@@ -671,14 +640,13 @@ class Client(WorkflowsMixin):
                     f"within_ms is only valid when tier is 'batch' (got tier={tier_enum.value!r})"
                 )
 
-        inline_spec = argv is not None or env is not None or tty is not None
+        if spec_digest is not None and runtime_enum != JobRuntime.BARE:
+            raise ValueError("`spec_digest` is only supported when runtime='bare'")
+
+        inline_spec = command is not None or env is not None or tty is not None
         if inline_spec:
             if not image or not str(image).strip():
-                raise ValueError("image is required when argv, env, or tty is set")
-            if spec_digest is not None or manifest_digest is not None or mode_enum == CreateMode.RESUME:
-                raise ValueError(
-                    "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
-                )
+                raise ValueError("image is required when command, env, or tty is set")
 
         has_constraint_kwargs = any(
             v is not None
@@ -690,15 +658,13 @@ class Client(WorkflowsMixin):
                 cpu_class,
                 gpu,
                 region,
-                vcpus,
                 vcpus_limit,
-                ram_mib,
                 ram_mib_limit,
                 disk_mib,
                 sensitive,
             )
         )
-        if constraints is not None and has_constraint_kwargs:
+        if constraints is not None and (has_constraint_kwargs or vcpus is not None or ram_mib is not None):
             raise ValueError(
                 "cannot specify both 'constraints' and individual scheduling constraint keyword arguments"
             )
@@ -727,125 +693,127 @@ class Client(WorkflowsMixin):
             )
         constraint_payload: dict[str, Any] | None = None
         if effective_constraints is not None:
-            if cpu_millis is not None or memory_mib is not None:
-                raise ValueError(
-                    "cannot specify legacy 'cpu_millis' or 'memory_mib' together with scheduling constraints"
-                )
             constraint_payload = effective_constraints.to_payload_fields()
 
-        # RVRP CreateSandbox has no resume/clone mode, non-rvisor runtime, manifest digest, image
-        # ref, shape class, deadline, batch within_ms, inline spec (argv/env/tty), or scheduling constraints.
+        # RVRP CreateSandbox path (only when no HTTP-only options are set).
         if (
             self._rpc is not None
-            and mode_enum == CreateMode.CREATE
             and runtime_enum in (None, JobRuntime.RVISOR)
-            and job_id is None
-            and manifest_digest is None
             and image is None
-            and shape_class is None
             and deadline_unix_ms is None
             and not inline_spec
             and within_ms is None
             and effective_constraints is None
+            and wait_timeout_ms is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
         ):
+            rpc_cpu_millis = round(float(vcpus) * 1000) if vcpus is not None else None
             return self._rpc.create_sandbox(
-                request_id=req_id,
-                spec_digest=validate_digest(spec_digest, "spec_digest") if spec_digest else None,
-                image_digest=validate_digest(image_digest, "image_digest") if image_digest else None,
+                request_id=idem_key,
+                spec_digest=None,
+                image_digest=None,
                 tier=tier_enum,
                 preemption_outcome=po_enum or PreemptionOutcome.MOVE,
-                cpu_millis=cpu_millis,
-                memory_mib=memory_mib,
-                wait=eff_wait,
-                name=name,
+                cpu_millis=rpc_cpu_millis,
+                memory_mib=int(ram_mib) if ram_mib is not None else None,
+                wait=wait,
+                name=None,
             )
-
-        if (
-            self._rpc is not None
-            and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
-            and runtime_enum in (None, JobRuntime.RVISOR)
-            and spec_digest is None
-            and image_digest is None
-            and image is None
-            and not inline_spec
-            and shape_class is None
-            and deadline_unix_ms is None
-            and within_ms is None
-            and effective_constraints is None
-            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
-            and (
-                (mode_enum == CreateMode.CLONE and job_id is None)
-                or (mode_enum == CreateMode.RESUME and job_id is not None)
-            )
-        ):
-            validated_jid = validate_job_id(job_id) if job_id is not None else None
-            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != format_job_id(0, 0)):
-                return self._rpc.restore_sandbox(
-                    request_id=req_id,
-                    manifest_digest=(
-                        validate_digest(manifest_digest, "manifest_digest") if manifest_digest is not None else None
-                    ),
-                    mode=mode_enum,
-                    job_id=validated_jid,
-                    tier=tier_enum,
-                    preemption_outcome=po_enum or PreemptionOutcome.MOVE,
-                    cpu_millis=cpu_millis,
-                    memory_mib=memory_mib,
-                    wait=eff_wait,
-                    name=name,
-                )
-
         payload: dict[str, Any] = {
-            "request_id": req_id,
-            "mode": mode_enum.value,
             "tier": tier_enum.value,
         }
         if po_enum is not None:
             payload["preemption_outcome"] = po_enum.value
         if runtime_enum is not None:
             payload["runtime"] = runtime_enum.value
-        if job_id is not None:
-            payload["job_id"] = validate_job_id(job_id)
-        if manifest_digest is not None:
-            payload["manifest_digest"] = validate_digest(manifest_digest, "manifest_digest")
         if spec_digest is not None:
             payload["spec_digest"] = validate_digest(spec_digest, "spec_digest")
-        if image_digest is not None:
-            payload["image_digest"] = validate_digest(image_digest, "image_digest")
         if image is not None:
             payload["image"] = str(image)
-        if argv is not None:
-            if isinstance(argv, (str, bytes)):
-                raise ValueError("argv must be a sequence of strings, not a bare string/bytes")
-            payload["argv"] = [str(a) for a in argv]
+        if command is not None:
+            if isinstance(command, (str, bytes)):
+                raise ValueError("command must be a sequence of strings, not a bare string/bytes")
+            payload["command"] = [str(a) for a in command]
         if env is not None:
             payload["env"] = {str(k): str(v) for k, v in env.items()}
         if tty is not None:
             payload["tty"] = bool(tty)
-        if cpu_millis is not None:
-            payload["cpu_millis"] = int(cpu_millis)
-        if memory_mib is not None:
-            payload["memory_mib"] = int(memory_mib)
-        if shape_class is not None:
-            payload["shape_class"] = int(shape_class)
         if deadline_unix_ms is not None:
             payload["deadline_unix_ms"] = int(deadline_unix_ms)
         if within_ms is not None:
             payload["within_ms"] = int(within_ms)
-        if eff_wait is not None:
-            payload["wait_ready"] = bool(eff_wait)
-        if name is not None:
-            payload["name"] = str(name)
+        if wait is not None:
+            payload["wait"] = bool(wait)
+        if wait_timeout_ms is not None:
+            payload["wait_timeout_ms"] = self._validate_u64(wait_timeout_ms, "wait_timeout_ms")
         if constraint_payload is not None:
             payload.update(constraint_payload)
+        else:
+            if vcpus is not None:
+                if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or float(vcpus) <= 0:
+                    raise ValueError(f"vcpus must be a positive number, got {vcpus!r}")
+                payload["vcpus"] = float(vcpus)
+            if ram_mib is not None:
+                payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
 
-        path = "/v1/sandboxes?wait=false" if eff_wait is False else "/v1/sandboxes"
+        path = "/v1/sandboxes?wait=false" if wait is False else "/v1/sandboxes"
         resp = self._request(
             "POST",
             path,
             json_body=payload,
-            extra_headers={"Idempotency-Key": req_id},
+            extra_headers={"Idempotency-Key": idem_key},
+            idempotent=True,
+        )
+        return self._parse_sandbox_response(resp)
+
+    def clone_sandbox(
+        self,
+        snapshot_id: str,
+        *,
+        idempotency_key: str | None = None,
+        tier: str | JobTier = JobTier.ON_DEMAND,
+        preemption_outcome: str | PreemptionOutcome | None = None,
+        vcpus: float | None = None,
+        vcpus_limit: float | None = None,
+        ram_mib: int | None = None,
+        ram_mib_limit: int | None = None,
+        wait: bool | None = None,
+        wait_timeout_ms: int | None = None,
+        constraints: SchedulingConstraints | None = None,
+    ) -> SandboxInfo:
+        """Clone a new sandbox from a snapshot (`POST /v1/snapshots/<snap_id>/clone`)."""
+        snap_id = validate_snapshot_id(snapshot_id, "snapshot_id")
+        idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
+        tier_enum = JobTier.coerce(tier)
+        payload: dict[str, Any] = {"tier": tier_enum.value}
+        if preemption_outcome is not None:
+            payload["preemption_outcome"] = PreemptionOutcome.coerce(preemption_outcome).value
+        if wait is not None:
+            payload["wait"] = bool(wait)
+        if wait_timeout_ms is not None:
+            payload["wait_timeout_ms"] = self._validate_u64(wait_timeout_ms, "wait_timeout_ms")
+        if constraints is not None:
+            if any(x is not None for x in (vcpus, vcpus_limit, ram_mib, ram_mib_limit)):
+                raise ValueError("cannot combine `constraints` with vcpus/ram_mib kwargs")
+            payload.update(constraints.to_payload_fields())
+        else:
+            if vcpus is not None:
+                if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or float(vcpus) <= 0:
+                    raise ValueError(f"vcpus must be a positive number, got {vcpus!r}")
+                payload["vcpus"] = float(vcpus)
+            if vcpus_limit is not None:
+                if isinstance(vcpus_limit, bool) or not isinstance(vcpus_limit, (int, float)) or float(vcpus_limit) <= 0:
+                    raise ValueError(f"vcpus_limit must be a positive number, got {vcpus_limit!r}")
+                payload["vcpus_limit"] = float(vcpus_limit)
+            if ram_mib is not None:
+                payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
+            if ram_mib_limit is not None:
+                payload["ram_mib_limit"] = self._validate_u32(ram_mib_limit, "ram_mib_limit", non_zero=True)
+        resp = self._request(
+            "POST",
+            f"/v1/snapshots/{snap_id}/clone",
+            json_body=payload,
+            extra_headers={"Idempotency-Key": idem_key},
             idempotent=True,
         )
         return self._parse_sandbox_response(resp)
@@ -854,34 +822,43 @@ class Client(WorkflowsMixin):
         self,
         job_id: str,
         *,
-        manifest_digest: str | None = None,
-        request_id: str | None = None,
-        tier: str | JobTier = JobTier.ON_DEMAND,
-        preemption_outcome: str | PreemptionOutcome | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        name: str | None = None,
+        snapshot_id: str | None = None,
+        idempotency_key: str | None = None,
         wait: bool | None = None,
-        wait_ready: bool | None = None,
+        wait_timeout_ms: int | None = None,
     ) -> SandboxInfo:
-        """Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
-
-        When `manifest_digest` is omitted (`None`), the control plane defaults to the
-        sandbox's recorded `last_snapshot` (Issue #402).
-        """
-        return self.create_sandbox(
-            request_id=request_id,
-            mode=CreateMode.RESUME,
-            job_id=job_id,
-            manifest_digest=manifest_digest,
-            tier=tier,
-            preemption_outcome=preemption_outcome,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
-            name=name,
-            wait=wait,
-            wait_ready=wait_ready,
+        """Resume a stopped sandbox keeping its `job_id` (`POST /v1/sandboxes/<id>/resume`)."""
+        jid = validate_job_id(job_id)
+        idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
+        if self._rpc is not None and snapshot_id is None and wait_timeout_ms is None:
+            if jid != format_job_id(0, 0):
+                return self._rpc.restore_sandbox(
+                    request_id=idem_key,
+                    manifest_digest=None,
+                    mode=CreateMode.RESUME,
+                    job_id=jid,
+                    tier=JobTier.ON_DEMAND,
+                    preemption_outcome=PreemptionOutcome.MOVE,
+                    cpu_millis=None,
+                    memory_mib=None,
+                    wait=wait,
+                    name=None,
+                )
+        payload: dict[str, Any] = {}
+        if snapshot_id is not None:
+            payload["snapshot_id"] = validate_snapshot_id(snapshot_id, "snapshot_id")
+        if wait is not None:
+            payload["wait"] = bool(wait)
+        if wait_timeout_ms is not None:
+            payload["wait_timeout_ms"] = self._validate_u64(wait_timeout_ms, "wait_timeout_ms")
+        resp = self._request(
+            "POST",
+            f"/v1/sandboxes/{jid}/resume",
+            json_body=payload,
+            extra_headers={"Idempotency-Key": idem_key},
+            idempotent=True,
         )
+        return self._parse_sandbox_response(resp)
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
         """Inspect a sandbox via `GET /v1/sandboxes/<job_id>`."""
@@ -891,21 +868,45 @@ class Client(WorkflowsMixin):
         resp = self._request("GET", f"/v1/sandboxes/{jid}")
         return self._parse_sandbox_response(resp)
 
-    def list_sandboxes(self) -> list[SandboxInfo]:
-        """List sandboxes via `GET /v1/sandboxes`."""
-        if self._rpc is not None:
-            return self._rpc.list_sandboxes()
-        resp = self._request("GET", "/v1/sandboxes")
+    def delete_sandbox(self, job_id: str) -> DeletedResponse:
+        """Delete a sandbox via `DELETE /v1/sandboxes/<job_id>`."""
+        jid = validate_job_id(job_id)
+        resp = self._request("DELETE", f"/v1/sandboxes/{jid}", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/sandboxes/<id>")
+        return DeletedResponse.from_dict(parsed)
+
+    def list_sandboxes(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+        after: int | None = None,
+        state: str | None = None,
+    ) -> SandboxList:
+        """List sandboxes via `GET /v1/sandboxes` with optional cursor pagination and filtering."""
+        if self._rpc is not None and cursor is None and limit is None and after is None and state is None:
+            return SandboxList(sandboxes=tuple(self._rpc.list_sandboxes()))
+        params: list[str] = []
+        if cursor is not None:
+            params.append(f"cursor={validate_path_segment(cursor, 'cursor')}")
+        if limit is not None:
+            params.append(f"limit={self._validate_u32(limit, 'limit', non_zero=True)}")
+        if after is not None:
+            params.append(f"after={self._validate_u64(after, 'after')}")
+        if state is not None:
+            params.append(f"state={validate_path_segment(state, 'state')}")
+        path = "/v1/sandboxes" + (f"?{'&'.join(params)}" if params else "")
+        resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if parsed is None:
-            return []
+            return SandboxList(sandboxes=())
         if isinstance(parsed, list):
-            items = parsed
-        elif isinstance(parsed, dict) and isinstance(parsed.get("sandboxes"), list):
-            items = parsed["sandboxes"]
-        else:
-            raise TransportError("unexpected JSON structure from GET /v1/sandboxes")
-        return [SandboxInfo.from_dict(item) for item in items]
+            return SandboxList(sandboxes=tuple(SandboxInfo.from_dict(item) for item in parsed))
+        if isinstance(parsed, dict) and isinstance(parsed.get("sandboxes"), list):
+            return SandboxList.from_dict(parsed)
+        raise TransportError("unexpected JSON structure from GET /v1/sandboxes")
 
     def terminate_sandbox(
         self,
@@ -974,14 +975,14 @@ class Client(WorkflowsMixin):
         sock, rest = result  # type: ignore[misc]
         return ConsoleSession(sock, rest, heartbeat_timeout=heartbeat_timeout)
 
-    def sandbox_output(self, job_id: str, *, offset: int = 0) -> SandboxOutput:
-        """`GET /v1/sandboxes/<id>/output`: what the sandbox wrote from `offset`, while it
+    def sandbox_logs(self, job_id: str, *, offset: int = 0) -> SandboxOutput:
+        """`GET /v1/sandboxes/<id>/logs`: what the sandbox wrote from `offset`, while it
         runs and after it exits, for as long as the worker remembers it."""
         jid = validate_job_id(job_id)
         off = self._validate_u64(offset, "offset")
         resp = self._request(
             "GET",
-            f"/v1/sandboxes/{jid}/output?offset={off}",
+            f"/v1/sandboxes/{jid}/logs?offset={off}",
             extra_headers={"Accept": "application/octet-stream"},
         )
 
@@ -1066,7 +1067,7 @@ class Client(WorkflowsMixin):
                 )
         use_snapshot = bool(snapshot)
         payload: dict[str, Any] = {
-            "cmd": cmd_list,
+            "command": cmd_list,
             "env": {str(k): str(v) for k, v in (env or {}).items()},
             "workdir": workdir,
             "timeout_ms": timeout_ms,
@@ -1121,58 +1122,65 @@ class Client(WorkflowsMixin):
 
     def delete_snapshot(
         self,
-        manifest_digest: str,
+        snapshot_id: str,
         *,
         tenant_id: int | None = None,
-    ) -> ApiDeletedSnapshot:
-        """Delete a snapshot manifest ownership record (`DELETE /v1/snapshots/<manifest_hex64>`).
-
-        Validates `manifest_digest` client-side (non-empty 64-hex, non-zero, no path
-        traversal) before sending any HTTP request. Optional `tenant_id` is passed as
-        `?tenant_id=<u64>` for admin / unauthenticated callers (Issue #402).
-        """
-        hex64 = validate_snapshot_manifest_digest(manifest_digest, "manifest_digest")
-        path = f"/v1/snapshots/{hex64}"
+    ) -> DeletedResponse:
+        """Delete a snapshot (`DELETE /v1/snapshots/<snap_id>`)."""
+        snap_id = validate_snapshot_id(snapshot_id, "snapshot_id")
+        path = f"/v1/snapshots/{snap_id}"
         if tenant_id is not None:
             tid = self._validate_u64(tenant_id, "tenant_id", non_zero=False)
             path = f"{path}?tenant_id={tid}"
         resp = self._request("DELETE", path, idempotent=True)
         parsed = self._try_parse_json(resp)
         if isinstance(parsed, dict):
-            return ApiDeletedSnapshot.from_dict(parsed)
-        text = self._decode_text(resp)
-        if text.strip():
-            return ApiDeletedSnapshot.from_text(text)
-        raise TransportError("expected JSON object from DELETE /v1/snapshots/<manifest_digest>")
+            return DeletedResponse.from_dict(parsed)
+        raise TransportError("expected JSON object from DELETE /v1/snapshots/<snap_id>")
 
     def fork_sandbox(
         self,
         job_id: str,
         *,
-        request_id: str | None = None,
+        idempotency_key: str | None = None,
         tier: str | JobTier | None = None,
         preemption_outcome: str | PreemptionOutcome | None = None,
+        vcpus: float | None = None,
+        vcpus_limit: float | None = None,
+        ram_mib: int | None = None,
+        ram_mib_limit: int | None = None,
         wait: bool | None = None,
-        wait_ready: bool | None = None,
+        wait_timeout_ms: int | None = None,
     ) -> SandboxInfo:
-        """Fork a sandbox via `POST /v1/sandboxes/<id>/fork` (M3+)."""
+        """Fork a sandbox via `POST /v1/sandboxes/<id>/fork`."""
         jid = validate_job_id(job_id)
-        eff_wait = wait if wait is not None else wait_ready
-        if wait is not None and wait_ready is not None:
-            raise ValueError("pass either `wait` or `wait_ready`, not both")
-        req_id = validate_request_id(request_id) if request_id else generate_request_id()
-        payload: dict[str, Any] = {"request_id": req_id}
+        idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
+        payload: dict[str, Any] = {}
         if tier is not None:
             payload["tier"] = JobTier.coerce(tier).value
         if preemption_outcome is not None:
             payload["preemption_outcome"] = PreemptionOutcome.coerce(preemption_outcome).value
-        if eff_wait is not None:
-            payload["wait_ready"] = bool(eff_wait)
+        if vcpus is not None:
+            if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or float(vcpus) <= 0:
+                raise ValueError(f"vcpus must be a positive number, got {vcpus!r}")
+            payload["vcpus"] = float(vcpus)
+        if vcpus_limit is not None:
+            if isinstance(vcpus_limit, bool) or not isinstance(vcpus_limit, (int, float)) or float(vcpus_limit) <= 0:
+                raise ValueError(f"vcpus_limit must be a positive number, got {vcpus_limit!r}")
+            payload["vcpus_limit"] = float(vcpus_limit)
+        if ram_mib is not None:
+            payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
+        if ram_mib_limit is not None:
+            payload["ram_mib_limit"] = self._validate_u32(ram_mib_limit, "ram_mib_limit", non_zero=True)
+        if wait is not None:
+            payload["wait"] = bool(wait)
+        if wait_timeout_ms is not None:
+            payload["wait_timeout_ms"] = self._validate_u64(wait_timeout_ms, "wait_timeout_ms")
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/fork",
             json_body=payload,
-            extra_headers={"Idempotency-Key": req_id},
+            extra_headers={"Idempotency-Key": idem_key},
             idempotent=True,
         )
         return self._parse_sandbox_response(resp)
@@ -1247,16 +1255,14 @@ class Client(WorkflowsMixin):
     def create_function(
         self,
         name: str,
-        queue_object_id: int,
         *,
         image: str | None = None,
         spec_digest: str | None = None,
-        argv: Sequence[str] | None = None,
+        command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tenant_id: int | None = None,
-        shape_class: int | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
+        vcpus: float | None = None,
+        ram_mib: int | None = None,
         tier: str | JobTier | None = None,
         runtime: str | JobRuntime | None = None,
         target_concurrency: int | None = None,
@@ -1268,22 +1274,21 @@ class Client(WorkflowsMixin):
         scaledown_window_ms: int | None = None,
         stale_after_ms: int | None = None,
         queue_age_target_ms: int | None = None,
+        max_queued: int | None = None,
     ) -> FunctionPool:
         """Create a tenant-scoped function pool (`POST /v1/functions`).
 
-        With `argv` (and optionally `env`, a mapping of names to values) the API composes the
-        replica's cold-boot spec from `image` and records its digest; `spec_digest` names a
-        stored spec.
+        The API auto-provisions the revision's queue (`fn/<name>/rev/1`) and injects
+        `RVISOR_FUNCTION_QUEUE` into replica specs. With `command` (and optionally `env`)
+        the API composes the replica's cold-boot spec from `image`.
         """
         validated_name = validate_function_name(name)
-        qid = self._validate_u64(queue_object_id, "queue_object_id", non_zero=True)
         if image is None and spec_digest is None:
             raise ValueError("at least one of `image` or `spec_digest` is required")
 
         payload: dict[str, Any] = {
             "name": validated_name,
-            "queue_object_id": qid,
-            **self._inline_function_spec(image, spec_digest, argv, env),
+            **self._inline_function_spec(image, spec_digest, command, env),
         }
         if image is not None:
             payload["image"] = self._validate_non_empty_no_ctrl(image, "image")
@@ -1291,12 +1296,12 @@ class Client(WorkflowsMixin):
             payload["spec_digest"] = self._validate_non_empty_no_ctrl(spec_digest, "spec_digest")
         if tenant_id is not None:
             payload["tenant_id"] = self._validate_u64(tenant_id, "tenant_id")
-        if shape_class is not None:
-            payload["shape_class"] = self._validate_u32(shape_class, "shape_class")
-        if cpu_millis is not None:
-            payload["cpu_millis"] = self._validate_u32(cpu_millis, "cpu_millis", non_zero=True)
-        if memory_mib is not None:
-            payload["memory_mib"] = self._validate_u32(memory_mib, "memory_mib", non_zero=True)
+        if vcpus is not None:
+            if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or float(vcpus) <= 0:
+                raise ValueError(f"vcpus must be a positive number, got {vcpus!r}")
+            payload["vcpus"] = float(vcpus)
+        if ram_mib is not None:
+            payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
         if tier is not None:
             payload["tier"] = JobTier.coerce(tier).value
         if runtime is not None:
@@ -1348,6 +1353,8 @@ class Client(WorkflowsMixin):
             payload["queue_age_target_ms"] = self._validate_u64(
                 queue_age_target_ms, "queue_age_target_ms", non_zero=True
             )
+        if max_queued is not None:
+            payload["max_queued"] = self._validate_u64(max_queued, "max_queued", non_zero=True)
 
         resp = self._request("POST", "/v1/functions", json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
@@ -1356,15 +1363,15 @@ class Client(WorkflowsMixin):
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     @staticmethod
-    def _inline_function_spec(image: Any, spec_digest: Any, argv: Any, env: Any) -> dict[str, Any]:
-        """`argv` and `env` of a function create or update, checked as the API checks them."""
-        if argv is None and env is None:
+    def _inline_function_spec(image: Any, spec_digest: Any, command: Any, env: Any) -> dict[str, Any]:
+        """`command` and `env` of a function create or update, checked as the API checks them."""
+        if command is None and env is None:
             return {}
         if not isinstance(image, str) or isinstance(spec_digest, str):
-            raise ValueError("`argv` and `env` go with `image` and without `spec_digest`")
-        if argv is None or isinstance(argv, (str, bytes)) or not argv or not all(isinstance(a, str) for a in argv):
-            raise ValueError("`argv` must be the command the replica runs, as a sequence of strings")
-        out: dict[str, Any] = {"argv": list(argv)}
+            raise ValueError("`command` and `env` go with `image` and without `spec_digest`")
+        if command is None or isinstance(command, (str, bytes)) or not command or not all(isinstance(a, str) for a in command):
+            raise ValueError("`command` must be the command the replica runs, as a sequence of strings")
+        out: dict[str, Any] = {"command": list(command)}
         if env is not None:
             if not isinstance(env, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
                 raise ValueError("`env` must map names to string values")
@@ -1373,8 +1380,8 @@ class Client(WorkflowsMixin):
 
     @staticmethod
     def _require_public_function_pool(pool: FunctionPool) -> FunctionPool:
-        if pool.next_revision is None or pool.revisions is None:
-            raise ValueError("public function pool response missing 'next_revision' or 'revisions'")
+        if pool.revisions is None:
+            raise ValueError("public function pool response missing 'revisions'")
         return pool
 
     @staticmethod
@@ -1405,31 +1412,17 @@ class Client(WorkflowsMixin):
             raise TransportError("expected JSON object from GET /v1/functions/<name>")
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
-    def get_function_status(self, name: str, *, tenant_id: int | None = None) -> FunctionStatus:
-        """Fetch per-revision replica counts and last queue sample (`GET /v1/functions/<name>/status`)."""
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(
-            f"/v1/functions/{seg}/status", tenant_id, allow_zero=True
-        )
-        resp = self._request("GET", path)
-        parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/functions/<name>/status")
-        return FunctionStatus.from_dict(parsed)
-
     def update_function(
         self,
         name: str,
         *,
         image: str | None = _UNSET,
         spec_digest: str | None = _UNSET,
-        argv: Sequence[str] | None = None,
+        command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
-        queue_object_id: int | None = None,
         expected_revision: int | None = None,
-        shape_class: int | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
+        vcpus: float | None = None,
+        ram_mib: int | None = None,
         tier: str | JobTier | None = None,
         target_concurrency: int | None = None,
         max_concurrency: int | None = None,
@@ -1440,19 +1433,21 @@ class Client(WorkflowsMixin):
         scaledown_window_ms: int | None = None,
         stale_after_ms: int | None = None,
         queue_age_target_ms: int | None = _UNSET,
+        max_queued: int | None = _UNSET,
         tenant_id: int | None = None,
     ) -> FunctionPool:
         """Atomically patch a function pool (`PATCH /v1/functions/<name>[?tenant_id=...]`).
 
-        Pass ``image=None``, ``spec_digest=None``, or ``queue_age_target_ms=None`` to explicitly
-        clear those optional fields with JSON ``null``. Raises ``RevisionConflictError`` on HTTP 409
-        when ``expected_revision`` does not match the server's next revision.
+        Pass ``image=None``, ``spec_digest=None``, ``queue_age_target_ms=None``, or
+        ``max_queued=None`` to explicitly clear those optional fields with JSON ``null``.
+        Raises ``RevisionConflictError`` on HTTP 409 when ``expected_revision`` does not
+        match the server's current revision.
         """
         seg = validate_path_segment(name, "name")
         path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
 
         payload: dict[str, Any] = self._inline_function_spec(
-            None if image is _UNSET else image, None if spec_digest is _UNSET else spec_digest, argv, env
+            None if image is _UNSET else image, None if spec_digest is _UNSET else spec_digest, command, env
         )
         if image is not _UNSET:
             payload["image"] = (
@@ -1464,20 +1459,16 @@ class Client(WorkflowsMixin):
                 if spec_digest is None
                 else self._validate_non_empty_no_ctrl(spec_digest, "spec_digest")
             )
-        if queue_object_id is not None:
-            payload["queue_object_id"] = self._validate_u64(
-                queue_object_id, "queue_object_id", non_zero=True
-            )
         if expected_revision is not None:
             payload["expected_revision"] = self._validate_u64(
                 expected_revision, "expected_revision"
             )
-        if shape_class is not None:
-            payload["shape_class"] = self._validate_u32(shape_class, "shape_class")
-        if cpu_millis is not None:
-            payload["cpu_millis"] = self._validate_u32(cpu_millis, "cpu_millis", non_zero=True)
-        if memory_mib is not None:
-            payload["memory_mib"] = self._validate_u32(memory_mib, "memory_mib", non_zero=True)
+        if vcpus is not None:
+            if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or float(vcpus) <= 0:
+                raise ValueError(f"vcpus must be a positive number, got {vcpus!r}")
+            payload["vcpus"] = float(vcpus)
+        if ram_mib is not None:
+            payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
         if tier is not None:
             payload["tier"] = JobTier.coerce(tier).value
         if target_concurrency is not None:
@@ -1525,6 +1516,12 @@ class Client(WorkflowsMixin):
                 None
                 if queue_age_target_ms is None
                 else self._validate_u64(queue_age_target_ms, "queue_age_target_ms", non_zero=True)
+            )
+        if max_queued is not _UNSET:
+            payload["max_queued"] = (
+                None
+                if max_queued is None
+                else self._validate_u64(max_queued, "max_queued", non_zero=True)
             )
 
         resp = self._request("PATCH", path, json_body=payload, idempotent=False)
@@ -1609,7 +1606,7 @@ class Client(WorkflowsMixin):
         return DeleteFunctionPoolResponse.from_dict(parsed)
 
     # ------------------------------------------------------------------
-    # Cron Triggers (`/v1/triggers/cron*`, `/v1/internal/triggers/cron`)
+    # Cron Triggers (`/v1/triggers/cron*`, `/internal/v1/triggers/cron`)
     # ------------------------------------------------------------------
 
     def create_cron_trigger(
@@ -1620,6 +1617,7 @@ class Client(WorkflowsMixin):
         target_function: str | None = None,
         target_image: str | None = None,
         spec_digest: str | None = None,
+        command: Sequence[str] | None = None,
         at_least_once: bool | None = None,
         cancel_existing_run: bool | None = None,
         enabled: bool | None = None,
@@ -1649,6 +1647,10 @@ class Client(WorkflowsMixin):
             payload["spec_digest"] = self._validate_non_empty_no_ctrl(
                 spec_digest, "spec_digest", max_len=MAX_CRON_TARGET_LEN
             )
+        if command is not None:
+            if isinstance(command, (str, bytes)) or not command or not all(isinstance(c, str) for c in command):
+                raise ValueError("`command` must be a non-empty sequence of strings")
+            payload["command"] = list(command)
         if at_least_once is not None:
             if not isinstance(at_least_once, bool):
                 raise ValueError("at_least_once must be a bool")
@@ -1679,19 +1681,19 @@ class Client(WorkflowsMixin):
             raise TransportError("expected JSON object from GET /v1/triggers/cron")
         return CronTriggerList.from_dict(parsed)
 
-    def get_cron_trigger(self, name: str, *, tenant_id: int | None = None) -> CronTrigger:
-        """Fetch one cron trigger (`GET /v1/triggers/cron/<name>[?tenant_id=...]`)."""
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+    def get_cron_trigger(self, trigger_id: str, *, tenant_id: int | None = None) -> CronTrigger:
+        """Fetch one cron trigger (`GET /v1/triggers/cron/<id>[?tenant_id=...]`)."""
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
         resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from GET /v1/triggers/cron/<id>")
         return CronTrigger.from_dict(parsed)
 
     def update_cron_trigger(
         self,
-        name: str,
+        trigger_id: str,
         *,
         expr: str | None = None,
         target_function: str | None = _UNSET,
@@ -1702,13 +1704,13 @@ class Client(WorkflowsMixin):
         enabled: bool | None = None,
         tenant_id: int | None = None,
     ) -> CronTrigger:
-        """Atomically patch a cron trigger (`PATCH /v1/triggers/cron/<name>[?tenant_id=...]`).
+        """Atomically patch a cron trigger (`PATCH /v1/triggers/cron/<id>[?tenant_id=...]`).
 
         Pass ``target_function=None``, ``target_image=None``, or ``spec_digest=None`` to explicitly
         clear those optional fields with JSON ``null``.
         """
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
 
         payload: dict[str, Any] = {}
         if expr is not None:
@@ -1753,22 +1755,22 @@ class Client(WorkflowsMixin):
         resp = self._request("PATCH", path, json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from PATCH /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from PATCH /v1/triggers/cron/<id>")
         return CronTrigger.from_dict(parsed)
 
     def delete_cron_trigger(
         self,
-        name: str,
+        trigger_id: str,
         *,
         tenant_id: int | None = None,
     ) -> DeleteCronTriggerResponse:
-        """Delete a cron trigger (`DELETE /v1/triggers/cron/<name>[?tenant_id=...]`)."""
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        """Delete a cron trigger (`DELETE /v1/triggers/cron/<id>[?tenant_id=...]`)."""
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
         resp = self._request("DELETE", path, idempotent=True)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<id>")
         return DeleteCronTriggerResponse.from_dict(parsed)
 
     # ------------------------------------------------------------------
@@ -1876,23 +1878,16 @@ class Client(WorkflowsMixin):
         self,
         job_id: str,
         port: int,
-        tunnel_id: str,
-        from_generation: int,
     ) -> TunnelInfo:
         """Rotate a tunnel's token (`POST /v1/sandboxes/<id>/tunnels/<port>/rotate`)."""
         jid = validate_job_id(job_id)
         validated_port = validate_tunnel_port(port)
-        tid = validate_tunnel_id(tunnel_id)
-        gen = self._validate_u64(from_generation, "from_generation", non_zero=True)
-        if gen >= 0xFFFF_FFFF_FFFF_FFFF:
-            raise ValueError("from_generation must be < 2^64 - 1")
         path = f"/v1/sandboxes/{jid}/tunnels/{validated_port}/rotate"
         resp = self._request(
             "POST",
             path,
-            json_body={"tunnel_id": tid, "from_generation": gen},
-            idempotent=True,
-            retry_on_fresh=True,
+            json_body={},
+            idempotent=False,
         )
         if resp.status != 200:
             raise TransportError(
@@ -1907,14 +1902,6 @@ class Client(WorkflowsMixin):
         if info.port != validated_port:
             raise ValueError(
                 f"tunnel rotate response port {info.port} does not match requested port {validated_port}"
-            )
-        if info.tunnel_id != tid:
-            raise ValueError(
-                f"tunnel rotate response tunnel_id {info.tunnel_id!r} does not match requested {tid!r}"
-            )
-        if info.generation != gen + 1:
-            raise ValueError(
-                f"tunnel rotate response generation {info.generation} expected {gen + 1}"
             )
         return info
 

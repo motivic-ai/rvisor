@@ -271,7 +271,7 @@ class BareRuntimeTests(unittest.TestCase):
         # Functions still refuse vivid; workflows now accept vivid (canonical validation).
         for rt in ("vivid", JobRuntime.VIVID):
             with self.assertRaises(ValueError):
-                client.create_function("fn-vivid", 10, image="img", runtime=rt)
+                client.create_function("fn-vivid", image="img", runtime=rt)
 
 
 if __name__ == "__main__":

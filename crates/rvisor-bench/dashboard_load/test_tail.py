@@ -99,7 +99,7 @@ class _BoundedChatterRing:
 
 
 class _FakeOutputServer:
-    """In-process HTTP/1.1 keep-alive fake for GET /v1/sandboxes/<id>/output."""
+    """In-process HTTP/1.1 keep-alive fake for GET /v1/sandboxes/<id>/logs."""
 
     def __init__(
         self,
@@ -143,7 +143,7 @@ class _FakeOutputServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
-                expected_path = f"{parent.base_path}/v1/sandboxes/{parent.job_id}/output"
+                expected_path = f"{parent.base_path}/v1/sandboxes/{parent.job_id}/logs"
                 if parsed.path != expected_path:
                     self._send_text(404, "Not Found", "error=not_found\nmessage=unknown route\n")
                     return
@@ -752,7 +752,7 @@ class OutputTailerTests(unittest.TestCase):
             paths = [c["path"] for c in srv.calls]
         self.assertEqual(complete["failed_by_kind"], {})
         self.assertEqual(complete["bytes"], ring.end)
-        self.assertTrue(paths and all(p.startswith("/base/v1/sandboxes/job-0000000000000001/output?offset=") for p in paths), paths)
+        self.assertTrue(paths and all(p.startswith("/base/v1/sandboxes/job-0000000000000001/logs?offset=") for p in paths), paths)
 
     def test_a_signal_after_the_end_record_does_not_change_the_exit_status(self) -> None:
         ring = _BoundedChatterRing(ring_bytes=65_536)

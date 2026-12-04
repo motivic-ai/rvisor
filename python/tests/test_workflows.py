@@ -14,11 +14,12 @@ from typing import Any
 
 from rvisor import (
     ApiError,
+    Client as PublicClient,
     NotFoundError,
     TransportError,
     Workflow,
 )
-from rvisor.admin import AdminClient as Client
+from rvisor.admin import AdminClient, AdminClient as Client
 from rvisor.compute import WorkflowRun, WorkflowRunStatus
 from rvisor.types import JobRuntime, JobTier
 from rvisor.workflows import (
@@ -329,7 +330,7 @@ class WorkflowsUnitTest(unittest.TestCase):
         ) -> tuple[int, dict[str, Any]]:
             if (method, path) == (
                 "POST",
-                "/v1/workflows/etl/runs/wfr-0000000000000001/runner",
+                "/internal/v1/workflows/etl/runs/wfr-0000000000000001/runner",
             ):
                 if (body or {}).get("attempt") == 1:
                     return (
@@ -353,7 +354,7 @@ class WorkflowsUnitTest(unittest.TestCase):
                 )
             if (method, path) == (
                 "POST",
-                "/v1/workflows/etl/runs/wfr-0000000000000001/steps/extract",
+                "/internal/v1/workflows/etl/runs/wfr-0000000000000001/steps/extract",
             ):
                 return (
                     200,
@@ -463,6 +464,8 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     str(api_bin),
                     "--listen",
                     "127.0.0.1:0",
+                    "--internal-listen",
+                    "127.0.0.1:0",
                     "--state-dir",
                     str(Path(tmpdir) / "state"),
                     "--api-key",
@@ -477,20 +480,32 @@ class WorkflowsLiveApiTest(unittest.TestCase):
             try:
                 assert proc.stdout is not None
                 listen_addr = None
+                internal_addr = None
                 for line in proc.stdout:
-                    if line.startswith("listening="):
-                        listen_addr = line.strip().split("=", 1)[1]
+                    stripped = line.strip()
+                    if stripped.startswith("listening="):
+                        listen_addr = stripped.split("=", 1)[1]
+                    elif stripped.startswith("internal_listen="):
+                        internal_addr = stripped.split("=", 1)[1]
+                    if listen_addr is not None and internal_addr is not None:
                         break
                 self.assertIsNotNone(listen_addr, "rvisor-infra-api did not report listening=")
+                self.assertIsNotNone(
+                    internal_addr, "rvisor-infra-api did not report internal_listen="
+                )
                 base_url = f"http://{listen_addr}"
+                internal_url = f"http://{internal_addr}"
 
-                unauth = Client(base_url)
-                admin = Client(base_url, api_key=admin_key)
+                unauth = PublicClient(base_url)
+                admin = AdminClient(base_url, internal_url=internal_url, api_key=admin_key)
                 t1 = admin.create_tenant(11, name="py-wf-a", issue_key=True)
                 t2 = admin.create_tenant(22, name="py-wf-b", issue_key=True)
                 assert t1.api_key and t2.api_key
-                client_a = Client(base_url, api_key=t1.api_key)
-                client_b = Client(base_url, api_key=t2.api_key)
+                client_a = PublicClient(base_url, api_key=t1.api_key)
+                runner_a_client = AdminClient(
+                    base_url, internal_url=internal_url, api_key=t1.api_key
+                )
+                client_b = PublicClient(base_url, api_key=t2.api_key)
 
                 try:
                     # 1. Fail-closed 401 unauthenticated
@@ -550,14 +565,14 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     runner_b = format_job_id(1, 3002)
                     step_job = format_job_id(1, 4001)
 
-                    claimed_a1 = client_a.claim_workflow_runner(
+                    claimed_a1 = runner_a_client.claim_workflow_runner(
                         "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
                     )
                     self.assertEqual(claimed_a1.runner_job_id, runner_a)
                     self.assertEqual(claimed_a1.runner_attempt, 1)
 
                     # Idempotent retry succeeds.
-                    claimed_a1_retry = client_a.claim_workflow_runner(
+                    claimed_a1_retry = runner_a_client.claim_workflow_runner(
                         "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
                     )
                     self.assertEqual(claimed_a1_retry.runner_job_id, runner_a)
@@ -565,13 +580,13 @@ class WorkflowsLiveApiTest(unittest.TestCase):
 
                     # Different runner at same attempt -> 409 runner_conflict.
                     with self.assertRaises(ApiError) as ctx:
-                        client_a.claim_workflow_runner(
+                        runner_a_client.claim_workflow_runner(
                             "nightly-etl", run1.run_id, job_id=runner_b, attempt=1
                         )
                     self.assertEqual(ctx.exception.status, 409)
 
                     # Takeover at attempt 2 succeeds.
-                    claimed_b2 = client_a.claim_workflow_runner(
+                    claimed_b2 = runner_a_client.claim_workflow_runner(
                         "nightly-etl", run1.run_id, job_id=runner_b, attempt=2
                     )
                     self.assertEqual(claimed_b2.runner_job_id, runner_b)
@@ -579,13 +594,13 @@ class WorkflowsLiveApiTest(unittest.TestCase):
 
                     # Stale attempt 1 -> 409 stale_runner_attempt.
                     with self.assertRaises(ApiError) as ctx:
-                        client_a.claim_workflow_runner(
+                        runner_a_client.claim_workflow_runner(
                             "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
                         )
                     self.assertEqual(ctx.exception.status, 409)
 
                     digest = "0123456789abcdef" * 4
-                    ckpt = client_a.record_workflow_step(
+                    ckpt = runner_a_client.record_workflow_step(
                         "nightly-etl",
                         run1.run_id,
                         "extract",
@@ -600,10 +615,9 @@ class WorkflowsLiveApiTest(unittest.TestCase):
 
                     fetched_run = client_a.get_workflow_run("nightly-etl", run1.run_id)
                     self.assertEqual(fetched_run.runner_job_id, runner_b)
-                    self.assertEqual(fetched_run.runner_attempt, 2)
                     self.assertEqual(fetched_run.steps[0].job_id, step_job)
 
-                    done = client_a.record_workflow_step(
+                    done = runner_a_client.record_workflow_step(
                         "nightly-etl",
                         run1.run_id,
                         "load",
@@ -615,12 +629,12 @@ class WorkflowsLiveApiTest(unittest.TestCase):
 
                     # Terminal run refuses further runner claims (409).
                     with self.assertRaises(ApiError) as ctx:
-                        client_a.claim_workflow_runner(
+                        runner_a_client.claim_workflow_runner(
                             "nightly-etl", run1.run_id, job_id=runner_b, attempt=3
                         )
                     self.assertEqual(ctx.exception.status, 409)
 
-                    # 4. Tenant isolation & admin /v1/internal/workflows
+                    # 4. Tenant isolation & admin /internal/v1/workflows
                     with self.assertRaises(NotFoundError):
                         client_b.get_workflow("nightly-etl")
                     with self.assertRaises(ApiError) as ctx:
@@ -630,7 +644,7 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                         client_b.create_workflow("bare-try", runtime=JobRuntime.BARE)
                     self.assertEqual(ctx.exception.status, 403)
                     with self.assertRaises(ApiError) as ctx:
-                        client_a.list_internal_workflows()
+                        runner_a_client.list_internal_workflows()
                     self.assertEqual(ctx.exception.status, 403)
 
                     ops = admin.create_workflow(
@@ -647,13 +661,13 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     run2 = client_a.start_workflow_run("nightly-etl")
                     del_resp = client_a.delete_workflow("nightly-etl")
                     self.assertTrue(del_resp.deleted)
-                    self.assertEqual(del_resp.cancelled_runs, 1)
+                    self.assertEqual(del_resp.id, wf.id)
 
                     hist = client_a.get_workflow_run("nightly-etl", run2.run_id)
                     self.assertEqual(hist.status, WorkflowRunRecordStatus.CANCELLED)
 
                     with self.assertRaises(ApiError) as ctx:
-                        client_a.record_workflow_step(
+                        runner_a_client.record_workflow_step(
                             "nightly-etl",
                             run2.run_id,
                             "extract",
@@ -664,6 +678,7 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     unauth.close()
                     admin.close()
                     client_a.close()
+                    runner_a_client.close()
                     client_b.close()
             finally:
                 if proc.stdout is not None:

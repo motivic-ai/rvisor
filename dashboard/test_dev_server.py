@@ -221,7 +221,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization")
                 received.append(("GET", self.path, auth))
-                if self.path == "/v1/workers":
+                if self.path == "/internal/v1/workers":
                     body = json.dumps(
                         {"error": "forbidden", "message": "tenant cannot list workers"}
                     ).encode("utf-8")
@@ -293,7 +293,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                     )
 
                     # 403 from upstream passed through without leaking key
-                    status, _, data = _request(proxy_port, "GET", "/v1/workers")
+                    status, _, data = _request(proxy_port, "GET", "/internal/v1/workers")
                     self.assertEqual(status, 403)
                     self.assertNotIn(secret_key.encode("utf-8"), data)
 
@@ -367,8 +367,10 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(detail_data.decode("utf-8"))["job_id"], first_id)
 
-                status, _, _ = _request(port, "HEAD", "/v1/workers")
+                status, _, _ = _request(port, "HEAD", "/internal/v1/workers")
                 self.assertEqual(status, 200)
+                status, _, _ = _request(port, "GET", "/v1/workers")
+                self.assertEqual(status, 404)
 
                 status, _, _ = _request(port, "GET", "/v1/quotas")
                 self.assertEqual(status, 200)

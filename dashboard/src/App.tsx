@@ -432,9 +432,9 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           void fetchSandboxDetail(activeId);
         }
       } else if (view === 'workers') {
-        const res = await fetchJsonWithBytes('/v1/workers', controller.signal);
+        const res = await fetchJsonWithBytes('/internal/v1/workers', controller.signal);
         if (!isCurrent() || res.aborted) return;
-        if (res.status === 403) {
+        if (res.status === 403 || res.status === 404) {
           setWorkersForbidden(true);
           setWorkersData(null);
           const applied = epochNow();
@@ -443,10 +443,15 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
             received: res.received,
             applied,
             bytes: res.bytes,
-            status: 403,
+            status: res.status,
           });
           schedulePaintStamp(null, rec);
-          statusStore.setOk('Workers: not permitted (403) — tenant key scope', '');
+          statusStore.setOk(
+            res.status === 404
+              ? 'Workers: unavailable (404) — internal listener only'
+              : 'Workers: not permitted (403) — tenant key scope',
+            '',
+          );
           return;
         }
         if (!res.ok || !res.buf) {
@@ -493,11 +498,15 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         }
 
         const parsedObj = parseJsonObject(res.buf);
-        if (!parsedObj || !Array.isArray(parsedObj.quotas)) {
+        let parsed: QuotasResponse;
+        if (parsedObj && Array.isArray(parsedObj.quotas)) {
+          parsed = parsedObj as unknown as QuotasResponse;
+        } else if (parsedObj && typeof parsedObj.workspace_id === 'string') {
+          parsed = { quotas: [parsedObj as unknown as QuotasResponse['quotas'][number]] };
+        } else {
           recordErrorPoll(res, 'invalid JSON');
           return;
         }
-        const parsed = parsedObj as unknown as QuotasResponse;
         setQuotasData(parsed);
         const readMs = Date.now();
         lastGoodReadMsRef.current.quotas = readMs;

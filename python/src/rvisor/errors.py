@@ -60,9 +60,9 @@ class RevisionConflictError(ApiError):
         *,
         code: str | None = "revision_conflict",
         body: str | None = None,
-        next_revision: int | None = None,
+        current_revision: int | None = None,
     ) -> None:
-        self.next_revision = next_revision
+        self.current_revision = current_revision
         super().__init__(status, message, code=code, body=body)
 
 

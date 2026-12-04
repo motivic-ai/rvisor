@@ -14,7 +14,8 @@ import unittest
 from typing import Any
 
 import rvisor
-from rvisor import Client, Sandbox, TransportError
+from rvisor import Client, Sandbox
+from rvisor.admin import AdminClient, TransportError
 from rvisor.errors import UnsupportedOperationError
 from rvisor.types import (
     AttachTargetKind,
@@ -93,11 +94,11 @@ class Phase2VersionTests(unittest.TestCase):
         self.assertEqual(BINARY_VERSION, 1)
         self.assertEqual(BINARY_VERSION_TAG, "v1")
         self.assertEqual(X_RVISOR_BINARY_VERSION_HEADER, "X-Rvisor-Binary-Version")
-        self.assertEqual(VERSION_ENDPOINT_PATH, "/v1/version")
+        self.assertEqual(VERSION_ENDPOINT_PATH, "/internal/v1/version")
         self.assertEqual(BINARY_VERSION_TAG, "v1")
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, dict[str, str], str]:
-            if rec["method"] == "GET" and rec["path"] == "/v1/version":
+            if rec["method"] == "GET" and rec["path"] == "/internal/v1/version":
                 return (
                     200,
                     "application/json",
@@ -114,7 +115,7 @@ class Phase2VersionTests(unittest.TestCase):
             return (404, "application/json", {}, json.dumps({"error": "not_found"}))
 
         with _MockApiServer(handler) as srv:
-            with Client(srv.url, keep_alive=False) as client:
+            with AdminClient(srv.url, keep_alive=False) as client:
                 info = client.version()
                 self.assertIsInstance(info, VersionInfo)
                 self.assertEqual(info.binary_version, 1)
@@ -130,7 +131,7 @@ class Phase2VersionTests(unittest.TestCase):
         with _MockApiServer(
             lambda _rec: (200, "text/plain; charset=utf-8", {"X-Rvisor-Binary-Version": "v3"}, "v3\n")
         ) as srv:
-            with Client(srv.url, keep_alive=False) as client:
+            with AdminClient(srv.url, keep_alive=False) as client:
                 info = client.version()
                 self.assertEqual(info.binary_version, 3)
                 self.assertEqual(info.binary_version_tag, "v3")
@@ -140,7 +141,7 @@ class Phase2VersionTests(unittest.TestCase):
         with _MockApiServer(
             lambda _rec: (200, "text/plain; charset=utf-8", {}, "not-a-version\n")
         ) as srv:
-            with Client(srv.url, keep_alive=False) as client:
+            with AdminClient(srv.url, keep_alive=False) as client:
                 with self.assertRaises(TransportError):
                     client.version()
 
@@ -279,10 +280,10 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                         constraints=SchedulingConstraints(region="us-west"),
                         region="eu-west",
                     )
-                with self.assertRaises(ValueError):
-                    client.create_sandbox(cpu_millis=1000, region="us-west")
-                with self.assertRaises(ValueError):
-                    client.create_sandbox(memory_mib=512, vcpus=0.5)
+                with self.assertRaises(TypeError):
+                    client.create_sandbox(cpu_millis=1000, region="us-west")  # type: ignore[call-arg]
+                with self.assertRaises(TypeError):
+                    client.create_sandbox(memory_mib=512, vcpus=0.5)  # type: ignore[call-arg]
 
             self.assertEqual(len(srv.recorded), 2)
             for rec in srv.recorded:

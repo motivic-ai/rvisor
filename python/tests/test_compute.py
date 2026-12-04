@@ -147,7 +147,7 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
             per_request_router=True,
             drain_timeout=15.0,
             scale_from_zero=ScaleFromZeroConfig(hold_timeout_ms=5_000, max_held_requests=128),
-            auth=AuthMode.BEARER_TOKEN,
+            auth=AuthMode.TOKEN,
             min_replicas=0,
             max_replicas=8,
         )
@@ -162,7 +162,7 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
         self.assertEqual(d["balancing"]["key_source"], "header:x-tenant-key")
         self.assertEqual(d["balancing"]["load_factor_pct"], 125)
         self.assertEqual(d["exposure_mode"], "shared_proxy")
-        self.assertEqual(d["auth_mode"], "bearer_token")
+        self.assertEqual(d["auth"], "token")
         self.assertEqual(d["drain_timeout_ms"], 15_000)
         self.assertEqual(d["scale_from_zero"]["hold_timeout_ms"], 5_000)
 

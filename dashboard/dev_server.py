@@ -171,6 +171,7 @@ class DashboardServer(ThreadingHTTPServer):
         *,
         static_dir: Path = DIST_DIR,
         api_url: str | None = None,
+        internal_url: str | None = None,
         api_key: str | None = None,
         synthetic: SyntheticDataset | None = None,
         quiet: bool = False,
@@ -184,6 +185,8 @@ class DashboardServer(ThreadingHTTPServer):
         self.static_dir = static_dir.resolve()
         self.api_parsed = parse_api_url(api_url) if api_url is not None else None
         self.api_url = api_url.strip().rstrip("/") if api_url is not None else None
+        self.internal_parsed = parse_api_url(internal_url) if internal_url is not None else None
+        self.internal_url = internal_url.strip().rstrip("/") if internal_url is not None else None
         self.api_key = api_key
         self.synthetic = synthetic
         self.quiet = quiet
@@ -256,7 +259,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         raw_path = parsed.path
         decoded_path = urllib.parse.unquote(raw_path)
-        is_api = decoded_path == "/v1" or decoded_path.startswith("/v1/")
+        is_api = (
+            decoded_path == "/v1"
+            or decoded_path.startswith("/v1/")
+            or decoded_path == "/internal/v1"
+            or decoded_path.startswith("/internal/v1/")
+        )
 
         if _has_control_chars(decoded_path) or _has_control_chars(parsed.query):
             if is_api:
@@ -337,7 +345,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             status, body = ds.render_sandbox_detail_json(id_str)
             self._send_bytes(status, "application/json", body, head_only=head_only)
             return
-        if path == "/v1/workers":
+        if path == "/internal/v1/workers":
             body = ds.render_workers_json()
             self._send_bytes(200, "application/json", body, head_only=head_only)
             return
@@ -355,7 +363,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_proxy_api(self, path: str, query: str, *, head_only: bool) -> None:
-        api_parsed = self.server.api_parsed
+        is_internal = path == "/internal/v1" or path.startswith("/internal/v1/")
+        api_parsed = (
+            self.server.internal_parsed or self.server.api_parsed
+            if is_internal
+            else self.server.api_parsed
+        )
         if api_parsed is None or api_parsed.hostname is None:
             self._send_bytes(
                 503,
@@ -533,6 +546,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=0, help="Bind port (default: 0 for ephemeral)")
     p.add_argument(
+        "--api-url",
+        default=None,
+        help="Upstream control-plane API URL (defaults to RVISOR_API_URL)",
+    )
+    p.add_argument(
+        "--internal-url",
+        default=None,
+        help="Optional upstream internal control-plane URL for /internal/v1/* (defaults to RVISOR_INTERNAL_URL or --api-url)",
+    )
+    p.add_argument(
         "--synthetic",
         type=int,
         default=None,
@@ -580,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
 
     synthetic: SyntheticDataset | None = None
     api_url: str | None = None
+    internal_url: str | None = None
     api_key: str | None = None
 
     if args.synthetic is not None:
@@ -590,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
             shard_count=args.shards,
         )
     else:
-        raw_api_url = os.environ.get("RVISOR_API_URL")
+        raw_api_url = args.api_url or os.environ.get("RVISOR_API_URL")
         if not raw_api_url:
             sys.stderr.write(
                 "error: RVISOR_API_URL must be set to an http:// or https:// URL with a host\n"
@@ -602,6 +626,14 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"error: {exc}\n")
             return 2
         api_url = raw_api_url
+        raw_internal_url = args.internal_url or os.environ.get("RVISOR_INTERNAL_URL")
+        if raw_internal_url:
+            try:
+                parse_api_url(raw_internal_url)
+            except ValueError as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                return 2
+            internal_url = raw_internal_url
         api_key = load_api_key()
 
     if not args.quiet and (not DIST_DIR.is_dir() or not (DIST_DIR / "index.html").is_file()):
@@ -614,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
         (args.host, args.port),
         static_dir=DIST_DIR,
         api_url=api_url,
+        internal_url=internal_url,
         api_key=api_key,
         synthetic=synthetic,
         quiet=args.quiet,

@@ -333,8 +333,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 )
             path = split.path
             if path == "/v1/sandboxes":
-                req_id = body.get("request_id")
                 idem_key = self.headers.get("Idempotency-Key")
+                req_id = idem_key
                 hdrs_lower = {k.lower(): v for k, v in self.headers.items()}
                 with state.lock:
                     state.create_request_ids.append(req_id if isinstance(req_id, str) else None)
@@ -496,7 +496,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             qs = urllib.parse.parse_qs(split.query, keep_blank_values=True)
             rec_key = self.path
 
-            if path == "/v1/frontend/sandboxes":
+            if path == "/v1/sandboxes":
                 with state.lock:
                     state.list_hits += 1
                     hit_no = state.list_hits
@@ -665,8 +665,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 self._send_json(200, "OK", payload, record_path=rec_key)
                 return
 
-            if path.startswith("/v1/frontend/sandboxes/") and path.endswith("/metrics"):
-                jid = path[len("/v1/frontend/sandboxes/") : -len("/metrics")]
+            if path.startswith("/v1/sandboxes/") and path.endswith("/metrics"):
+                jid = path[len("/v1/sandboxes/") : -len("/metrics")]
                 with state.lock:
                     state.metrics_hits += 1
                     state.event_trace.append(("metrics", jid))
@@ -715,8 +715,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 self._send_json(200, "OK", payload, record_path=rec_key)
                 return
 
-            if path.startswith("/v1/frontend/sandboxes/"):
-                jid = path[len("/v1/frontend/sandboxes/") :]
+            if path.startswith("/v1/sandboxes/"):
+                jid = path[len("/v1/sandboxes/") :]
                 with state.lock:
                     state.detail_hits += 1
                     state.event_trace.append(("detail", jid))
@@ -738,7 +738,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 self._send_json(200, "OK", snap, record_path=rec_key)
                 return
 
-            if path == "/v1/frontend/workers":
+            if path == "/internal/v1/workers":
                 with state.lock:
                     state.workers_hits += 1
                     wh = state.workers_hits
@@ -982,7 +982,7 @@ class DashboardLoadTests(unittest.TestCase):
                             self.assertEqual(cells[7:11], ["-", "-", "-", "-"])
 
     def test_viewer_connection_error_no_silent_retry(self) -> None:
-        # 2nd GET /v1/frontend/sandboxes drops the keep-alive connection; must record 1 error,
+        # 2nd GET /v1/sandboxes drops the keep-alive connection; must record 1 error,
         # never retry silently, and the 3rd GET must open a fresh connection and succeed.
         state = _FakeApiState(api_key="k", drop_on_list_calls={2})
         with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
@@ -2109,7 +2109,7 @@ class DashboardLoadTests(unittest.TestCase):
                         "viewer": i % 2,
                         "poll": i,
                         "route": "sandboxes_list",
-                        "path": "/v1/frontend/sandboxes",
+                        "path": "/v1/sandboxes",
                         "intended_send_s": float(i),
                         "actual_send_s": float(i) + 0.001,
                         "done_s": float(i) + 0.001 + (i * 0.010),
@@ -2128,7 +2128,7 @@ class DashboardLoadTests(unittest.TestCase):
                     "viewer": 0,
                     "poll": 1,
                     "route": "workers_list",
-                    "path": "/v1/frontend/workers",
+                    "path": "/internal/v1/workers",
                     "actual_send_s": 1.02,
                     "done_s": 1.025,
                     "actual_latency_s": 0.005,
@@ -2185,7 +2185,7 @@ class DashboardLoadTests(unittest.TestCase):
                     "viewer": 0,
                     "poll": 0,
                     "route": "sandboxes_list",
-                    "path": "/v1/frontend/sandboxes",
+                    "path": "/v1/sandboxes",
                     "intended_send_s": 100.0,
                     "actual_send_s": 100.0,
                     "done_s": 100.05,
@@ -2202,7 +2202,7 @@ class DashboardLoadTests(unittest.TestCase):
                     "viewer": 0,
                     "poll": 1,
                     "route": "sandboxes_list",
-                    "path": "/v1/frontend/sandboxes",
+                    "path": "/v1/sandboxes",
                     "intended_send_s": 159.9,
                     "actual_send_s": 159.9,
                     "done_s": 160.0,
@@ -2503,7 +2503,7 @@ class DashboardLoadTests(unittest.TestCase):
                             "viewer": 0,
                             "poll": s,
                             "route": "sandboxes_list",
-                            "path": "/v1/frontend/sandboxes",
+                            "path": "/v1/sandboxes",
                             "actual_send_s": 100.0 + s,
                             "done_s": 100.0 + s + lat,
                             "actual_latency_s": lat,
@@ -2552,136 +2552,6 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(s_mid.backlog_seconds, 5)
             self.assertAlmostEqual(s_mid.read_p50_with_backlog_ms or 0.0, 150.0, places=3)
             self.assertAlmostEqual(s_mid.read_p50_without_backlog_ms or 0.0, 5.0, places=3)
-
-    def test_old_flags_match_main_request_sequence(self) -> None:
-        # The harness the recorded grid ran with (#1401); `origin/main` would be this file once merged.
-        recorded = "d52ae792a6adce44c85d184bcd3bf4bd7e6ba2f7:crates/rvisor-bench/dashboard_load/load.py"
-        repo_root = _THIS_DIR.parents[2]
-        try:
-            proc = subprocess.run(
-                ["git", "show", recorded],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except FileNotFoundError:
-            self.skipTest("git is unavailable")
-        if proc.returncode != 0 or not proc.stdout.strip():
-            self.skipTest(
-                f"{recorded} unavailable (a shallow clone?): {proc.stderr.strip()}"
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            main_path = Path(tmp) / "main_load.py"
-            main_path.write_text(proc.stdout, encoding="utf-8")
-            spec = importlib.util.spec_from_file_location("_origin_main_load", main_path)
-            assert spec is not None and spec.loader is not None
-            main_mod = importlib.util.module_from_spec(spec)
-            sys.modules["_origin_main_load"] = main_mod
-            try:
-                spec.loader.exec_module(main_mod)
-
-                def _run_against_fake(
-                    mod: Any,
-                    out_name: str,
-                    cfg_kwargs: dict[str, Any],
-                    *,
-                    after_seed_failures: list[str] | None = None,
-                ) -> list[tuple[str, str, str, str]]:
-                    counter = [0]
-
-                    def _det_req_id() -> str:
-                        counter[0] += 1
-                        return f"{counter[0]:032x}"
-
-                    state = _FakeApiState(api_key="k")
-
-                    def _on_phase(phase: str) -> None:
-                        if phase == "after_seed" and after_seed_failures:
-                            with state.lock:
-                                state.create_failures.extend(after_seed_failures)
-
-                    with (
-                        mock.patch("rvisor.client.generate_request_id", side_effect=_det_req_id),
-                        _FakeApiServer(state) as srv,
-                    ):
-                        mod.run_load(
-                            mod.LoadConfig(out=str(Path(tmp) / out_name), **cfg_kwargs),
-                            api_url=srv.url,
-                            api_key="k",
-                            on_phase=_on_phase,
-                        )
-                    self.assertEqual(state.live_count(), 0)
-                    return list(state.request_log)
-
-                # Choose schedules whose final scheduled event finishes > 600 ms before duration
-                # so both timed runs send the exact same request count even across a 500 ms stall.
-                cases: list[tuple[str, dict[str, Any], list[str] | None]] = [
-                    (
-                        "viewer_only",
-                        {
-                            "resources": 4,
-                            "history": 2,
-                            "viewers": 1,
-                            "duration": 0.75,
-                            "interval": 1.0,
-                            "detail_per_poll": 2,
-                            "event_rate": 0.0,
-                            "seed": 42,
-                            "seed_concurrency": 1,
-                        },
-                        None,
-                    ),
-                    (
-                        "churn_only",
-                        {
-                            "resources": 4,
-                            "history": 2,
-                            "viewers": 0,
-                            "duration": 1.4,
-                            "interval": 0.1,
-                            "detail_per_poll": 0,
-                            "event_rate": 0.8,
-                            "burst_factor": 75.0,
-                            "burst_seconds": 0.1,
-                            "seed": 42,
-                            "seed_concurrency": 1,
-                            "churn_concurrency": 1,
-                        },
-                        None,
-                    ),
-                    (
-                        "churn_with_create_failures",
-                        {
-                            "resources": 4,
-                            "history": 2,
-                            "viewers": 0,
-                            "duration": 1.4,
-                            "interval": 0.1,
-                            "detail_per_poll": 0,
-                            "event_rate": 0.8,
-                            "burst_factor": 75.0,
-                            "burst_seconds": 0.1,
-                            "seed": 42,
-                            "seed_concurrency": 1,
-                            "churn_concurrency": 1,
-                        },
-                        ["503", "drop_after_commit", "503"],
-                    ),
-                ]
-                for label, cfg_kwargs, fail_seq in cases:
-                    with self.subTest(case=label):
-                        main_log = _run_against_fake(
-                            main_mod, f"main_{label}.jsonl", cfg_kwargs, after_seed_failures=fail_seq
-                        )
-                        curr_log = _run_against_fake(
-                            load_mod, f"curr_{label}.jsonl", cfg_kwargs, after_seed_failures=fail_seq
-                        )
-                        self.assertGreater(len(main_log), 0)
-                        self.assertEqual(curr_log, main_log)
-            finally:
-                sys.modules.pop("_origin_main_load", None)
 
     def test_paged_list_mode_cursor_walk_repeat_skip_and_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

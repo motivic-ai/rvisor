@@ -29,6 +29,7 @@ from rvisor import (
     Queue,
     workflow_runner,
 )
+from rvisor.ids import format_workspace_id
 from rvisor.workflow_deploy import DeployedWorkflow, WorkflowRunError, deploy_workflow
 from rvisor.workflows import WorkflowRunRecordStatus, WorkflowStepStatus
 
@@ -113,21 +114,16 @@ class _MockWorkflowApiServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
                 with server_ref._lock:
-                    if path == "/v1/frontend/quotas":
+                    if path == "/v1/quotas":
                         self._send(
                             200,
                             {
-                                "quotas": [
-                                    {
-                                        "tenant_id": TENANT,
-                                        "max_sandboxes": 100,
-                                        "active_sandboxes": 0,
-                                        "max_cpu_millis": 100_000,
-                                        "active_cpu_millis": 0,
-                                        "max_memory_mib": 100_000,
-                                        "active_memory_mib": 0,
-                                    }
-                                ]
+                                "workspace_id": format_workspace_id(TENANT),
+                                "name": "default",
+                                "enabled": True,
+                                "on_demand": {},
+                                "spot": {},
+                                "batch": {},
                             },
                         )
                         return
@@ -139,8 +135,9 @@ class _MockWorkflowApiServer:
                             return
                         self._send(200, fn)
                         return
-                    if path.startswith("/v1/workflows/"):
-                        rest = path.removeprefix("/v1/workflows/").split("/")
+                    if path.startswith("/v1/workflows/") or path.startswith("/internal/v1/workflows/"):
+                        prefix = "/internal/v1/workflows/" if path.startswith("/internal/v1/workflows/") else "/v1/workflows/"
+                        rest = path.removeprefix(prefix).split("/")
                         if len(rest) == 1:
                             wf = server_ref.workflows.get(rest[0])
                             if wf is None:
@@ -168,28 +165,23 @@ class _MockWorkflowApiServer:
                             "tenant_id": TENANT,
                             "name": name,
                             "revision": 1,
-                            "next_revision": 2,
                             "revisions": [],
-                            "active_revision": 1,
                             "image": body.get("image"),
-                            "spec_digest": "a" * 64,
-                            "queue_object_id": int(body["queue_object_id"]),
-                            "shape_class": 0,
                             "min_replicas": int(body.get("min_replicas", 0)),
                             "max_replicas": int(body.get("max_replicas", 4)),
                             "buffer_replicas": 0,
-                            "cpu_millis": int(body.get("cpu_millis", 500)),
-                            "memory_mib": int(body.get("memory_mib", 256)),
+                            "vcpus": float(body.get("vcpus", 0.5)),
+                            "ram_mib": int(body.get("ram_mib", 256)),
                             "target_concurrency": 1,
                             "max_concurrency": int(body.get("max_concurrency", 1)),
                             "scaleup_window_ms": 5000,
                             "scaledown_window_ms": 30000,
                             "stale_after_ms": 60000,
-                            "tier": body.get("tier", "on-demand"),
+                            "tier": body.get("tier", "spot"),
                             "runtime": body.get("runtime", "rvisor"),
                             "created_at_unix_ms": now_ms,
                             "updated_at_unix_ms": now_ms,
-                            "argv": body.get("argv", []),
+                            "command": body.get("command", []),
                             "env": body.get("env", {}),
                         }
                         server_ref.functions[name] = rec
@@ -205,7 +197,7 @@ class _MockWorkflowApiServer:
                             200,
                             {
                                 "revision": fn["revision"],
-                                "queue_object_id": fn["queue_object_id"],
+                                "queue_name": f"fn/{name}/rev/{fn['revision']}",
                                 "ready_replicas": 1,
                                 "starting_replicas": 0,
                                 "valid_for_ms": 60_000,
@@ -232,8 +224,9 @@ class _MockWorkflowApiServer:
                         server_ref.workflows[name] = wf
                         self._send(201, wf)
                         return
-                    if path.startswith("/v1/workflows/"):
-                        rest = path.removeprefix("/v1/workflows/").split("/")
+                    if path.startswith("/v1/workflows/") or path.startswith("/internal/v1/workflows/"):
+                        prefix = "/internal/v1/workflows/" if path.startswith("/internal/v1/workflows/") else "/v1/workflows/"
+                        rest = path.removeprefix(prefix).split("/")
                         wf_name = rest[0]
                         if len(rest) == 2 and rest[1] == "runs":
                             wf = server_ref.workflows.get(wf_name)
@@ -364,9 +357,7 @@ class _MockWorkflowApiServer:
                             self._send(404, {"code": "not_found", "message": "function not found"})
                             return
                         fn["revision"] += 1
-                        fn["next_revision"] = fn["revision"] + 1
-                        fn["active_revision"] = fn["revision"]
-                        for k in ("queue_object_id", "argv", "env"):
+                        for k in ("command", "env"):
                             if k in body:
                                 fn[k] = body[k]
                         fn["updated_at_unix_ms"] = now_ms
@@ -410,7 +401,7 @@ class DeployedWorkflowTests(unittest.TestCase):
         self.addCleanup(self.api_srv.close)
         self.data_srv = _MockRvdtServer()
         self.addCleanup(self.data_srv.close)
-        self.client = Client(self.api_srv.url)
+        self.client = rvisor.admin.AdminClient(self.api_srv.url)
         self.addCleanup(self.client.close)
         self.data = DataClient(self.data_srv.url)
         self.addCleanup(self.data.close)
@@ -423,13 +414,14 @@ class DeployedWorkflowTests(unittest.TestCase):
         fn = self.api_srv.functions[fn_name]
         env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
         env.update(fn["env"])
+        env["RVISOR_FUNCTION_QUEUE"] = f"fn/{fn_name}/rev/{fn['revision']}"
         env.update(
             RVISOR_DATA_URL=self.data_srv.url,
             RVISOR_REPLICA_JOB_ID=job_id,
             PYTHONDONTWRITEBYTECODE="1",
             PYTHONPATH=SDK_ROOT,
         )
-        argv = [sys.executable, *fn["argv"][1:]]
+        argv = [sys.executable, *fn["command"][1:]]
         proc = subprocess.Popen(argv, env=env, cwd=self.tmp, stderr=subprocess.PIPE, text=True)
 
         def reap() -> None:
@@ -569,8 +561,9 @@ print(json.dumps({{
         self._spawn_replica("takeover-wf-s-add-ten", job_id=step2_job)
 
         run_handle = DeployedWorkflow("takeover-wf", client=self.client, data_client=self.data).start(5)
-        runner_env = self.api_srv.functions["takeover-wf-runner"]["env"]
-        q_name = runner_env[workflow_runner.ENV_WORKFLOW_QUEUE]
+        runner_fn = self.api_srv.functions["takeover-wf-runner"]
+        runner_env = runner_fn["env"]
+        q_name = f"fn/takeover-wf-runner/rev/{runner_fn['revision']}"
         queue = Queue(q_name, namespace=NAMESPACE, codec="bytes", data_client=self.data)
         msg = queue.get(timeout=5.0, visibility_timeout=1.0)
         self.assertIsNotNone(msg)

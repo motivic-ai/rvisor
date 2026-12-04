@@ -1,12 +1,16 @@
-"""Operator, admin, registry, and `/v1/frontend/*` / `/v1/internal/*` surface (`rvisor.admin`)."""
+"""Operator, admin, registry, and `/internal/v1/*` surface (`rvisor.admin`)."""
 
 from __future__ import annotations
 
+import json
+import os
+import urllib.parse
 from typing import Any
 
 from .client import Client
-from .errors import TransportError
+from .errors import ConfigurationError, TransportError
 from .registry import RegistryClient
+from .transport import HttpTransport, RawHttpResponse
 from .types import (
     AcmeChallenge,
     AliasBinding,
@@ -18,15 +22,9 @@ from .types import (
     CustomDomainRecord,
     DeleteAliasResponse,
     DeleteIngressRouteResponse,
-    FrontendQuotasResponse,
-    FrontendSandboxItem,
-    FrontendSandboxResponse,
-    FrontendSandboxesResponse,
-    FrontendSandboxesSummary,
-    FrontendWorkersResponse,
-    FrontendWorkersSummary,
     FunctionPoolList,
     FunctionQueueSample,
+    FunctionStatus,
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
@@ -42,7 +40,11 @@ from .types import (
     TenantRecord,
     TierQuotaConfig,
     TierQuotaUsage,
+    VERSION_ENDPOINT_PATH,
+    VersionInfo,
     WorkerInfo,
+    X_RVISOR_BINARY_VERSION_HEADER,
+    validate_cert_id,
     validate_function_name,
     validate_ingress_segment,
     validate_job_id,
@@ -66,81 +68,164 @@ from .workflows import (
 
 
 class AdminClient(Client):
-    """Operator & admin HTTP client for fleet, tenant, ingress, frontend, and internal APIs."""
+    """Operator & admin HTTP client for fleet, tenant, ingress, and `/internal/v1/*` APIs."""
+
+    def __init__(
+        self,
+        url: str | None = None,
+        *,
+        internal_url: str | None = None,
+        api_key: str | None = None,
+        timeout: float = 30.0,
+        pool_size: int = 16,
+        keep_alive: bool = True,
+        rpc_url: str | None = None,
+        rpc_ca_cert: str | None = None,
+        rpc_server_name: str | None = None,
+    ) -> None:
+        super().__init__(
+            url,
+            api_key=api_key,
+            timeout=timeout,
+            pool_size=pool_size,
+            keep_alive=keep_alive,
+            rpc_url=rpc_url,
+            rpc_ca_cert=rpc_ca_cert,
+            rpc_server_name=rpc_server_name,
+        )
+        resolved_internal = (
+            internal_url.strip()
+            if isinstance(internal_url, str) and internal_url.strip()
+            else (
+                os.environ.get("RVISOR_INTERNAL_URL", "").strip()
+                or (url.strip() if isinstance(url, str) and url.strip() else None)
+            )
+        )
+        if resolved_internal and (self._transport is None or resolved_internal.rstrip("/") != self._transport.base_url.rstrip("/")):
+            self._internal_transport: HttpTransport | None = HttpTransport(
+                resolved_internal, timeout=timeout, pool_size=pool_size, keep_alive=keep_alive
+            )
+            self._owns_internal_transport = True
+        else:
+            self._internal_transport = self._transport
+            self._owns_internal_transport = False
+
+    @property
+    def internal_url(self) -> str:
+        if self._internal_transport is not None:
+            return self._internal_transport.base_url
+        return self.base_url
+
+    def close(self) -> None:
+        if getattr(self, "_owns_internal_transport", False) and self._internal_transport is not None:
+            self._internal_transport.close()
+        super().close()
+
+    def _internal_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        idempotent: bool | None = None,
+    ) -> RawHttpResponse:
+        transport = getattr(self, "_internal_transport", None) or self._transport
+        if transport is None:
+            raise ConfigurationError(
+                f"{method} {path} needs an internal HTTP URL (`internal_url` or RVISOR_INTERNAL_URL)"
+            )
+        if transport is self._transport:
+            return self._request(
+                method,
+                path,
+                json_body=json_body,
+                extra_headers=extra_headers,
+                timeout=timeout,
+                idempotent=idempotent,
+            )
+        body_bytes: bytes | None = None
+        has_json = json_body is not None
+        if has_json:
+            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+        headers = self._base_headers(extra=extra_headers, has_json_body=has_json)
+        is_idem = (method.upper() in ("GET", "HEAD", "DELETE", "PUT")) if idempotent is None else idempotent
+        resp = transport.request(
+            method,
+            path,
+            headers=headers,
+            body=body_bytes,
+            timeout=timeout,
+            idempotent=is_idem,
+        )
+        if resp.status >= 400:
+            self._raise_api_error(resp, path=path)
+        return resp
 
     # ------------------------------------------------------------------
-    # Fleet Workers & Read-Only `/v1/frontend/*` Display Views
+    # Internal Version & Fleet Workers (`/internal/v1/*`)
     # ------------------------------------------------------------------
+
+    def version(self) -> VersionInfo:
+        """Call `GET /internal/v1/version` and return server binary version metadata."""
+        resp = self._internal_request("GET", VERSION_ENDPOINT_PATH)
+        raw_hdr = resp.header(X_RVISOR_BINARY_VERSION_HEADER)
+        header_tag = raw_hdr.strip() if raw_hdr and raw_hdr.strip() else None
+        parsed = self._try_parse_json(resp)
+        if isinstance(parsed, dict):
+            try:
+                return VersionInfo.from_dict(parsed, header_tag=header_tag)
+            except ValueError as exc:
+                raise TransportError(f"invalid {VERSION_ENDPOINT_PATH} JSON payload: {exc}") from exc
+        text = self._decode_text(resp).strip()
+        try:
+            return VersionInfo.from_text(text, header_tag=header_tag)
+        except ValueError as exc:
+            raise TransportError(str(exc)) from exc
 
     def list_workers(self) -> list[WorkerInfo]:
-        """List registered workers (`GET /v1/workers`)."""
-        resp = self._request("GET", "/v1/workers")
+        """List registered workers (`GET /internal/v1/workers`)."""
+        resp = self._internal_request("GET", "/internal/v1/workers")
         parsed = self._try_parse_json(resp)
         if isinstance(parsed, dict) and isinstance(parsed.get("workers"), list):
             items = parsed["workers"]
         elif isinstance(parsed, list):
             items = parsed
         else:
-            raise TransportError("expected JSON worker list from GET /v1/workers")
+            raise TransportError("expected JSON worker list from GET /internal/v1/workers")
         return [WorkerInfo.from_dict(item) for item in items]
 
-    def frontend_sandboxes(self) -> FrontendSandboxesResponse:
-        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
-        resp = self._request("GET", "/v1/frontend/sandboxes")
-        parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes")
-        return FrontendSandboxesResponse.from_dict(parsed)
-
-    def frontend_sandbox(self, job_id: str) -> FrontendSandboxResponse:
-        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
-        jid = validate_job_id(job_id)
-        resp = self._request("GET", f"/v1/frontend/sandboxes/{jid}")
-        parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes/<id>")
-        return FrontendSandboxResponse.from_dict(parsed)
-
-    def frontend_workers(self) -> FrontendWorkersResponse:
-        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
-        resp = self._request("GET", "/v1/frontend/workers")
-        parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/frontend/workers")
-        return FrontendWorkersResponse.from_dict(parsed)
-
-    def frontend_quotas(self, *, tenant_id: int | None = None) -> FrontendQuotasResponse:
-        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
-        if tenant_id is not None:
-            tid = self._validate_u64(tenant_id, "tenant_id")
-            path = f"/v1/frontend/quotas?tenant_id={tid}"
-        else:
-            path = "/v1/frontend/quotas"
-        resp = self._request("GET", path)
-        parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/frontend/quotas")
-        return FrontendQuotasResponse.from_dict(parsed)
-
     # ------------------------------------------------------------------
-    # Aliases
+    # Aliases (`/v1/aliases` & `/internal/v1/aliases*`)
     # ------------------------------------------------------------------
 
     def list_aliases(self) -> AliasListResponse:
-        """List alias bindings (`GET /v1/aliases`)."""
+        """List alias bindings for the caller's tenant (`GET /v1/aliases`)."""
         resp = self._request("GET", "/v1/aliases")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /v1/aliases")
         return AliasListResponse.from_dict(parsed)
 
-    def get_alias(self, alias: str) -> AliasBinding:
-        """Inspect one alias binding (`GET /v1/aliases/<alias>`)."""
+    def lookup_alias(self, network_id: int, alias: str) -> AliasBinding:
+        """Resolve one alias on a tenant network (`GET /internal/v1/aliases?network_id=...&alias=...`)."""
+        nid = self._validate_u64(network_id, "network_id")
         seg = validate_path_segment(alias, "alias")
-        resp = self._request("GET", f"/v1/aliases/{seg}")
+        q = urllib.parse.urlencode({"network_id": str(nid), "alias": seg})
+        resp = self._internal_request("GET", f"/internal/v1/aliases?{q}")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/aliases/<alias>")
+            raise TransportError("expected JSON object from GET /internal/v1/aliases")
+        return AliasBinding.from_dict(parsed)
+
+    def get_alias(self, alias: str) -> AliasBinding:
+        """Inspect one alias binding (`GET /internal/v1/aliases/<alias>`)."""
+        seg = validate_path_segment(alias, "alias")
+        resp = self._internal_request("GET", f"/internal/v1/aliases/{seg}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /internal/v1/aliases/<alias>")
         return AliasBinding.from_dict(parsed)
 
     def set_alias(
@@ -150,28 +235,28 @@ class AdminClient(Client):
         *,
         network_id: int | None = None,
     ) -> AliasBinding:
-        """Bind or re-point an alias (`PUT /v1/aliases/<alias>`)."""
+        """Bind or re-point an alias (`PUT /internal/v1/aliases/<alias>`)."""
         seg = validate_path_segment(alias, "alias")
         payload: dict[str, Any] = {"job_id": validate_job_id(job_id)}
         if network_id is not None:
             payload["network_id"] = self._validate_u64(network_id, "network_id")
-        resp = self._request("PUT", f"/v1/aliases/{seg}", json_body=payload, idempotent=True)
+        resp = self._internal_request("PUT", f"/internal/v1/aliases/{seg}", json_body=payload, idempotent=True)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from PUT /v1/aliases/<alias>")
+            raise TransportError("expected JSON object from PUT /internal/v1/aliases/<alias>")
         return AliasBinding.from_dict(parsed)
 
     def delete_alias(self, alias: str) -> DeleteAliasResponse:
-        """Delete an alias binding (`DELETE /v1/aliases/<alias>`)."""
+        """Delete an alias binding (`DELETE /internal/v1/aliases/<alias>`)."""
         seg = validate_path_segment(alias, "alias")
-        resp = self._request("DELETE", f"/v1/aliases/{seg}", idempotent=True)
+        resp = self._internal_request("DELETE", f"/internal/v1/aliases/{seg}", idempotent=True)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from DELETE /v1/aliases/<alias>")
+            raise TransportError("expected JSON object from DELETE /internal/v1/aliases/<alias>")
         return DeleteAliasResponse.from_dict(parsed)
 
     # ------------------------------------------------------------------
-    # Tenants, API Keys & Quotas
+    # Tenants, API Keys & Quotas (`/internal/v1/tenants*`)
     # ------------------------------------------------------------------
 
     def create_tenant(
@@ -184,7 +269,7 @@ class AdminClient(Client):
         issue_key: bool = False,
         api_key: str | None = None,
     ) -> TenantRecord:
-        """Create a tenant (`POST /v1/tenants`, admin-only)."""
+        """Create a tenant (`POST /internal/v1/tenants`, admin-only)."""
         payload: dict[str, Any] = {
             "tenant_id": self._validate_u64(tenant_id, "tenant_id", non_zero=True)
         }
@@ -198,27 +283,27 @@ class AdminClient(Client):
             payload["issue_key"] = True
         if api_key is not None:
             payload["api_key"] = str(api_key)
-        resp = self._request("POST", "/v1/tenants", json_body=payload)
+        resp = self._internal_request("POST", "/internal/v1/tenants", json_body=payload)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/tenants")
+            raise TransportError("expected JSON object from POST /internal/v1/tenants")
         return TenantRecord.from_dict(parsed)
 
     def list_tenants(self) -> list[TenantRecord]:
-        """List visible tenants (`GET /v1/tenants`)."""
-        resp = self._request("GET", "/v1/tenants")
+        """List visible tenants (`GET /internal/v1/tenants`)."""
+        resp = self._internal_request("GET", "/internal/v1/tenants")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("tenants"), list):
-            raise TransportError("expected JSON object with 'tenants' array from GET /v1/tenants")
+            raise TransportError("expected JSON object with 'tenants' array from GET /internal/v1/tenants")
         return [TenantRecord.from_dict(t) for t in parsed["tenants"]]
 
     def get_tenant(self, tenant_id: int) -> TenantRecord:
-        """Fetch one tenant record and its key metadata (`GET /v1/tenants/<id>`)."""
+        """Fetch one tenant record and its key metadata (`GET /internal/v1/tenants/<id>`)."""
         tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
-        resp = self._request("GET", f"/v1/tenants/{tid}")
+        resp = self._internal_request("GET", f"/internal/v1/tenants/{tid}")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/tenants/<id>")
+            raise TransportError("expected JSON object from GET /internal/v1/tenants/<id>")
         return TenantRecord.from_dict(parsed)
 
     def issue_tenant_key(
@@ -228,35 +313,35 @@ class AdminClient(Client):
         label: str | None = None,
         api_key: str | None = None,
     ) -> IssuedApiKey:
-        """Issue or register a tenant API key (`POST /v1/tenants/<id>/keys`, admin-only)."""
+        """Issue or register a tenant API key (`POST /internal/v1/tenants/<id>/keys`, admin-only)."""
         tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
         payload: dict[str, Any] = {}
         if label is not None:
             payload["label"] = str(label)
         if api_key is not None:
             payload["api_key"] = str(api_key)
-        resp = self._request("POST", f"/v1/tenants/{tid}/keys", json_body=payload)
+        resp = self._internal_request("POST", f"/internal/v1/tenants/{tid}/keys", json_body=payload)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/tenants/<id>/keys")
+            raise TransportError("expected JSON object from POST /internal/v1/tenants/<id>/keys")
         return IssuedApiKey.from_dict(parsed)
 
     def list_tenant_keys(self, tenant_id: int) -> list[ApiKeyMetadata]:
-        """List API key metadata for a tenant (`GET /v1/tenants/<id>/keys`)."""
+        """List API key metadata for a tenant (`GET /internal/v1/tenants/<id>/keys`)."""
         tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
-        resp = self._request("GET", f"/v1/tenants/{tid}/keys")
+        resp = self._internal_request("GET", f"/internal/v1/tenants/{tid}/keys")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("keys"), list):
             raise TransportError("expected JSON object with 'keys' array")
         return [ApiKeyMetadata.from_dict(k) for k in parsed["keys"]]
 
     def get_tenant_quotas(self, tenant_id: int) -> TenantQuotaSnapshot:
-        """Fetch live quota snapshot for one tenant (`GET /v1/tenants/<id>/quotas`)."""
+        """Fetch live quota snapshot for one tenant (`GET /internal/v1/tenants/<id>/quotas`)."""
         tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
-        resp = self._request("GET", f"/v1/tenants/{tid}/quotas")
+        resp = self._internal_request("GET", f"/internal/v1/tenants/{tid}/quotas")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/tenants/<id>/quotas")
+            raise TransportError("expected JSON object from GET /internal/v1/tenants/<id>/quotas")
         return TenantQuotaSnapshot.from_dict(parsed)
 
     # ------------------------------------------------------------------
@@ -269,11 +354,10 @@ class AdminClient(Client):
         *,
         job_id: str,
         port: int = 8080,
-        network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
-        auth_mode: str | ServiceAuthMode | None = None,
-        cert_id: int | None = None,
+        auth: str | ServiceAuthMode | None = None,
+        cert_id: str | None = None,
         tenant_id: int | None = None,
     ) -> IngressRouteRecord:
         """Upsert a shared-address ingress route (`POST /v1/ingress/routes`)."""
@@ -286,17 +370,15 @@ class AdminClient(Client):
             "port": port,
             "tls_mode": str(tls_mode),
         }
-        if network_id is not None:
-            target["network_id"] = self._validate_u64(network_id, "network_id")
-        if auth_mode is not None:
-            target["auth_mode"] = ServiceAuthMode.coerce(auth_mode).value
+        if auth is not None:
+            target["auth"] = ServiceAuthMode.coerce(auth).value
         payload: dict[str, Any] = {
             "hostname": host,
             "exposure_mode": str(exposure_mode),
             "target": target,
         }
         if cert_id is not None:
-            payload["cert_id"] = self._validate_u64(cert_id, "cert_id")
+            payload["cert_id"] = validate_cert_id(cert_id)
         if tenant_id is not None:
             payload["tenant_id"] = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
         resp = self._request("POST", "/v1/ingress/routes", json_body=payload)
@@ -315,12 +397,12 @@ class AdminClient(Client):
         return DeleteIngressRouteResponse.from_dict(parsed)
 
     def lookup_ingress(self, hostname: str) -> IngressLookupResponse:
-        """Resolve a hostname in the ingress directory (`GET /v1/ingress/lookup?host=...`)."""
+        """Resolve a hostname in the ingress directory (`GET /internal/v1/ingress/lookup?host=...`)."""
         host = validate_path_segment(hostname, "hostname")
-        resp = self._request("GET", f"/v1/ingress/lookup?host={host}")
+        resp = self._internal_request("GET", f"/internal/v1/ingress/lookup?host={host}")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/ingress/lookup")
+            raise TransportError("expected JSON object from GET /internal/v1/ingress/lookup")
         return IngressLookupResponse.from_dict(parsed)
 
     def register_ingress_domain(self, hostname: str) -> CustomDomainRecord:
@@ -342,16 +424,16 @@ class AdminClient(Client):
         return CustomDomainRecord.from_dict(parsed)
 
     def verify_ingress_domain(self, hostname: str, txt_token: str) -> CustomDomainRecord:
-        """Verify custom domain DNS TXT token (`POST /v1/ingress/domains/<host>/verify`, admin)."""
+        """Verify custom domain DNS TXT token (`POST /internal/v1/ingress/domains/<host>/verify`, admin)."""
         host = validate_path_segment(hostname, "hostname")
-        resp = self._request(
+        resp = self._internal_request(
             "POST",
-            f"/v1/ingress/domains/{host}/verify",
+            f"/internal/v1/ingress/domains/{host}/verify",
             json_body={"txt_token": str(txt_token)},
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/verify")
+            raise TransportError("expected JSON object from POST /internal/v1/ingress/domains/<host>/verify")
         return CustomDomainRecord.from_dict(parsed)
 
     def revoke_ingress_domain(self, hostname: str) -> CustomDomainRecord:
@@ -369,36 +451,35 @@ class AdminClient(Client):
         token: str,
         key_authorization: str,
     ) -> AcmeChallenge:
-        """Publish an ACME HTTP-01 challenge (`PUT /v1/ingress/acme/<host>/<token>`)."""
+        """Publish an ACME HTTP-01 challenge (`PUT /internal/v1/ingress/acme/<host>/<token>`)."""
         host = validate_ingress_segment(hostname, "hostname")
         tok = validate_ingress_segment(token, "token")
         if not isinstance(key_authorization, str) or not key_authorization.strip():
             raise ValueError("key_authorization must be a non-empty string")
-        resp = self._request(
+        resp = self._internal_request(
             "PUT",
-            f"/v1/ingress/acme/{host}/{tok}",
+            f"/internal/v1/ingress/acme/{host}/{tok}",
             json_body={"key_authorization": key_authorization},
             idempotent=True,
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from PUT /v1/ingress/acme/<host>/<token>")
+            raise TransportError("expected JSON object from PUT /internal/v1/ingress/acme/<host>/<token>")
         return AcmeChallenge.from_dict(parsed)
 
     def lookup_acme_http01(self, hostname: str, token: str) -> AcmeChallenge:
-        """Look up an ACME HTTP-01 challenge (`GET /v1/ingress/acme/<host>/<token>`, admin/edge)."""
+        """Look up an ACME HTTP-01 challenge (`GET /internal/v1/ingress/acme/<host>/<token>`, admin/edge)."""
         host = validate_ingress_segment(hostname, "hostname")
         tok = validate_ingress_segment(token, "token")
-        resp = self._request("GET", f"/v1/ingress/acme/{host}/{tok}")
+        resp = self._internal_request("GET", f"/internal/v1/ingress/acme/{host}/{tok}")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/ingress/acme/<host>/<token>")
+            raise TransportError("expected JSON object from GET /internal/v1/ingress/acme/<host>/<token>")
         return AcmeChallenge.from_dict(parsed)
 
     def store_cert(
         self,
-        cert_id: int | StoreCertificateRequest,
-        cert_chain_pem: str | None = None,
+        cert_chain_pem: str | StoreCertificateRequest,
         private_key: str | None = None,
         *,
         hostname: str | None = None,
@@ -406,10 +487,9 @@ class AdminClient(Client):
         tenant_id: int | None = None,
         expires_at_unix_ms: int | None = None,
     ) -> CertificateMetadata:
-        """Store an ingress TLS certificate (`POST /v1/ingress/certs`)."""
-        if isinstance(cert_id, StoreCertificateRequest):
-            req = cert_id
-            cid_val = req.cert_id
+        """Store an ingress TLS certificate (`POST /v1/ingress/certs`; server assigns `cert-*` ID)."""
+        if isinstance(cert_chain_pem, StoreCertificateRequest):
+            req = cert_chain_pem
             pem_val = req.cert_chain_pem
             key_val = req.private_key
             host_val = req.hostname
@@ -417,7 +497,6 @@ class AdminClient(Client):
             tid_val = req.tenant_id
             exp_val = req.expires_at_unix_ms
         else:
-            cid_val = cert_id
             pem_val = cert_chain_pem
             key_val = private_key
             host_val = hostname
@@ -425,30 +504,77 @@ class AdminClient(Client):
             tid_val = tenant_id
             exp_val = expires_at_unix_ms
 
-        cid = self._validate_u64(cid_val, "cert_id", non_zero=True)
         if not isinstance(pem_val, str) or not pem_val.strip():
             raise ValueError("cert_chain_pem must be a non-empty string")
         if not isinstance(key_val, str) or not key_val.strip():
             raise ValueError("private_key must be a non-empty string")
 
         payload: dict[str, Any] = {
-            "cert_id": cid,
             "cert_chain_pem": pem_val,
             "private_key": key_val,
         }
-        if host_val is not None:
-            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
-        if wildcard_val:
-            payload["is_wildcard"] = True
-        if tid_val is not None:
-            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
         if exp_val is not None:
             payload["expires_at_unix_ms"] = self._validate_u64(exp_val, "expires_at_unix_ms")
+
+        if wildcard_val:
+            resp = self._internal_request(
+                "POST",
+                "/internal/v1/ingress/wildcard-certs",
+                json_body=payload,
+                idempotent=False,
+            )
+            parsed = self._try_parse_json(resp)
+            if not isinstance(parsed, dict):
+                raise TransportError(
+                    "expected JSON object from POST /internal/v1/ingress/wildcard-certs"
+                )
+            return CertificateMetadata.from_dict(parsed)
+
+        if host_val is not None:
+            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
+        if tid_val is not None:
+            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
 
         resp = self._request("POST", "/v1/ingress/certs", json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/ingress/certs")
+        return CertificateMetadata.from_dict(parsed)
+
+    def store_wildcard_cert(
+        self,
+        cert_chain_pem: str,
+        private_key: str,
+        *,
+        expires_at_unix_ms: int | None = None,
+    ) -> CertificateMetadata:
+        """Store a platform wildcard TLS certificate (`POST /internal/v1/ingress/wildcard-certs`)."""
+        return self.store_cert(
+            cert_chain_pem,
+            private_key,
+            is_wildcard=True,
+            expires_at_unix_ms=expires_at_unix_ms,
+        )
+
+    def list_wildcard_certs(self) -> CertificateList:
+        """List stored platform wildcard TLS certificates (`GET /internal/v1/ingress/wildcard-certs`)."""
+        resp = self._internal_request("GET", "/internal/v1/ingress/wildcard-certs")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from GET /internal/v1/ingress/wildcard-certs"
+            )
+        return CertificateList.from_dict(parsed, default_tenant_id=0)
+
+    def get_wildcard_cert(self, cert_id: str) -> CertificateMetadata:
+        """Fetch metadata for one platform wildcard TLS certificate (`GET /internal/v1/ingress/wildcard-certs/<cert_id>`)."""
+        cid = validate_cert_id(cert_id)
+        resp = self._internal_request("GET", f"/internal/v1/ingress/wildcard-certs/{cid}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from GET /internal/v1/ingress/wildcard-certs/<id>"
+            )
         return CertificateMetadata.from_dict(parsed)
 
     def list_certs(self, *, tenant_id: int | None = None) -> CertificateList:
@@ -466,12 +592,12 @@ class AdminClient(Client):
 
     def get_cert(
         self,
-        cert_id: int,
+        cert_id: str,
         *,
         tenant_id: int | None = None,
     ) -> CertificateMetadata:
-        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<id>`)."""
-        cid = self._validate_u64(cert_id, "cert_id", non_zero=True)
+        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<cert_id>`)."""
+        cid = validate_cert_id(cert_id)
         if tenant_id is not None:
             tid = self._validate_u64(tenant_id, "tenant_id")
             path = f"/v1/ingress/certs/{cid}?tenant_id={tid}"
@@ -590,15 +716,27 @@ class AdminClient(Client):
         return RevokedServiceToken.from_dict(parsed)
 
     # ------------------------------------------------------------------
-    # Internal Control-Plane Routes (`/v1/internal/*` & Workflow Runner)
+    # Internal Control-Plane Routes (`/internal/v1/*` & Workflow Runner)
     # ------------------------------------------------------------------
 
-    def list_internal_functions(self) -> FunctionPoolList:
-        """List all function pools across tenants (`GET /v1/internal/functions`, admin-only)."""
-        resp = self._request("GET", "/v1/internal/functions")
+    def get_function_status(self, name: str, *, tenant_id: int | None = None) -> FunctionStatus:
+        """Fetch per-revision replica counts and last queue sample (`GET /internal/v1/functions/<name>/status`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(
+            f"/internal/v1/functions/{seg}/status", tenant_id, allow_zero=True
+        )
+        resp = self._internal_request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/internal/functions")
+            raise TransportError("expected JSON object from GET /internal/v1/functions/<name>/status")
+        return FunctionStatus.from_dict(parsed)
+
+    def list_internal_functions(self) -> FunctionPoolList:
+        """List all function pools across tenants (`GET /internal/v1/functions`, admin-only)."""
+        resp = self._internal_request("GET", "/internal/v1/functions")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /internal/v1/functions")
         out = FunctionPoolList.from_dict(parsed)
         for pool in out.functions:
             self._require_internal_function_pool(pool)
@@ -612,7 +750,7 @@ class AdminClient(Client):
         desired_replicas: int,
         sample: FunctionQueueSample,
     ) -> ScaleFunctionResponse:
-        """Admin-only replica scaling (`POST /v1/internal/functions/scale`)."""
+        """Admin-only replica scaling (`POST /internal/v1/functions/scale`)."""
         tid = self._validate_u64(tenant_id, "tenant_id")
         validated_name = validate_function_name(name)
         rev = self._validate_u64(revision, "revision", non_zero=True)
@@ -636,29 +774,29 @@ class AdminClient(Client):
             "desired_replicas": desired,
             "sample": sample_payload,
         }
-        resp = self._request("POST", "/v1/internal/functions/scale", json_body=payload, idempotent=False)
+        resp = self._internal_request("POST", "/internal/v1/functions/scale", json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/internal/functions/scale")
+            raise TransportError("expected JSON object from POST /internal/v1/functions/scale")
         return ScaleFunctionResponse.from_dict(parsed)
 
     def list_internal_cron_triggers(self, *, tenant_id: int | None = None) -> CronTriggerList:
-        """Admin-only discovery listing cron triggers (`GET /v1/internal/triggers/cron[?tenant_id=...]`)."""
-        path = self._with_optional_tenant_query("/v1/internal/triggers/cron", tenant_id)
-        resp = self._request("GET", path)
+        """Admin-only discovery listing cron triggers (`GET /internal/v1/triggers/cron[?tenant_id=...]`)."""
+        path = self._with_optional_tenant_query("/internal/v1/triggers/cron", tenant_id)
+        resp = self._internal_request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/internal/triggers/cron")
+            raise TransportError("expected JSON object from GET /internal/v1/triggers/cron")
         return CronTriggerList.from_dict(parsed)
 
     def list_internal_workflows(self, *, tenant_id: int | None = None) -> WorkflowListResponse:
-        """List workflows across tenants (`GET /v1/internal/workflows`, admin-only)."""
+        """List workflows across tenants (`GET /internal/v1/workflows`, admin-only)."""
         tid = _validate_non_zero_tenant_id(tenant_id)
-        path = _append_tenant_query("/v1/internal/workflows", tid)
-        resp = self._request("GET", path)
+        path = _append_tenant_query("/internal/v1/workflows", tid)
+        resp = self._internal_request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/internal/workflows")
+            raise TransportError("expected JSON object from GET /internal/v1/workflows")
         return WorkflowListResponse.from_dict(parsed)
 
     def claim_workflow_runner(
@@ -670,7 +808,7 @@ class AdminClient(Client):
         attempt: int,
         tenant_id: int | None = None,
     ) -> WorkflowRunRecord:
-        """Claim runner ownership for a workflow run (`POST /v1/workflows/<name>/runs/<run_id>/runner`)."""
+        """Claim runner ownership for a workflow run (`POST /internal/v1/workflows/<name>/runs/<run_id>/runner`)."""
         validated_name = validate_workflow_name(name)
         validated_run_id = validate_run_id(run_id)
         validated_job_id = validate_job_id(job_id)
@@ -691,14 +829,14 @@ class AdminClient(Client):
             payload["tenant_id"] = tid
 
         path = _append_tenant_query(
-            f"/v1/workflows/{validated_name}/runs/{validated_run_id}/runner",
+            f"/internal/v1/workflows/{validated_name}/runs/{validated_run_id}/runner",
             tid,
         )
-        resp = self._request("POST", path, json_body=payload, idempotent=False)
+        resp = self._internal_request("POST", path, json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError(
-                "expected JSON object from POST /v1/workflows/<name>/runs/<id>/runner"
+                "expected JSON object from POST /internal/v1/workflows/<name>/runs/<id>/runner"
             )
         return WorkflowRunRecord.from_dict(parsed)
 
@@ -716,7 +854,7 @@ class AdminClient(Client):
         complete_run: WorkflowRunRecordStatus | str | None = None,
         job_id: str | None = None,
     ) -> WorkflowStepCheckpointResponse:
-        """Record or advance a durable step checkpoint (`POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`)."""
+        """Record or advance a durable step checkpoint (`POST /internal/v1/workflows/<name>/runs/<run_id>/steps/<step_key>`)."""
         validated_name = validate_workflow_name(name)
         validated_run_id = validate_run_id(run_id)
         validated_step_key = validate_step_key(step_key)
@@ -743,14 +881,14 @@ class AdminClient(Client):
             payload["job_id"] = validate_job_id(job_id)
 
         path = _append_tenant_query(
-            f"/v1/workflows/{validated_name}/runs/{validated_run_id}/steps/{validated_step_key}",
+            f"/internal/v1/workflows/{validated_name}/runs/{validated_run_id}/steps/{validated_step_key}",
             tid,
         )
-        resp = self._request("POST", path, json_body=payload, idempotent=False)
+        resp = self._internal_request("POST", path, json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError(
-                "expected JSON object from POST /v1/workflows/<name>/runs/<id>/steps/<key>"
+                "expected JSON object from POST /internal/v1/workflows/<name>/runs/<id>/steps/<key>"
             )
         return WorkflowStepCheckpointResponse.from_dict(parsed)
 
@@ -758,18 +896,13 @@ class AdminClient(Client):
 __all__ = [
     "AdminClient",
     "RegistryClient",
+    "VersionInfo",
     "WorkerInfo",
-    "FrontendSandboxesSummary",
-    "FrontendSandboxItem",
-    "FrontendSandboxesResponse",
-    "FrontendSandboxResponse",
-    "FrontendWorkersSummary",
-    "FrontendWorkersResponse",
+    "FunctionStatus",
     "TierQuotaConfig",
     "ShardQuotaUsage",
     "TierQuotaUsage",
     "TenantQuotaSnapshot",
-    "FrontendQuotasResponse",
     "AliasBinding",
     "AliasListResponse",
     "DeleteAliasResponse",

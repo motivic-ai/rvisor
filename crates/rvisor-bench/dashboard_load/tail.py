@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open-loop reader for `GET /v1/sandboxes/<id>/output` that feeds `ChatterChecker`."""
+"""Open-loop reader for `GET /v1/sandboxes/<id>/logs` that feeds `ChatterChecker`."""
 
 from __future__ import annotations
 
@@ -365,7 +365,7 @@ def _default_wall_clock_ms() -> int:
 
 
 class OutputTailer:
-    """Open-loop tailer for `GET /v1/sandboxes/<id>/output` feeding `ChatterChecker`."""
+    """Open-loop tailer for `GET /v1/sandboxes/<id>/logs` feeding `ChatterChecker`."""
 
     def __init__(
         self,
@@ -446,7 +446,7 @@ class OutputTailer:
             samples.append(detail)
 
     def _build_output_path(self, offset: int) -> str:
-        return f"/v1/sandboxes/{self.job_id}/output?offset={offset}"
+        return f"/v1/sandboxes/{self.job_id}/logs?offset={offset}"
 
     def _wait_until(self, target_s: float) -> bool:
         while not self._stop_event.is_set():
@@ -699,7 +699,7 @@ def _float_arg(min_val: float, *, strict: bool = False) -> Callable[[str], float
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
-            "Open-loop reader for GET /v1/sandboxes/<id>/output feeding ChatterChecker "
+            "Open-loop reader for GET /v1/sandboxes/<id>/logs feeding ChatterChecker "
             "(URL from RVISOR_API_URL, bearer key from RVISOR_API_KEY / RVISOR_API_KEY_FILE)."
         )
     )

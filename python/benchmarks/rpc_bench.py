@@ -507,9 +507,9 @@ def verify_arms(arms: dict[str, object]) -> str:
 
     # Verify idempotent CreateSandbox returns the exact same job_id and state across all arms.
     req_id = generate_request_id()
-    c_http = http_client.create_sandbox(request_id=req_id, wait=False)
-    c_mux = mux_client.create_sandbox(request_id=req_id, wait=False)
-    c_pool = pool_client.create_sandbox(request_id=req_id, wait=False)
+    c_http = http_client.create_sandbox(idempotency_key=req_id, wait=False)
+    c_mux = mux_client.create_sandbox(idempotency_key=req_id, wait=False)
+    c_pool = pool_client.create_sandbox(idempotency_key=req_id, wait=False)
     if not (c_http.id == c_mux.id == c_pool.id and c_http.state == c_mux.state == c_pool.state):
         raise AssertionError(
             f"CreateSandbox mismatch across arms: http=({c_http.id}, {c_http.state}), "

@@ -24,11 +24,11 @@ from .client import Client
 from .data import Dict, Future, FutureHandle, Queue, get_default_data_client
 from .data_client import DataClient
 from .errors import ApiError, NotFoundError, RvisorError, RvisorTimeoutError
+from .ids import parse_workspace_id
 from .replica import (
     ENV_ENTRY,
     ENV_FUNCTION,
     ENV_NAMESPACE,
-    ENV_QUEUE,
     ENV_SOURCE,
     MAX_CALL_SECONDS,
     SOURCE_KEY,
@@ -70,14 +70,8 @@ _COME_BACK = ("queue_full", "replica_spawn_exhausted")
 def _tenant_of(client: Client, tenant_id: int | None) -> int:
     if tenant_id is not None:
         return int(tenant_id)
-    if hasattr(client, "frontend_quotas"):
-        quotas = client.frontend_quotas().quotas  # type: ignore[attr-defined]
-    else:
-        from .admin import AdminClient
-        quotas = AdminClient.frontend_quotas(client).quotas  # type: ignore[arg-type]
-    if len(quotas) != 1:
-        raise ValueError("this API key is not one tenant's: pass `tenant_id`")
-    return quotas[0].tenant_id
+    snap = client.quotas()
+    return parse_workspace_id(snap.workspace_id)
 
 
 def deploy_function(
@@ -97,8 +91,8 @@ def deploy_function(
 
     `image` must hold `python` and this SDK; `env` is added to the replica's environment, for
     example `PYTHONPATH`. `pool` is passed on to the pool's settings
-    (`min_replicas`, `max_replicas`, `cpu_millis`, ...). The whole module `fn` is defined in is
-    deployed, and it is run in the replica under another name than `__main__`.
+    (`min_replicas`, `max_replicas`, `vcpus`, `ram_mib`, ...). The whole module `fn` is defined
+    in is deployed, and it is run in the replica under another name than `__main__`.
     """
     target = getattr(fn, "_fn", fn)
     name = validate_function_name(name or target.__name__.replace("_", "-").lower())
@@ -116,29 +110,24 @@ def deploy_function(
     digest = hashlib.sha256(source).hexdigest()[:16]
     source_name = f"fn/{name}/src/{digest}"
     Dict(source_name, namespace=namespace, codec="bytes", data_client=data).put(SOURCE_KEY, source)
-    # A revision that changes what runs must bring a queue no earlier revision used.
-    queue_name = f"fn/{name}/q/{digest}-{secrets.token_hex(4)}"
-    queue = Queue(queue_name, namespace=namespace, codec="bytes", data_client=data)
 
     spec = dict(
         image=image,
-        argv=[python, "-m", "rvisor.replica"],
+        command=[python, "-m", "rvisor.replica"],
         env={
             **(env or {}),
             ENV_FUNCTION: name,
             ENV_NAMESPACE: namespace,
-            ENV_QUEUE: queue_name,
             ENV_SOURCE: source_name,
             ENV_ENTRY: target.__name__,
         },
-        queue_object_id=queue.object_id,
     )
     scope = {} if tenant_id is None else {"tenant_id": tenant_id}
     try:
         existing = api.get_function(name, **scope)
     except NotFoundError:
         return api.create_function(name, **spec, **scope, **pool)
-    return api.update_function(name, **spec, **scope, expected_revision=existing.next_revision, **pool)
+    return api.update_function(name, **spec, **scope, expected_revision=existing.revision, **pool)
 
 
 class DeployedCall:
@@ -183,6 +172,7 @@ class DeployedFunction:
         self._namespace: str | None = None
         self._admission: Any = None
         self._admitted_until: float = 0.0
+        self._queue_cache: dict[str, Queue] = {}
         self._default_timeout: float = 30.0
 
     def with_options(self, *, timeout: float | None = None) -> DeployedFunction:
@@ -196,28 +186,38 @@ class DeployedFunction:
         clone._namespace = self._namespace
         clone._admission = self._admission
         clone._admitted_until = self._admitted_until
+        clone._queue_cache = dict(self._queue_cache)
         clone._default_timeout = self._default_timeout if timeout is None else float(timeout)
         return clone
 
-    def _queue_object_id(self, deadline: float) -> int:
+    def _queue(self, deadline: float) -> Queue:
         """The current revision's queue. While replicas are ready the API's answer is reused
         for as long as it says, so a warm call costs no extra round trip. A refusal that says
         when to come back (a full queue, no replica could be started) is asked again then, if
         that is before `deadline`."""
-        if self._admission is not None and time.monotonic() < self._admitted_until:
-            return self._admission.queue_object_id
-        scope = {} if self._tenant_id is None else {"tenant_id": self._tenant_id}
-        while True:
-            try:
-                self._admission = self._client.admit_function(self.name, **scope)
-                break
-            except ApiError as refused:
-                wait = refused.retry_after_s
-                if refused.code not in _COME_BACK or wait is None or time.monotonic() + wait >= deadline:
-                    raise
-                time.sleep(max(wait, 0.05))
-        self._admitted_until = time.monotonic() + self._admission.valid_for_ms / 1000.0
-        return self._admission.queue_object_id
+        if self._admission is None or time.monotonic() >= self._admitted_until:
+            scope = {} if self._tenant_id is None else {"tenant_id": self._tenant_id}
+            while True:
+                try:
+                    self._admission = self._client.admit_function(self.name, **scope)
+                    break
+                except ApiError as refused:
+                    wait = refused.retry_after_s
+                    if refused.code not in _COME_BACK or wait is None or time.monotonic() + wait >= deadline:
+                        raise
+                    time.sleep(max(wait, 0.05))
+            self._admitted_until = time.monotonic() + self._admission.valid_for_ms / 1000.0
+        queue_name = self._admission.queue_name
+        queue = self._queue_cache.get(queue_name)
+        if queue is None:
+            queue = Queue(
+                queue_name,
+                namespace=self._namespace,
+                codec="bytes",
+                data_client=self._data,
+            )
+            self._queue_cache[queue_name] = queue
+        return queue
 
     def spawn(self, *args: Any, _deadline: float | None = None, **kwargs: Any) -> DeployedCall:
         """Send a call and return at once. Use `.with_options(timeout=...)` to set timeout."""
@@ -227,11 +227,11 @@ class DeployedFunction:
         deadline = time.monotonic() + eff_timeout
         if self._namespace is None:
             self._namespace = namespace_for_tenant(_tenant_of(self._client, self._tenant_id))
-        queue_object_id = self._queue_object_id(deadline)
+        queue = self._queue(deadline)
         call_id = secrets.token_hex(8)
         future_name = f"fn/{self.name}/call/{call_id}"
         fut = Future(future_name, namespace=self._namespace, codec="bytes", data_client=self._data)
-        self._data.queue_put(queue_object_id, [encode_call(
+        self._data.queue_put(queue.object_id, [encode_call(
             call_id=call_id,
             future=future_name,
             args=pickle.dumps((args, kwargs), protocol=pickle.HIGHEST_PROTOCOL),

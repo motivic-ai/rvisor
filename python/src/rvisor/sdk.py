@@ -110,6 +110,7 @@ from .types import (
     TunnelInfo,
     validate_digest,
     validate_job_id,
+    validate_snapshot_id,
 )
 
 
@@ -316,9 +317,7 @@ class Image:
     dockerfile: str | None = None
     snapshot_id: str | None = None
     snapshot_name: str | None = None
-    image_digest: str | None = None
     spec_digest: str | None = None
-    manifest_digest: str | None = None
     build_recipe: ImageBuildRecipe | None = None
     tier: JobTier = JobTier.SPOT
 
@@ -340,12 +339,7 @@ class Image:
             sid = self.snapshot_id.strip()
             if not sid:
                 raise ValueError("snapshot_id must not be empty")
-            object.__setattr__(self, "snapshot_id", sid)
-            if self.manifest_digest is None and len(sid) == 64:
-                try:
-                    object.__setattr__(self, "manifest_digest", validate_digest(sid, "snapshot_id"))
-                except ValueError:
-                    pass
+            object.__setattr__(self, "snapshot_id", validate_snapshot_id(sid, "snapshot_id"))
         if self.snapshot_name is not None:
             sname = self.snapshot_name.strip()
             if not sname:
@@ -429,9 +423,7 @@ class Image:
             oci=self.oci,
             snapshot_id=self.snapshot_id,
             snapshot_name=self.snapshot_name,
-            image_digest=self.image_digest,
             spec_digest=self.spec_digest,
-            manifest_digest=self.manifest_digest,
             build_recipe=ImageBuildRecipe(
                 base_image=base,
                 steps=prior + tuple(extra_steps),
@@ -495,64 +487,42 @@ class Image:
         return self._with_steps([ImageBuildStep("COPY", f"{s} {d}")])
 
     @classmethod
-    def from_digest(
-        cls,
-        manifest_digest: str,
-        *,
-        name: str | None = None,
-    ) -> Image:
-        """Reference an image or template by 64-hex BLAKE3 manifest digest."""
-        return cls(
-            name=name,
-            manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
-        )
-
-    @classmethod
     def cold_boot(
         cls,
         *,
         spec_digest: str,
-        image_digest: str | None = None,
         name: str | None = None,
     ) -> Image:
-        """Construct a cold-boot descriptor referencing a Spec blob (and optional image digest)."""
+        """Construct a cold-boot descriptor referencing a Spec blob (for `bare` runtime)."""
         return cls(
             name=name,
             spec_digest=validate_digest(spec_digest, "spec_digest"),
-            image_digest=(
-                validate_digest(image_digest, "image_digest")
-                if image_digest is not None
-                else None
-            ),
         )
 
     @classmethod
     def from_snapshot(cls, snapshot: Snapshot | str) -> Image:
-        """Start a new sandbox from an existing `Snapshot` or manifest digest."""
+        """Start a new sandbox from an existing `Snapshot` or opaque `snap-*` ID."""
         if isinstance(snapshot, Snapshot):
+            sid = validate_snapshot_id(snapshot.id, "snapshot_id")
             return cls(
-                name=f"snapshot:{snapshot.id}",
-                snapshot_id=snapshot.id,
-                manifest_digest=validate_digest(snapshot.manifest_digest, "manifest_digest"),
+                name=f"snapshot:{sid}",
+                snapshot_id=sid,
             )
-        return cls.from_digest(snapshot)
+        sid = validate_snapshot_id(snapshot, "snapshot_id")
+        return cls(name=f"snapshot:{sid}", snapshot_id=sid)
 
 
 def _resolve_image_args(
     image: Image | Snapshot | str | None,
     *,
-    manifest_digest: str | None,
     spec_digest: str | None,
-    image_digest: str | None,
-) -> tuple[str | None, str | None, str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     img_name: str | None = None
-    m_dig = manifest_digest
+    snap_id: str | None = None
     s_dig = spec_digest
-    i_dig = image_digest
 
     if isinstance(image, Snapshot):
-        img_name = f"snapshot:{image.id}"
-        m_dig = m_dig or image.manifest_digest
+        snap_id = validate_snapshot_id(image.id, "snapshot_id")
     elif isinstance(image, Image):
         if image.build_recipe is not None and (
             image.build_recipe.steps or image.build_recipe.dockerfile_override is not None
@@ -561,14 +531,13 @@ def _resolve_image_args(
                 "Image build_recipe cannot be executed directly by Sandbox.create yet; "
                 "build the image into a snapshot or registry image first"
             )
-        img_name = image.name or image.oci
-        m_dig = m_dig or image.manifest_digest
+        snap_id = image.snapshot_id
+        img_name = None if snap_id is not None else (image.name or image.oci)
         s_dig = s_dig or image.spec_digest
-        i_dig = i_dig or image.image_digest
     elif isinstance(image, str):
         img_name = image
 
-    return img_name, m_dig, s_dig, i_dig
+    return img_name, snap_id, s_dig
 
 
 class Tunnel:
@@ -648,7 +617,7 @@ class Tunnel:
                 info.port,
                 tunnel_id=info.tunnel_id,
             )
-            removed = resp.removed
+            removed = resp.deleted
         except NotFoundError:
             removed = False
         with self._lock:
@@ -669,8 +638,6 @@ class Tunnel:
             updated = self._client.rotate_tunnel(
                 self._job_id,
                 info.port,
-                info.tunnel_id,
-                info.generation,
             )
         except NotFoundError as exc:
             raise TunnelGoneError(
@@ -678,6 +645,13 @@ class Tunnel:
                 info.port,
                 info.tunnel_id,
             ) from exc
+        if updated.tunnel_id != info.tunnel_id:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+                replaced_by=updated.tunnel_id,
+            )
         with self._lock:
             if self._stopped:
                 raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
@@ -703,6 +677,13 @@ class Tunnel:
                 info.port,
                 info.tunnel_id,
             ) from exc
+        if updated.tunnel_id != info.tunnel_id:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+                replaced_by=updated.tunnel_id,
+            )
         if updated.tunnel_id != info.tunnel_id:
             raise TunnelGoneError(
                 self._job_id,
@@ -774,18 +755,14 @@ class Sandbox:
         within: float | None = None,
         within_ms: int | None = None,
         preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        shape_class: int | None = None,
         deadline_unix_ms: int | None = None,
-        request_id: str | None = None,
-        manifest_digest: str | None = None,
+        idempotency_key: str | None = None,
         spec_digest: str | None = None,
-        image_digest: str | None = None,
-        argv: Sequence[str] | None = None,
+        command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tty: bool | None = None,
         wait: bool = True,
+        wait_timeout_ms: int | None = None,
         constraints: SchedulingConstraints | None = None,
         arch: GuestArchLiteral | GuestArch | None = None,
         os: GuestOsLiteral | GuestOs | None = None,
@@ -824,49 +801,54 @@ class Sandbox:
             eff_within_ms = (
                 max(1, round(float(within) * 1000.0)) if within is not None else within_ms
             )
-            img_name, m_dig, s_dig, i_dig = _resolve_image_args(
+            img_name, snap_id, s_dig = _resolve_image_args(
                 image,
-                manifest_digest=manifest_digest,
                 spec_digest=spec_digest,
-                image_digest=image_digest,
             )
-            create_mode = CreateMode.CLONE if isinstance(image, Snapshot) else CreateMode.CREATE
-            if isinstance(image, Snapshot):
-                img_name = None
-            self._info = self._client.create_sandbox(
-                request_id=request_id,
-                mode=create_mode,
-                runtime=runtime,
-                manifest_digest=m_dig,
-                spec_digest=s_dig,
-                image_digest=i_dig,
-                image=img_name,
-                argv=argv,
-                env=env,
-                tty=tty,
-                tier=tier,
-                within_ms=eff_within_ms,
-                preemption_outcome=preemption_outcome,
-                cpu_millis=cpu_millis,
-                memory_mib=memory_mib,
-                shape_class=shape_class,
-                deadline_unix_ms=deadline_unix_ms,
-                wait=wait,
-                constraints=constraints,
-                arch=arch,
-                os=os,
-                cpu_caps=cpu_caps,
-                cpu_perf=cpu_perf,
-                cpu_class=cpu_class,
-                gpu=gpu,
-                region=region,
-                vcpus=vcpus,
-                vcpus_limit=vcpus_limit,
-                ram_mib=ram_mib,
-                ram_mib_limit=ram_mib_limit,
-                disk_mib=disk_mib,
-                sensitive=sensitive,
-            )
+            if snap_id is not None:
+                self._info = self._client.clone_sandbox(
+                    snap_id,
+                    idempotency_key=idempotency_key,
+                    tier=tier,
+                    preemption_outcome=preemption_outcome,
+                    vcpus=vcpus,
+                    vcpus_limit=vcpus_limit,
+                    ram_mib=ram_mib,
+                    ram_mib_limit=ram_mib_limit,
+                    wait=wait,
+                    wait_timeout_ms=wait_timeout_ms,
+                    constraints=constraints,
+                )
+            else:
+                self._info = self._client.create_sandbox(
+                    idempotency_key=idempotency_key,
+                    runtime=runtime,
+                    spec_digest=s_dig,
+                    image=img_name,
+                    command=command,
+                    env=env,
+                    tty=tty,
+                    tier=tier,
+                    within_ms=eff_within_ms,
+                    preemption_outcome=preemption_outcome,
+                    deadline_unix_ms=deadline_unix_ms,
+                    wait=wait,
+                    wait_timeout_ms=wait_timeout_ms,
+                    constraints=constraints,
+                    arch=arch,
+                    os=os,
+                    cpu_caps=cpu_caps,
+                    cpu_perf=cpu_perf,
+                    cpu_class=cpu_class,
+                    gpu=gpu,
+                    region=region,
+                    vcpus=vcpus,
+                    vcpus_limit=vcpus_limit,
+                    ram_mib=ram_mib,
+                    ram_mib_limit=ram_mib_limit,
+                    disk_mib=disk_mib,
+                    sensitive=sensitive,
+                )
 
         if _track and self._frame is not None:
             self._frame.track(self)
@@ -881,18 +863,14 @@ class Sandbox:
         within: float | None = None,
         within_ms: int | None = None,
         preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        shape_class: int | None = None,
         deadline_unix_ms: int | None = None,
-        request_id: str | None = None,
-        manifest_digest: str | None = None,
+        idempotency_key: str | None = None,
         spec_digest: str | None = None,
-        image_digest: str | None = None,
-        argv: Sequence[str] | None = None,
+        command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tty: bool | None = None,
         wait: bool = True,
+        wait_timeout_ms: int | None = None,
         constraints: SchedulingConstraints | None = None,
         arch: GuestArchLiteral | GuestArch | None = None,
         os: GuestOsLiteral | GuestOs | None = None,
@@ -918,18 +896,14 @@ class Sandbox:
             within=within,
             within_ms=within_ms,
             preemption_outcome=preemption_outcome,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
-            shape_class=shape_class,
             deadline_unix_ms=deadline_unix_ms,
-            request_id=request_id,
-            manifest_digest=manifest_digest,
+            idempotency_key=idempotency_key,
             spec_digest=spec_digest,
-            image_digest=image_digest,
-            argv=argv,
+            command=command,
             env=env,
             tty=tty,
             wait=wait,
+            wait_timeout_ms=wait_timeout_ms,
             constraints=constraints,
             arch=arch,
             os=os,
@@ -963,33 +937,36 @@ class Sandbox:
         cls,
         snapshot: Snapshot | str,
         *,
-        request_id: str | None = None,
+        idempotency_key: str | None = None,
         tier: TierLiteral | JobTier = "on-demand",
-        preemption_outcome: PreemptionLiteral | PreemptionOutcome = "move",
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        name: str | None = None,
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
+        vcpus: float | None = None,
+        vcpus_limit: float | None = None,
+        ram_mib: int | None = None,
+        ram_mib_limit: int | None = None,
         wait: bool = True,
+        wait_timeout_ms: int | None = None,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Clone a new sandbox from a `Snapshot` or 64-hex `manifest_digest`."""
-        m_dig = (
-            validate_digest(snapshot.manifest_digest, "manifest_digest")
+        """Clone a new sandbox from a `Snapshot` or opaque `snap-*` ID."""
+        snap_id = (
+            validate_snapshot_id(snapshot.id, "snapshot_id")
             if isinstance(snapshot, Snapshot)
-            else validate_digest(snapshot, "manifest_digest")
+            else validate_snapshot_id(snapshot, "snapshot_id")
         )
         c = _get_default_client(client=client, app=app)
-        info = c.create_sandbox(
-            request_id=request_id,
-            mode=CreateMode.CLONE,
-            manifest_digest=m_dig,
+        info = c.clone_sandbox(
+            snap_id,
+            idempotency_key=idempotency_key,
             tier=tier,
             preemption_outcome=preemption_outcome,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
-            name=name,
+            vcpus=vcpus,
+            vcpus_limit=vcpus_limit,
+            ram_mib=ram_mib,
+            ram_mib_limit=ram_mib_limit,
             wait=wait,
+            wait_timeout_ms=wait_timeout_ms,
         )
         return cls(app=app, client=c, _info=info, _track=True)
 
@@ -999,23 +976,19 @@ class Sandbox:
         handle: Sandbox | None,
         job_id: str,
         *,
-        manifest_digest: str | Snapshot | None = None,
-        request_id: str | None = None,
-        tier: TierLiteral | JobTier = "on-demand",
-        preemption_outcome: PreemptionLiteral | PreemptionOutcome = "move",
-        cpu_millis: int | None = None,
-        memory_mib: int | None = None,
-        name: str | None = None,
+        snapshot: Snapshot | str | None = None,
+        idempotency_key: str | None = None,
         wait: bool = True,
+        wait_timeout_ms: int | None = None,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
         """Resume a paused sandbox by ID or resume this handle in place, using its client."""
-        m_dig: str | None = None
-        if isinstance(manifest_digest, Snapshot):
-            m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
-        elif manifest_digest is not None:
-            m_dig = validate_digest(manifest_digest, "manifest_digest")
+        snap_id: str | None = None
+        if isinstance(snapshot, Snapshot):
+            snap_id = validate_snapshot_id(snapshot.id, "snapshot_id")
+        elif snapshot is not None:
+            snap_id = validate_snapshot_id(snapshot, "snapshot_id")
         if handle is not None:
             if client is not None and client is not handle._client:
                 raise ValueError("Use Sandbox.resume(job_id, client=...) to resume with another client")
@@ -1025,14 +998,10 @@ class Sandbox:
         c = _get_default_client(client=client, app=app)
         info = c.resume_sandbox(
             validate_job_id(job_id),
-            request_id=request_id,
-            manifest_digest=m_dig,
-            tier=tier,
-            preemption_outcome=preemption_outcome,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
-            name=name,
+            snapshot_id=snap_id,
+            idempotency_key=idempotency_key,
             wait=wait,
+            wait_timeout_ms=wait_timeout_ms,
         )
         if handle is not None:
             handle._info = info
@@ -1096,8 +1065,18 @@ class Sandbox:
 
     def bind_alias(self, alias: str, *, network_id: int | None = None) -> AliasBinding:
         """Bind a tenant-scoped alias (`PUT /v1/aliases/<alias>`) to this sandbox."""
-        from .admin import AdminClient
-        return AdminClient.set_alias(self._client, alias, self._info.job_id, network_id=network_id)  # type: ignore[arg-type]
+        from .errors import TransportError
+        from .types import validate_path_segment
+
+        seg = validate_path_segment(alias, "alias")
+        payload: dict[str, Any] = {"job_id": self._info.job_id}
+        if network_id is not None:
+            payload["network_id"] = self._client._validate_u64(network_id, "network_id")
+        resp = self._client._request("PUT", f"/v1/aliases/{seg}", json_body=payload, idempotent=True)
+        parsed = self._client._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/aliases/<alias>")
+        return AliasBinding.from_dict(parsed)
 
     def tunnel(self, port: int, *, public: bool = False) -> Tunnel:
         """Get or create a tunnel exposing `port` (`PUT /v1/sandboxes/<id>/tunnels/<port>`).
@@ -1117,8 +1096,11 @@ class Sandbox:
 
     def untunnel(self, port: int) -> bool:
         """Stop whatever tunnel is currently on `port` (`DELETE /v1/sandboxes/<id>/tunnels/<port>`)."""
-        resp = self._client.delete_tunnel(self._info.job_id, port)
-        return resp.removed
+        try:
+            resp = self._client.delete_tunnel(self._info.job_id, port)
+            return resp.deleted
+        except NotFoundError:
+            return False
 
     def exec(
         self,
@@ -1225,7 +1207,7 @@ class Sandbox:
         """Attach the local terminal to this sandbox's console until its main process exits,
         and return the status to exit with (see `rvisor.console.interact`).
 
-        `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
+        `with rvisor.Sandbox(image=..., wait=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
         is `rvisor shell`: the sandbox is terminated on the way out.
         """
         with self.attach(kill_on_close=kill_on_close, heartbeat_timeout=heartbeat_timeout) as session:
@@ -1244,17 +1226,17 @@ class Sandbox:
         With `follow=True`, yields `bytes` chunks until the sandbox exits.
         """
         if not follow:
-            return self._client.sandbox_output(self._info.job_id, offset=offset)
+            return self._client.sandbox_logs(self._info.job_id, offset=offset)
 
         def _stream() -> Iterator[bytes]:
             cursor = offset
             while True:
-                out = self._client.sandbox_output(self._info.job_id, offset=cursor)
+                out = self._client.sandbox_logs(self._info.job_id, offset=cursor)
                 if out.data:
                     yield out.data
                     cursor = out.next_offset
                 if self.status().is_terminal:
-                    tail = self._client.sandbox_output(self._info.job_id, offset=cursor)
+                    tail = self._client.sandbox_logs(self._info.job_id, offset=cursor)
                     if tail.data:
                         yield tail.data
                     break
@@ -1265,7 +1247,7 @@ class Sandbox:
     def pause(self) -> Snapshot:
         """Durably stop this sandbox and return the snapshot from which it can resume."""
         snap = self.snapshot(mode="stop")
-        self._info = replace(self._info, state="stopped", last_snapshot=snap.manifest_digest)
+        self._info = replace(self._info, state="stopped", last_snapshot=snap.snapshot_id)
         return snap
 
     def snapshot(self, *, mode: SnapshotModeLiteral | SnapshotMode = "stop") -> Snapshot:
@@ -1275,18 +1257,28 @@ class Sandbox:
     def fork(
         self,
         *,
-        request_id: str | None = None,
+        idempotency_key: str | None = None,
         tier: TierLiteral | JobTier | None = None,
         preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
+        vcpus: float | None = None,
+        vcpus_limit: float | None = None,
+        ram_mib: int | None = None,
+        ram_mib_limit: int | None = None,
         wait: bool = True,
+        wait_timeout_ms: int | None = None,
     ) -> Sandbox:
         """Fork this sandbox into a new independent `Sandbox` (ready by default: `wait=True`)."""
         info = self._client.fork_sandbox(
             self._info.job_id,
-            request_id=request_id,
+            idempotency_key=idempotency_key,
             tier=tier,
             preemption_outcome=preemption_outcome,
+            vcpus=vcpus,
+            vcpus_limit=vcpus_limit,
+            ram_mib=ram_mib,
+            ram_mib_limit=ram_mib_limit,
             wait=wait,
+            wait_timeout_ms=wait_timeout_ms,
         )
         return Sandbox(app=self._app, client=self._client, _info=info, _track=True)
 
@@ -1476,8 +1468,8 @@ class App:
         image: Any = None,
         schedule: Cron | None = None,
         serialize: str = "pickle",
-        cpu_millis: int = 1000,
-        memory_mib: int = 512,
+        vcpus: float = 1.0,
+        ram_mib: int = 512,
         auto_worker: bool = True,
         worker_concurrency: int = 4,
     ) -> Any:
@@ -1494,8 +1486,8 @@ class App:
                 image=image,
                 schedule=schedule,
                 serialize=serialize,
-                cpu_millis=cpu_millis,
-                memory_mib=memory_mib,
+                vcpus=vcpus,
+                ram_mib=ram_mib,
                 auto_worker=auto_worker,
                 worker_concurrency=worker_concurrency,
             )
@@ -1518,8 +1510,8 @@ class App:
         at_least_once: bool = True,
         cancel_existing_run: bool = False,
         serialize: str = "pickle",
-        cpu_millis: int = 1000,
-        memory_mib: int = 512,
+        vcpus: float = 1.0,
+        ram_mib: int = 512,
     ) -> Callable[[Callable[..., _T]], FunctionHandle]:
         """Register a cron-scheduled function on this `App` (`@app.cron('*/5 * * * *')`)."""
         cron_obj = (
@@ -1539,8 +1531,8 @@ class App:
             image=image,
             schedule=cron_obj,
             serialize=serialize,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
+            vcpus=vcpus,
+            ram_mib=ram_mib,
         )
 
     def cls(
@@ -1551,8 +1543,8 @@ class App:
         tier: TierLiteral | JobTier = "spot",
         runtime: RuntimeLiteral | JobRuntime = "rvisor",
         image: Any = None,
-        cpu_millis: int = 1000,
-        memory_mib: int = 512,
+        vcpus: float = 1.0,
+        ram_mib: int = 512,
     ) -> Any:
         """Register a stateful class on this `App` (`@app.cls(image=...)`)."""
         resolved_tier = JobTier.coerce(tier)
@@ -1569,8 +1561,8 @@ class App:
                     "tier": resolved_tier.value,
                     "runtime": resolved_rt.value,
                     "image": image,
-                    "cpu_millis": int(cpu_millis),
-                    "memory_mib": int(memory_mib),
+                    "vcpus": float(vcpus),
+                    "ram_mib": int(ram_mib),
                 },
             )
             self._classes[cls_name] = klass
@@ -1662,8 +1654,8 @@ class App:
         tier: TierLiteral | JobTier = "on-demand",
         runtime: RuntimeLiteral | JobRuntime = "rvisor",
         image: Any = None,
-        cpu_millis: int = 1000,
-        memory_mib: int = 512,
+        vcpus: float = 1.0,
+        ram_mib: int = 512,
     ) -> Any:
         """Thin SDK spelling for a deployed long-lived service replica pool."""
 
@@ -1687,8 +1679,8 @@ class App:
                 tier=tier,
                 runtime=runtime,
                 image=image,
-                cpu_millis=cpu_millis,
-                memory_mib=memory_mib,
+                vcpus=vcpus,
+                ram_mib=ram_mib,
             )
             self._services[handle.spec.name] = handle
             return handle

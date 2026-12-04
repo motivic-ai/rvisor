@@ -1,4 +1,4 @@
-"""Control-plane `/v1/workflows` CRUD, durable step-state runs, and `/v1/internal/workflows`
+"""Control-plane `/v1/workflows` CRUD, durable step-state runs, and `/internal/v1/workflows`
 admin discovery types, validators, and client mixin (stdlib-only)."""
 
 from __future__ import annotations
@@ -261,6 +261,7 @@ class WorkflowDefinition:
     updated_at_unix_ms: int
     description: str | None = None
     entry_function: str | None = None
+    id: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowDefinition:
@@ -270,6 +271,7 @@ class WorkflowDefinition:
         if not isinstance(raw_steps, list):
             raise TransportError("WorkflowDefinition.steps must be a list")
         return cls(
+            id=str(data["id"]) if data.get("id") is not None else None,
             tenant_id=int(data["tenant_id"]),
             name=str(data["name"]),
             generation=int(data["generation"]),
@@ -290,7 +292,7 @@ class WorkflowDefinition:
 
 @dataclass(frozen=True)
 class WorkflowListResponse:
-    """Response payload for `GET /v1/workflows` and `GET /v1/internal/workflows`."""
+    """Response payload for `GET /v1/workflows` and `GET /internal/v1/workflows`."""
 
     workflows: tuple[WorkflowDefinition, ...] = field(default_factory=tuple)
     count: int = 0
@@ -312,20 +314,22 @@ class DeleteWorkflowResponse:
     """Response payload for `DELETE /v1/workflows/<name>`."""
 
     deleted: bool
-    tenant_id: int
-    name: str
-    cancelled_runs: int
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteWorkflowResponse:
         if not isinstance(data, Mapping):
             raise TransportError("expected JSON object for DeleteWorkflowResponse")
-        return cls(
-            deleted=bool(data["deleted"]),
-            tenant_id=int(data["tenant_id"]),
-            name=str(data["name"]),
-            cancelled_runs=int(data["cancelled_runs"]),
-        )
+        deleted = data.get("deleted")
+        if not isinstance(deleted, bool):
+            raise ValueError("delete workflow response missing boolean 'deleted'")
+        raw_id = data.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("delete workflow response missing 'id'")
+        return cls(deleted=deleted, id=raw_id.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "id": self.id}
 
 
 @dataclass(frozen=True)
@@ -370,7 +374,7 @@ class WorkflowStepRecord:
                 raise TransportError(f"invalid WorkflowStepRecord.job_id: {err}") from None
         return cls(
             step_key=str(data["step_key"]),
-            attempt=int(data["attempt"]),
+            attempt=int(data["attempt"]) if data.get("attempt") is not None else 0,
             status=WorkflowStepStatus.coerce(str(data["status"])),
             output_digest=(
                 str(data["output_digest"]) if data.get("output_digest") is not None else None
@@ -532,7 +536,7 @@ def _append_tenant_query(path: str, tenant_id: int | None) -> str:
 
 
 class WorkflowsMixin:
-    """Mixin adding `/v1/workflows` and `/v1/internal/workflows` methods onto :class:`Client`."""
+    """Mixin adding `/v1/workflows` methods onto :class:`Client`."""
 
     def create_workflow(
         self,

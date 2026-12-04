@@ -24,7 +24,7 @@ Implements the Modal/Temporal-inspired compute layer standing on `rvisor-infra-d
 - **Long-lived Services** (`@app.server(...)`, `@rvisor.Server(...)`, `ServiceSpec`):
   Thin SDK spelling aligned with `rvisor-infra-edge` Issue #212 (`balancing_policy`
   named enum — never tenant lambdas, `exposure_mode`, `per_request_router`,
-  `drain_timeout_ms`, `scale_from_zero`, `auth_mode`).
+  `drain_timeout_ms`, `scale_from_zero`, `auth`).
 - **Image Builds** (`ImageBuildRecipe` / `ImageBuildStep`):
   Multi-step build workflow specification (steps as delta snapshots, final image full).
 """
@@ -399,7 +399,7 @@ class AuthMode(str, Enum):
     """Edge authentication mode checked before waking replicas from zero (Issue #212)."""
 
     PUBLIC = "public"
-    BEARER_TOKEN = "bearer_token"
+    TOKEN = "token"
 
     @classmethod
     def coerce(cls, value: str | AuthMode) -> AuthMode:
@@ -409,12 +409,12 @@ class AuthMode(str, Enum):
         for member in cls:
             if member.value == normalized:
                 return member
-        raise ValueError(f"invalid AuthMode {value!r} (expected 'public' or 'bearer_token')")
+        raise ValueError(f"invalid AuthMode {value!r} (expected 'public' or 'token')")
 
 
 @dataclass(frozen=True)
 class ScaleFromZeroConfig:
-    """Scale-from-zero hold buffer configuration backed by `/v1/internal/ingress/wakeup`."""
+    """Scale-from-zero hold buffer configuration backed by `/internal/v1/ingress/wakeup`."""
 
     hold_timeout_ms: int = 10_000
     max_held_requests: int = 256
@@ -464,15 +464,15 @@ class ServiceSpec:
     per_request_router: bool = True
     drain_timeout: float = 30.0
     scale_from_zero: ScaleFromZeroConfig = field(default_factory=ScaleFromZeroConfig)
-    auth_mode: AuthMode = AuthMode.PUBLIC
+    auth: AuthMode = AuthMode.PUBLIC
     min_replicas: int = 0
     max_replicas: int = 16
     target_in_flight: int = 32
     tier: JobTier = JobTier.ON_DEMAND
     runtime: JobRuntime = JobRuntime.RVISOR
     image: Any = None
-    cpu_millis: int = 1000
-    memory_mib: int = 512
+    vcpus: float = 1.0
+    ram_mib: int = 512
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -482,7 +482,7 @@ class ServiceSpec:
         policy = BalancingPolicy.coerce(self.balancing_policy)
         object.__setattr__(self, "balancing_policy", policy)
         object.__setattr__(self, "exposure_mode", ExposureMode.coerce(self.exposure_mode))
-        object.__setattr__(self, "auth_mode", AuthMode.coerce(self.auth_mode))
+        object.__setattr__(self, "auth", AuthMode.coerce(self.auth))
         object.__setattr__(self, "tier", JobTier.coerce(self.tier))
         object.__setattr__(self, "runtime", JobRuntime.coerce(self.runtime))
         if policy == BalancingPolicy.BOUNDED_CONSISTENT_HASH:
@@ -522,14 +522,14 @@ class ServiceSpec:
             "per_request_router": self.per_request_router,
             "drain_timeout_ms": int(round(self.drain_timeout * 1000.0)),
             "scale_from_zero": self.scale_from_zero.to_dict(),
-            "auth_mode": self.auth_mode.value,
+            "auth": self.auth.value,
             "min_replicas": self.min_replicas,
             "max_replicas": self.max_replicas,
             "target_in_flight": self.target_in_flight,
             "tier": self.tier.value,
             "runtime": self.runtime.value,
-            "cpu_millis": self.cpu_millis,
-            "memory_mib": self.memory_mib,
+            "vcpus": float(self.vcpus),
+            "ram_mib": int(self.ram_mib),
         }
 
 
@@ -773,8 +773,8 @@ class FunctionHandle:
         image: Any = None,
         schedule: Cron | None = None,
         serialize: str = "pickle",
-        cpu_millis: int = 1000,
-        memory_mib: int = 512,
+        vcpus: float = 1.0,
+        ram_mib: int = 512,
         auto_worker: bool = True,
         worker_concurrency: int = 4,
     ) -> None:
@@ -796,8 +796,8 @@ class FunctionHandle:
         self.image = image
         self.schedule = schedule
         self.serialize = _validate_serialize(serialize)
-        self.cpu_millis = int(cpu_millis)
-        self.memory_mib = int(memory_mib)
+        self.vcpus = float(vcpus)
+        self.ram_mib = int(ram_mib)
         self._auto_worker = bool(auto_worker)
         self._worker_concurrency = int(worker_concurrency)
 
@@ -1076,8 +1076,8 @@ class FunctionHandle:
             "within_s": self.within,
             "runtime": self.runtime.value,
             "serialize": self.serialize,
-            "cpu_millis": self.cpu_millis,
-            "memory_mib": self.memory_mib,
+            "vcpus": self.vcpus,
+            "ram_mib": self.ram_mib,
             "schedule": self.schedule.to_dict() if self.schedule is not None else None,
         }
 
@@ -2189,7 +2189,7 @@ class WorkflowHandle:
             if not cas_res.swapped:
                 # Discard unused candidate record + completion future.
                 try:
-                    summary_dict.delete_key(candidate_run_id)
+                    summary_dict.pop(candidate_run_id, None)
                 except RvisorError:
                     pass
                 try:
@@ -2278,8 +2278,8 @@ def Function(
     image: Any = None,
     schedule: Cron | None = None,
     serialize: str = "pickle",
-    cpu_millis: int = 1000,
-    memory_mib: int = 512,
+    vcpus: float = 1.0,
+    ram_mib: int = 512,
     auto_worker: bool = True,
     worker_concurrency: int = 4,
 ) -> Any:
@@ -2296,8 +2296,8 @@ def Function(
             image=image,
             schedule=schedule,
             serialize=serialize,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
+            vcpus=vcpus,
+            ram_mib=ram_mib,
             auto_worker=auto_worker,
             worker_concurrency=worker_concurrency,
         )
@@ -2387,8 +2387,8 @@ def Server(
     tier: TierLiteral | JobTier = "on-demand",
     runtime: RuntimeLiteral | JobRuntime = "rvisor",
     image: Any = None,
-    cpu_millis: int = 1000,
-    memory_mib: int = 512,
+    vcpus: float = 1.0,
+    ram_mib: int = 512,
 ) -> Any:
     """Thin SDK spelling for a long-lived service replica pool."""
 
@@ -2405,15 +2405,15 @@ def Server(
             per_request_router=per_request_router,
             drain_timeout=drain_timeout,
             scale_from_zero=scale_from_zero or ScaleFromZeroConfig(),
-            auth_mode=AuthMode.coerce(auth),
+            auth=AuthMode.coerce(auth),
             min_replicas=min_replicas,
             max_replicas=max_replicas,
             target_in_flight=target_in_flight,
             tier=JobTier.coerce(tier),
             runtime=JobRuntime.coerce(runtime),
             image=image,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
+            vcpus=vcpus,
+            ram_mib=ram_mib,
         )
         return ServiceHandle(func, spec)
 

@@ -31,6 +31,7 @@ from .data_client import DataClient
 from .deploy import DeployedCall, DeployedFunction, FunctionCallError, FunctionDeadlineError
 from .errors import ApiError, FutureResolvedError, RvisorError
 from .replica import (
+    ENV_QUEUE,
     MAX_CALL_SECONDS,
     SOURCE_KEY,
     _DeadlinePassed,
@@ -208,22 +209,12 @@ class _DeployedWorkflowContext:
         kwargs: dict[str, Any],
         deadline_s: float,
     ) -> Any:
-        if not step_queue_name:
-            return step_fn.call(*args, _deadline=deadline_s, **kwargs)
-        # Admit through the API so scale-from-zero starts a step replica if needed, then open
-        # the step queue by name in this tenant's namespace (guests may access only objects they
-        # opened by name in their tenant namespace).
+        step_fn._namespace = self.namespace
         deadline = time.monotonic() + deadline_s
-        admitted_qid = step_fn._queue_object_id(deadline)
-        step_queue = Queue(
-            step_queue_name,
-            namespace=self.namespace,
-            codec="bytes",
-            data_client=self.data_client,
-        )
-        if admitted_qid != step_queue.object_id:
+        step_queue = step_fn._queue(deadline)
+        if step_queue_name and step_fn._admission is not None and step_fn._admission.queue_name != step_queue_name:
             raise RvisorError(
-                f"step `{step_fn.name}` queue changed (admitted {admitted_qid} != {step_queue.object_id}); redeploy workflow"
+                f"step `{step_fn.name}` queue changed (admitted {step_fn._admission.queue_name!r} != {step_queue_name!r}); redeploy workflow"
             )
         call_id = secrets.token_hex(8)
         future_name = f"fn/{step_fn.name}/call/{call_id}"
@@ -662,7 +653,7 @@ def main() -> int:
     try:
         wf_name = env[ENV_WORKFLOW_NAME]
         namespace = env[ENV_WORKFLOW_NAMESPACE]
-        queue_name = env[ENV_WORKFLOW_QUEUE]
+        queue_name = env.get(ENV_QUEUE) or env[ENV_WORKFLOW_QUEUE]
         source_name = env[ENV_WORKFLOW_SOURCE]
         entry = env[ENV_WORKFLOW_ENTRY]
         steps_map = json.loads(env[ENV_WORKFLOW_STEPS])

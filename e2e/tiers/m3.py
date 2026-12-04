@@ -19,17 +19,12 @@ def run_m3_tier(
     def case_snapshot_and_create_from_snapshot() -> str:
         with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
             snap = sb.snapshot(mode="fork")
-            if not snap.snapshot_id or not snap.manifest_digest:
+            if not snap.snapshot_id or not snap.snapshot_id.startswith("snap-"):
                 raise AssertionError(f"invalid snapshot: {snap}")
-            if snap.captured_parts is None:
-                raise AssertionError(f"snapshot missing captured_parts: {snap}")
             with rvisor.Sandbox(image=snap, wait=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
-                return (
-                    f"snapshot={snap.snapshot_id} (parts={snap.captured_parts}) "
-                    f"-> clone={clone.id}"
-                )
+                return f"snapshot={snap.snapshot_id} -> clone={clone.id}"
 
     def case_fork_sandbox() -> str:
         def marker(sb: rvisor.Sandbox, write: str | None = None) -> str:
@@ -40,22 +35,22 @@ def run_m3_tier(
             return res.stdout
 
         if ubuntu:
-            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait=True)
+            start = rvisor.Sandbox(image="ubuntu", command=["/bin/sleep", "120"], wait=True)
         else:
-            start = rvisor.Sandbox(image=guest, wait=wait_ready)
+            start = rvisor.Sandbox(image=guest, wait=True)
         with start as parent:
             if ubuntu:
                 marker(parent, "before-fork")
             request_id = generate_request_id()
             child = parent.fork(
-                tier="spot", request_id=request_id, wait=True if ubuntu else wait_ready
+                tier="spot", idempotency_key=request_id, wait=True
             )
             try:
                 if child.id == parent.id:
                     raise AssertionError("fork returned identical job_id")
                 if child.info.tier is None or child.info.tier.value != "spot":
                     raise AssertionError(f"fork asked for spot, child is {child.info.tier}")
-                retried = parent.fork(tier="spot", request_id=request_id)
+                retried = parent.fork(tier="spot", idempotency_key=request_id)
                 if retried.id != child.id:
                     raise AssertionError(f"retried fork made {retried.id}, the first made {child.id}")
                 if not ubuntu:
@@ -83,7 +78,7 @@ def run_m3_tier(
 
         try:
             snap = sb.pause()
-            if not snap.snapshot_id or not snap.manifest_digest:
+            if not snap.snapshot_id:
                 raise AssertionError(f"invalid stop snapshot: {snap}")
             status = sb.status()
             same_job("status", sb.id)
@@ -91,9 +86,9 @@ def run_m3_tier(
                 raise AssertionError(
                     f"expected state='stopped' after stop snapshot, got {status.state!r}"
                 )
-            if status.last_snapshot != snap.manifest_digest:
+            if status.last_snapshot != snap.snapshot_id:
                 raise AssertionError(
-                    f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
+                    f"expected last_snapshot={snap.snapshot_id!r}, got {status.last_snapshot!r}"
                 )
             if sb.resume(wait=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
@@ -105,7 +100,7 @@ def run_m3_tier(
                 if resumed.state != "running":
                     raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
                 return (
-                    f"stopped={job_id} (last_snapshot={snap.manifest_digest[:12]}...) "
+                    f"stopped={job_id} (last_snapshot={snap.snapshot_id[:12]}...) "
                     f"-> resumed={resumed.id} (state={resumed.state})"
                 )
         finally:
@@ -123,10 +118,10 @@ def run_m3_tier(
         def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
             request_id = generate_request_id()
             try:
-                sb = rvisor.Sandbox(image=image, request_id=request_id, wait=ready)
+                sb = rvisor.Sandbox(image=image, idempotency_key=request_id, wait=bool(ready))
             except Exception as create_error:
                 try:
-                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait=False).id)
+                    started.append(rvisor.Sandbox(image=image, idempotency_key=request_id, wait=False).id)
                 except Exception as recovery_error:
                     raise AssertionError(
                         f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
@@ -163,14 +158,14 @@ def run_m3_tier(
             if (final.last_snapshot is not None) != snapshotted:
                 raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
             ways = [
-                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait=wait_ready)),
-                ("by handle", lambda: sb.resume(wait=wait_ready)),
+                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait=True)),
+                ("by handle", lambda: sb.resume(wait=True)),
             ]
             if snapshotted:
                 ways.append((
                     "with its snapshot",
                     lambda: rvisor.Sandbox.resume(
-                        job_id, manifest_digest=final.last_snapshot, wait=wait_ready
+                        job_id, snapshot=final.last_snapshot, wait=True
                     ),
                 ))
             refusals = []
@@ -246,11 +241,11 @@ def run_m3_tier(
         with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
             snap = sb.snapshot(mode="fork")
             with rvisor.Client.from_env() as client:
-                deleted = client.delete_snapshot(snap.manifest_digest)
-                if not deleted.deleted or deleted.manifest_digest != snap.manifest_digest:
+                deleted = client.delete_snapshot(snap.snapshot_id)
+                if not deleted.deleted or deleted.id != snap.snapshot_id:
                     raise AssertionError(f"unexpected delete_snapshot response: {deleted}")
                 try:
-                    client.delete_snapshot(snap.manifest_digest)
+                    client.delete_snapshot(snap.snapshot_id)
                 except rvisor.NotFoundError as exc:
                     if exc.status != 404 or exc.code != "snapshot_not_found":
                         raise AssertionError(
@@ -258,7 +253,7 @@ def run_m3_tier(
                         ) from exc
                 else:
                     raise AssertionError("repeat delete_snapshot unexpectedly succeeded")
-            return f"deleted={snap.manifest_digest[:12]}..., repeat=404(snapshot_not_found)"
+            return f"deleted={snap.snapshot_id}, repeat=404(snapshot_not_found)"
 
     for name, fn in [
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),

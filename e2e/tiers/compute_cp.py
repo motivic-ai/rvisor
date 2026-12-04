@@ -22,7 +22,6 @@ from rvisor.admin import AdminClient
 from rvisor.errors import (
     RevisionConflictError,
     TunnelConflictError,
-    TunnelGenerationConflictError,
     TunnelGoneError,
     TunnelNotTokenAuthError,
     UnsupportedOperationError,
@@ -57,12 +56,11 @@ def run_compute_control_plane_cases(
                 try:
                     created = client.create_function(
                         fn_name,
-                        queue_id,
                         image=f"registry.local/{fn_name}:v1",
                         spec_digest=spec_digest,
                         tier="spot",
-                        cpu_millis=500,
-                        memory_mib=256,
+                        vcpus=0.5,
+                        ram_mib=256,
                         target_concurrency=2,
                         min_replicas=0,
                         max_replicas=4,
@@ -76,8 +74,8 @@ def run_compute_control_plane_cases(
                 created_ok = True
                 if (
                     created.name != fn_name
-                    or created.queue_object_id != queue_id
-                    or created.spec_digest != spec_digest
+                    or created.vcpus != 0.5
+                    or created.ram_mib != 256
                     or created.min_replicas != 0
                     or created.max_replicas != 4
                     or created.target_concurrency != 2
@@ -125,12 +123,12 @@ def run_compute_control_plane_cases(
                         raise
                 else:
                     if fn_name not in {f.name for f in internal.functions}:
-                        raise AssertionError(f"{fn_name} missing from GET /v1/internal/functions")
+                        raise AssertionError(f"{fn_name} missing from GET /internal/v1/functions")
                     internal_note = "internal=ok"
 
                 deleted = client.delete_function(fn_name)
                 deleted_ok = True
-                if not deleted.deleted or deleted.name != fn_name:
+                if not deleted.deleted or deleted.id != fn_name:
                     raise AssertionError(f"unexpected delete_function response: {deleted}")
 
                 try:
@@ -186,11 +184,10 @@ def run_compute_control_plane_cases(
                     try:
                         created = tenant_client.create_function(
                             fn_name,
-                            queue_id,
                             spec_digest=effective_spec,
                             tier="spot",
-                            cpu_millis=500,
-                            memory_mib=256,
+                            vcpus=0.5,
+                            ram_mib=256,
                             target_concurrency=2,
                             max_concurrency=4,
                             min_replicas=0,
@@ -207,7 +204,6 @@ def run_compute_control_plane_cases(
                         created.tenant_id != tid
                         or created.revision != 1
                         or created.max_concurrency != 4
-                        or created.next_revision != 2
                     ):
                         raise AssertionError(
                             f"unexpected created function revision fields: {created}"
@@ -232,7 +228,7 @@ def run_compute_control_plane_cases(
                         if exc.status in (403, 404, 503):
                             raise UnsupportedOperationError(
                                 501,
-                                f"/v1/internal/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
+                                f"/internal/v1/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
                             ) from exc
                         raise
                     if scaled_up.revision != 1 or scaled_up.desired != 1:
@@ -242,7 +238,7 @@ def run_compute_control_plane_cases(
                     ready_rev = None
                     last_status = None
                     while time.monotonic() < deadline:
-                        last_status = tenant_client.get_function_status(fn_name)
+                        last_status = admin_client.get_function_status(fn_name, tenant_id=created.tenant_id)
                         rev_matches = [r for r in last_status.revisions if r.revision == 1]
                         if rev_matches and rev_matches[0].ready == 1:
                             ready_rev = rev_matches[0]
@@ -261,18 +257,17 @@ def run_compute_control_plane_cases(
                             f"unexpected revision status after scale-up: {ready_rev}"
                         )
 
-                    # Patch with wrong expected_revision must raise RevisionConflictError carrying next_revision=2.
+                    # Patch with wrong expected_revision must raise RevisionConflictError.
                     try:
                         tenant_client.update_function(
                             fn_name,
                             spec_digest=effective_spec,
-                            queue_object_id=alt_queue_id,
                             expected_revision=99,
                         )
                     except RevisionConflictError as exc:
-                        if exc.status != 409 or exc.next_revision != 2:
+                        if exc.status != 409:
                             raise AssertionError(
-                                f"unexpected RevisionConflictError: status={exc.status}, next={exc.next_revision}"
+                                f"unexpected RevisionConflictError: status={exc.status}, current={exc.current_revision}"
                             ) from exc
                     else:
                         raise AssertionError(
@@ -298,7 +293,7 @@ def run_compute_control_plane_cases(
                     deadline = time.monotonic() + 30.0
                     zero_rev = None
                     while time.monotonic() < deadline:
-                        last_status = tenant_client.get_function_status(fn_name)
+                        last_status = admin_client.get_function_status(fn_name, tenant_id=created.tenant_id)
                         rev_matches = [r for r in last_status.revisions if r.revision == 1]
                         if (
                             rev_matches
@@ -317,7 +312,7 @@ def run_compute_control_plane_cases(
 
                     deleted = tenant_client.delete_function(fn_name)
                     deleted_ok = True
-                    if not deleted.deleted or deleted.name != fn_name:
+                    if not deleted.deleted or deleted.id != fn_name:
                         raise AssertionError(f"unexpected delete_function response: {deleted}")
 
                     try:
@@ -402,12 +397,13 @@ def run_compute_control_plane_cases(
                     or created.expr != "*/5 * * * *"
                     or created.target_function != target_fn
                     or not created.enabled
-                    or created.next_firing_unix_sec is None
-                    or created.schedule_id <= 0
+                    or created.next_firing_unix_ms is None
+                    or not created.id.startswith("cron-")
                 ):
                     raise AssertionError(f"unexpected created cron trigger: {created}")
 
-                fetched = client.get_cron_trigger(cron_name)
+                cron_id = created.id
+                fetched = client.get_cron_trigger(cron_id)
                 if fetched != created:
                     raise AssertionError(f"get_cron_trigger mismatch: {fetched} != {created}")
 
@@ -415,19 +411,19 @@ def run_compute_control_plane_cases(
                 if cron_name not in {t.name for t in listed.triggers}:
                     raise AssertionError(f"{cron_name} missing from GET /v1/triggers/cron")
 
-                paused = client.update_cron_trigger(cron_name, enabled=False)
-                if paused.enabled is not False or paused.next_firing_unix_sec is not None:
+                paused = client.update_cron_trigger(cron_id, enabled=False)
+                if paused.enabled is not False or paused.next_firing_unix_ms is not None:
                     raise AssertionError(f"expected paused cron trigger, got: {paused}")
 
                 resumed = client.update_cron_trigger(
-                    cron_name,
+                    cron_id,
                     enabled=True,
                     expr="*/10 * * * *",
                 )
                 if (
                     resumed.enabled is not True
                     or resumed.expr != "*/10 * * * *"
-                    or resumed.next_firing_unix_sec is None
+                    or resumed.next_firing_unix_ms is None
                 ):
                     raise AssertionError(f"expected resumed cron trigger, got: {resumed}")
 
@@ -440,24 +436,24 @@ def run_compute_control_plane_cases(
                 else:
                     if cron_name not in {t.name for t in internal.triggers}:
                         raise AssertionError(
-                            f"{cron_name} missing from GET /v1/internal/triggers/cron"
+                            f"{cron_name} missing from GET /internal/v1/triggers/cron"
                         )
                     internal_note = "internal=ok"
 
-                deleted = client.delete_cron_trigger(cron_name)
+                deleted = client.delete_cron_trigger(cron_id)
                 deleted_ok = True
-                if not deleted.deleted or deleted.name != cron_name:
+                if not deleted.deleted or deleted.id != cron_id:
                     raise AssertionError(f"unexpected delete_cron_trigger response: {deleted}")
 
                 try:
-                    client.get_cron_trigger(cron_name)
+                    client.get_cron_trigger(cron_id)
                 except rvisor.ApiError as exc:
                     if exc.status != 404:
                         raise AssertionError(
                             f"expected 404 after delete_cron_trigger, got {exc.status}"
                         )
                 else:
-                    raise AssertionError(f"deleted cron trigger {cron_name} still resolved on GET")
+                    raise AssertionError(f"deleted cron trigger {cron_id} still resolved on GET")
 
                 return (
                     f"name={cron_name}, schedule_id={created.schedule_id}, "
@@ -466,19 +462,20 @@ def run_compute_control_plane_cases(
             finally:
                 if created_ok and not deleted_ok:
                     try:
-                        client.delete_cron_trigger(cron_name)
+                        client.delete_cron_trigger(created.id)
                     except rvisor.RvisorError:
                         pass
 
     def case_version_endpoint_and_binary_version_header() -> str:
-        status, headers, body = _http_request(api_url, "GET", "/v1/version")
+        internal_url = os.environ.get("RVISOR_INTERNAL_URL") or api_url
+        status, headers, body = _http_request(internal_url, "GET", "/internal/v1/version")
         if status == 404:
             raise UnsupportedOperationError(
                 501,
-                "control plane does not implement /v1/version (HTTP 404)",
+                "control plane does not implement /internal/v1/version (HTTP 404)",
             )
         if status != 200:
-            raise AssertionError(f"GET /v1/version expected 200, got {status}: {body}")
+            raise AssertionError(f"GET /internal/v1/version expected 200, got {status}: {body}")
         hdr_ver = headers.get("x-rvisor-binary-version")
         if hdr_ver != _BINARY_VERSION:
             raise AssertionError(
@@ -486,12 +483,12 @@ def run_compute_control_plane_cases(
             )
         data = json.loads(body)
         if data.get("binary_version") != 1:
-            raise AssertionError(f"/v1/version binary_version expected 1, got {data!r}")
+            raise AssertionError(f"/internal/v1/version binary_version expected 1, got {data!r}")
         tag_val = data.get("binary_version_tag") or data.get("version_tag")
         if tag_val != _BINARY_VERSION:
-            raise AssertionError(f"/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
+            raise AssertionError(f"/internal/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
 
-        hz_status, hz_headers, _ = _http_request(api_url, "GET", "/healthz", accept="text/plain")
+        hz_status, hz_headers, _ = _http_request(internal_url, "GET", "/healthz", accept="text/plain")
         if hz_status != 200 or hz_headers.get("x-rvisor-binary-version") != _BINARY_VERSION:
             raise AssertionError(
                 f"GET /healthz header check failed: status={hz_status}, hdr={hz_headers.get('x-rvisor-binary-version')!r}"
@@ -734,22 +731,22 @@ def run_compute_control_plane_cases(
         return f"tenant_id={tenant.tenant_id}, non_admin_bare=403(forbidden_runtime)"
 
     def case_snapshot_delete_endpoint_not_found_and_validation() -> str:
-        missing_digest = "fe" * 32
+        missing_snap_id = "snap-000000000000000zzzzz"
         with rvisor.Client.from_env() as client:
             try:
-                client.delete_snapshot("not-a-digest")
+                client.delete_snapshot("not-a-snap-id")
             except ValueError:
                 pass
             else:
-                raise AssertionError("invalid digest should fail client-side validation")
+                raise AssertionError("invalid snapshot_id should fail client-side validation")
 
             try:
-                client.delete_snapshot(missing_digest)
+                client.delete_snapshot(missing_snap_id)
             except rvisor.NotFoundError as exc:
                 if exc.status == 404 and exc.code == "not_found":
                     raise UnsupportedOperationError(
                         501,
-                        f"control plane does not implement DELETE /v1/snapshots/<hex64>: {exc}",
+                        f"control plane does not implement DELETE /v1/snapshots/<snap_id>: {exc}",
                     ) from exc
                 if exc.status != 404 or exc.code != "snapshot_not_found":
                     raise AssertionError(
@@ -757,14 +754,14 @@ def run_compute_control_plane_cases(
                     ) from exc
             else:
                 raise AssertionError("DELETE /v1/snapshots/<missing> unexpectedly succeeded")
-        return f"missing={missing_digest[:12]}... -> 404(snapshot_not_found), bad_digest=ValueError"
+        return f"missing={missing_snap_id} -> 404(snapshot_not_found), bad_id=ValueError"
 
     def case_tunnel_get_or_create_stop_and_rotate() -> str:
         port = 8080
         public_port = 8081
         with rvisor.Client.from_env() as client:
             try:
-                sb_info = client.create_sandbox(request_id=secrets.token_hex(16))
+                sb_info = client.create_sandbox(idempotency_key=secrets.token_hex(16))
             except (rvisor.NotFoundError, UnsupportedOperationError) as exc:
                 raise UnsupportedOperationError(
                     501,
@@ -836,20 +833,16 @@ def run_compute_control_plane_cases(
                         f"refresh did not pick up rotated token: {t2!r}"
                     )
 
-                # Rotating from a mismatched generation raises TunnelGenerationConflictError with current.
-                try:
-                    client.rotate_tunnel(sb.id, port, t1.tunnel_id, 99)
-                except TunnelGenerationConflictError as exc:
-                    if (
-                        exc.current.tunnel_id != t1.tunnel_id
-                        or exc.current.generation != 2
-                    ):
-                        raise AssertionError(
-                            f"unexpected TunnelGenerationConflictError.current: {exc.current!r}"
-                        ) from exc
-                else:
+                # A second low-level rotate advances generation to 3 with a fresh token.
+                rotated3 = client.rotate_tunnel(sb.id, port)
+                if rotated3.generation != 3 or not rotated3.token or rotated3.token == t1.token:
                     raise AssertionError(
-                        "expected TunnelGenerationConflictError on mismatched generation rotate"
+                        f"second rotate did not advance generation/token: {rotated3!r}"
+                    )
+                t1.refresh()
+                if t1.generation != 3 or t1.token != rotated3.token:
+                    raise AssertionError(
+                        f"t1.refresh() did not pick up generation 3: {t1!r}"
                     )
 
                 # Rotating a public tunnel raises TunnelNotTokenAuthError.
