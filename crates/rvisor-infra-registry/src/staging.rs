@@ -40,7 +40,7 @@
 //! 3. **Known-in-main check:** If Phase 1's `main.list` already observed `id` surviving in
 //!    `main`, delete only the stale duplicate in `staging` (not counted as permanent purge).
 //! 4. **Staging grace window:** Keep `id` in `staging` while
-//!    `staging_meta.last_written_unix_ms + staging_grace_ms >= mark.mark_start_ms`.
+//!    `staging_meta.last_written_unix_ms + staging_grace_ms >= mark.mark_start_unix_ms`.
 //! 5. **Final `main.head` double-check:** Right before permanent deletion, re-check
 //!    `main.head(&id)`; if `Some(_)`, the blob was concurrently resurrected or re-uploaded
 //!    to `main`, so only the stale `staging` duplicate is removed.
@@ -99,7 +99,7 @@ const MAX_MIGRATION_RETRIES: usize = 4;
 /// Common summary across garbage-collection strategies for comparison and control-plane wiring.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CollectionSummary {
-    pub mark_start_ms: u64,
+    pub mark_start_unix_ms: u64,
     pub root_count: usize,
     pub marked_count: usize,
     pub scanned_main_count: usize,
@@ -122,7 +122,7 @@ pub trait BlobCollector: Send + Sync {
 impl From<GcReport> for CollectionSummary {
     fn from(r: GcReport) -> Self {
         Self {
-            mark_start_ms: r.mark_start_ms,
+            mark_start_unix_ms: r.mark_start_unix_ms,
             root_count: r.root_count,
             marked_count: r.marked_count,
             scanned_main_count: r.scanned_count,
@@ -1353,7 +1353,7 @@ impl StagingGcConfig {
 #[derive(Clone, Debug)]
 pub struct StagingMarkResult {
     /// Timestamp captured strictly BEFORE enumerating roots or listing either tier.
-    pub mark_start_ms: u64,
+    pub mark_start_unix_ms: u64,
     /// Number of unique committed root `BlobId`s gathered across registry, live jobs, and
     /// live volumes.
     pub root_count: usize,
@@ -1384,7 +1384,7 @@ pub struct CondemnPhaseResult {
 /// Summary report returned after a completed [`StagingGarbageCollector`] cycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagingGcReport {
-    pub mark_start_ms: u64,
+    pub mark_start_unix_ms: u64,
     pub root_count: usize,
     pub marked_count: usize,
     pub scanned_main_count: usize,
@@ -1405,7 +1405,7 @@ pub struct StagingGcReport {
 impl From<StagingGcReport> for CollectionSummary {
     fn from(r: StagingGcReport) -> Self {
         Self {
-            mark_start_ms: r.mark_start_ms,
+            mark_start_unix_ms: r.mark_start_unix_ms,
             root_count: r.root_count,
             marked_count: r.marked_count,
             scanned_main_count: r.scanned_main_count,
@@ -1515,13 +1515,13 @@ impl StagingGarbageCollector {
     /// Reads `BlobClass::Index` blobs via [`StagingBlobStore`] so any reachable index blob
     /// previously condemned to `staging` is transparently read and resurrected back to `main`.
     pub fn mark(&self) -> Result<StagingMarkResult, RegistryError> {
-        // Record mark_start_ms strictly BEFORE enumerating roots or listing either tier.
-        let mark_start_ms = self.clock.now_unix_ms();
+        // Record mark_start_unix_ms strictly BEFORE enumerating roots or listing either tier.
+        let mark_start_unix_ms = self.clock.now_unix_ms();
 
         // Gather ONLY committed roots — no pre-upload reservations or MarkLease needed!
-        let mut root_ids = self.registry.collect_committed_roots(mark_start_ms);
+        let mut root_ids = self.registry.collect_committed_roots(mark_start_unix_ms);
         if let Some(fa) = &self.families {
-            root_ids.extend(fa.registry.global_roots_at(mark_start_ms));
+            root_ids.extend(fa.registry.global_roots_at(mark_start_unix_ms));
         }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
@@ -1551,7 +1551,7 @@ impl StagingGarbageCollector {
         }
 
         Ok(StagingMarkResult {
-            mark_start_ms,
+            mark_start_unix_ms,
             root_count,
             marked,
             dangling_refs,
@@ -1606,7 +1606,7 @@ impl StagingGarbageCollector {
                 let condemn_deadline = meta
                     .last_written_unix_ms
                     .saturating_add(self.config.condemn_grace_ms);
-                if condemn_deadline >= mark.mark_start_ms {
+                if condemn_deadline >= mark.mark_start_unix_ms {
                     skipped_fresh_count += 1;
                     main_surviving.insert(id);
                     continue;
@@ -1741,11 +1741,11 @@ impl StagingGarbageCollector {
                 continue;
             }
 
-            // 4. Enforce staging_grace_ms against mark_start_ms.
+            // 4. Enforce staging_grace_ms against mark_start_unix_ms.
             let staging_deadline = staging_meta
                 .last_written_unix_ms
                 .saturating_add(self.config.staging_grace_ms);
-            if staging_deadline >= mark.mark_start_ms {
+            if staging_deadline >= mark.mark_start_unix_ms {
                 skipped_staging_grace_count += 1;
                 continue;
             }
@@ -1815,7 +1815,7 @@ impl StagingGarbageCollector {
         sort_dangling_refs(&mut dangling_refs);
 
         Ok(StagingGcReport {
-            mark_start_ms: mark.mark_start_ms,
+            mark_start_unix_ms: mark.mark_start_unix_ms,
             root_count: mark.root_count,
             marked_count: mark.marked.len(),
             scanned_main_count: phase1.scanned_main_count,

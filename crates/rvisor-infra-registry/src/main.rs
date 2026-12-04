@@ -4,28 +4,40 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustls_pki_types::ServerName;
+use rvisor_blob::split::WardenBuildTrustStore;
 use rvisor_blob::{
     BlobStore, FamilyArenaStore, LocalDirStore, ReplicatedRegionStore, ReplicationConfig,
-    ReplicationTopology,
+    ReplicationTopology, RustlsHttpTransport, S3Config, S3Store, hex_decode_32,
 };
 use rvisor_infra_registry::{
     CompositeLiveRootSource, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
-    DEFAULT_LOG_TLS_SERVER_NAME, DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_SVID_RELOAD_INTERVAL_MS,
-    DEFAULT_VOLUME_TLS_SERVER_NAME, DataServiceLiveRootSource, FamilyCollector, FamilyRegistry,
-    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
-    LogClientLiveRootSource, ManifestRegistry, RegionReplicationController, RegistryHttpServer,
+    DEFAULT_LOG_TLS_SERVER_NAME, DEFAULT_MAX_CONNECTIONS, DEFAULT_REGISTRY_CLIENT_ROLES,
+    DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME, DataServiceLiveRootSource,
+    FamilyCollector, GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource,
+    LiveRootSource, LogClientLiveRootSource, RegionReplicationController, RegistryHttpServer,
     SweepGate, SystemClock, VolumeRootSource, VolumeServiceRootSource, build_data_client_tls,
     build_log_client_tls, build_registry_server_tls, build_volume_client_tls,
-    load_svid_from_pem_files, parse_client_roles, parse_server_name, parse_volume_shard_endpoints,
+    load_svid_from_pem_files, open_unified_registries, parse_client_roles, parse_server_name,
+    parse_volume_shard_endpoints, wake_http_listener,
 };
 use rvisor_infra_svid::SvidRoleKind;
 use rvisor_protocol::BINARY_VERSION_TAG;
+
+struct S3CliArgs {
+    endpoint: String,
+    bucket: String,
+    region: String,
+    prefix: Option<String>,
+    credentials_file: Option<PathBuf>,
+}
 
 struct TlsCliArgs {
     cert: PathBuf,
@@ -45,7 +57,8 @@ struct TlsCliArgs {
 
 struct CliArgs {
     listen: String,
-    blob_dir: PathBuf,
+    blob_dir: Option<PathBuf>,
+    s3: Option<S3CliArgs>,
     family_arena_dir: Option<PathBuf>,
     state_dir: PathBuf,
     addr_file: Option<PathBuf>,
@@ -55,6 +68,8 @@ struct CliArgs {
     volume_addrs: Vec<String>,
     max_volume_roots: usize,
     gc_config: GcConfig,
+    build_trust_keys: Vec<PathBuf>,
+    max_connections: usize,
     region: Option<String>,
     replication_topology: ReplicationTopology,
     peer_blob_dirs: BTreeMap<String, PathBuf>,
@@ -83,21 +98,50 @@ fn run(args: CliArgs) -> Result<(), String> {
     args.gc_config.validate().map_err(|e| e.to_string())?;
 
     let clock = Arc::new(SystemClock);
-    let store = Arc::new(LocalDirStore::open(&args.blob_dir).map_err(|e| e.to_string())?);
-    let arena_dir = args
-        .family_arena_dir
-        .clone()
-        .unwrap_or_else(|| args.blob_dir.clone());
+    let store: Arc<dyn BlobStore> = if let Some(s3) = &args.s3 {
+        let (access_key, secret_key, session_token) =
+            load_s3_credentials(s3.credentials_file.as_deref())?;
+        let mut cfg = S3Config::new(
+            s3.endpoint.clone(),
+            s3.region.clone(),
+            s3.bucket.clone(),
+            access_key,
+            secret_key,
+        );
+        cfg.prefix = s3.prefix.clone();
+        cfg.session_token = session_token;
+        let s3_store = if s3.endpoint.starts_with("https://") {
+            let transport = Arc::new(RustlsHttpTransport::new(
+                cfg.connect_timeout,
+                cfg.io_timeout,
+            ));
+            S3Store::with_transport(cfg, transport).map_err(|e| e.to_string())?
+        } else {
+            S3Store::new(cfg).map_err(|e| e.to_string())?
+        };
+        Arc::new(s3_store)
+    } else {
+        let blob_dir = args
+            .blob_dir
+            .as_ref()
+            .ok_or_else(|| "missing --blob-dir or --s3-* store configuration".to_owned())?;
+        Arc::new(LocalDirStore::open(blob_dir).map_err(|e| e.to_string())?)
+    };
+    let arena_dir = args.family_arena_dir.clone().unwrap_or_else(|| {
+        args.blob_dir
+            .clone()
+            .unwrap_or_else(|| args.state_dir.join("family-arena"))
+    });
     let arena = Arc::new(FamilyArenaStore::open(&arena_dir).map_err(|e| e.to_string())?);
-    let registry = Arc::new(
-        ManifestRegistry::open_with_clock(&args.state_dir, clock.clone())
-            .map_err(|e| e.to_string())?,
-    );
-    let families = Arc::new(
-        FamilyRegistry::open_or_create(&args.state_dir, clock.clone())
-            .map_err(|e| e.to_string())?
-            .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
-    );
+    let (mut registry_raw, families_raw) =
+        open_unified_registries(&args.state_dir, clock.clone()).map_err(|e| e.to_string())?;
+    if !args.build_trust_keys.is_empty() {
+        let trust_store = load_build_trust_store(&args.build_trust_keys)?;
+        registry_raw =
+            registry_raw.with_build_trust_store(Arc::new(trust_store), Arc::clone(&store));
+    }
+    let registry = Arc::new(registry_raw);
+    let families = Arc::new(families_raw.with_root_stores(Arc::clone(&store), Arc::clone(&arena)));
     #[cfg(unix)]
     let mut _svid_sighup_reloader = None;
     let (server_tls, log_tls, volume_tls, data_tls, _svid_reloader) = if let Some(tls) = &args.tls {
@@ -224,7 +268,7 @@ fn run(args: CliArgs) -> Result<(), String> {
     let mut gc_builder = GarbageCollector::new(
         args.gc_config.clone(),
         Arc::clone(&registry),
-        Arc::clone(&store) as Arc<dyn BlobStore>,
+        Arc::clone(&store),
         Arc::clone(&live_roots),
         Arc::clone(&volume_roots),
         clock.clone(),
@@ -246,7 +290,7 @@ fn run(args: CliArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?
     .with_live_roots(Arc::clone(&live_roots))
     .with_volume_roots(Arc::clone(&volume_roots))
-    .with_shared_store(Arc::clone(&store) as Arc<dyn BlobStore>);
+    .with_shared_store(Arc::clone(&store));
     if let Some(gate) = &sweep_gate {
         family_collector_builder = family_collector_builder.with_sweep_gate(Arc::clone(gate));
     }
@@ -262,7 +306,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         let replicated_store = Arc::new(
             ReplicatedRegionStore::new(
                 local_region,
-                Arc::clone(&store) as Arc<dyn BlobStore>,
+                Arc::clone(&store),
                 args.replication_topology,
                 peer_stores,
                 ReplicationConfig::default(),
@@ -286,7 +330,8 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let mut server = RegistryHttpServer::bind(&args.listen, registry, gc)
         .map_err(|e| e.to_string())?
-        .with_families(families, family_collector);
+        .with_families(families, family_collector)
+        .with_max_connections(args.max_connections);
     if let Some(controller) = replication_controller {
         server = server.with_replication(controller);
     }
@@ -301,15 +346,270 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let shutdown_guard = spawn_shutdown_signal_watcher(Arc::clone(&shutdown), bound)?;
+
     println!("listening={bound}");
     let _ = std::io::stdout().flush();
     eprintln!("rvisor-infra-registry listening on {bound}");
-    server.serve_forever().map_err(|e| e.to_string())
+    let res = server
+        .serve_until_shutdown(shutdown)
+        .map_err(|e| e.to_string());
+    #[cfg(unix)]
+    drop(shutdown_guard);
+    res
+}
+
+#[cfg(unix)]
+struct ShutdownSignalGuard {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignalGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_shutdown_signal_watcher(
+    shutdown: Arc<AtomicBool>,
+    bound: std::net::SocketAddr,
+) -> Result<ShutdownSignalGuard, String> {
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])
+    .map_err(|e| format!("failed to register SIGTERM/SIGINT handler: {e}"))?;
+    let handle = signals.handle();
+    let thread = std::thread::Builder::new()
+        .name("registry-shutdown-signal".into())
+        .spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                eprintln!(
+                    "rvisor-infra-registry: received signal {sig}, draining in-flight requests"
+                );
+                shutdown.store(true, Ordering::Release);
+                wake_http_listener(bound);
+            }
+        })
+        .map_err(|e| {
+            handle.close();
+            format!("failed to spawn shutdown signal watcher: {e}")
+        })?;
+    Ok(ShutdownSignalGuard {
+        handle,
+        thread: Some(thread),
+    })
+}
+
+fn load_build_trust_store(paths: &[PathBuf]) -> Result<WardenBuildTrustStore, String> {
+    let mut store = WardenBuildTrustStore::new();
+    let mut loaded_keys = 0usize;
+
+    for path in paths {
+        let meta = fs::metadata(path).map_err(|e| {
+            format!(
+                "failed to stat --build-trust-keys path {}: {e}",
+                path.display()
+            )
+        })?;
+        if meta.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .map_err(|e| {
+                    format!(
+                        "failed to read --build-trust-keys directory {}: {e}",
+                        path.display()
+                    )
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("failed to iterate {}: {e}", path.display()))?
+                .into_iter()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            entries.sort();
+            for entry_path in entries {
+                loaded_keys += load_trust_keys_from_file(&entry_path, &mut store, true)?;
+            }
+        } else {
+            loaded_keys += load_trust_keys_from_file(path, &mut store, false)?;
+        }
+    }
+
+    if loaded_keys == 0 {
+        return Err("--build-trust-keys loaded zero Ed25519 public keys".to_owned());
+    }
+    Ok(store)
+}
+
+fn load_trust_keys_from_file(
+    path: &Path,
+    store: &mut WardenBuildTrustStore,
+    allow_stem_key_id: bool,
+) -> Result<usize, String> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read build trust key file {}: {e}",
+            path.display()
+        )
+    })?;
+    let trimmed = raw.trim();
+    if allow_stem_key_id
+        && trimmed.len() == 64
+        && !trimmed.contains('\n')
+        && !trimmed.contains('=')
+        && !trimmed.contains(':')
+    {
+        let key_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "build trust key file {} has invalid UTF-8 file stem",
+                    path.display()
+                )
+            })?;
+        let pubkey = hex_decode_32(trimmed)
+            .map_err(|e| format!("invalid 32-byte hex Ed25519 key in {}: {e}", path.display()))?;
+        store.add_key(key_id, pubkey).map_err(|e| {
+            format!(
+                "invalid build trust key {key_id:?} in {}: {e}",
+                path.display()
+            )
+        })?;
+        return Ok(1);
+    }
+
+    let mut count = 0usize;
+    for (idx, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key_id, hex_str)) = line.split_once('=').or_else(|| line.split_once(':')) else {
+            return Err(format!(
+                "invalid build trust key entry at {}:{}: expected <key_id>=<64-hex>",
+                path.display(),
+                idx + 1
+            ));
+        };
+        let key_id = key_id.trim();
+        let hex_str = hex_str.trim();
+        let pubkey = hex_decode_32(hex_str).map_err(|e| {
+            format!(
+                "invalid Ed25519 public key hex for {key_id:?} at {}:{}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        store.add_key(key_id, pubkey).map_err(|e| {
+            format!(
+                "invalid build trust key_id {key_id:?} at {}:{}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn load_s3_credentials(
+    credentials_file: Option<&Path>,
+) -> Result<(String, String, Option<String>), String> {
+    if let Some(path) = credentials_file {
+        let content = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "failed to read --s3-credentials-file {}: {e}",
+                path.display()
+            )
+        })?;
+        let mut access_key = None;
+        let mut secret_key = None;
+        let mut session_token = None;
+        for (idx, line) in content.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!(
+                    "malformed line in --s3-credentials-file {}:{}: expected KEY=VALUE",
+                    path.display(),
+                    idx + 1
+                ));
+            };
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+            match k {
+                "AWS_ACCESS_KEY_ID" | "aws_access_key_id" | "access_key_id" => {
+                    access_key = Some(v);
+                }
+                "AWS_SECRET_ACCESS_KEY" | "aws_secret_access_key" | "secret_access_key" => {
+                    secret_key = Some(v);
+                }
+                "AWS_SESSION_TOKEN" | "aws_session_token" | "session_token" => {
+                    if !v.is_empty() {
+                        session_token = Some(v);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown key {other:?} in --s3-credentials-file {}:{}",
+                        path.display(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        let access_key = access_key.filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!(
+                "missing AWS_ACCESS_KEY_ID in --s3-credentials-file {}",
+                path.display()
+            )
+        })?;
+        let secret_key = secret_key.filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!(
+                "missing AWS_SECRET_ACCESS_KEY in --s3-credentials-file {}",
+                path.display()
+            )
+        })?;
+        return Ok((access_key, secret_key, session_token));
+    }
+
+    let access_key = env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "S3 store requires AWS_ACCESS_KEY_ID env var or --s3-credentials-file <path>".to_owned()
+        })?;
+    let secret_key = env::var("AWS_SECRET_ACCESS_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "S3 store requires AWS_SECRET_ACCESS_KEY env var or --s3-credentials-file <path>"
+                .to_owned()
+        })?;
+    let session_token = env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
+    Ok((access_key, secret_key, session_token))
 }
 
 fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String> {
     let mut listen: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
+    let mut s3_endpoint: Option<String> = None;
+    let mut s3_bucket: Option<String> = None;
+    let mut s3_region: Option<String> = None;
+    let mut s3_prefix: Option<String> = None;
+    let mut s3_credentials_file: Option<PathBuf> = None;
     let mut family_arena_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
@@ -320,6 +620,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut max_volume_roots: usize = VolumeServiceRootSource::DEFAULT_MAX_TOTAL;
     let mut max_volume_roots_set = false;
     let mut gc_config = GcConfig::default();
+    let mut build_trust_keys: Vec<PathBuf> = Vec::new();
+    let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut region: Option<String> = None;
     let mut replication_topology = ReplicationTopology::new();
     let mut saw_replication_group = false;
@@ -339,18 +641,80 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut tls_reload_interval_ms: Option<u64> = None;
 
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--listen" => listen = Some(next_value(&mut iter, "--listen")?),
-            "--blob-dir" => blob_dir = Some(PathBuf::from(next_value(&mut iter, "--blob-dir")?)),
-            "--family-arena-dir" => {
-                family_arena_dir = Some(PathBuf::from(next_value(&mut iter, "--family-arena-dir")?))
+        let (flag, inline) = split_flag(&arg);
+        match flag {
+            "--listen" => listen = Some(take_value(inline, &mut iter, "--listen")?),
+            "--blob-dir" => {
+                blob_dir = Some(PathBuf::from(take_value(inline, &mut iter, "--blob-dir")?))
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?)),
-            "--addr-file" => addr_file = Some(PathBuf::from(next_value(&mut iter, "--addr-file")?)),
-            "--log-addr" => log_addrs.push(next_value(&mut iter, "--log-addr")?),
-            "--data-addr" => data_addrs.push(next_value(&mut iter, "--data-addr")?),
+            "--s3-endpoint" => {
+                let raw = take_value(inline, &mut iter, "--s3-endpoint")?;
+                if raw.is_empty() {
+                    return Err("--s3-endpoint must not be empty".to_owned());
+                }
+                s3_endpoint = Some(raw);
+            }
+            "--s3-bucket" => {
+                let raw = take_value(inline, &mut iter, "--s3-bucket")?;
+                if raw.is_empty() {
+                    return Err("--s3-bucket must not be empty".to_owned());
+                }
+                s3_bucket = Some(raw);
+            }
+            "--s3-region" => {
+                let raw = take_value(inline, &mut iter, "--s3-region")?;
+                if raw.is_empty() {
+                    return Err("--s3-region must not be empty".to_owned());
+                }
+                s3_region = Some(raw);
+            }
+            "--s3-prefix" => {
+                let raw = take_value(inline, &mut iter, "--s3-prefix")?;
+                if raw.is_empty() {
+                    return Err("--s3-prefix must not be empty".to_owned());
+                }
+                s3_prefix = Some(raw);
+            }
+            "--s3-credentials-file" => {
+                let raw = take_value(inline, &mut iter, "--s3-credentials-file")?;
+                if raw.is_empty() {
+                    return Err("--s3-credentials-file must not be empty".to_owned());
+                }
+                s3_credentials_file = Some(PathBuf::from(raw));
+            }
+            "--family-arena-dir" => {
+                family_arena_dir = Some(PathBuf::from(take_value(
+                    inline,
+                    &mut iter,
+                    "--family-arena-dir",
+                )?))
+            }
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(take_value(inline, &mut iter, "--state-dir")?))
+            }
+            "--addr-file" => {
+                addr_file = Some(PathBuf::from(take_value(inline, &mut iter, "--addr-file")?))
+            }
+            "--build-trust-keys" => {
+                let raw = take_value(inline, &mut iter, "--build-trust-keys")?;
+                if raw.is_empty() {
+                    return Err("--build-trust-keys must not be empty".to_owned());
+                }
+                build_trust_keys.push(PathBuf::from(raw));
+            }
+            "--max-connections" => {
+                let raw = take_value(inline, &mut iter, "--max-connections")?;
+                max_connections = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for --max-connections: {raw}"))?;
+                if max_connections == 0 {
+                    return Err("--max-connections must be >= 1".to_owned());
+                }
+            }
+            "--log-addr" => log_addrs.push(take_value(inline, &mut iter, "--log-addr")?),
+            "--data-addr" => data_addrs.push(take_value(inline, &mut iter, "--data-addr")?),
             "--max-data-roots" => {
-                let raw = next_value(&mut iter, "--max-data-roots")?;
+                let raw = take_value(inline, &mut iter, "--max-data-roots")?;
                 max_data_roots = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid usize for --max-data-roots: {raw}"))?;
@@ -359,13 +723,13 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 }
             }
             "--volume-addr" => {
-                let addr = next_value(&mut iter, "--volume-addr")?;
+                let addr = take_value(inline, &mut iter, "--volume-addr")?;
                 parse_volume_shard_endpoints(&addr)
                     .map_err(|e| format!("invalid --volume-addr: {e}"))?;
                 volume_addrs.push(addr);
             }
             "--max-volume-roots" => {
-                let raw = next_value(&mut iter, "--max-volume-roots")?;
+                let raw = take_value(inline, &mut iter, "--max-volume-roots")?;
                 max_volume_roots = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid usize for --max-volume-roots: {raw}"))?;
@@ -375,32 +739,40 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 max_volume_roots_set = true;
             }
             "--freshness-ms" => {
-                gc_config.freshness_window_f_ms = parse_u64(&mut iter, "--freshness-ms")?;
+                gc_config.freshness_window_f_ms = take_u64(inline, &mut iter, "--freshness-ms")?;
             }
             "--max-commit-ms" => {
-                gc_config.max_commit_time_ms = parse_u64(&mut iter, "--max-commit-ms")?;
+                gc_config.max_commit_time_ms = take_u64(inline, &mut iter, "--max-commit-ms")?;
             }
             "--clock-slack-ms" => {
-                gc_config.clock_slack_ms = parse_u64(&mut iter, "--clock-slack-ms")?;
+                gc_config.clock_slack_ms = take_u64(inline, &mut iter, "--clock-slack-ms")?;
             }
             "--grace-ms" => {
-                gc_config.grace_period_g_ms = parse_u64(&mut iter, "--grace-ms")?;
+                gc_config.grace_period_g_ms = take_u64(inline, &mut iter, "--grace-ms")?;
             }
             "--abort-on-missing-index" => {
-                let raw = next_value(&mut iter, "--abort-on-missing-index")?;
+                let raw = take_value(inline, &mut iter, "--abort-on-missing-index")?;
                 gc_config.abort_on_missing_index = raw
                     .parse::<bool>()
                     .map_err(|_| format!("invalid boolean for --abort-on-missing-index: {raw}"))?;
             }
+            "--verify-index-blobs" => {
+                gc_config.verify_index_blobs = match inline {
+                    None => true,
+                    Some(raw) => raw
+                        .parse::<bool>()
+                        .map_err(|_| format!("invalid boolean for --verify-index-blobs: {raw}"))?,
+                };
+            }
             "--region" => {
-                let raw = next_value(&mut iter, "--region")?;
+                let raw = take_value(inline, &mut iter, "--region")?;
                 if raw.is_empty() {
                     return Err("--region must not be empty".to_owned());
                 }
                 region = Some(raw);
             }
             "--replication-group" => {
-                let raw = next_value(&mut iter, "--replication-group")?;
+                let raw = take_value(inline, &mut iter, "--replication-group")?;
                 let Some((group, members_raw)) = raw.split_once('=') else {
                     return Err(format!(
                         "invalid --replication-group value '{raw}': expected <group>=<r1,r2,...>"
@@ -413,7 +785,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 saw_replication_group = true;
             }
             "--peer-blob-dir" => {
-                let raw = next_value(&mut iter, "--peer-blob-dir")?;
+                let raw = take_value(inline, &mut iter, "--peer-blob-dir")?;
                 let Some((peer_region, dir_raw)) = raw.split_once('=') else {
                     return Err(format!(
                         "invalid --peer-blob-dir value '{raw}': expected <region>=<dir>"
@@ -439,106 +811,145 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                 }
             }
             "--tls-cert" => {
-                let raw = next_value(&mut iter, "--tls-cert")?;
+                let raw = take_value(inline, &mut iter, "--tls-cert")?;
                 if raw.is_empty() {
                     return Err("--tls-cert must not be empty".to_owned());
                 }
                 tls_cert = Some(PathBuf::from(raw));
             }
             "--tls-key" => {
-                let raw = next_value(&mut iter, "--tls-key")?;
+                let raw = take_value(inline, &mut iter, "--tls-key")?;
                 if raw.is_empty() {
                     return Err("--tls-key must not be empty".to_owned());
                 }
                 tls_key = Some(PathBuf::from(raw));
             }
             "--tls-trust-bundle" => {
-                let raw = next_value(&mut iter, "--tls-trust-bundle")?;
+                let raw = take_value(inline, &mut iter, "--tls-trust-bundle")?;
                 if raw.is_empty() {
                     return Err("--tls-trust-bundle must not be empty".to_owned());
                 }
                 tls_trust_bundle = Some(PathBuf::from(raw));
             }
             "--tls-trust-domain" => {
-                let raw = next_value(&mut iter, "--tls-trust-domain")?;
+                let raw = take_value(inline, &mut iter, "--tls-trust-domain")?;
                 if raw.is_empty() {
                     return Err("--tls-trust-domain must not be empty".to_owned());
                 }
                 tls_trust_domain = Some(raw);
             }
             "--tls-region" => {
-                let raw = next_value(&mut iter, "--tls-region")?;
+                let raw = take_value(inline, &mut iter, "--tls-region")?;
                 if raw.is_empty() {
                     return Err("--tls-region must not be empty".to_owned());
                 }
                 tls_region = Some(raw);
             }
             "--tls-client-roles" => {
-                let raw = next_value(&mut iter, "--tls-client-roles")?;
+                let raw = take_value(inline, &mut iter, "--tls-client-roles")?;
                 tls_client_roles = Some(
                     parse_client_roles(&raw)
                         .map_err(|e| format!("invalid --tls-client-roles: {e}"))?,
                 );
             }
             "--tls-log-shard" => {
-                let raw = next_value(&mut iter, "--tls-log-shard")?;
+                let raw = take_value(inline, &mut iter, "--tls-log-shard")?;
                 if raw.is_empty() {
                     return Err("--tls-log-shard must not be empty".to_owned());
                 }
                 tls_log_shard = Some(raw);
             }
             "--tls-log-server-name" => {
-                let raw = next_value(&mut iter, "--tls-log-server-name")?;
+                let raw = take_value(inline, &mut iter, "--tls-log-server-name")?;
                 let _ = parse_server_name(&raw)
                     .map_err(|e| format!("invalid --tls-log-server-name: {e}"))?;
                 tls_log_server_name = Some(raw);
             }
             "--tls-volume-cluster" => {
-                let raw = next_value(&mut iter, "--tls-volume-cluster")?;
+                let raw = take_value(inline, &mut iter, "--tls-volume-cluster")?;
                 if raw.is_empty() {
                     return Err("--tls-volume-cluster must not be empty".to_owned());
                 }
                 tls_volume_cluster = Some(raw);
             }
             "--tls-volume-server-name" => {
-                let raw = next_value(&mut iter, "--tls-volume-server-name")?;
+                let raw = take_value(inline, &mut iter, "--tls-volume-server-name")?;
                 tls_volume_server_name = Some(
                     parse_server_name(&raw)
                         .map_err(|e| format!("invalid --tls-volume-server-name: {e}"))?,
                 );
             }
             "--tls-data-shard" => {
-                let raw = next_value(&mut iter, "--tls-data-shard")?;
+                let raw = take_value(inline, &mut iter, "--tls-data-shard")?;
                 if raw.is_empty() {
                     return Err("--tls-data-shard must not be empty".to_owned());
                 }
                 tls_data_shard = Some(raw);
             }
             "--tls-data-server-name" => {
-                let raw = next_value(&mut iter, "--tls-data-server-name")?;
+                let raw = take_value(inline, &mut iter, "--tls-data-server-name")?;
                 tls_data_server_name = Some(
                     parse_server_name(&raw)
                         .map_err(|e| format!("invalid --tls-data-server-name: {e}"))?,
                 );
             }
             "--tls-reload-interval-ms" => {
-                tls_reload_interval_ms = Some(parse_u64(&mut iter, "--tls-reload-interval-ms")?);
+                tls_reload_interval_ms =
+                    Some(take_u64(inline, &mut iter, "--tls-reload-interval-ms")?);
             }
             "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not accept a value"));
+                }
                 println!("rvisor-infra-registry {BINARY_VERSION_TAG}");
                 std::process::exit(0);
             }
             "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not accept a value"));
+                }
                 print_usage();
                 std::process::exit(0);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            _ => return Err(format!("unknown argument: {arg}")),
         }
     }
 
     let listen = listen.unwrap_or_else(|| "127.0.0.1:0".into());
-    let blob_dir = blob_dir.ok_or_else(|| "missing required --blob-dir <dir>".to_owned())?;
     let state_dir = state_dir.ok_or_else(|| "missing required --state-dir <dir>".to_owned())?;
+
+    let any_s3 = s3_endpoint.is_some()
+        || s3_bucket.is_some()
+        || s3_region.is_some()
+        || s3_prefix.is_some()
+        || s3_credentials_file.is_some();
+    if any_s3 && blob_dir.is_some() {
+        return Err("--blob-dir and --s3-* flags are mutually exclusive".to_owned());
+    }
+    let s3 = if any_s3 {
+        let endpoint =
+            s3_endpoint.ok_or_else(|| "S3 store flags require --s3-endpoint <url>".to_owned())?;
+        let bucket =
+            s3_bucket.ok_or_else(|| "S3 store flags require --s3-bucket <name>".to_owned())?;
+        let s3_reg =
+            s3_region.ok_or_else(|| "S3 store flags require --s3-region <region>".to_owned())?;
+        Some(S3CliArgs {
+            endpoint,
+            bucket,
+            region: s3_reg,
+            prefix: s3_prefix,
+            credentials_file: s3_credentials_file,
+        })
+    } else {
+        if blob_dir.is_none() {
+            return Err(
+                "missing required --blob-dir <dir> (or --s3-endpoint/--s3-bucket/--s3-region)"
+                    .to_owned(),
+            );
+        }
+        None
+    };
+
     if max_volume_roots_set && volume_addrs.is_empty() {
         return Err("--max-volume-roots requires at least one --volume-addr".to_owned());
     }
@@ -671,6 +1082,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     Ok(CliArgs {
         listen,
         blob_dir,
+        s3,
         family_arena_dir,
         state_dir,
         addr_file,
@@ -680,6 +1092,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         volume_addrs,
         max_volume_roots,
         gc_config,
+        build_trust_keys,
+        max_connections,
         region,
         replication_topology,
         peer_blob_dirs,
@@ -687,26 +1101,53 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     })
 }
 
-fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--")
+        && let Some((flag, val)) = arg.split_once('=')
+    {
+        return (flag, Some(val));
+    }
+    (arg, None)
+}
+
+fn take_value(
+    inline: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(val) = inline {
+        return Ok(val.to_owned());
+    }
     iter.next()
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn parse_u64(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
-    let raw = next_value(iter, flag)?;
+fn take_u64(
+    inline: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<u64, String> {
+    let raw = take_value(inline, iter, flag)?;
     raw.parse::<u64>()
         .map_err(|_| format!("invalid u64 for {flag}: {raw}"))
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: rvisor-infra-registry --listen <host:port> --blob-dir <dir> --state-dir <dir> [options]\n\n\
-         Options:\n\
+        "Usage: rvisor-infra-registry --listen <host:port> (--blob-dir <dir> | --s3-endpoint <url> --s3-bucket <name> --s3-region <region>) --state-dir <dir> [options]\n\n\
+         Options (supports both --flag value and --flag=value):\n\
          \x20 --listen <host:port>                 Address to bind (default: 127.0.0.1:0)\n\
-         \x20 --blob-dir <dir>                     Local blob store directory\n\
-         \x20 --family-arena-dir <dir>             Optional family arena root (default: --blob-dir)\n\
+         \x20 --blob-dir <dir>                     Local blob store directory (mutually exclusive with --s3-*)\n\
+         \x20 --s3-endpoint <url>                  S3-compatible endpoint URL (http:// or https://)\n\
+         \x20 --s3-bucket <name>                   Target S3 bucket name\n\
+         \x20 --s3-region <region>                 S3 signing region\n\
+         \x20 --s3-prefix <prefix>                 Optional S3 object key prefix\n\
+         \x20 --s3-credentials-file <path>         Optional KEY=VALUE credentials file (default: AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY env)\n\
+         \x20 --family-arena-dir <dir>             Optional family arena root (default: --blob-dir or <state-dir>/family-arena)\n\
          \x20 --state-dir <dir>                    Durable registry state directory\n\
          \x20 --addr-file <path>                   Atomically write bound host:port after bind\n\
+         \x20 --build-trust-keys <path>            File or directory of Ed25519 warden build trust keys (repeatable)\n\
+         \x20 --max-connections <usize>            Maximum concurrent HTTP connections (default: {DEFAULT_MAX_CONNECTIONS})\n\
          \x20 --log-addr <host:port>               Query live job roots from rvisor-infra-log (repeatable)\n\
          \x20 --data-addr <host:port>              Query spilled blob roots from rvisor-infra-data (repeatable)\n\
          \x20 --max-data-roots <usize>             Per-member spilled root cap (default: {})\n\
@@ -717,6 +1158,7 @@ fn print_usage() {
          \x20 --clock-slack-ms <u64>               GC clock slack in ms (default: 60000)\n\
          \x20 --grace-ms <u64>                     GC grace period G in ms (default: 1800000)\n\
          \x20 --abort-on-missing-index <bool>      Abort sweep on missing index blob (default: true)\n\
+         \x20 --verify-index-blobs[=<bool>]        Verify content digest of index blobs during GC mark (default: false)\n\
          \x20 --region <name>                      Local region name; enables multi-region replication & evacuation routes\n\
          \x20 --replication-group <g>=<r1,r2,...>  Named replication group with comma-separated regions (repeatable, requires --region)\n\
          \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)\n\
@@ -752,8 +1194,12 @@ mod tests {
     fn parse_minimal_args_keeps_replication_disabled() {
         let parsed = parse(&["--blob-dir", "/tmp/blobs", "--state-dir", "/tmp/state"]).unwrap();
         assert_eq!(parsed.listen, "127.0.0.1:0");
-        assert_eq!(parsed.blob_dir, PathBuf::from("/tmp/blobs"));
+        assert_eq!(parsed.blob_dir, Some(PathBuf::from("/tmp/blobs")));
         assert_eq!(parsed.state_dir, PathBuf::from("/tmp/state"));
+        assert_eq!(parsed.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert!(!parsed.gc_config.verify_index_blobs);
+        assert!(parsed.build_trust_keys.is_empty());
+        assert!(parsed.s3.is_none());
         assert!(parsed.region.is_none());
         assert!(parsed.replication_topology.groups().is_empty());
         assert!(parsed.peer_blob_dirs.is_empty());
@@ -1567,5 +2013,143 @@ mod tests {
         .err()
         .expect("tls with unix log-addr must fail");
         assert!(err.contains("unix"), "err={err}");
+    }
+
+    #[test]
+    fn parse_equals_syntax_and_hardening_flags() {
+        let parsed = parse(&[
+            "--listen=127.0.0.1:9001",
+            "--blob-dir=/tmp/blobs",
+            "--state-dir=/tmp/state",
+            "--max-connections=64",
+            "--build-trust-keys=/tmp/keys1.txt",
+            "--build-trust-keys",
+            "/tmp/keys-dir",
+            "--verify-index-blobs",
+        ])
+        .unwrap();
+        assert_eq!(parsed.listen, "127.0.0.1:9001");
+        assert_eq!(parsed.blob_dir, Some(PathBuf::from("/tmp/blobs")));
+        assert_eq!(parsed.state_dir, PathBuf::from("/tmp/state"));
+        assert_eq!(parsed.max_connections, 64);
+        assert_eq!(
+            parsed.build_trust_keys,
+            vec![
+                PathBuf::from("/tmp/keys1.txt"),
+                PathBuf::from("/tmp/keys-dir")
+            ]
+        );
+        assert!(parsed.gc_config.verify_index_blobs);
+
+        let parsed_false = parse(&[
+            "--blob-dir=/tmp/blobs",
+            "--state-dir=/tmp/state",
+            "--verify-index-blobs=false",
+        ])
+        .unwrap();
+        assert!(!parsed_false.gc_config.verify_index_blobs);
+
+        assert!(
+            parse(&[
+                "--blob-dir=/tmp/blobs",
+                "--state-dir=/tmp/state",
+                "--max-connections=0",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_s3_flags_and_rejects_cli_secret_flags() {
+        let parsed = parse(&[
+            "--state-dir=/tmp/state",
+            "--s3-endpoint=https://s3.us-east-1.amazonaws.com",
+            "--s3-bucket=rvisor-blobs",
+            "--s3-region=us-east-1",
+            "--s3-prefix=prod",
+            "--s3-credentials-file=/tmp/s3.creds",
+        ])
+        .unwrap();
+        assert!(parsed.blob_dir.is_none());
+        let s3 = parsed.s3.expect("s3 args");
+        assert_eq!(s3.endpoint, "https://s3.us-east-1.amazonaws.com");
+        assert_eq!(s3.bucket, "rvisor-blobs");
+        assert_eq!(s3.region, "us-east-1");
+        assert_eq!(s3.prefix.as_deref(), Some("prod"));
+        assert_eq!(s3.credentials_file, Some(PathBuf::from("/tmp/s3.creds")));
+
+        // Mutually exclusive with --blob-dir.
+        assert!(
+            parse(&[
+                "--blob-dir=/tmp/blobs",
+                "--state-dir=/tmp/state",
+                "--s3-endpoint=http://127.0.0.1:9000",
+                "--s3-bucket=b",
+                "--s3-region=us-east-1",
+            ])
+            .is_err()
+        );
+
+        // Secret CLI argv flags must never be accepted.
+        assert!(
+            parse(&[
+                "--state-dir=/tmp/state",
+                "--s3-endpoint=http://127.0.0.1:9000",
+                "--s3-bucket=b",
+                "--s3-region=us-east-1",
+                "--s3-access-key=AKIA",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--state-dir=/tmp/state",
+                "--s3-endpoint=http://127.0.0.1:9000",
+                "--s3-bucket=b",
+                "--s3-region=us-east-1",
+                "--s3-secret-key=SECRET",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn load_build_trust_store_supports_file_and_dir_and_fails_closed() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-reg-trust-keys-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_a_hex = "11".repeat(32);
+        let key_b_hex = "22".repeat(32);
+        let file_path = dir.join("keys.txt");
+        fs::write(&file_path, format!("# comment\nkey-a={key_a_hex}\n")).unwrap();
+
+        let subdir = dir.join("keydir");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::write(subdir.join("key-b.pub"), format!("{key_b_hex}\n")).unwrap();
+
+        let store = load_build_trust_store(&[file_path, subdir]).unwrap();
+        assert_eq!(store.get_key("key-a"), Some(&[0x11u8; 32]));
+        assert_eq!(store.get_key("key-b"), Some(&[0x22u8; 32]));
+
+        let empty_file = dir.join("empty.txt");
+        fs::write(&empty_file, "# only comments\n\n").unwrap();
+        assert!(load_build_trust_store(&[empty_file]).is_err());
+
+        let creds_file = dir.join("s3.creds");
+        fs::write(
+            &creds_file,
+            "# s3 creds\nAWS_ACCESS_KEY_ID=AKIA_TEST\nAWS_SECRET_ACCESS_KEY=SECRET_TEST\n",
+        )
+        .unwrap();
+        let (ak, sk, tok) = load_s3_credentials(Some(&creds_file)).unwrap();
+        assert_eq!(ak, "AKIA_TEST");
+        assert_eq!(sk, "SECRET_TEST");
+        assert_eq!(tok, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

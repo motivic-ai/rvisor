@@ -11,10 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::ServerName;
-use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore, format_key};
+use rvisor_blob::{
+    BlobId, BlobStore, FamilyArenaStore, IndexEnvelope, IndexKind, LocalDirStore, format_key,
+    hex_encode,
+};
 use rvisor_infra_registry::{
-    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, ManifestRegistry,
-    ManualClock, RegistryHttpServer, RegistryHttpServerHandle, RegistryMtlsClient,
+    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, InMemoryLiveRootSource,
+    InMemoryVolumeRootSource, ManifestRegistry, ManualClock, RegistryHttpServer,
+    RegistryHttpServerHandle, RegistryMtlsClient,
 };
 use rvisor_infra_svid::{
     AllowedPeers, DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS,
@@ -137,7 +141,7 @@ fn registry_mtls_handshake_and_http_routes() {
     let (store, server) = spawn_mtls_registry(dir.path(), server_tls);
 
     let client_svid_id =
-        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker("us-west", "worker-1")).expect("svid");
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api("us-west", "api-1")).expect("svid");
     let client_leaf = authority
         .issue_leaf(&client_svid_id, now, DEFAULT_LEAF_TTL_SECS)
         .expect("issue client leaf");
@@ -346,14 +350,14 @@ fn registry_mtls_zero_downtime_leaf_and_ca_rotation() {
     let server_tls = build_mtls_server_config(
         Arc::clone(&server_store),
         trust_bundle.clone(),
-        PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, [SvidRoleKind::Worker]),
+        PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, [SvidRoleKind::Api, SvidRoleKind::Worker]),
     )
     .expect("build server mTLS config");
 
     let (_store, server) = spawn_mtls_registry(dir.path(), server_tls);
 
     let client_svid_id =
-        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker("us-west", "worker-1")).expect("svid");
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api("us-west", "api-1")).expect("svid");
     let client_leaf_v1 = authority
         .issue_leaf(&client_svid_id, now, DEFAULT_LEAF_TTL_SECS)
         .expect("issue client leaf v1");
@@ -590,4 +594,233 @@ fn registry_mtls_client_bounds_trickling_and_eof_peers() {
         start.elapsed() < Duration::from_secs(1),
         "immediate-EOF peer spun instead of failing immediately"
     );
+}
+
+#[test]
+fn registry_mtls_enforces_per_endpoint_rbac_across_roles() {
+    let dir = TempDir::new("mtls-rbac");
+    let now = now_unix_secs();
+    let authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("create authority");
+    let trust_bundle = authority.trust_bundle_store();
+
+    let server_svid_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api("us-west", "registry-rbac")).expect("svid");
+    let server_leaf = authority
+        .issue_leaf(&server_svid_id, now, DEFAULT_LEAF_TTL_SECS)
+        .expect("issue server leaf");
+    let server_store = Arc::new(RotatingSvidStore::new(&server_leaf).expect("server store"));
+    let server_policy = PeerPolicy::roles_in_region(
+        TRUST_DOMAIN,
+        "us-west",
+        [
+            SvidRoleKind::Api,
+            SvidRoleKind::Worker,
+            SvidRoleKind::Scheduler,
+            SvidRoleKind::Autoscaler,
+        ],
+    );
+    let server_tls = build_mtls_server_config(server_store, trust_bundle.clone(), server_policy)
+        .expect("build server mTLS config");
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open blob store"));
+    let arena =
+        Arc::new(FamilyArenaStore::open(dir.path().join("arena")).expect("open family arena"));
+    let registry = Arc::new(
+        ManifestRegistry::open_with_clock(dir.path().join("state"), clock.clone())
+            .expect("open registry"),
+    );
+    let families = Arc::new(
+        FamilyRegistry::open_or_create(dir.path().join("state"), clock.clone())
+            .expect("open families"),
+    );
+    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let vol_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::default(),
+            Arc::clone(&registry),
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            live_roots,
+            vol_roots,
+            clock.clone(),
+        )
+        .expect("gc"),
+    );
+    let fam_gc = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&families),
+            Arc::clone(&arena),
+            clock,
+            GcConfig::default().grace_period_g_ms,
+            0.20,
+        )
+        .expect("fam gc"),
+    );
+    let server = RegistryHttpServer::bind("127.0.0.1:0", registry, gc)
+        .expect("bind")
+        .with_families(families, fam_gc)
+        .with_tls_config(server_tls)
+        .spawn_until_stopped()
+        .expect("spawn");
+
+    let make_client = |role: SvidRole| -> RegistryMtlsClient {
+        let id = SvidId::from_role(TRUST_DOMAIN, &role).expect("client svid");
+        let leaf = authority
+            .issue_leaf(&id, now, DEFAULT_LEAF_TTL_SECS)
+            .expect("issue leaf");
+        let tls = build_mtls_client_config(
+            Arc::new(RotatingSvidStore::new(&leaf).expect("store")),
+            trust_bundle.clone(),
+            PeerPolicy::exact(server_svid_id.clone()),
+        )
+        .expect("client tls");
+        RegistryMtlsClient::new(server.local_addr(), server_name(), tls, CLIENT_TIMEOUT)
+            .expect("client")
+    };
+
+    let api_client = make_client(SvidRole::api("us-west", "api-1"));
+    let worker_client = make_client(SvidRole::worker("us-west", "worker-1"));
+    let scheduler_client = make_client(SvidRole::scheduler("us-west", "sched-1"));
+    let autoscaler_client = make_client(SvidRole::autoscaler("us-west", "auto-1"));
+
+    // All authorized client roles can hit GET read & health endpoints.
+    for client in [
+        &api_client,
+        &worker_client,
+        &scheduler_client,
+        &autoscaler_client,
+    ] {
+        assert_eq!(client.request("GET", "/healthz", &[]).unwrap().status, 200);
+        assert_eq!(
+            client.request("GET", "/v1/version", &[]).unwrap().status,
+            200
+        );
+        assert_eq!(
+            client.request("GET", "/v1/families", &[]).unwrap().status,
+            200
+        );
+        assert_eq!(
+            client.request("GET", "/v1/builds", &[]).unwrap().status,
+            200
+        );
+    }
+
+    let (manifest_id, _) = put_manifest(&store, b"rbac-tpl", b"rbac-tpl-idx");
+    let manifest_key = format_key(&manifest_id).unwrap();
+    let tpl_body = format!("{{\"manifest\":\"{manifest_key}\",\"schema_epoch\":1}}");
+
+    // Api succeeds on control-plane mutations.
+    assert_eq!(
+        api_client
+            .request("POST", "/v1/templates/app", tpl_body.as_bytes())
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        api_client
+            .request("POST", "/v1/gc/run", &[])
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        api_client
+            .request("POST", "/v1/gc/families/run", &[])
+            .unwrap()
+            .status,
+        200
+    );
+
+    // Worker can create a family and register/drop family snapshot leases.
+    let fam_resp = worker_client
+        .request("POST", "/v1/families", b"{}")
+        .unwrap();
+    assert_eq!(fam_resp.status, 200);
+    let snap_body =
+        format!("{{\"snapshot_id\":\"{manifest_key}\",\"pinned\":false,\"ttl_ms\":60000}}");
+    assert_eq!(
+        worker_client
+            .request("POST", "/v1/families/1/snapshots", snap_body.as_bytes())
+            .unwrap()
+            .status,
+        200
+    );
+    let snap_hex66 = hex_encode(&manifest_id.to_bytes());
+    assert_eq!(
+        worker_client
+            .request(
+                "DELETE",
+                &format!("/v1/families/1/snapshots/{snap_hex66}"),
+                &[]
+            )
+            .unwrap()
+            .status,
+        200
+    );
+
+    // Worker, Autoscaler, and Scheduler are denied (403 Forbidden) on control-plane mutations.
+    let profile_body = format!(
+        "{{\"target_blob\":\"{manifest_key}\",\"workload_key\":\"fn:a\",\"tenant_id\":7,\"profile_blob_id\":\"{manifest_key}\",\"ttl_ms\":60000}}"
+    );
+    let denied_cases: &[(&str, &str, &[u8])] = &[
+        ("POST", "/v1/gc/run", b""),
+        ("POST", "/v1/gc/families/run", b""),
+        ("POST", "/v1/templates/app", tpl_body.as_bytes()),
+        ("DELETE", "/v1/templates/app", b""),
+        ("POST", "/v1/builds/v1", b"{}"),
+        ("POST", "/v1/builds/v1/active", b"{\"active\":true}"),
+        ("DELETE", "/v1/builds/v1", b""),
+        ("DELETE", "/v1/families/1/base_image", b""),
+        ("PUT", "/v1/profiles", profile_body.as_bytes()),
+        (
+            "DELETE",
+            &format!("/v1/profiles?target_blob={snap_hex66}&workload_key=fn%3Aa&tenant_id=7"),
+            b"",
+        ),
+        (
+            "POST",
+            "/v1/regions/us-west/state",
+            b"{\"state\":\"blackout\"}",
+        ),
+        (
+            "POST",
+            "/v1/regions/us-west/evacuate",
+            b"{\"target_region\":\"us-east\"}",
+        ),
+    ];
+    for client in [&worker_client, &autoscaler_client, &scheduler_client] {
+        for &(method, path, body) in denied_cases {
+            let resp = client.request(method, path, body).unwrap();
+            assert_eq!(
+                resp.status,
+                403,
+                "expected 403 for {method} {path}, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&resp.body).contains("\"error\""),
+                "403 response must carry JSON error body"
+            );
+        }
+    }
+
+    // Autoscaler and Scheduler are also denied on family creation.
+    for client in [&autoscaler_client, &scheduler_client] {
+        assert_eq!(
+            client
+                .request("POST", "/v1/families", b"{}")
+                .unwrap()
+                .status,
+            403
+        );
+    }
 }

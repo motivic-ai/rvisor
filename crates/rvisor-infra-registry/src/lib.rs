@@ -1,28 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Live manifest registry, U8 template schema-upgrade mapping, and dedupe-safe blob
-//! garbage collector (`C7`, `U8`).
+//! Live manifest registry, template schema-epoch upgrade mapping, and dedupe-safe blob
+//! garbage collector.
 //!
 //! # Safety Guarantees & Dedupe-vs-GC Invariants
 //! - **Envelope-only traversal:** GC marks reachable blobs strictly by reading
 //!   [`IndexEnvelope::parse_refs`](rvisor_blob::IndexEnvelope::parse_refs) on
 //!   `BlobClass::Index` blobs without ever parsing opaque payloads.
-//! - **Fail-closed roots (`A:F18.1`, `B:F13`):** Live job roots and live volume roots
-//!   (tree roots + unflushed log tail) are pulled at mark time; any provider error aborts
-//!   the sweep and deletes zero blobs.
-//! - **Grace-period invariant (`A:F12`, versioned stores and freshly written blobs):**
+//! - **Fail-closed roots:** Live job roots and live volume roots (tree roots + unflushed log
+//!   tail) are pulled at mark time; any provider error aborts the sweep and deletes zero blobs.
+//! - **Grace-period invariant (versioned stores and freshly written blobs):**
 //!   `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
 //!   - *Clock assumption:* Store write timestamps (`BlobMeta::last_written_unix_ms`) and the
-//!     collector's [`Clock::now_unix_ms`] (captured as `mark_start_ms` strictly BEFORE
+//!     collector's [`Clock::now_unix_ms`] (captured as `mark_start_unix_ms` strictly BEFORE
 //!     enumerating any roots or listing the store) may differ by at most `clock_slack_ms`
 //!     (covering NTP skew and coarse filesystem `mtime` quantization).
 //!   - *Stall assumption:* From the timestamp of a `put` or fresh existence check (at most `F`
 //!     old) until the referencing root is durably visible to GC root queries, an uploader must
 //!     not stall longer than `max_commit_time_ms`. If it stalls longer, it must revalidate
 //!     (and re-put / re-reserve) before committing. Under this bound, any GC whose
-//!     `mark_start_ms` precedes root publication skips the blob as fresh, and any GC starting
+//!     `mark_start_unix_ms` precedes root publication skips the blob as fresh, and any GC starting
 //!     after root publication sees the root during mark.
-//! - **Reservation invariant (`A:F12`, unversioned stores):**
+//! - **Reservation invariant (unversioned stores):**
 //!   - *What a reservation covers:* [`ManifestRegistry::reserve_blobs`] pins a set of `BlobId`s
 //!     against deletion in both `MarkResult::marked` and
 //!     [`ManifestRegistry::delete_if_unreserved_for_mark`]. It is a **pre-upload / pre-commit
@@ -66,8 +65,9 @@ pub use family::{
 };
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{
-    HttpRequest, HttpResponse, MtlsHttpResponse, RegistryHttpHandler, RegistryHttpServer,
-    RegistryHttpServerHandle, RegistryMtlsClient, send_mtls_http_request,
+    DEFAULT_MAX_CONNECTIONS, HttpRequest, HttpResponse, MtlsHttpResponse, RegistryHttpHandler,
+    RegistryHttpServer, RegistryHttpServerHandle, RegistryMtlsClient, authorize_request,
+    send_mtls_http_request, wake_http_listener,
 };
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
@@ -82,7 +82,7 @@ pub use region::{
     RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
     SweepGate, SweepPauseGuard, SweepRunGuard,
 };
-pub use registry::{ManifestRegistry, MarkLease};
+pub use registry::{ManifestRegistry, MarkLease, open_unified_registries};
 pub use roots::{
     CompositeLiveRootSource, CompositeVolumeRootSource, DataServiceLiveRootSource,
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,

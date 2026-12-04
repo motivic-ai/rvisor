@@ -224,6 +224,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         path: "/v1/replication/status".into(),
         query: None,
         body: Vec::new(),
+        peer_role: None,
     });
     assert_eq!(r501_status.status, 501);
     let r501_state = unconfigured.handle(&HttpRequest {
@@ -231,6 +232,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         path: "/v1/regions/region-b/state".into(),
         query: None,
         body: br#"{"state":"blackout"}"#.to_vec(),
+        peer_role: None,
     });
     assert_eq!(r501_state.status, 501);
     let r501_evac = unconfigured.handle(&HttpRequest {
@@ -238,6 +240,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
         body: br#"{"target_region":"region-b"}"#.to_vec(),
+        peer_role: None,
     });
     assert_eq!(r501_evac.status, 501);
 
@@ -964,6 +967,7 @@ fn evacuation_fail_closed_validation() {
             path: path.into(),
             query: None,
             body: body.as_bytes().to_vec(),
+            peer_role: None,
         })
     };
 
@@ -1329,6 +1333,7 @@ fn family_arena_scoped_snapshot_evacuates_shared_descendants_without_not_found()
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
         body: br#"{"target_region":"region-b"}"#.to_vec(),
+        peer_role: None,
     });
     let body = String::from_utf8(resp.body).unwrap();
     assert_eq!(resp.status, 200, "body={body}");
@@ -1556,6 +1561,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         path: "/v1/replication/status".into(),
         query: None,
         body: Vec::new(),
+        peer_role: None,
     });
     let status_body = String::from_utf8(status_resp.body).unwrap();
     assert_eq!(status_resp.status, 200, "body={status_body}");
@@ -1572,6 +1578,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         path: "/v1/regions/region-b/state".into(),
         query: None,
         body: br#"{"state":"degraded"}"#.to_vec(),
+        peer_role: None,
     });
     assert_eq!(state_resp.status, 200);
     let state_resp = handler.handle(&HttpRequest {
@@ -1579,6 +1586,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         path: "/v1/regions/region-b/state".into(),
         query: None,
         body: br#"{"state":"healthy"}"#.to_vec(),
+        peer_role: None,
     });
     assert_eq!(state_resp.status, 200);
 
@@ -1589,6 +1597,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
         body: br#"{"target_region":"region-c"}"#.to_vec(),
+        peer_role: None,
     });
     let no_peer_body = String::from_utf8(no_peer_resp.body).unwrap();
     assert_eq!(
@@ -1607,6 +1616,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
         body: br#"{"target_region":"region-b"}"#.to_vec(),
+        peer_role: None,
     });
     let evac_body = String::from_utf8(evac_resp.body).unwrap();
     assert_eq!(evac_resp.status, 200, "body={evac_body}");

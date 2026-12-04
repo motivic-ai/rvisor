@@ -1668,7 +1668,7 @@ fn grace_period_boundary_and_mark_start_before_root_scan() {
     // have been recorded at 30_000 BEFORE listing roots, so the blob is STILL protected!
     clock.set(30_000);
     let r_at_boundary = gc.collect().expect("collect at boundary");
-    assert_eq!(r_at_boundary.mark_start_ms, 30_000);
+    assert_eq!(r_at_boundary.mark_start_unix_ms, 30_000);
     assert_eq!(r_at_boundary.skipped_fresh_count, 1);
     assert_eq!(r_at_boundary.deleted_count, 0);
     assert!(store.head(&blob).unwrap().is_some());
@@ -1676,7 +1676,7 @@ fn grace_period_boundary_and_mark_start_before_root_scan() {
     // At mark_start_ms = 30_001 (last_written + G == 30_000 < 30_001), blob IS deleted!
     clock.set(30_001);
     let r_past = gc.collect().expect("collect past boundary");
-    assert_eq!(r_past.mark_start_ms, 30_001);
+    assert_eq!(r_past.mark_start_unix_ms, 30_001);
     assert_eq!(r_past.skipped_fresh_count, 0);
     assert_eq!(r_past.deleted_count, 1);
     assert!(store.head(&blob).unwrap().is_none());

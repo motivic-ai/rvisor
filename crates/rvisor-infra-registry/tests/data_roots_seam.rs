@@ -885,9 +885,32 @@ fn registry_daemon_data_addr_mtls_cli_end_to_end() {
     ));
     let reg_addr = wait_addr_file(&addr_file);
 
-    // Trigger GC over mTLS 1.3 as an authorized worker SVID.
-    let http_client_tls = build_mtls_client_config(
+    // Worker SVID is forbidden from triggering GC (RBAC), while an Api SVID succeeds.
+    let worker_http_tls = build_mtls_client_config(
         worker_resolver,
+        bundle_store.clone(),
+        PeerPolicy::roles_in_region(trust_domain, region, [SvidRoleKind::Api]),
+    )
+    .expect("build worker registry HTTP mTLS client config");
+    let worker_http_client = RegistryMtlsClient::new(
+        reg_addr,
+        ServerName::try_from("registry.rvisor.internal").unwrap(),
+        worker_http_tls,
+        Duration::from_secs(10),
+    )
+    .expect("create worker RegistryMtlsClient");
+    let denied = worker_http_client
+        .request("POST", "/v1/gc/run", &[])
+        .expect("worker POST /v1/gc/run over mTLS");
+    assert_eq!(
+        denied.status, 403,
+        "worker role must be denied POST /v1/gc/run"
+    );
+
+    // Trigger GC over mTLS 1.3 as an authorized Api SVID.
+    let api_resolver = Arc::new(RotatingSvidStore::new(&reg_leaf).unwrap());
+    let http_client_tls = build_mtls_client_config(
+        api_resolver,
         bundle_store,
         PeerPolicy::roles_in_region(trust_domain, region, [SvidRoleKind::Api]),
     )

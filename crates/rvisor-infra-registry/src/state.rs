@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobId, hash_data};
@@ -15,7 +16,10 @@ use crate::error::RegistryError;
 pub const STATE_MAGIC: [u8; 4] = *b"RVRG";
 
 /// Current binary format version for persisted registry state.
-pub const STATE_VERSION: u16 = 1;
+///
+/// Format v2 embeds the optional serialized family-registry payload inside the same
+/// checksummed atomic `registry.state` file so manifest and family state persist together.
+pub const STATE_VERSION: u16 = 2;
 
 /// Filename stored inside `state_dir`.
 pub const STATE_FILE_NAME: &str = "registry.state";
@@ -28,7 +32,7 @@ const STATE_CHECKSUM_LEN: usize = 32; // SHA-256 leaf digest over body
 #[repr(transparent)]
 pub struct ReservationId(pub u64);
 
-/// Registered template entry with U8 schema-epoch upgrade mapping.
+/// Registered template entry with schema-epoch upgrade mapping.
 ///
 /// When a new warden build becomes current, an upgraded template manifest is promoted
 /// to `current_manifest` at the new `schema_epoch` while previous `(schema_epoch, BlobId)`
@@ -175,24 +179,50 @@ impl RegistryState {
     /// Load persisted state from `<state_dir>/registry.state`, or return an empty default
     /// state if no state file exists yet.
     pub fn load_from_dir(state_dir: &Path) -> Result<Self, RegistryError> {
+        Self::load_from_dir_with_family_bytes(state_dir).map(|(state, _)| state)
+    }
+
+    /// Load persisted state and any embedded family-registry bytes from
+    /// `<state_dir>/registry.state`.
+    pub(crate) fn load_from_dir_with_family_bytes(
+        state_dir: &Path,
+    ) -> Result<(Self, Vec<u8>), RegistryError> {
         let path = state_dir.join(STATE_FILE_NAME);
         match fs::read(&path) {
-            Ok(bytes) => Self::decode(&bytes),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Ok(bytes) => Self::decode_with_family_bytes(&bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok((Self::default(), Vec::new())),
             Err(err) => Err(RegistryError::Io(err)),
         }
     }
 
     /// Persist state atomically to `<state_dir>/registry.state` via temp-file + sync + rename.
     pub fn save_to_dir(&self, state_dir: &Path) -> Result<(), RegistryError> {
+        self.save_to_dir_with_family_bytes(state_dir, &[])
+    }
+
+    /// Persist manifest state together with serialized family-registry bytes atomically to
+    /// `<state_dir>/registry.state`.
+    pub(crate) fn save_to_dir_with_family_bytes(
+        &self,
+        state_dir: &Path,
+        family_bytes: &[u8],
+    ) -> Result<(), RegistryError> {
         fs::create_dir_all(state_dir)?;
-        let encoded = self.encode()?;
+        let encoded = self.encode_with_family_bytes(family_bytes)?;
         let final_path = state_dir.join(STATE_FILE_NAME);
         write_atomic_synced(state_dir, &final_path, &encoded)
     }
 
     /// Encode this state deterministically into its checksummed binary wire representation.
     pub fn encode(&self) -> Result<Vec<u8>, RegistryError> {
+        self.encode_with_family_bytes(&[])
+    }
+
+    /// Encode this state together with an optional serialized family-registry section.
+    pub(crate) fn encode_with_family_bytes(
+        &self,
+        family_bytes: &[u8],
+    ) -> Result<Vec<u8>, RegistryError> {
         let mut out = Vec::new();
         out.extend_from_slice(&STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
@@ -258,6 +288,10 @@ impl RegistryState {
             }
         }
 
+        // Embedded serialized family-registry payload (empty when standalone).
+        write_len(&mut out, family_bytes.len(), "family_state")?;
+        out.extend_from_slice(family_bytes);
+
         // Trailing 32-byte checksum over the entire encoded body.
         let checksum = hash_data(&out).digest;
         out.extend_from_slice(&checksum);
@@ -266,6 +300,11 @@ impl RegistryState {
 
     /// Decode and verify checksummed binary state bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RegistryError> {
+        Self::decode_with_family_bytes(bytes).map(|(state, _)| state)
+    }
+
+    /// Decode checksummed binary state bytes along with any embedded family-registry payload.
+    pub(crate) fn decode_with_family_bytes(bytes: &[u8]) -> Result<(Self, Vec<u8>), RegistryError> {
         let min_len = STATE_HEADER_LEN + 8 + STATE_CHECKSUM_LEN;
         if bytes.len() < min_len {
             return Err(RegistryError::StateFormat(format!(
@@ -432,6 +471,9 @@ impl RegistryState {
             );
         }
 
+        let family_len = cur.read_u32()? as usize;
+        let family_bytes = cur.read_bytes(family_len)?.to_vec();
+
         if !cur.is_empty() {
             return Err(RegistryError::StateFormat(format!(
                 "state file has {} trailing bytes before checksum",
@@ -439,14 +481,60 @@ impl RegistryState {
             )));
         }
 
-        Ok(Self {
-            next_reservation_id,
-            templates,
-            snapshots,
-            builds,
-            manifest_metadata,
-            reservations,
-        })
+        Ok((
+            Self {
+                next_reservation_id,
+                templates,
+                snapshots,
+                builds,
+                manifest_metadata,
+                reservations,
+            },
+            family_bytes,
+        ))
+    }
+}
+
+struct UnifiedSnapshot {
+    manifest: RegistryState,
+    family_bytes: Vec<u8>,
+}
+
+/// Shared atomic persistence coordinator backing both [`crate::ManifestRegistry`] and
+/// [`crate::FamilyRegistry`] in a single checksummed `<state_dir>/registry.state` file.
+pub(crate) struct UnifiedStateStore {
+    state_dir: PathBuf,
+    snapshot: Mutex<UnifiedSnapshot>,
+}
+
+impl UnifiedStateStore {
+    pub(crate) fn new(state_dir: PathBuf, manifest: RegistryState, family_bytes: Vec<u8>) -> Self {
+        Self {
+            state_dir,
+            snapshot: Mutex::new(UnifiedSnapshot {
+                manifest,
+                family_bytes,
+            }),
+        }
+    }
+
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub(crate) fn save_manifest(&self, manifest: &RegistryState) -> Result<(), RegistryError> {
+        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        manifest.save_to_dir_with_family_bytes(&self.state_dir, &snap.family_bytes)?;
+        snap.manifest = manifest.clone();
+        Ok(())
+    }
+
+    pub(crate) fn save_family_bytes(&self, family_bytes: Vec<u8>) -> Result<(), RegistryError> {
+        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.manifest
+            .save_to_dir_with_family_bytes(&self.state_dir, &family_bytes)?;
+        snap.family_bytes = family_bytes;
+        Ok(())
     }
 }
 

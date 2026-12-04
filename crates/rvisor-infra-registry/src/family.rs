@@ -48,13 +48,16 @@ use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
 use crate::region::SweepGate;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 use crate::staging::{CondemnOutcome, StagingTier};
-use crate::state::{validate_blob_id, write_atomic_synced};
+use crate::state::{UnifiedStateStore, validate_blob_id, write_atomic_synced};
 
 /// Magic header identifying a serialized [`FamilyRegistry`] state file (`"RVFM"`).
 pub const FAMILY_STATE_MAGIC: [u8; 4] = *b"RVFM";
 
 /// Current binary format version for persisted [`FamilyRegistry`] state.
-pub const FAMILY_STATE_VERSION: u16 = 1;
+///
+/// Format v2 omits the redundant `pinned` boolean byte on [`SnapshotLease`] and derives
+/// pinned status strictly from `pin_count > 0`.
+pub const FAMILY_STATE_VERSION: u16 = 2;
 
 /// Filename stored inside `state_dir` beside `registry.state`.
 pub const FAMILY_STATE_FILE_NAME: &str = "families.bin";
@@ -158,20 +161,31 @@ fn validate_ttl_ms(what: &str, ttl_ms: u64) -> Result<(), RegistryError> {
 pub struct SnapshotLease {
     pub snapshot_id: BlobId,
     pub family_id: Option<FamilyId>,
-    /// True while `pin_count > 0` (retained snapshot / template); false if lease-expirable.
+    /// Convenience mirror of `pin_count > 0` (not stored separately on disk); prefer
+    /// [`Self::is_pinned`].
     pub pinned: bool,
     /// Number of active pin holders (`0` for unpinned leased snapshots).
     pub pin_count: u32,
-    /// Expiry timestamp in Unix ms (ignored when `pinned == true`).
+    /// Expiry timestamp in Unix ms (ignored when [`Self::is_pinned`] is `true`).
     pub lease_expires_ms: u64,
     /// Estimated packed delta bytes introduced by this snapshot (for dead-share sweep triggers).
     pub added_delta_bytes: u64,
 }
 
 impl SnapshotLease {
+    /// Whether this snapshot is permanently pinned (`pin_count > 0`).
+    pub fn is_pinned(&self) -> bool {
+        self.pin_count > 0
+    }
+
+    /// Expiry timestamp in Unix milliseconds (ignored when [`Self::is_pinned`] is `true`).
+    pub fn lease_expires_unix_ms(&self) -> u64 {
+        self.lease_expires_ms
+    }
+
     /// Whether this snapshot is a GC root at `now`.
     pub fn is_live_at(&self, now: u64) -> bool {
-        self.pinned || self.lease_expires_ms > now
+        self.is_pinned() || self.lease_expires_ms > now
     }
 }
 
@@ -190,18 +204,18 @@ pub struct FamilyRecord {
     /// Timestamp when this family was created (protects newly created empty families for
     /// `grace_period_ms` while their first snapshot is uploading).
     pub created_unix_ms: u64,
-    /// Earliest death timestamp among uncollected dead snapshots in this family.
-    pub earliest_death_ms: Option<u64>,
-    /// Most recent death timestamp in this family (protects dead families for `grace_period_ms`
-    /// before O(1) prefix deletion).
-    pub last_death_ms: Option<u64>,
+    /// Earliest death timestamp (Unix ms) among uncollected dead snapshots in this family.
+    pub earliest_death_unix_ms: Option<u64>,
+    /// Most recent death timestamp (Unix ms) in this family (protects dead families for
+    /// `grace_period_ms` before O(1) prefix deletion).
+    pub last_death_unix_ms: Option<u64>,
 }
 
 impl FamilyRecord {
     /// Timestamp of the last lifecycle activity (most recent death, or creation time if never
     /// populated) used to enforce `grace_period_ms` before dead-family prefix purge.
     pub fn last_activity_ms(&self) -> u64 {
-        self.last_death_ms.unwrap_or(self.created_unix_ms)
+        self.last_death_unix_ms.unwrap_or(self.created_unix_ms)
     }
 
     /// Return `true` if this family has zero live members and `grace_period_ms` has elapsed since
@@ -226,11 +240,11 @@ pub struct LeasedProfileHint {
     pub profile_blob_id: BlobId,
     pub hot_set_hint_blob_id: Option<BlobId>,
     pub generation: u32,
-    pub lease_expires_ms: u64,
+    pub lease_expires_unix_ms: u64,
 }
 
 #[derive(Clone)]
-struct FamilyRegistryState {
+pub(crate) struct FamilyRegistryState {
     next_family_id: u64,
     snapshots: HashMap<BlobId, SnapshotLease>,
     /// In-memory monotonic generation per active snapshot lease (not persisted). Incremented on
@@ -302,8 +316,8 @@ impl FamilyRegistryState {
             out.extend_from_slice(&fam.total_written_bytes.to_le_bytes());
             out.extend_from_slice(&fam.dead_snapshot_bytes.to_le_bytes());
             out.extend_from_slice(&fam.created_unix_ms.to_le_bytes());
-            write_opt_u64(&mut out, fam.earliest_death_ms);
-            write_opt_u64(&mut out, fam.last_death_ms);
+            write_opt_u64(&mut out, fam.earliest_death_unix_ms);
+            write_opt_u64(&mut out, fam.last_death_unix_ms);
         }
 
         // Snapshot leases (sorted deterministically by BlobId).
@@ -313,7 +327,6 @@ impl FamilyRegistryState {
         for lease in snap_entries {
             out.extend_from_slice(&lease.snapshot_id.to_bytes());
             write_opt_u64(&mut out, lease.family_id.map(|f| f.0));
-            out.push(u8::from(lease.pinned));
             out.extend_from_slice(&lease.pin_count.to_le_bytes());
             out.extend_from_slice(&lease.lease_expires_ms.to_le_bytes());
             out.extend_from_slice(&lease.added_delta_bytes.to_le_bytes());
@@ -334,7 +347,7 @@ impl FamilyRegistryState {
                 }
             }
             out.extend_from_slice(&hint.generation.to_le_bytes());
-            out.extend_from_slice(&hint.lease_expires_ms.to_le_bytes());
+            out.extend_from_slice(&hint.lease_expires_unix_ms.to_le_bytes());
         }
 
         let checksum = hash_data(&out).digest;
@@ -424,17 +437,17 @@ impl FamilyRegistryState {
             let total_written_bytes = cur.read_u64()?;
             let dead_snapshot_bytes = cur.read_u64()?;
             let created_unix_ms = cur.read_u64()?;
-            let earliest_death_ms = cur.read_opt_u64("earliest_death_ms")?;
-            let last_death_ms = cur.read_opt_u64("last_death_ms")?;
-            match (earliest_death_ms, last_death_ms) {
+            let earliest_death_unix_ms = cur.read_opt_u64("earliest_death_unix_ms")?;
+            let last_death_unix_ms = cur.read_opt_u64("last_death_unix_ms")?;
+            match (earliest_death_unix_ms, last_death_unix_ms) {
                 (Some(e), Some(l)) if e > l => {
                     return Err(RegistryError::StateFormat(format!(
-                        "family {family_id} earliest_death_ms {e} exceeds last_death_ms {l}"
+                        "family {family_id} earliest_death_unix_ms {e} exceeds last_death_unix_ms {l}"
                     )));
                 }
                 (Some(_), None) => {
                     return Err(RegistryError::StateFormat(format!(
-                        "family {family_id} has earliest_death_ms without last_death_ms"
+                        "family {family_id} has earliest_death_unix_ms without last_death_unix_ms"
                     )));
                 }
                 _ => {}
@@ -448,8 +461,8 @@ impl FamilyRegistryState {
                     total_written_bytes,
                     dead_snapshot_bytes,
                     created_unix_ms,
-                    earliest_death_ms,
-                    last_death_ms,
+                    earliest_death_unix_ms,
+                    last_death_unix_ms,
                 },
             );
             if prev.is_some() {
@@ -465,7 +478,7 @@ impl FamilyRegistryState {
         }
 
         // Snapshot leases
-        let snapshot_count = cur.read_count(BlobId::WIRE_LEN + 1 + 1 + 4 + 8 + 8)?;
+        let snapshot_count = cur.read_count(BlobId::WIRE_LEN + 1 + 4 + 8 + 8)?;
         let mut snapshots = HashMap::with_capacity(snapshot_count);
         for _ in 0..snapshot_count {
             let snapshot_id = cur.read_blob_id()?;
@@ -477,21 +490,8 @@ impl FamilyRegistryState {
                     "snapshot {snapshot_id:?} references missing family {fid}"
                 )));
             }
-            let pinned = match cur.read_u8()? {
-                0 => false,
-                1 => true,
-                other => {
-                    return Err(RegistryError::StateFormat(format!(
-                        "invalid snapshot pinned boolean {other}"
-                    )));
-                }
-            };
             let pin_count = cur.read_u32()?;
-            if pinned != (pin_count > 0) {
-                return Err(RegistryError::StateFormat(format!(
-                    "inconsistent snapshot pinned={pinned} and pin_count={pin_count}"
-                )));
-            }
+            let pinned = pin_count > 0;
             let lease_expires_ms = cur.read_u64()?;
             let added_delta_bytes = cur.read_u64()?;
             let prev = snapshots.insert(
@@ -557,7 +557,7 @@ impl FamilyRegistryState {
                 }
             };
             let generation = cur.read_u32()?;
-            let lease_expires_ms = cur.read_u64()?;
+            let lease_expires_unix_ms = cur.read_u64()?;
             let key = ProfileHintKey {
                 target_blob,
                 workload_key,
@@ -569,7 +569,7 @@ impl FamilyRegistryState {
                     profile_blob_id,
                     hot_set_hint_blob_id,
                     generation,
-                    lease_expires_ms,
+                    lease_expires_unix_ms,
                 },
             );
             if prev.is_some() {
@@ -641,12 +641,12 @@ impl FamilyRegistryState {
                 .dead_snapshot_bytes
                 .saturating_add(entry.added_delta_bytes);
             let death_ts = entry.lease_expires_ms.min(now);
-            fam.earliest_death_ms = Some(
-                fam.earliest_death_ms
+            fam.earliest_death_unix_ms = Some(
+                fam.earliest_death_unix_ms
                     .map_or(death_ts, |prev| prev.min(death_ts)),
             );
-            fam.last_death_ms = Some(
-                fam.last_death_ms
+            fam.last_death_unix_ms = Some(
+                fam.last_death_unix_ms
                     .map_or(death_ts, |prev| prev.max(death_ts)),
             );
         }
@@ -673,10 +673,34 @@ fn unknown_family(snapshot_id: BlobId, fid: FamilyId) -> RegistryError {
     ))
 }
 
+enum FamilyPersistence {
+    Standalone(PathBuf),
+    Unified(Arc<UnifiedStateStore>),
+}
+
+impl FamilyPersistence {
+    fn state_dir(&self) -> &Path {
+        match self {
+            Self::Standalone(dir) => dir.as_path(),
+            Self::Unified(store) => store.state_dir(),
+        }
+    }
+
+    fn save(&self, state: &FamilyRegistryState) -> Result<(), RegistryError> {
+        match self {
+            Self::Standalone(dir) => state.save_to_dir(dir),
+            Self::Unified(store) => {
+                let encoded = state.encode()?;
+                store.save_family_bytes(encoded)
+            }
+        }
+    }
+}
+
 /// Thread-safe (and optionally crash-safe disk-persisted) registry of leased snapshots,
 /// family arenas, and tenant-isolated `BlobProfile` hints.
 pub struct FamilyRegistry {
-    state_dir: Option<PathBuf>,
+    persistence: Option<FamilyPersistence>,
     state: RwLock<FamilyRegistryState>,
     clock: Arc<dyn Clock>,
     root_stores: Option<(Arc<dyn BlobStore>, Arc<FamilyArenaStore>)>,
@@ -688,7 +712,7 @@ impl std::fmt::Debug for FamilyRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("FamilyRegistry")
-            .field("state_dir", &self.state_dir)
+            .field("state_dir", &self.state_dir())
             .field("next_family_id", &st.next_family_id)
             .field("snapshots", &st.snapshots.len())
             .field("families", &st.families.len())
@@ -702,7 +726,7 @@ impl FamilyRegistry {
     /// Create a new purely in-memory [`FamilyRegistry`] using `clock`.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
-            state_dir: None,
+            persistence: None,
             state: RwLock::new(FamilyRegistryState::default()),
             clock,
             root_stores: None,
@@ -721,13 +745,36 @@ impl FamilyRegistry {
         fs::create_dir_all(&dir)?;
         let loaded = FamilyRegistryState::load_from_dir(&dir)?;
         Ok(Self {
-            state_dir: Some(dir),
+            persistence: Some(FamilyPersistence::Standalone(dir)),
             state: RwLock::new(loaded),
             clock,
             root_stores: None,
             closure_cache_enabled: true,
             verified_index_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn decode_state_bytes(bytes: &[u8]) -> Result<FamilyRegistryState, RegistryError> {
+        if bytes.is_empty() {
+            Ok(FamilyRegistryState::default())
+        } else {
+            FamilyRegistryState::decode(bytes)
+        }
+    }
+
+    pub(crate) fn from_unified(
+        loaded: FamilyRegistryState,
+        store: Arc<UnifiedStateStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            persistence: Some(FamilyPersistence::Unified(store)),
+            state: RwLock::new(loaded),
+            clock,
+            root_stores: None,
+            closure_cache_enabled: true,
+            verified_index_cache: RwLock::new(HashMap::new()),
+        }
     }
 
     /// Make every registration fail with [`RegistryError::BlobNotUploaded`] unless the blob it
@@ -988,7 +1035,7 @@ impl FamilyRegistry {
 
     /// Return the configured persistence directory, if any.
     pub fn state_dir(&self) -> Option<&Path> {
-        self.state_dir.as_deref()
+        self.persistence.as_ref().map(FamilyPersistence::state_dir)
     }
 
     /// Return the clock used by this registry.
@@ -996,14 +1043,14 @@ impl FamilyRegistry {
         &self.clock
     }
 
-    /// Atomically flush the current state to `<state_dir>/families.bin` (no-op for in-memory
-    /// instances created via [`Self::new`]).
+    /// Atomically flush the current state to disk (no-op for in-memory instances created via
+    /// [`Self::new`]).
     pub fn save(&self) -> Result<(), RegistryError> {
-        let Some(dir) = &self.state_dir else {
+        let Some(persistence) = &self.persistence else {
             return Ok(());
         };
         let st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.save_to_dir(dir)
+        persistence.save(&st)
     }
 
     fn mutate_and_persist<F, T>(&self, mutate: F) -> Result<T, RegistryError>
@@ -1011,11 +1058,11 @@ impl FamilyRegistry {
         F: FnOnce(&mut FamilyRegistryState) -> Result<(T, bool), RegistryError>,
     {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = &self.state_dir {
+        if let Some(persistence) = &self.persistence {
             let mut next = st.clone();
             let (result, dirty) = mutate(&mut next)?;
             if dirty {
-                next.save_to_dir(dir)?;
+                persistence.save(&next)?;
                 *st = next;
             }
             Ok(result)
@@ -1066,8 +1113,8 @@ impl FamilyRegistry {
                         total_written_bytes: 0,
                         dead_snapshot_bytes: 0,
                         created_unix_ms: now,
-                        earliest_death_ms: None,
-                        last_death_ms: None,
+                        earliest_death_unix_ms: None,
+                        last_death_unix_ms: None,
                     },
                 );
                 st.registry_writes += 1;
@@ -1178,7 +1225,7 @@ impl FamilyRegistry {
                             existing.family_id, family_id
                         )));
                     }
-                    if !existing.pinned {
+                    if !existing.is_pinned() {
                         existing.lease_expires_ms = existing.lease_expires_ms.max(new_expiry);
                     }
                     st.registry_writes += 1;
@@ -1341,10 +1388,10 @@ impl FamilyRegistry {
             let Some(entry) = st.snapshots.get_mut(snapshot_id) else {
                 return Ok((false, false));
             };
-            if !entry.pinned && entry.lease_expires_ms <= now {
+            if !entry.is_pinned() && entry.lease_expires_ms <= now {
                 return Ok((false, false));
             }
-            if !entry.pinned {
+            if !entry.is_pinned() {
                 entry.lease_expires_ms = entry.lease_expires_ms.max(new_expiry);
             }
             st.registry_writes += 1;
@@ -1382,9 +1429,10 @@ impl FamilyRegistry {
                 fam.dead_snapshot_bytes = fam
                     .dead_snapshot_bytes
                     .saturating_add(entry.added_delta_bytes);
-                fam.earliest_death_ms =
-                    Some(fam.earliest_death_ms.map_or(now, |prev| prev.min(now)));
-                fam.last_death_ms = Some(fam.last_death_ms.map_or(now, |prev| prev.max(now)));
+                fam.earliest_death_unix_ms =
+                    Some(fam.earliest_death_unix_ms.map_or(now, |prev| prev.min(now)));
+                fam.last_death_unix_ms =
+                    Some(fam.last_death_unix_ms.map_or(now, |prev| prev.max(now)));
             }
             st.registry_writes += 1;
             Ok((true, true))
@@ -1419,9 +1467,10 @@ impl FamilyRegistry {
                 fam.dead_snapshot_bytes = fam
                     .dead_snapshot_bytes
                     .saturating_add(entry.added_delta_bytes);
-                fam.earliest_death_ms =
-                    Some(fam.earliest_death_ms.map_or(now, |prev| prev.min(now)));
-                fam.last_death_ms = Some(fam.last_death_ms.map_or(now, |prev| prev.max(now)));
+                fam.earliest_death_unix_ms =
+                    Some(fam.earliest_death_unix_ms.map_or(now, |prev| prev.min(now)));
+                fam.last_death_unix_ms =
+                    Some(fam.last_death_unix_ms.map_or(now, |prev| prev.max(now)));
             }
             st.registry_writes += 1;
             Ok((true, true))
@@ -1443,7 +1492,7 @@ impl FamilyRegistry {
         self.mutate_and_persist(|st| {
             let mut expired = Vec::new();
             for (&id, lease) in &st.snapshots {
-                if !lease.pinned && lease.lease_expires_ms <= now {
+                if !lease.is_pinned() && lease.lease_expires_ms <= now {
                     expired.push(id);
                 }
             }
@@ -1452,7 +1501,8 @@ impl FamilyRegistry {
             }
             let profiles_before = st.profiles.len();
             // Prune expired profile hints to bound registry memory growth.
-            st.profiles.retain(|_, hint| hint.lease_expires_ms > now);
+            st.profiles
+                .retain(|_, hint| hint.lease_expires_unix_ms > now);
             let dirty = !expired.is_empty() || st.profiles.len() != profiles_before;
             Ok((expired.len(), dirty))
         })
@@ -1497,7 +1547,7 @@ impl FamilyRegistry {
             }
         }
         for hint in st.profiles.values() {
-            if hint.lease_expires_ms > now {
+            if hint.lease_expires_unix_ms > now {
                 if seen.insert(hint.profile_blob_id) {
                     roots.push(hint.profile_blob_id);
                 }
@@ -1509,7 +1559,7 @@ impl FamilyRegistry {
             }
         }
         for (&id, lease) in &st.snapshots {
-            if (lease.pinned || lease.lease_expires_ms > now) && seen.insert(id) {
+            if lease.is_live_at(now) && seen.insert(id) {
                 roots.push(id);
             }
         }
@@ -1524,22 +1574,21 @@ impl FamilyRegistry {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut roots = Vec::new();
         for (&id, lease) in &st.snapshots {
-            if lease.pinned || lease.lease_expires_ms > now {
+            if lease.is_live_at(now) {
                 roots.push(id);
             }
         }
         for fam in st.families.values() {
-            let has_live_member = fam.live_snapshots.iter().any(|sid| {
-                st.snapshots
-                    .get(sid)
-                    .is_some_and(|l| l.pinned || l.lease_expires_ms > now)
-            });
+            let has_live_member = fam
+                .live_snapshots
+                .iter()
+                .any(|sid| st.snapshots.get(sid).is_some_and(|l| l.is_live_at(now)));
             if has_live_member && let Some(base) = fam.base_image {
                 roots.push(base);
             }
         }
         for hint in st.profiles.values() {
-            if hint.lease_expires_ms > now {
+            if hint.lease_expires_unix_ms > now {
                 roots.push(hint.profile_blob_id);
                 if let Some(hot) = hint.hot_set_hint_blob_id {
                     roots.push(hot);
@@ -1555,7 +1604,7 @@ impl FamilyRegistry {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for hint in st.profiles.values() {
-            if hint.lease_expires_ms > now {
+            if hint.lease_expires_unix_ms > now {
                 out.push(hint.profile_blob_id);
                 if let Some(hot) = hint.hot_set_hint_blob_id {
                     out.push(hot);
@@ -1676,23 +1725,23 @@ impl FamilyRegistry {
                 return Ok((None, false));
             };
             let prev_dead = fam.dead_snapshot_bytes;
-            let prev_earliest = fam.earliest_death_ms;
+            let prev_earliest = fam.earliest_death_unix_ms;
             let res = if sweep_complete {
-                let had_concurrent_death = fam.last_death_ms.is_some_and(|t| t >= mark_start);
+                let had_concurrent_death = fam.last_death_unix_ms.is_some_and(|t| t >= mark_start);
                 if !had_concurrent_death {
                     fam.dead_snapshot_bytes = 0;
-                    fam.earliest_death_ms.take()
+                    fam.earliest_death_unix_ms.take()
                 } else {
                     fam.dead_snapshot_bytes =
                         fam.dead_snapshot_bytes.saturating_sub(reclaimed_bytes);
-                    fam.earliest_death_ms
+                    fam.earliest_death_unix_ms
                 }
             } else {
                 fam.dead_snapshot_bytes = fam.dead_snapshot_bytes.saturating_sub(reclaimed_bytes);
-                fam.earliest_death_ms
+                fam.earliest_death_unix_ms
             };
             let dirty =
-                fam.dead_snapshot_bytes != prev_dead || fam.earliest_death_ms != prev_earliest;
+                fam.dead_snapshot_bytes != prev_dead || fam.earliest_death_unix_ms != prev_earliest;
             Ok((res, dirty))
         })
     }
@@ -1745,7 +1794,7 @@ impl FamilyRegistry {
             profile_blob_id,
             hot_set_hint_blob_id,
             generation,
-            lease_expires_ms: now.saturating_add(ttl_ms),
+            lease_expires_unix_ms: now.saturating_add(ttl_ms),
         };
         self.mutate_and_persist(|st| {
             st.profiles.insert(key, hint.clone());
@@ -1759,7 +1808,7 @@ impl FamilyRegistry {
     pub fn try_remove_profile_hint(&self, key: &ProfileHintKey) -> Result<bool, RegistryError> {
         let now = self.clock.now_unix_ms();
         self.mutate_and_persist(|st| match st.profiles.remove(key) {
-            Some(hint) => Ok((hint.lease_expires_ms > now, true)),
+            Some(hint) => Ok((hint.lease_expires_unix_ms > now, true)),
             None => Ok((false, false)),
         })
     }
@@ -1792,7 +1841,7 @@ impl FamilyRegistry {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.profiles
             .get(key)
-            .filter(|h| h.lease_expires_ms > now)
+            .filter(|h| h.lease_expires_unix_ms > now)
             .cloned()
     }
 
@@ -1802,7 +1851,7 @@ impl FamilyRegistry {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.profiles
             .iter()
-            .filter(|(_, h)| h.lease_expires_ms > now)
+            .filter(|(_, h)| h.lease_expires_unix_ms > now)
             .map(|(k, h)| (k.clone(), h.clone()))
             .collect()
     }
@@ -2064,7 +2113,7 @@ impl FamilyCollector {
             report.dead_families_purged += 1;
             report.blobs_deleted += purged.blobs_removed;
             report.bytes_deleted = report.bytes_deleted.saturating_add(purged.bytes_removed);
-            if let Some(death_ms) = removed.earliest_death_ms {
+            if let Some(death_ms) = removed.earliest_death_unix_ms {
                 report.max_reclaim_lag_ms =
                     report.max_reclaim_lag_ms.max(now.saturating_sub(death_ms));
             }
