@@ -13,6 +13,9 @@ rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
+sha2 = { workspace = true }
+
 [features]
 # `BackingRegistry::register_device_for_test`, for this crate's own tests and benches only.
 test-device = []
