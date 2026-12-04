@@ -449,6 +449,8 @@ impl Worker {
         request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
         request_id[8] = job_id.shard as u8;
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id,
             attempt: Attempt(1),
@@ -1560,6 +1562,8 @@ fn bare_job_has_no_console_on_attach_or_output() {
     request_id[..8].copy_from_slice(&job.sequence.to_le_bytes());
     request_id[8] = job.shard as u8;
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id: job,
         attempt: Attempt(1),

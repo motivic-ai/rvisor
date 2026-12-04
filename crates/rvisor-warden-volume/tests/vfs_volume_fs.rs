@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::FsContext;
@@ -19,12 +20,13 @@ use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
 };
 use rvisor_warden_volume::{
-    BlobReader, BlobSlice, BlobUploader, DirBatchOp, DirEntry, DirLeaseEpoch, DirRecallOutcome,
-    Extent, ExtentBacking, ExtentConflictPolicy, ExtentDelta, ExternalExtentRef, FileKind,
-    HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, MountConfig, ROOT_INODE, RecallNotice,
-    RecallOutcome, RecallReason, SessionId, SharedVolumeMount, VOLUME_FILE_KIND, VolumeClientError,
-    VolumeFs, VolumeFsConfig, VolumeFsHandle, VolumeFsRegistry, VolumeId, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
+    BlobReader, BlobSlice, BlobUploader, DEFAULT_RECALL_WAIT_TIMEOUT, DirBatchOp, DirEntry,
+    DirLeaseEpoch, DirRecallOutcome, Extent, ExtentBacking, ExtentConflictPolicy, ExtentDelta,
+    ExternalExtentRef, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, MountConfig,
+    ROOT_INODE, RecallNotice, RecallOutcome, RecallReason, SessionId, SharedVolumeMount,
+    VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle,
+    VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
+    VolumeTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -392,6 +394,7 @@ struct SharedMockVolumeServer {
     state: Mutex<MockVolumeState>,
     publish_calls: AtomicUsize,
     publish_dir_batch_calls: AtomicUsize,
+    enforce_recalls: AtomicBool,
 }
 
 impl SharedMockVolumeServer {
@@ -400,7 +403,90 @@ impl SharedMockVolumeServer {
             state: Mutex::new(MockVolumeState::new(volume_id)),
             publish_calls: AtomicUsize::new(0),
             publish_dir_batch_calls: AtomicUsize::new(0),
+            enforce_recalls: AtomicBool::new(false),
         })
+    }
+
+    fn enable_recall_enforcement(&self) {
+        self.enforce_recalls.store(true, Ordering::Release);
+    }
+
+    fn check_dir_lease_conflict(
+        st: &mut MockVolumeState,
+        dir_inode: InodeId,
+        caller: JobId,
+        reason: RecallReason,
+    ) -> Result<(), VolumeClientError> {
+        if let Some(&(holder_job_id, epoch)) = st.dir_leases.get(&dir_inode)
+            && holder_job_id != caller
+        {
+            let volume_id = st.volume_id;
+            let notices = st.pending_recalls.entry(holder_job_id).or_default();
+            let already_queued = notices.iter().any(|n| {
+                matches!(
+                    n,
+                    RecallNotice::DirRecall {
+                        dir_inode: d,
+                        epoch: e,
+                        ..
+                    } if *d == dir_inode && *e == epoch
+                )
+            });
+            if !already_queued {
+                notices.push(RecallNotice::DirRecall {
+                    volume_id,
+                    dir_inode,
+                    epoch,
+                    reason,
+                });
+            }
+            return Err(VolumeClientError::DirLeasePendingRecall {
+                dir_inode,
+                holder_job_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_file_lease_conflict(
+        st: &mut MockVolumeState,
+        inode: InodeId,
+        caller: JobId,
+        reason: RecallReason,
+    ) -> Result<(), VolumeClientError> {
+        let conflicting = st.file_leases.get(&inode).and_then(|holders| {
+            holders
+                .iter()
+                .find(|(j, l)| **j != caller && l.mode == LeaseMode::Exclusive)
+                .map(|(j, l)| (*j, l.epoch))
+        });
+        if let Some((holder_job_id, epoch)) = conflicting {
+            let volume_id = st.volume_id;
+            let notices = st.pending_recalls.entry(holder_job_id).or_default();
+            let already_queued = notices.iter().any(|n| {
+                matches!(
+                    n,
+                    RecallNotice::FileRecall {
+                        inode: i,
+                        epoch: e,
+                        ..
+                    } if *i == inode && *e == epoch
+                )
+            });
+            if !already_queued {
+                notices.push(RecallNotice::FileRecall {
+                    volume_id,
+                    inode,
+                    epoch,
+                    reason,
+                });
+            }
+            return Err(VolumeClientError::LeasePendingRecall {
+                inode,
+                holder_job_id,
+            });
+        }
+        Ok(())
     }
 
     fn publish_count(&self) -> usize {
@@ -454,12 +540,21 @@ impl SharedMockVolumeServer {
             .get(&env.session_id)
             .ok_or(VolumeClientError::StaleSession(env.session_id))?;
 
+        let enforce_recalls = self.enforce_recalls.load(Ordering::Acquire);
         let target = match &env.request {
             VolumeRequest::Symlink { target, .. } => Some(target.clone()),
             _ => None,
         };
         match env.request {
             VolumeRequest::Lookup { parent, name } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        parent,
+                        job_id,
+                        RecallReason::DirLookup,
+                    )?;
+                }
                 let dir = st
                     .inodes
                     .get(&parent)
@@ -481,6 +576,9 @@ impl SharedMockVolumeServer {
             }
 
             VolumeRequest::Readdir { dir } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(&mut st, dir, job_id, RecallReason::DirLookup)?;
+                }
                 let node = st
                     .inodes
                     .get(&dir)
@@ -573,6 +671,14 @@ impl SharedMockVolumeServer {
                 gid,
                 exclusive,
             } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        parent,
+                        job_id,
+                        RecallReason::DirMutation,
+                    )?;
+                }
                 let now = st.next_time_ms();
                 let parent_node = st
                     .inodes
@@ -634,6 +740,14 @@ impl SharedMockVolumeServer {
                 gid,
                 ..
             } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        parent,
+                        job_id,
+                        RecallReason::DirMutation,
+                    )?;
+                }
                 let now = st.next_time_ms();
                 let parent_node = st
                     .inodes
@@ -686,6 +800,14 @@ impl SharedMockVolumeServer {
                 name,
                 is_dir,
             } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        parent,
+                        job_id,
+                        RecallReason::DirMutation,
+                    )?;
+                }
                 let child_ino = *st
                     .inodes
                     .get(&parent)
@@ -693,6 +815,14 @@ impl SharedMockVolumeServer {
                     .children
                     .get(&name)
                     .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                if enforce_recalls {
+                    Self::check_file_lease_conflict(
+                        &mut st,
+                        child_ino,
+                        job_id,
+                        RecallReason::ExclusiveConflict,
+                    )?;
+                }
                 let child = st
                     .inodes
                     .get(&child_ino)
@@ -727,6 +857,20 @@ impl SharedMockVolumeServer {
                 new_parent,
                 new_name,
             } => {
+                if enforce_recalls {
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        old_parent,
+                        job_id,
+                        RecallReason::RenameConflict,
+                    )?;
+                    Self::check_dir_lease_conflict(
+                        &mut st,
+                        new_parent,
+                        job_id,
+                        RecallReason::RenameConflict,
+                    )?;
+                }
                 let src_ino = *st
                     .inodes
                     .get(&old_parent)
@@ -741,6 +885,24 @@ impl SharedMockVolumeServer {
                     .children
                     .get(&new_name)
                     .copied();
+                if enforce_recalls {
+                    Self::check_file_lease_conflict(
+                        &mut st,
+                        src_ino,
+                        job_id,
+                        RecallReason::RenameConflict,
+                    )?;
+                    if let Some(r_ino) = replaced
+                        && r_ino != src_ino
+                    {
+                        Self::check_file_lease_conflict(
+                            &mut st,
+                            r_ino,
+                            job_id,
+                            RecallReason::RenameConflict,
+                        )?;
+                    }
+                }
                 if let Some(r_ino) = replaced
                     && r_ino != src_ino
                     && let Some(r_node) = st.inodes.get(&r_ino)
@@ -784,6 +946,14 @@ impl SharedMockVolumeServer {
                 lease_epoch,
                 mtime_unix_ms,
             } => {
+                if enforce_recalls {
+                    Self::check_file_lease_conflict(
+                        &mut st,
+                        inode,
+                        job_id,
+                        RecallReason::TruncateConflict,
+                    )?;
+                }
                 if let Some(ep) = lease_epoch {
                     let held = st
                         .file_leases
@@ -837,8 +1007,30 @@ impl SharedMockVolumeServer {
                 let other_exclusive = holders
                     .iter()
                     .find(|(j, l)| **j != job_id && l.mode == LeaseMode::Exclusive)
-                    .map(|(j, _)| *j);
-                if let Some(holder_job_id) = other_exclusive {
+                    .map(|(j, l)| (*j, l.epoch));
+                if let Some((holder_job_id, holder_epoch)) = other_exclusive {
+                    if enforce_recalls {
+                        let volume_id = st.volume_id;
+                        let notices = st.pending_recalls.entry(holder_job_id).or_default();
+                        let already_queued = notices.iter().any(|n| {
+                            matches!(
+                                n,
+                                RecallNotice::FileRecall {
+                                    inode: i,
+                                    epoch: e,
+                                    ..
+                                } if *i == inode && *e == holder_epoch
+                            )
+                        });
+                        if !already_queued {
+                            notices.push(RecallNotice::FileRecall {
+                                volume_id,
+                                inode,
+                                epoch: holder_epoch,
+                                reason: RecallReason::WriteConflict,
+                            });
+                        }
+                    }
                     return Ok(VolumeResponse::LeasePendingRecall { holder_job_id });
                 }
                 let granted_mode =
@@ -7719,4 +7911,441 @@ fn volume_fs_release_idle_leases_forwards_through_handle_and_fs() {
     assert!(snap.held_file_leases.is_empty(), "{snap:?}");
     assert!(snap.dirty_inodes.is_empty(), "{snap:?}");
     assert!(snap.open_handles.is_empty(), "{snap:?}");
+}
+
+struct RecallPollerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RecallPollerGuard {
+    fn spawn(
+        vol_fs: Arc<VolumeFs>,
+        initial_delay: Duration,
+        interval: Duration,
+        handled_count: Arc<AtomicUsize>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            if !initial_delay.is_zero() {
+                std::thread::sleep(initial_delay);
+            }
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok(outcomes) = vol_fs.poll_and_handle_recalls(true)
+                    && !outcomes.is_empty()
+                {
+                    handled_count.fetch_add(outcomes.len(), Ordering::AcqRel);
+                }
+                std::thread::sleep(interval);
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RecallPollerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn volume_fs_file_lease_recall_transparent_retry() {
+    let server = SharedMockVolumeServer::new(1901);
+    server.enable_recall_enforcement();
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let job_a = JobId::new(19, 1);
+    let job_b = JobId::new(19, 2);
+
+    let (mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 1901, job_a);
+    let handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1901, job_b);
+    assert_eq!(
+        handle_b.volume_fs().recall_wait_timeout(),
+        DEFAULT_RECALL_WAIT_TIMEOUT
+    );
+
+    // Mount A creates `/vol/f`, writes bytes while keeping the FD open (holding Exclusive lease).
+    let fd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/f",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_a, b"from-mount-a")
+        .unwrap();
+    let f_ino = handle_a
+        .resolve_vol_ino(
+            sb_a.vfs
+                .stat(&sb_a.thread, sb_a.ctx, b"/vol/f")
+                .unwrap()
+                .ino,
+        )
+        .unwrap();
+    assert!(
+        mount_a.file_lease(f_ino).is_some(),
+        "Mount A must hold an exclusive file lease before contention"
+    );
+
+    // Background thread delays ~35 ms, then polls recalls on Mount A every 10 ms.
+    let handled = Arc::new(AtomicUsize::new(0));
+    let _poller = RecallPollerGuard::spawn(
+        Arc::clone(handle_a.volume_fs()),
+        Duration::from_millis(35),
+        Duration::from_millis(10),
+        Arc::clone(&handled),
+    );
+
+    // Mount B opens `/vol/f` for RDWR: must wait transparently across LeasePendingRecall
+    // without surfacing EAGAIN, and must observe Mount A's published bytes.
+    let fd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/f",
+            OpenFlags::RDWR,
+            0,
+        )
+        .expect("VolumeFs open(RDWR) must retry transparently on LeasePendingRecall");
+    assert_eq!(sb_b.read_all(fd_b), b"from-mount-a");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b).unwrap();
+    assert!(
+        handled.load(Ordering::Acquire) >= 1,
+        "Mount A recall poller must have handled at least one file recall"
+    );
+
+    // Mount A acquires an exclusive lease on `/vol/g`; Mount B truncates, renames, and unlinks it
+    // while the recall poller releases Mount A's lease.
+    let fd_g = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/g",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_g, b"0123456789")
+        .unwrap();
+    sb_b.vfs
+        .truncate(&sb_b.thread, sb_b.ctx, b"/vol/g", 4)
+        .expect("VolumeFs truncate must retry transparently on LeasePendingRecall");
+    assert_eq!(
+        sb_b.vfs
+            .stat(&sb_b.thread, sb_b.ctx, b"/vol/g")
+            .unwrap()
+            .size,
+        4
+    );
+
+    // Re-acquire exclusive lease on `/vol/g` from Mount A, then Mount B renames and unlinks it.
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_g, b"xy")
+        .unwrap();
+    sb_b.vfs
+        .rename(&sb_b.thread, sb_b.ctx, b"/vol/g", b"/vol/g_renamed", 0)
+        .expect("VolumeFs rename must retry transparently on LeasePendingRecall");
+    sb_b.vfs
+        .unlink(&sb_b.thread, sb_b.ctx, b"/vol/g_renamed")
+        .expect("VolumeFs unlink must retry transparently on LeasePendingRecall");
+    assert_eq!(
+        sb_b.vfs.stat(&sb_b.thread, sb_b.ctx, b"/vol/g_renamed"),
+        Err(Errno::ENOENT)
+    );
+
+    let _ = sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a);
+    let _ = sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_g);
+}
+
+#[test]
+fn volume_fs_dir_lease_recall_transparent_retry() {
+    let server = SharedMockVolumeServer::new(1902);
+    server.enable_recall_enforcement();
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let job_a = JobId::new(19, 11);
+    let job_b = JobId::new(19, 12);
+
+    let (mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 1902, job_a);
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 1902, job_b);
+
+    // Mount A creates `/vol/dir`, acquires a directory lease on it, and buffers a child file.
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol/dir", 0o755)
+        .unwrap();
+    let dir_ino = handle_a
+        .resolve_vol_ino(
+            sb_a.vfs
+                .stat(&sb_a.thread, sb_a.ctx, b"/vol/dir")
+                .unwrap()
+                .ino,
+        )
+        .unwrap();
+    mount_a.acquire_dir_lease(dir_ino).unwrap();
+
+    let fd_batched = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/dir/batched.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(
+            &sb_a.thread,
+            &sb_a.fds,
+            fd_batched,
+            b"buffered-in-dir-lease",
+        )
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_batched).unwrap();
+    assert!(
+        mount_a.dir_lease(dir_ino).is_some(),
+        "Mount A must hold dir lease on /vol/dir"
+    );
+
+    // Background poller delays ~35 ms and then polls recalls on Mount A.
+    let handled = Arc::new(AtomicUsize::new(0));
+    let _poller = RecallPollerGuard::spawn(
+        Arc::clone(handle_a.volume_fs()),
+        Duration::from_millis(35),
+        Duration::from_millis(10),
+        Arc::clone(&handled),
+    );
+
+    // Mount B performs mkdir, create, rename, and unlink inside `/vol/dir`: all must succeed
+    // transparently without surfacing EAGAIN.
+    sb_b.vfs
+        .mkdir(&sb_b.thread, sb_b.ctx, b"/vol/dir/sub", 0o755)
+        .expect("VolumeFs mkdir must retry transparently on DirLeasePendingRecall");
+    assert!(
+        handled.load(Ordering::Acquire) >= 1,
+        "Mount A recall poller must have handled the dir recall"
+    );
+
+    // Re-acquire dir lease on `/vol/dir` from Mount A before each contending mutation from B.
+    mount_a.acquire_dir_lease(dir_ino).unwrap();
+    let fd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/dir/from_b.txt",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .expect("VolumeFs create must retry transparently on DirLeasePendingRecall");
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fd_b, b"created-by-b")
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b).unwrap();
+
+    mount_a.acquire_dir_lease(dir_ino).unwrap();
+    sb_b.vfs
+        .rename(
+            &sb_b.thread,
+            sb_b.ctx,
+            b"/vol/dir/from_b.txt",
+            b"/vol/dir/moved_by_b.txt",
+            0,
+        )
+        .expect("VolumeFs rename must retry transparently on DirLeasePendingRecall");
+
+    mount_a.acquire_dir_lease(dir_ino).unwrap();
+    sb_b.vfs
+        .unlink(&sb_b.thread, sb_b.ctx, b"/vol/dir/moved_by_b.txt")
+        .expect("VolumeFs unlink must retry transparently on DirLeasePendingRecall");
+
+    // Mount B also sees Mount A's flushed batched file contents.
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/dir/batched.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"buffered-in-dir-lease");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+}
+
+#[test]
+fn volume_fs_recall_wait_timeout_bounded_when_holder_silent() {
+    let server = SharedMockVolumeServer::new(1903);
+    server.enable_recall_enforcement();
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let sb_c = SandboxVfs::new();
+    let job_a = JobId::new(19, 21);
+    let job_b = JobId::new(19, 22);
+    let job_c = JobId::new(19, 23);
+
+    let (_mount_a, handle_a) =
+        vfs_mount_shared_with_handle(&sb_a, b"/vol", &server, &blobs, 1903, job_a);
+
+    // Mount A creates `/vol/stuck` and keeps an exclusive file lease with NO recall poller.
+    let fd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/stuck",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_a, b"held-forever")
+        .unwrap();
+    let stuck_ino = handle_a
+        .resolve_vol_ino(
+            sb_a.vfs
+                .stat(&sb_a.thread, sb_a.ctx, b"/vol/stuck")
+                .unwrap()
+                .ino,
+        )
+        .unwrap();
+
+    // Mount B has a bounded 80 ms recall wait timeout.
+    sb_b.vfs
+        .mkdir(&sb_b.thread, sb_b.ctx, b"/vol", 0o755)
+        .unwrap();
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1903, job_b, PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(&server),
+            },
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let handle_b = VolumeFs::mount_shared_at(
+        &sb_b.vfs,
+        &sb_b.thread,
+        sb_b.ctx,
+        b"/vol",
+        Arc::clone(&mount_b),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default().with_recall_wait_timeout(Duration::from_millis(80)),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+    assert_eq!(
+        handle_b.volume_fs().recall_wait_timeout(),
+        Duration::from_millis(80)
+    );
+
+    // Direct SharedVolumeMount::open still surfaces typed LeasePendingRecall (not swallowed).
+    assert!(matches!(
+        mount_b.open(
+            stuck_ino,
+            rvisor_warden_volume::OpenFlags {
+                read: false,
+                write: true,
+                truncate: false,
+                append: false,
+                requested_lease: None,
+            },
+        ),
+        Err(VolumeClientError::LeasePendingRecall { inode, holder_job_id })
+            if inode == stuck_ino && holder_job_id == job_a
+    ));
+
+    // Through VolumeFs, open(WRONLY) waits up to ~80 ms and then returns Errno::EAGAIN.
+    let start = Instant::now();
+    let res = sb_b.vfs.open(
+        &sb_b.thread,
+        sb_b.ctx,
+        &sb_b.fds,
+        b"/vol/stuck",
+        OpenFlags::WRONLY,
+        0,
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(res, Err(Errno::EAGAIN));
+    assert!(
+        elapsed >= Duration::from_millis(60),
+        "expected VolumeFs to wait near the 80 ms timeout, elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected bounded timeout without hanging, elapsed={elapsed:?}"
+    );
+
+    // Mount C with Duration::ZERO fails immediately with Errno::EAGAIN.
+    sb_c.vfs
+        .mkdir(&sb_c.thread, sb_c.ctx, b"/vol", 0o755)
+        .unwrap();
+    let mount_c = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(1903, job_c, PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(&server),
+            },
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let _handle_c = VolumeFs::mount_shared_at(
+        &sb_c.vfs,
+        &sb_c.thread,
+        sb_c.ctx,
+        b"/vol",
+        mount_c,
+        MountFlags::EMPTY,
+        VolumeFsConfig::default().with_recall_wait_timeout(Duration::ZERO),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+    let start_zero = Instant::now();
+    let res_zero = sb_c.vfs.open(
+        &sb_c.thread,
+        sb_c.ctx,
+        &sb_c.fds,
+        b"/vol/stuck",
+        OpenFlags::WRONLY,
+        0,
+    );
+    assert_eq!(res_zero, Err(Errno::EAGAIN));
+    assert!(
+        start_zero.elapsed() < Duration::from_millis(100),
+        "Duration::ZERO must return EAGAIN immediately"
+    );
+
+    let _ = sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a);
 }

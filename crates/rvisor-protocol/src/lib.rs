@@ -11,6 +11,8 @@ pub mod console;
 pub mod constraints;
 pub mod data_grant;
 pub mod exec;
+mod gpu;
+pub use gpu::{GpuKind, gpu_model_matches};
 pub mod ids;
 pub mod peer_auth;
 pub mod records;
@@ -89,14 +91,13 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
-/// Only version 6 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
+/// Only version 7 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
 /// every frame — including `JoinRequest` (which always carries `tunnel_addr` and `gpu_classes`),
 /// `SpawnBatch` (which always carries `runtime`, `tenant_id`, `environment_id`, `mesh_ids`, and
 /// all `SpawnSource` variants), console messages, exec messages, and warden control frames — is
-/// encoded at version 6, and any frame header with a different version is refused with
-/// [`WireError::UnsupportedVersion`] before its payload is inspected. Version 6 added
-/// `SpawnItem::runtime`.
-pub const PROTOCOL_VERSION: u16 = 6;
+/// encoded at version 7, and any frame header with a different version is refused with
+/// [`WireError::UnsupportedVersion`] before its payload is inspected. Version 7 adds the GPU count and kind to each spawn item.
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Version of a frame built without naming one (`encode_frame`).
 ///

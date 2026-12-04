@@ -680,7 +680,12 @@ fn default_wakeup_service(
 fn count_ready_replicas(replicas: &[ReplicaEndpoint]) -> u32 {
     let mut count = 0u32;
     for rep in replicas {
-        if rep.state == ReplicaState::Ready && rep.endpoint.parse::<SocketAddr>().is_ok() {
+        if rep.state == ReplicaState::Ready
+            && rep
+                .address
+                .as_endpoint()
+                .is_some_and(|ep| ep.parse::<SocketAddr>().is_ok())
+        {
             count = count.saturating_add(1);
         }
     }
@@ -775,7 +780,11 @@ fn select_ready_replica(replicas: &[ReplicaEndpoint]) -> Option<(JobId, SocketAd
         if rep.state != ReplicaState::Ready {
             continue;
         }
-        let Ok(addr) = rep.endpoint.parse::<SocketAddr>() else {
+        let Some(addr) = rep
+            .address
+            .as_endpoint()
+            .and_then(|ep| ep.parse::<SocketAddr>().ok())
+        else {
             continue;
         };
         match best {
@@ -2411,6 +2420,14 @@ fn map_cert_fetch_error(
             409,
             "Conflict",
             "domain_claimed",
+            &err.to_string(),
+            directory_version,
+            directory_epoch,
+        ),
+        DirectoryError::RouteOwnedBySandbox(_) => error_with_dir_version(
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
             &err.to_string(),
             directory_version,
             directory_epoch,

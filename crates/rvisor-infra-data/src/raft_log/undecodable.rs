@@ -114,6 +114,7 @@ fn replay_counts_rejections_and_retries_only_the_unapplied_suffix() {
         Arc::new(ManualClock::new(0)),
     )
     .unwrap();
+    service.start_serving().unwrap();
     for record in [
         create_counter(Some(4), Some(2), Consistency::Global),
         create_counter(Some(2), None, Consistency::Regional),

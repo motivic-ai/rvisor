@@ -48,6 +48,7 @@ use crate::tenancy::{
     AuthIdentity, QuotaDenial, QuotaReservation, TenantRegistry, constant_time_eq, encode_hex,
     fill_random_bytes, salted_key_hash, scope_request_id_for_tenant,
 };
+use crate::tunnels;
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
@@ -131,6 +132,10 @@ pub(crate) struct ApiState {
     pub(crate) execs: crate::exec::ExecSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// HMAC-SHA256 key deriving sandbox tunnel tokens (`--tunnel-token-key-file` or random).
+    pub(crate) tunnel_token_key: ring::hmac::Key,
+    /// Number of completed background tunnel reconciliation rounds.
+    pub(crate) tunnel_watch_rounds: AtomicU64,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
     pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
     /// TTL (in ms) for issued attach tickets.
@@ -338,6 +343,11 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
         }
         if let Some((id_str, action)) = rest.split_once('/') {
+            if action == "tunnels" || action.starts_with("tunnels/") {
+                return tunnels::dispatch_sandbox_tunnels(
+                    id_str, action, req, auth, state, wants_json,
+                );
+            }
             if action.contains('/') {
                 return HttpResponse::error(
                     wants_json,
@@ -944,6 +954,23 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .as_str()
             .ok_or_else(|| "`runtime` must be a string (`rvisor`, `bare` or `vivid`)".to_owned())?;
         out.runtime = parse_job_runtime(s)?;
+    }
+    if get_non_null(obj, constraint_fields::GPU).is_some() {
+        if out.runtime == JobRuntime::Vivid {
+            return Err("runtime `vivid` does not support gpu requests"
+                .to_owned()
+                .into());
+        }
+        for (field, allowed) in [
+            ("runtime", &["rvisor"][..]),
+            ("kind", &["sandbox", "function"][..]),
+        ] {
+            if let Some(value) = get_non_null(obj, field).and_then(JsonValue::as_str)
+                && !allowed.iter().any(|s| s.eq_ignore_ascii_case(value.trim()))
+            {
+                return Err(format!("gpu requires {field} to be {}", allowed.join(" or ")).into());
+            }
+        }
     }
     if let Some(v) = get_non_null(obj, "kind") {
         let Some(s) = v.as_str() else {
@@ -1728,6 +1755,8 @@ fn create_sandbox(
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let mut job_req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
@@ -2034,7 +2063,7 @@ pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
     )
 }
 
-fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
+pub(crate) fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     match err {
         ComposeError::Invalid(msg) => {
             HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
@@ -2050,7 +2079,10 @@ fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     }
 }
 
-fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {
+pub(crate) fn spec_store_unavailable(
+    err: &rvisor_blob::BlobError,
+    wants_json: bool,
+) -> HttpResponse {
     HttpResponse::error(
         wants_json,
         503,
@@ -3778,6 +3810,8 @@ impl ResumeTarget {
             kind: prev.kind,
             runtime: prev.runtime,
             shape_class: prev.shape_class,
+            gpu_count: prev.gpu_count,
+            gpu_kind: prev.gpu_kind,
             tenant_id: prev.tenant_id,
             spec_digest: if req.spec_digest == [0u8; 32] {
                 prev.spec_digest
@@ -4630,6 +4664,22 @@ mod tests {
             &make_req(vec![("Authorization", "Bearer secret-key extra")]),
             "secret-key"
         ));
+    }
+
+    #[test]
+    fn gpu_create_rejects_incompatible_fields_before_generic_route_errors() {
+        for field in [
+            r#""runtime":"bare""#,
+            r#""runtime":"vivid""#,
+            r#""kind":"workflow""#,
+            r#""kind":"image-build""#,
+        ] {
+            let body = format!(r#"{{{field},"gpu":{{"kind":"L40s","count":1}}}}"#);
+            assert!(
+                matches!(parse_create_json(&body, &mut ParsedCreate::default()),
+                Err(CreateParseError::InvalidRequest(message)) if message.contains("gpu"))
+            );
+        }
     }
 
     #[test]

@@ -262,6 +262,7 @@ struct SharedInner {
     write_cv: Condvar,
     pending_cv: Condvar,
     ready_cv: Condvar,
+    diagnostic_sink: Arc<Mutex<Option<crate::util::SlowWriteSink>>>,
     #[cfg(test)]
     batch_exec_hook: Mutex<Option<BatchExecHook>>,
     #[cfg(test)]
@@ -305,7 +306,15 @@ impl SharedInner {
                 return;
             }
         }
-        eprintln!("{line}");
+        let sink = self
+            .diagnostic_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match sink {
+            Some(sink) => sink(&line),
+            None => eprintln!("{line}"),
+        }
     }
 }
 
@@ -490,8 +499,12 @@ impl SharedShardLog {
     /// Wrap a [`ShardLog`] for concurrent access and RPC serving.
     pub fn new(mut log: ShardLog) -> Self {
         let shard_id = log.shard_id();
-        let wal = log.take_wal();
+        let mut wal = log.take_wal();
         let wal_sync_count = wal.as_ref().map(WalStorage::sync_counter);
+        let diagnostic_sink = Arc::new(Mutex::new(None));
+        if let Some(w) = wal.as_mut() {
+            w.set_diagnostic_sink(Arc::clone(&diagnostic_sink));
+        }
         Self {
             inner: Arc::new(SharedInner {
                 shard_id,
@@ -514,6 +527,7 @@ impl SharedShardLog {
                 write_cv: Condvar::new(),
                 pending_cv: Condvar::new(),
                 ready_cv: Condvar::new(),
+                diagnostic_sink,
                 #[cfg(test)]
                 batch_exec_hook: Mutex::new(None),
                 #[cfg(test)]
@@ -526,6 +540,26 @@ impl SharedShardLog {
                 slow_write_hook: Mutex::new(None),
             }),
         }
+    }
+
+    /// Route slow-WAL-write and WAL-poison diagnostic lines to `sink` instead of printing to
+    /// stderr on the writing thread (Issue #2348). Passing `None` restores the default stderr
+    /// output used by standalone log servers.
+    pub fn set_diagnostic_sink(&self, sink: Option<crate::util::SlowWriteSink>) {
+        *self
+            .inner
+            .diagnostic_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = sink;
+    }
+
+    /// Return whether a custom diagnostic sink is currently installed on this shard log.
+    pub fn has_diagnostic_sink(&self) -> bool {
+        self.inner
+            .diagnostic_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     #[doc(hidden)]
@@ -3492,6 +3526,8 @@ mod group_commit_tests {
 
     fn make_create(req_byte: u8) -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -5824,6 +5860,65 @@ mod group_commit_tests {
             );
         }
     }
+
+    #[test]
+    fn diagnostic_sink_receives_slow_wal_writes_and_wal_poison_notices() {
+        let dir = TempWalDir::new("diagnostic-sink-2348");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+        assert!(!shared.has_diagnostic_sink());
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_sink = Arc::clone(&lines);
+        shared.set_diagnostic_sink(Some(Arc::new(move |line: &str| {
+            lines_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line.to_owned());
+        })));
+        assert!(shared.has_diagnostic_sink());
+
+        shared.set_slow_write_bound(Duration::from_nanos(1));
+        shared.set_slow_write_interval(Duration::ZERO);
+
+        shared
+            .append_create(None, make_create(1), 1)
+            .expect("group-commit create");
+        shared
+            .advance_leader_term(LeaderTerm(2))
+            .expect("solo term advance");
+
+        // Trigger a WAL poison via a writer panic inside WAL sync.
+        shared.set_wal_sync_hook(Some(Arc::new(|| {
+            panic!("injected sync panic for diagnostic sink test");
+        })));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = shared.append_create(Some(LeaderTerm(2)), make_create(2), 2);
+        }));
+        assert!(panic_res.is_err(), "expected injected sync panic");
+
+        let captured = lines.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("rvisor-infra-log: shard 0 slow wal batch: ")),
+            "expected slow wal batch line in diagnostic sink: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("rvisor-infra-log: shard 0 slow wal advance_leader_term: ")),
+            "expected slow wal solo line in diagnostic sink: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("rvisor-infra-log: shard 0 WAL poisoned (")),
+            "expected WAL poison notice in diagnostic sink: {captured:?}"
+        );
+
+        shared.set_diagnostic_sink(None);
+        assert!(!shared.has_diagnostic_sink());
+    }
 }
 
 #[cfg(test)]
@@ -5884,6 +5979,8 @@ mod replicated_service_tests {
             spec_digest: [0x22; 32],
             cpu_millis: 500,
             memory_mib: 256,
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             deadline_unix_ms: 1_900_000_000_000,
             flags: CreateFlags::new(
                 CreateMode::Create,

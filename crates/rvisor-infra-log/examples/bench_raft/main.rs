@@ -89,6 +89,8 @@ fn make_packed_create_batch(
         req_id[2..10].copy_from_slice(&batch_seq.to_le_bytes());
         req_id[10..14].copy_from_slice(&(idx as u32).to_le_bytes());
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,

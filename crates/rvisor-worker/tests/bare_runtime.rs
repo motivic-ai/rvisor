@@ -221,6 +221,8 @@ impl Stack {
 
     fn item(&self, seq: u64) -> SpawnItem {
         SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [seq as u8; 16],
             job_id: JobId::new(1, seq),
             attempt: Attempt(1),

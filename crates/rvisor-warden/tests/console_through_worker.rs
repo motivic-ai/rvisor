@@ -205,12 +205,13 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         nvidia_driver_layer: None,
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
@@ -259,6 +260,8 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
             leader_term: LEADER,
             lease_term: LEASE,
             items: vec![SpawnItem {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 request_id: [0xC1; 16],
                 job_id: job,
                 attempt: Attempt(1),

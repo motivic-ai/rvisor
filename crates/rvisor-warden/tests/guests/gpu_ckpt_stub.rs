@@ -46,6 +46,26 @@ fn run_helper(sub: &str, args: &[String]) -> ! {
             }
             process::exit(0);
         }
+        "check-events-and-fail" => {
+            let events = fs::read_to_string("/run/rvisor/events")
+                .unwrap_or_else(|e| format!("READ_ERR:{e}"));
+            println!("EVENTS:{}", events.trim().replace('\n', ";"));
+            let _ = io::stdout().flush();
+            process::exit(1);
+        }
+        "check-events-and-succeed" => {
+            let events = fs::read_to_string("/run/rvisor/events")
+                .unwrap_or_else(|e| format!("READ_ERR:{e}"));
+            let compact = events.trim().replace('\n', ";");
+            if !events.contains("cloned 0") || !events.contains("resumed 0") {
+                println!("UNEXPECTED_EVENTS:{compact}");
+                let _ = io::stdout().flush();
+                process::exit(1);
+            }
+            println!("ok: events deferred ({compact})");
+            let _ = io::stdout().flush();
+            process::exit(0);
+        }
         _ => {}
     }
     let mut lines = text.lines();
@@ -274,6 +294,17 @@ fn main() {
         Some("quiesce") => run_helper("quiesce", &args[1..]),
         Some("resume") => run_helper("resume", &args[1..]),
         Some("probe-gpu-open") => run_probe_gpu_open(),
+        Some("probe-helper-log") => {
+            if Path::new(LOG_PATH).exists() {
+                let text = fs::read_to_string(LOG_PATH).unwrap_or_default();
+                println!("HELPER_LOG_PRESENT:{}", text.trim().replace('\n', ";"));
+                let _ = io::stdout().flush();
+                process::exit(1);
+            }
+            println!("HELPER_LOG_ABSENT");
+            let _ = io::stdout().flush();
+            process::exit(0);
+        }
         Some(mode) => run_init(mode),
         None => run_init("idle"),
     }

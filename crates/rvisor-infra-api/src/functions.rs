@@ -74,11 +74,13 @@ use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TERMINATE_GRACE_MS, OPERATOR_TENANT_ID, RoutedCreateError, TerminateOpError,
-    backend_unavailable_response, execute_terminate, generate_request_id, get_non_null,
-    now_unix_ms, parse_digest, parse_json_u32, submit_routed_create, terminate_error_response,
+    backend_unavailable_response, compose_error_response, execute_terminate, generate_request_id,
+    get_non_null, now_unix_ms, parse_digest, parse_json_u32, spec_store_unavailable,
+    submit_routed_create, terminate_error_response,
 };
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
-use crate::tenancy::AuthIdentity;
+use crate::spec::{ComposedSpec, InlineSpec, parse_argv, parse_env};
+use crate::tenancy::{AuthIdentity, encode_hex};
 
 /// Maximum length of a function pool name (DNS-label style: `1..=63` ASCII chars).
 pub const MAX_FUNCTION_NAME_LEN: usize = 63;
@@ -3556,6 +3558,61 @@ fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpRe
     Ok(digest)
 }
 
+/// `argv` and `env` beside `image` say what a replica runs. Composes and validates the cold-boot
+/// spec as a sandbox create does it without writing to the blob store yet; the caller writes the
+/// returned [`ComposedSpec`] only after all request and store validation passes.
+fn compose_inline_spec(
+    obj: &JsonObject,
+    auth: AuthIdentity,
+    tenant_id: u64,
+    state: &ApiState,
+) -> Result<Option<(ComposedSpec, String)>, HttpResponse> {
+    let (argv, env) = (get_non_null(obj, "argv"), get_non_null(obj, "env"));
+    if argv.is_none() && env.is_none() {
+        return Ok(None);
+    }
+    if obj.contains_key("spec_digest") {
+        return Err(bad_request(
+            "`argv` and `env` compose the spec; give them or `spec_digest`, not both",
+        ));
+    }
+    let Some(specs) = &state.spec_store else {
+        return Err(HttpResponse::error(
+            true,
+            501,
+            "Not Implemented",
+            "inline_spec_unavailable",
+            "this API has no blob store (`--blob-dir`): give `spec_digest`",
+        ));
+    };
+    let argv = argv
+        .map(parse_argv)
+        .transpose()
+        .map_err(|m| bad_request(&m))?;
+    let Some(argv) = argv.filter(|argv| !argv.is_empty()) else {
+        return Err(bad_request("`argv` must name the command a replica runs"));
+    };
+    let inline = InlineSpec {
+        image: get_non_null(obj, "image")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned),
+        argv,
+        env: env
+            .map(parse_env)
+            .transpose()
+            .map_err(|m| bad_request(&m))?
+            .unwrap_or_default(),
+        tty: false,
+    };
+    let spec = specs
+        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)), |id| {
+            state.image_builds.tenant_owns_built_image(tenant_id, id)
+        })
+        .map_err(|err| compose_error_response(err, true))?;
+    let digest = encode_hex(&spec.id.digest);
+    Ok(Some((spec, digest)))
+}
+
 fn build_function_replica_create(
     pool: &FunctionPoolRecord,
     spec_digest: Digest,
@@ -3569,6 +3626,8 @@ fn build_function_replica_create(
         0
     };
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Function,
@@ -3700,6 +3759,14 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.spec_digest = Some(s.to_owned());
     }
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
+        Ok(Some((spec, digest))) => {
+            rec.spec_digest = Some(digest);
+            Some(spec)
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
     if let Some(v) = get_non_null(&obj, "shape_class") {
         match parse_json_u32(v, "shape_class") {
             Ok(n) => rec.shape_class = n,
@@ -3793,6 +3860,26 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
 
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(spec) = &inline_spec {
+        normalize_optional_string(&mut rec.image);
+        normalize_optional_string(&mut rec.spec_digest);
+        rec.revision = 1;
+        if let Err(err) = rec.validate() {
+            return map_store_error(err);
+        }
+        if state.functions.get(tenant_id, name).is_some() {
+            return map_store_error(FunctionPoolError::AlreadyExists {
+                tenant_id,
+                name: rec.name,
+            });
+        }
+        if let Some(specs) = &state.spec_store
+            && let Err(err) = specs.put(spec)
+        {
+            return spec_store_unavailable(&err, true);
+        }
+    }
 
     match state.functions.create_entry(rec) {
         Ok(created) => HttpResponse::json(201, "Created", &entry_to_json(&created)),
@@ -3998,6 +4085,14 @@ fn handle_patch_function(
             return bad_request("`spec_digest` must be a string or null");
         }
     }
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
+        Ok(Some((spec, digest))) => {
+            patch.spec_digest = Some(Some(digest));
+            Some(spec)
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
     if let Some(v) = get_non_null(&obj, "queue_object_id") {
         let Some(n) = v.as_u64() else {
             return bad_request("`queue_object_id` must be a positive integer");
@@ -4107,10 +4202,21 @@ fn handle_patch_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    match resolve_intents(state, tenant_id, name) {
-        Ok(Some(_)) => {}
+    let existing = match resolve_intents(state, tenant_id, name) {
+        Ok(Some(entry)) => entry,
         Ok(None) => return not_found("function pool not found"),
         Err(resp) => return resp,
+    };
+
+    if let Some(spec) = &inline_spec {
+        if let Err(err) = apply_update_to_entry(&existing.entry, &patch) {
+            return map_store_error(err);
+        }
+        if let Some(specs) = &state.spec_store
+            && let Err(err) = specs.put(spec)
+        {
+            return spec_store_unavailable(&err, true);
+        }
     }
 
     match state.functions.update_entry(tenant_id, name, patch) {
@@ -5180,6 +5286,8 @@ mod tests {
             attaches: crate::console::AttachSlots::new(1),
             execs: crate::exec::ExecSlots::new(1),
             peer_key: None,
+            tunnel_token_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0u8; 32]),
+            tunnel_watch_rounds: std::sync::atomic::AtomicU64::new(0),
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,

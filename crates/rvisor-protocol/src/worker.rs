@@ -278,6 +278,10 @@ pub struct JobLimits {
 /// Single job launch item inside a [`SpawnBatch`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SpawnItem {
+    /// Number of GPU slots to give this job, from its create record.
+    pub gpu_count: u16,
+    /// Model selector each assigned slot must match, from the create record.
+    pub gpu_kind: crate::GpuKind,
     pub request_id: RequestId,
     pub job_id: JobId,
     pub attempt: Attempt,
@@ -893,6 +897,9 @@ impl WorkerMessage {
                     for mesh_id in item.mesh_ids {
                         put_u64(&mut payload, mesh_id);
                     }
+                    item.gpu_kind.validate(item.gpu_count)?;
+                    put_u16(&mut payload, item.gpu_count);
+                    payload.extend_from_slice(&item.gpu_kind.0);
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -1308,7 +1315,12 @@ impl WorkerMessage {
                         *slot = cur.get_u64()?;
                     }
                     validate_mesh_ids(&mesh_ids)?;
+                    let gpu_count = cur.get_u16()?;
+                    let gpu_kind = crate::GpuKind(cur.get_array()?);
+                    gpu_kind.validate(gpu_count)?;
                     items.push(SpawnItem {
+                        gpu_count,
+                        gpu_kind,
                         request_id,
                         job_id,
                         attempt,

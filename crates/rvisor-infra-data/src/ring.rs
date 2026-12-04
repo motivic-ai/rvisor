@@ -14,6 +14,7 @@ use crate::proto::{
     BinReader, BinWriter, MAX_DATA_FRAME_LEN, RingAppendResp, RingFetchItem, RingFetchResp,
     RingSeekResp, RingStatsResp,
 };
+use crate::service::MutationCheck;
 use crate::util::FastBuildHasher;
 
 /// Default ring capacity in entries when client specifies `0`.
@@ -367,15 +368,24 @@ impl RingObject {
     /// Append a batch of payloads under a single mutex acquisition, evicting oldest entries when
     /// over `capacity` or `max_bytes`.
     pub fn append_batch(&self, items: Vec<StoredValue>) -> RingAppendResp {
+        self.append_batch_checked(MutationCheck::default(), items)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn append_batch_checked(
+        &self,
+        check: MutationCheck<'_>,
+        items: Vec<StoredValue>,
+    ) -> Result<RingAppendResp, DataError> {
         crate::longpoll_probe::mark_append_enter();
         let (resp, ready_async) = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
             if items.is_empty() {
-                return RingAppendResp {
+                return Ok(RingAppendResp {
                     first_seq: g.tail_seq,
                     last_seq: g.tail_seq,
                     tail_seq: g.tail_seq,
-                };
+                });
             }
             let first_seq = g.tail_seq;
             for payload in items {
@@ -506,7 +516,7 @@ impl RingObject {
                 }
             }
         }
-        resp
+        Ok(resp)
     }
 
     fn finish_deferred_spilled(
@@ -660,16 +670,48 @@ impl RingObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
-        self.fetch_into_writer_with_cursor(
-            reader_id, from_seq, max_items, max_bytes, wait_ms, spiller, shutdown, cancel, out,
+        self.fetch_into_writer_with_cursor_checked(
+            MutationCheck::default(),
+            reader_id,
+            from_seq,
+            max_items,
+            max_bytes,
+            wait_ms,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+        )
+        .map(drop)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_into_writer_checked(
+        &self,
+        check: MutationCheck<'_>,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        self.fetch_into_writer_with_cursor_checked(
+            check, reader_id, from_seq, max_items, max_bytes, wait_ms, spiller, shutdown, cancel,
+            out,
         )
         .map(drop)
     }
 
     /// Returns whether this fetch stored a local reader cursor.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fetch_into_writer_with_cursor(
+    pub(crate) fn fetch_into_writer_with_cursor_checked(
         &self,
+        check: MutationCheck<'_>,
         reader_id: &str,
         from_seq: u64,
         max_items: u32,
@@ -710,61 +752,19 @@ impl RingObject {
         let deferred_spilled: Option<DeferredSpilled>;
 
         {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let start_seq = if from_seq == u64::MAX {
-                if let Some(&cur) = g.cursors.get(reader_id) {
-                    cur
+            let (mut g, start_seq) = check.locked(|| {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let start_seq = if from_seq == u64::MAX {
+                    if let Some(&cur) = g.cursors.get(reader_id) {
+                        cur
+                    } else {
+                        g.earliest_seq
+                    }
                 } else {
-                    g.earliest_seq
-                }
-            } else {
-                from_seq
-            };
-
-            loop {
-                if start_seq < g.earliest_seq {
-                    return Err(DataError::RingLagged {
-                        requested_seq: start_seq,
-                        earliest_seq: g.earliest_seq,
-                        tail_seq: g.tail_seq,
-                        msg: format!(
-                            "reader '{reader_id}' requested seq {start_seq} < earliest {}",
-                            g.earliest_seq
-                        ),
-                    });
-                }
-
-                if start_seq < g.tail_seq {
-                    break;
-                }
-
-                if g.closed || shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(DataError::Cancelled("ring fetch cancelled".into()));
-                }
-
-                let Some(dl) = deadline else {
-                    break;
+                    from_seq
                 };
-                let now = Instant::now();
-                if now >= dl {
-                    break;
-                }
 
-                g.waiters += 1;
-                crate::longpoll_probe::mark_fetch_parked();
-                let (next_g, wait_res) = self
-                    .cv
-                    .wait_timeout(g, dl.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                crate::longpoll_probe::mark_fetch_woke();
-                g = next_g;
-                g.waiters -= 1;
-
-                if wait_res.timed_out() {
-                    // Check one more time for lag or arrived data after timeout.
+                loop {
                     if start_seq < g.earliest_seq {
                         return Err(DataError::RingLagged {
                             requested_seq: start_seq,
@@ -776,9 +776,54 @@ impl RingObject {
                             ),
                         });
                     }
-                    break;
+
+                    if start_seq < g.tail_seq {
+                        break;
+                    }
+
+                    if g.closed || shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(DataError::Cancelled("ring fetch cancelled".into()));
+                    }
+
+                    let Some(dl) = deadline else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    if now >= dl {
+                        break;
+                    }
+
+                    g.waiters += 1;
+                    crate::longpoll_probe::mark_fetch_parked();
+                    let (next_g, wait_res) = self
+                        .cv
+                        .wait_timeout(g, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    crate::longpoll_probe::mark_fetch_woke();
+                    g = next_g;
+                    g.waiters -= 1;
+
+                    if wait_res.timed_out() {
+                        // Check one more time for lag or arrived data after timeout.
+                        if start_seq < g.earliest_seq {
+                            return Err(DataError::RingLagged {
+                                requested_seq: start_seq,
+                                earliest_seq: g.earliest_seq,
+                                tail_seq: g.tail_seq,
+                                msg: format!(
+                                    "reader '{reader_id}' requested seq {start_seq} < earliest {}",
+                                    g.earliest_seq
+                                ),
+                            });
+                        }
+                        break;
+                    }
                 }
-            }
+                Ok::<_, DataError>((g, start_seq))
+            })??;
 
             if start_seq >= g.tail_seq || g.entries.is_empty() {
                 let store_cursor = !reader_id.is_empty() && !g.cursors.contains_key(reader_id);
@@ -874,8 +919,10 @@ impl RingObject {
                 }
                 resolved.push((seq, bytes));
             }
-            if !reader_id.is_empty() {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut g) = check.locked(|| {
+                (!reader_id.is_empty())
+                    .then(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+            })? {
                 let cur = g.cursors.get(reader_id).copied();
                 if from_seq != u64::MAX || cur.is_none() || cur == Some(d.start_seq) {
                     g.cursors.insert(reader_id.to_owned(), d.next_seq);
@@ -930,7 +977,16 @@ impl RingObject {
 
     /// Move `reader_id`'s cursor to `target_seq` (`u64::MAX` = tail, `u64::MAX - 1` = earliest).
     pub fn seek(&self, reader_id: &str, target_seq: u64) -> Result<RingSeekResp, DataError> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.seek_checked(MutationCheck::default(), reader_id, target_seq)
+    }
+
+    pub(crate) fn seek_checked(
+        &self,
+        check: MutationCheck<'_>,
+        reader_id: &str,
+        target_seq: u64,
+    ) -> Result<RingSeekResp, DataError> {
+        let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
         let resolved = match target_seq {
             u64::MAX => g.tail_seq,
             x if x == u64::MAX - 1 => g.earliest_seq,

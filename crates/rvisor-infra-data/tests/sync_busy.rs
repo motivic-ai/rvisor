@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataLogEntry,
+    BatchEnqueueError, Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataLogEntry,
     DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
     DurabilityMode, ListenEndpoint, LocalWalDataLog, ManualClock, ObjectKind, RaftDataLog,
     RegionHealth, SystemClock, UnresolvedSync,
@@ -195,7 +195,10 @@ impl<L: DataLog> DataLog for ControllableLog<L> {
         )
     }
 
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         self.inner.append_batch_enqueue(payloads)
     }
 
@@ -204,7 +207,7 @@ impl<L: DataLog> DataLog for ControllableLog<L> {
         payloads: &[Vec<u8>],
         expected_term: Option<LeaderTerm>,
         unless_refused_since: Option<u64>,
-    ) -> Result<(Vec<u64>, u64), DataError> {
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         self.inner
             .append_batch_enqueue_for_term(payloads, expected_term, unless_refused_since)
     }
@@ -351,7 +354,10 @@ impl DataLog for SharedRaftLog {
             unless_refused_since,
         )
     }
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         self.0.append_batch_enqueue(payloads)
     }
     fn append_batch_enqueue_for_term(
@@ -359,7 +365,7 @@ impl DataLog for SharedRaftLog {
         payloads: &[Vec<u8>],
         expected_term: Option<LeaderTerm>,
         unless_refused_since: Option<u64>,
-    ) -> Result<(Vec<u64>, u64), DataError> {
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         self.0
             .append_batch_enqueue_for_term(payloads, expected_term, unless_refused_since)
     }

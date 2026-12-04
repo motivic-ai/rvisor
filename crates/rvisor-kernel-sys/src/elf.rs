@@ -307,6 +307,7 @@ impl LoadedElf {
     /// Install the loaded image's initial general registers and architectural
     /// default FP/SIMD state into `owner`.
     pub fn install_into_task(&self, tasks: &TaskTables, owner: &mut PrivateOwner<Task>) {
+        tasks.clear_fp_ext_state(owner);
         match self.arch {
             ArchKind::Arm64 => {
                 tasks.store_regs(owner, self.initial_regs, Arm64FpState::default());

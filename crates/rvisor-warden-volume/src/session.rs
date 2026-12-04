@@ -271,6 +271,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
         }
     }
 
+    /// Return the currently tracked file lease epoch for `inode`, if any.
+    pub(crate) fn tracked_file_lease_epoch(&self, inode: InodeId) -> Option<LeaseEpoch> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.held_leases.get(&LeaseKey::File(inode)) {
+            Some(HeldLease::File { epoch, .. }) => Some(*epoch),
+            _ => None,
+        }
+    }
+
     /// Register or update an active directory lease so it is re-presented on reconnect.
     /// Never regresses an already-tracked newer lease epoch for the same directory.
     pub fn track_dir_lease(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {

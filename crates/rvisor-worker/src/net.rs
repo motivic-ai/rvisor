@@ -4,8 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,18 +17,21 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, WorkerId};
 use rvisor_ring::DEFAULT_SPIN_ITERS;
-use rvisor_worker_switch::ImportAnchor;
 use rvisor_worker_switch::{
-    AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
-    HostUplinkConfig, ImportedSwitch, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
-    LeftOutJob, LocationLookup, MeshSet, MonotonicClock, NicPort, RateLimits, SandboxRegistration,
-    SharedMemNicPort, StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError,
-    SystemUpstreamResolver, TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary,
-    UpgradePrepareSummary, UpstreamResolver, decode_and_compile, derive_subkey,
-    intra_region_mac_key,
+    AliasDirectory, AliasFetch, AliasResolverConfig, ApiAliasClientConfig, ApiAliasFetch,
+    ApiLocationClientConfig, ApiLocationFetch, DedicatedIngressIp, DnsError, EgressBlock,
+    EgressPolicy, HostSocketUplink, HostUplinkConfig, ImportAnchor, ImportedSwitch,
+    InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LeftOutJob, LocationFetch,
+    LocationLookup, LocationResolverConfig, MeshSet, MonotonicClock, NicPort, RateLimits,
+    ResolvingAliasDirectory, ResolvingLocationDirectory, SandboxRegistration, SharedMemNicPort,
+    StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
+    TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary,
+    UpstreamResolver, decode_and_compile, derive_subkey, intra_region_mac_key,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum size of `--net-api-key-file` (8 KiB).
+const MAX_NET_API_KEY_FILE_BYTES: usize = 8 * 1024;
 /// Fixed local IPv4 address assigned to every sandbox's `eth0` (`rvisor-kernel-net::DEFAULT_LOCAL_IPV4`).
 const SANDBOX_LOCAL_IPV4: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 
@@ -70,6 +76,10 @@ pub struct NetConfig {
     pub tunnel_bind: SocketAddr,
     /// Regional edge tunnel addresses, with the reply fallback first (`--net-edge <ip:port>`).
     pub edge_addrs: Vec<SocketAddr>,
+    /// Control-plane API address for sandbox location and alias lookups (`--net-api <ip:port>`).
+    pub api_addr: Option<SocketAddr>,
+    /// Bearer token file for `--net-api` (`--net-api-key-file <path>`).
+    pub api_key_file: Option<PathBuf>,
 }
 
 impl Default for NetConfig {
@@ -82,6 +92,8 @@ impl Default for NetConfig {
             egress_uplink_deny: Vec::new(),
             tunnel_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             edge_addrs: Vec::new(),
+            api_addr: None,
+            api_key_file: None,
         }
     }
 }
@@ -104,6 +116,246 @@ pub fn warden_nic_args(enabled: bool, control_socket: &Path) -> Vec<OsString> {
 
 struct Attached {
     egress_blocks: Vec<EgressBlock>,
+}
+
+/// Active API-backed location and alias resolvers owned by [`WorkerNet`] or [`StandbyWorkerNet`].
+///
+/// Dropping this handle cancels in-flight HTTP fetches and stops/joins all resolver threads so
+/// neither abort paths nor error unwinds leak background threads.
+struct ApiResolvers {
+    location_fetch: Arc<ApiLocationFetch>,
+    location_dir: Arc<ResolvingLocationDirectory>,
+    alias_fetch: Arc<ApiAliasFetch>,
+    alias_dir: Arc<ResolvingAliasDirectory>,
+}
+
+impl ApiResolvers {
+    fn install_wake_hooks(&self, switch: &Arc<Switch>) {
+        let weak_loc = Arc::downgrade(switch);
+        self.location_dir.set_on_resolved(Box::new(move |job_id| {
+            if let Some(sw) = weak_loc.upgrade() {
+                sw.on_location_settled(job_id);
+            }
+        }));
+        let weak_alias = Arc::downgrade(switch);
+        self.alias_dir
+            .set_on_resolved(Box::new(move |network_id, alias| {
+                if let Some(sw) = weak_alias.upgrade() {
+                    sw.on_alias_settled(network_id, alias);
+                }
+            }));
+    }
+
+    fn stop(&self) {
+        self.location_fetch.cancel();
+        self.alias_fetch.cancel();
+        self.location_dir.stop();
+        self.alias_dir.stop();
+    }
+}
+
+impl Drop for ApiResolvers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Read a bearer token from `--net-api-key-file` without blocking on FIFOs, rejecting
+/// non-regular files, oversized files (> 8 KiB), invalid UTF-8, and empty files, and never
+/// echoing file contents in error messages.
+fn read_api_key_file(path: &Path) -> io::Result<String> {
+    let mut open_opts = File::options();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    open_opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !std::fs::metadata(path)
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("cannot stat --net-api-key-file `{}`: {err}", path.display()),
+                )
+            })?
+            .is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--net-api-key-file `{}` must be a regular file",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let file = open_opts.open(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot read --net-api-key-file `{}`: {err}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot stat --net-api-key-file `{}`: {err}", path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--net-api-key-file `{}` must be a regular file",
+                path.display()
+            ),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take((MAX_NET_API_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("cannot read --net-api-key-file `{}`: {err}", path.display()),
+            )
+        })?;
+    if raw.len() > MAX_NET_API_KEY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "--net-api-key-file `{}` exceeds {MAX_NET_API_KEY_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut text = String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("--net-api-key-file `{}` is not valid UTF-8", path.display()),
+        )
+    })?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("--net-api-key-file `{}` must not be empty", path.display()),
+        ));
+    }
+    Ok(text)
+}
+
+fn load_net_api_configs(
+    cfg: &NetConfig,
+) -> io::Result<Option<(ApiLocationClientConfig, ApiAliasClientConfig)>> {
+    let Some(addr) = cfg.api_addr else {
+        if cfg.api_key_file.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--net-api-key-file requires --net-api",
+            ));
+        }
+        return Ok(None);
+    };
+    if let SocketAddr::V6(v6) = addr {
+        match (v6.ip().is_unicast_link_local(), v6.scope_id()) {
+            (true, 0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid --net-api address: link-local IPv6 requires a nonzero numeric zone",
+                ));
+            }
+            (false, 1..) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid --net-api address: zone is only valid on a link-local IPv6 address",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let token = cfg
+        .api_key_file
+        .as_deref()
+        .map(read_api_key_file)
+        .transpose()?;
+    let mut loc_cfg = ApiLocationClientConfig::new(addr);
+    let mut alias_cfg = ApiAliasClientConfig::new(addr);
+    if let Some(tok) = token {
+        loc_cfg = loc_cfg.with_bearer_token(tok.clone());
+        alias_cfg = alias_cfg.with_bearer_token(tok);
+    }
+    loc_cfg.validate().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --net-api location client configuration: {e}"),
+        )
+    })?;
+    alias_cfg.validate().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --net-api alias client configuration: {e}"),
+        )
+    })?;
+    Ok(Some((loc_cfg, alias_cfg)))
+}
+
+struct SwitchDirectories {
+    locations: Arc<dyn LocationLookup>,
+    aliases: Arc<dyn AliasDirectory>,
+    resolvers: Option<ApiResolvers>,
+}
+
+fn build_directories(
+    api_configs: Option<(ApiLocationClientConfig, ApiAliasClientConfig)>,
+    clock: Arc<dyn MonotonicClock>,
+) -> io::Result<SwitchDirectories> {
+    match api_configs {
+        None => Ok(SwitchDirectories {
+            locations: Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
+            aliases: Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
+            resolvers: None,
+        }),
+        Some((loc_cfg, alias_cfg)) => {
+            let location_fetch = Arc::new(ApiLocationFetch::new(loc_cfg).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("init location API client: {e}"),
+                )
+            })?);
+            let alias_fetch = Arc::new(ApiAliasFetch::new(alias_cfg).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("init alias API client: {e}"),
+                )
+            })?);
+            let location_dir = Arc::new(ResolvingLocationDirectory::with_clock(
+                Arc::clone(&location_fetch) as Arc<dyn LocationFetch>,
+                LocationResolverConfig::default(),
+                Arc::clone(&clock),
+            ));
+            let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+                Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+                AliasResolverConfig::default(),
+                clock,
+            ));
+            let locations = Arc::clone(&location_dir) as Arc<dyn LocationLookup>;
+            let aliases = Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>;
+            Ok(SwitchDirectories {
+                locations,
+                aliases,
+                resolvers: Some(ApiResolvers {
+                    location_fetch,
+                    location_dir,
+                    alias_fetch,
+                    alias_dir,
+                }),
+            })
+        }
+    }
 }
 
 fn build_switch_config(
@@ -181,6 +433,7 @@ fn build_egress_blocks(cfg: &NetConfig, region_id: u16) -> Vec<EgressBlock> {
 /// and leaves no background thread behind.
 pub struct BoundWorkerNet {
     transport: UdpTunnelTransport,
+    api_configs: Option<(ApiLocationClientConfig, ApiAliasClientConfig)>,
 }
 
 impl BoundWorkerNet {
@@ -202,17 +455,28 @@ impl BoundWorkerNet {
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
         let upstream_dns = build_upstream_dns(cfg.egress_uplink);
         let clock = Arc::new(WorkerClock(Instant::now()));
+        let SwitchDirectories {
+            locations,
+            aliases,
+            resolvers: api_resolvers,
+        } = build_directories(
+            self.api_configs,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        )?;
         let switch = Switch::new(
             config,
             Arc::new(self.transport),
-            Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
-            Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
+            locations,
+            aliases,
             upstream_dns,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
             None,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let switch = Arc::new(switch);
+        if let Some(ref resolvers) = api_resolvers {
+            resolvers.install_wake_hooks(&switch);
+        }
         let uplink = attach_uplink_if_configured(
             &switch,
             cfg.egress_uplink,
@@ -228,6 +492,7 @@ impl BoundWorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
+            api_resolvers,
             clock,
             region_id,
             tenant_id: cfg.tenant_id,
@@ -244,6 +509,7 @@ pub struct WorkerNet {
     switch: Arc<Switch>,
     switch_thread: Mutex<Option<JoinHandle<()>>>,
     uplink: Mutex<Option<Arc<HostSocketUplink>>>,
+    api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
     tenant_id: TenantId,
@@ -258,10 +524,14 @@ impl WorkerNet {
     /// Bind the worker's switch tunnel UDP socket (`cfg.tunnel_bind`) without
     /// starting the switch or spawning any thread.
     pub fn bind(cfg: &NetConfig) -> io::Result<BoundWorkerNet> {
+        let api_configs = load_net_api_configs(cfg)?;
         let transport = UdpTunnelTransport::bind(cfg.tunnel_bind).map_err(|e| {
             io::Error::other(format!("switch tunnel bind {}: {e}", cfg.tunnel_bind))
         })?;
-        Ok(BoundWorkerNet { transport })
+        Ok(BoundWorkerNet {
+            transport,
+            api_configs,
+        })
     }
 
     /// Bind the tunnel socket, build the worker's switch, and start its dataplane loop.
@@ -480,6 +750,9 @@ impl WorkerNet {
     ///
     /// Idempotent: calling `stop` multiple times is safe.
     pub fn stop(&self) {
+        if let Some(ref resolvers) = self.api_resolvers {
+            resolvers.stop();
+        }
         self.switch.stop();
         if let Some(t) = self
             .switch_thread
@@ -523,6 +796,7 @@ impl WorkerNet {
 /// every running warden completely untouched.
 pub struct StandbyWorkerNet {
     standby: StandbySwitch,
+    api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
     tenant_id: TenantId,
@@ -546,12 +820,20 @@ impl StandbyWorkerNet {
         tunnel_key: [u8; 32],
         switch_sock: &UnixStream,
     ) -> Result<Self, SwitchUpgradeError> {
+        let api_configs = load_net_api_configs(cfg)
+            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
         let clock = Arc::new(WorkerClock(Instant::now()));
+        let SwitchDirectories {
+            locations,
+            aliases,
+            resolvers: api_resolvers,
+        } = build_directories(api_configs, Arc::clone(&clock) as Arc<dyn MonotonicClock>)
+            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
         let standby = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
             config,
-            Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
-            Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
+            locations,
+            aliases,
             build_upstream_dns(cfg.egress_uplink),
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
             None,
@@ -565,6 +847,7 @@ impl StandbyWorkerNet {
         }
         Ok(Self {
             standby,
+            api_resolvers,
             clock,
             region_id,
             tenant_id: cfg.tenant_id,
@@ -588,6 +871,9 @@ impl StandbyWorkerNet {
 
     /// Abort the prepared switch upgrade and release all standby mappings with zero SHM writes.
     pub fn abort(self) {
+        if let Some(ref resolvers) = self.api_resolvers {
+            resolvers.stop();
+        }
         self.standby.abort();
     }
 
@@ -623,6 +909,9 @@ impl StandbyWorkerNet {
             .collect();
 
         let switch = Arc::new(switch);
+        if let Some(ref resolvers) = self.api_resolvers {
+            resolvers.install_wake_hooks(&switch);
+        }
         let uplink = attach_uplink_if_configured(
             &switch,
             self.egress_uplink,
@@ -640,6 +929,7 @@ impl StandbyWorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
+            api_resolvers: self.api_resolvers,
             clock: self.clock,
             region_id: self.region_id,
             tenant_id: self.tenant_id,
@@ -1443,6 +1733,7 @@ mod tests {
 
         let bound = BoundWorkerNet {
             transport: UdpTunnelTransport::from_socket(socket).unwrap(),
+            api_configs: None,
         };
         let second = bound.start(&cfg, 2, REGION, CLUSTER_KEY).unwrap();
         assert_tunnel_counts(&second, 1, 0);

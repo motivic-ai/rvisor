@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
@@ -389,12 +389,14 @@ impl Drop for InFlightAcquireGuard<'_> {
 /// retry-limit give-up release) finishes or unwinds.
 struct ActiveRecallGuard<'a> {
     state: &'a Mutex<LeaseRecallState>,
+    done_cv: &'a Condvar,
     target: LeaseTarget,
 }
 
 impl<'a> ActiveRecallGuard<'a> {
     fn try_enter(
         state: &'a Mutex<LeaseRecallState>,
+        done_cv: &'a Condvar,
         target: LeaseTarget,
         job_id: JobId,
     ) -> Result<Self, VolumeClientError> {
@@ -404,11 +406,16 @@ impl<'a> ActiveRecallGuard<'a> {
             return Err(pending_recall_err(target, job_id));
         }
         rs.active_recalls.insert(target);
-        Ok(Self { state, target })
+        Ok(Self {
+            state,
+            done_cv,
+            target,
+        })
     }
 
     fn try_enter_or_defer(
         state: &'a Mutex<LeaseRecallState>,
+        done_cv: &'a Condvar,
         target: LeaseTarget,
         notice: RecallNotice,
     ) -> Option<Self> {
@@ -423,7 +430,11 @@ impl<'a> ActiveRecallGuard<'a> {
         }
         rs.waiting_recalls.remove(&target);
         rs.active_recalls.insert(target);
-        Some(Self { state, target })
+        Some(Self {
+            state,
+            done_cv,
+            target,
+        })
     }
 }
 
@@ -431,6 +442,8 @@ impl Drop for ActiveRecallGuard<'_> {
     fn drop(&mut self) {
         let mut rs = self.state.lock().unwrap_or_else(|e| e.into_inner());
         rs.active_recalls.remove(&self.target);
+        drop(rs);
+        self.done_cv.notify_all();
     }
 }
 
@@ -447,6 +460,7 @@ pub struct SharedVolumeMount<T: VolumeTransport, U: BlobUploader, R: BlobReader>
     pub(crate) before_cache_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     dir_leases: DirLeaseManager,
     recall_state: Mutex<LeaseRecallState>,
+    recall_done_cv: Condvar,
 }
 
 impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U, R> {
@@ -475,6 +489,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             #[cfg(test)]
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
+            recall_done_cv: Condvar::new(),
         })
     }
 
@@ -1667,6 +1682,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     ) -> Result<DirRecallOutcome, VolumeClientError> {
         let guard = ActiveRecallGuard::try_enter(
             &self.recall_state,
+            &self.recall_done_cv,
             LeaseTarget::Dir(dir_inode),
             self.config.job_id,
         )?;
@@ -2503,6 +2519,44 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             return Ok(());
         }
 
+        // Wait for any active recall on `inode` (which may have an in-flight `HandoverLocks`
+        // RPC) to finish before publishing or sending `Lock(Unlock)`. Without this wait,
+        // `Lock(Unlock)` could reach the service BEFORE `HandoverLocks`, becoming a no-op
+        // while `HandoverLocks` then installs the unlocked range at the service forever.
+        // Lock ordering: `cache` is NOT held while waiting on `recall_state`.
+        {
+            let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            while rs.has_conflicting_active_recall(LeaseTarget::File(inode)) {
+                rs = self
+                    .recall_done_cv
+                    .wait(rs)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        // If the recall aborted before releasing the exclusive lease (e.g., transient error
+        // restored `recalling = false`), our local unlock above already removed the lock.
+        let mut recovered_locally = false;
+        let mut recovered_idle = false;
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.inodes.get(&inode)
+                && entry.has_active_exclusive_lease()
+            {
+                recovered_locally = true;
+                recovered_idle = entry.open_write_handles == 0
+                    && entry.writable_shared_mmaps == 0
+                    && entry.local_locks.is_empty()
+                    && !entry.needs_publish();
+            }
+        }
+        if recovered_locally {
+            if recovered_idle {
+                self.maybe_release_idle_lease(inode)?;
+            }
+            return Ok(());
+        }
+
         // Non-exclusive unlock (`B:F14.1`): ALWAYS publish dirty data BEFORE unlocking,
         // even under `VolumeFsyncMode::LocalOnly`!
         let has_unpublished = {
@@ -2553,6 +2607,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     ) -> Result<FileRecallOutcome, VolumeClientError> {
         let guard = ActiveRecallGuard::try_enter(
             &self.recall_state,
+            &self.recall_done_cv,
             LeaseTarget::File(inode),
             self.config.job_id,
         )?;
@@ -2881,9 +2936,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 RecallNotice::FileRecall { inode, .. } => LeaseTarget::File(inode),
                 RecallNotice::DirRecall { dir_inode, .. } => LeaseTarget::Dir(dir_inode),
             };
-            let Some(recall_guard) =
-                ActiveRecallGuard::try_enter_or_defer(&self.recall_state, target, notice.clone())
-            else {
+            let Some(recall_guard) = ActiveRecallGuard::try_enter_or_defer(
+                &self.recall_state,
+                &self.recall_done_cv,
+                target,
+                notice.clone(),
+            ) else {
                 continue;
             };
 
@@ -3243,6 +3301,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             #[cfg(test)]
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
+            recall_done_cv: Condvar::new(),
         };
         Ok((mount, revoked_leases))
     }
@@ -3345,6 +3404,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             #[cfg(test)]
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
+            recall_done_cv: Condvar::new(),
         })
     }
 
@@ -4234,7 +4294,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         let epoch_to_release = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let candidate = match cache.inodes.get(&inode) {
-                None => expected_epoch,
+                None => expected_epoch.or_else(|| self.session.tracked_file_lease_epoch(inode)),
                 Some(e) => {
                     let busy = e.writable_shared_mmaps > 0
                         || !e.local_locks.is_empty()
@@ -4250,6 +4310,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                 Some(ep)
                             }
                             (None, Some(l)) if !l.recalling => Some(l.epoch),
+                            (None, None) => self.session.tracked_file_lease_epoch(inode),
                             _ => None,
                         }
                     }

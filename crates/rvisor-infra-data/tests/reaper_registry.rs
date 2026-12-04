@@ -204,15 +204,15 @@ impl RvrpClient {
 }
 
 fn open_in_memory(clock: &Arc<ManualClock>) -> Arc<DataService> {
-    Arc::new(
-        DataService::open(
-            DataServiceConfig::default(),
-            Arc::new(LocalWalDataLog::in_memory()),
-            Arc::new(MemoryStore::new()),
-            Arc::clone(clock) as Arc<dyn Clock>,
-        )
-        .expect("open"),
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        Arc::new(LocalWalDataLog::in_memory()),
+        Arc::new(MemoryStore::new()),
+        Arc::clone(clock) as Arc<dyn Clock>,
     )
+    .expect("open");
+    svc.start_serving().expect("start serving");
+    Arc::new(svc)
 }
 
 fn create(svc: &DataService, kind: ObjectKind, name: &str) -> u64 {
@@ -331,6 +331,7 @@ fn idle_catalog_ticks_without_visiting_objects() {
         )
         .expect("open"),
     );
+    svc.start_serving().expect("start serving");
 
     let kinds = [
         ObjectKind::Dict,
@@ -495,7 +496,7 @@ fn run_single_node_invariant_seed(seed: u64) {
     );
     let mut rvrp_srv = RvrpServer::start(
         RvrpServerConfig::default(),
-        Arc::new(DataRpcHandler::new(Arc::clone(&svc))),
+        Arc::new(DataRpcHandler::new(Arc::clone(&svc)).expect("start serving for rvrp")),
     )
     .expect("start rvrp");
     let mut rvrp_cli = RvrpClient::connect(rvrp_srv.addr());
@@ -986,7 +987,7 @@ fn spawn_raft_invariant_cluster(
         );
         let rvrp = RvrpServer::start(
             RvrpServerConfig::default(),
-            Arc::new(DataRpcHandler::new(Arc::clone(&svc))),
+            Arc::new(DataRpcHandler::new(Arc::clone(&svc)).expect("start serving for rvrp")),
         )
         .expect("start rvrp");
         let rvrp_addr = rvrp.addr();
@@ -1356,7 +1357,7 @@ fn reaper_expiry_without_safety_net_all_kinds() {
         .spawn();
     let mut rpc_srv = DataRpcServer::start(
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
-        DataRpcHandler::new(Arc::clone(&svc)),
+        DataRpcHandler::new(Arc::clone(&svc)).expect("start serving for rvrp"),
         16,
     )
     .expect("start rpc srv");
@@ -1478,7 +1479,7 @@ fn wal_replay_registers_queues_and_locks_that_can_expire() {
     let wal_path = dir.path().join("data.wal");
     let clock = Arc::new(ManualClock::new(100_000));
     let open = || {
-        DataService::open(
+        let svc = DataService::open(
             DataServiceConfig::default(),
             Arc::new(
                 LocalWalDataLog::open(&wal_path, DurabilityMode::WalBuffered).expect("open wal"),
@@ -1486,7 +1487,9 @@ fn wal_replay_registers_queues_and_locks_that_can_expire() {
             Arc::new(MemoryStore::new()),
             Arc::clone(&clock) as Arc<dyn Clock>,
         )
-        .expect("open")
+        .expect("open");
+        svc.start_serving().expect("start serving");
+        svc
     };
 
     let svc = open();
@@ -1633,6 +1636,7 @@ fn a_scan_racing_the_tick_that_unregisters_its_dict_leaves_it_registered() {
         )
         .expect("open"),
     );
+    svc.start_serving().expect("start serving");
     let did = create(&svc, ObjectKind::Dict, "d");
     let mut w = BinWriter::with_capacity(64);
     w.write_u64(did);

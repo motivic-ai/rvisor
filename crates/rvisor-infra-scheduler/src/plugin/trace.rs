@@ -146,7 +146,9 @@ impl StageRejectionCounts {
             FilterReject::InvalidRequestTier | FilterReject::OnDemandTierExcludesReclaimable => {
                 self.job_tier = self.job_tier.saturating_add(1)
             }
-            FilterReject::InsufficientCapacity => self.capacity = self.capacity.saturating_add(1),
+            FilterReject::InsufficientCapacity | FilterReject::InsufficientGpus => {
+                self.capacity = self.capacity.saturating_add(1)
+            }
             FilterReject::VividUnavailable => self.vivid = self.vivid.saturating_add(1),
             FilterReject::VividLazyMemoryUnavailable => {
                 self.vivid_lazy_memory = self.vivid_lazy_memory.saturating_add(1)

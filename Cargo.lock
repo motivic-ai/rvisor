@@ -1266,6 +1266,9 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-svid",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1616,6 +1619,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "signal-hook",
  "socket2",
 ]
 

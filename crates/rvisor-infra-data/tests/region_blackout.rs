@@ -1070,134 +1070,9 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 //         concurrent session-bound LockAcquire / LockRenew
 // ---------------------------------------------------------------------------
 
-#[derive(PartialEq)]
-enum LogPause {
-    Append(u8),
-    Replay,
-}
-
-struct PauseOnWalCmdState {
-    pause_at: Option<LogPause>,
-    paused: bool,
-    released: bool,
-}
-
-struct PauseOnWalCmdLog {
-    inner: LocalWalDataLog,
-    snapshot: std::sync::Mutex<Option<(u64, Vec<u8>)>>,
-    fail_replay: AtomicBool,
-    state: std::sync::Mutex<PauseOnWalCmdState>,
-    cv: std::sync::Condvar,
-}
-
-impl PauseOnWalCmdLog {
-    fn new() -> Self {
-        Self {
-            inner: LocalWalDataLog::in_memory(),
-            snapshot: Default::default(),
-            fail_replay: AtomicBool::new(false),
-            state: std::sync::Mutex::new(PauseOnWalCmdState {
-                pause_at: None,
-                paused: false,
-                released: false,
-            }),
-            cv: std::sync::Condvar::new(),
-        }
-    }
-
-    fn arm(&self, cmd: u8) {
-        let mut g = self.state.lock().unwrap();
-        g.pause_at = Some(LogPause::Append(cmd));
-        g.paused = false;
-        g.released = false;
-    }
-
-    fn wait_until_paused(&self, timeout: Duration) {
-        let mut g = self.state.lock().unwrap();
-        let deadline = Instant::now() + timeout;
-        while !g.paused {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("timed out waiting for WAL append pause");
-            let (ng, res) = self.cv.wait_timeout(g, rem).unwrap();
-            g = ng;
-            assert!(
-                !res.timed_out() || g.paused,
-                "timed out waiting for WAL append pause"
-            );
-        }
-    }
-
-    fn release(&self) {
-        let mut g = self.state.lock().unwrap();
-        g.released = true;
-        self.cv.notify_all();
-    }
-    fn pause(&self, at: LogPause) {
-        let mut g = self.state.lock().unwrap();
-        if g.pause_at == Some(at) {
-            g.pause_at = None;
-            g.paused = true;
-            self.cv.notify_all();
-            let (g, _) = self
-                .cv
-                .wait_timeout_while(g, Duration::from_secs(10), |g| !g.released)
-                .unwrap();
-            assert!(g.released, "test did not release log");
-        }
-    }
-}
-
-impl DataLog for PauseOnWalCmdLog {
-    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        if let Some(&cmd) = payload.first() {
-            self.pause(LogPause::Append(cmd));
-        }
-        self.inner.append(payload)
-    }
-
-    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
-        self.inner.append_batch(payloads)
-    }
-
-    fn replay_from(
-        &self,
-        from_index: u64,
-    ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
-        if self.fail_replay.swap(false, Ordering::Relaxed) {
-            return Err(DataError::Io("injected replay failure".into()));
-        }
-        self.pause(LogPause::Replay);
-        self.inner.replay_from(from_index)
-    }
-
-    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
-        Ok(self.snapshot.lock().unwrap().clone())
-    }
-
-    fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
-        self.inner.leader_term()
-    }
-
-    fn advance_leader_term(
-        &self,
-        term: rvisor_protocol::LeaderTerm,
-    ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
-        self.inner.advance_leader_term(term)
-    }
-
-    fn last_index(&self) -> u64 {
-        self.inner.last_index()
-    }
-
-    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
-        self.inner.compact_up_to(up_to_index)
-    }
-
-    fn flush(&self) -> Result<(), DataError> {
-        self.inner.flush()
-    }
-}
+#[path = "support/pause_on_wal_cmd.rs"]
+mod pause_on_wal_cmd;
+use pause_on_wal_cmd::{LogPause, PauseOnWalCmdLog};
 
 #[test]
 fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() {
@@ -1994,6 +1869,7 @@ fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let (job, signed) = placement_grants(&[&svc], vec![]);
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
@@ -2058,6 +1934,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2125,6 +2002,7 @@ fn review_raise_waits_for_serial_counter_set() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2437,6 +2315,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2505,6 +2384,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc2.start_serving().unwrap();
     assert!(svc2.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud",));
     let signed2 = |epoch: u64| {
         issuer
@@ -3038,6 +2918,7 @@ mod undecodable {
         fs::remove_file(&root).unwrap();
         fs::rename(backup, &root).unwrap();
         assert_eq!(svc.sync_from_log().unwrap(), index);
+        svc.start_serving().unwrap();
         (dir, svc)
     }
 

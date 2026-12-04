@@ -282,6 +282,10 @@ impl NetStack {
         self.tcp.socket(domain)
     }
 
+    pub fn tcp_set_inode(&self, sock: TcpSocketId, inode: u64) {
+        self.tcp.set_inode(sock, inode);
+    }
+
     pub fn tcp_bind(&self, sock: TcpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {
         self.tcp.bind(sock, addr)
     }
@@ -469,6 +473,10 @@ impl NetStack {
 
     pub fn udp_socket(&self, domain: u16) -> Result<UdpSocketId, Errno> {
         self.udp.lock().unwrap().socket(domain)
+    }
+
+    pub fn udp_set_inode(&self, id: UdpSocketId, inode: u64) {
+        self.udp.lock().unwrap().set_inode(id, inode);
     }
 
     pub fn udp_bind(&self, id: UdpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {

@@ -50,6 +50,8 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
     let mut req_id = [0u8; 16];
     req_id[0..8].copy_from_slice(&seq.to_le_bytes());
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -200,6 +202,7 @@ fn c3_all_builtin_stages_and_mixed_tier_isolation() {
             "job_tier",
             "capacity",
             "vivid",
+            "gpu",
         ]
     );
 
