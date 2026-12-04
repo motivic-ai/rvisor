@@ -1141,6 +1141,7 @@ fn mid_restore_cleanup_rollback_on_missing_extent_blob_leaks_zero_resources() {
     // private VMA + shared-anon VMA), and Space 2's first VMA are already
     // allocated and mapped.
     let mut bad_manifest = snap.manifest.clone();
+    bad_manifest.format_version = 3;
     let (dummy_fs_blob, _) = store.put_data(b"dummy-rvim-root").unwrap();
     bad_manifest.parts = SnapshotParts::FS_AND_MEMORY;
     bad_manifest.fs_roots.push(FsRootRef {
