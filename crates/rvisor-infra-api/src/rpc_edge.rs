@@ -225,7 +225,16 @@ impl ApiRpcHandler {
         } else {
             req.request_id
         };
-        let deadline_unix_ms = now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS);
+        let batch_start_deadline_unix_ms = if tier == rvisor_protocol::JobTier::Batch {
+            now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS)
+        } else {
+            0
+        };
+        let deadline_unix_ms = if tier == rvisor_protocol::JobTier::Batch {
+            batch_start_deadline_unix_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS)
+        } else {
+            now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS)
+        };
 
         let mut job_req = JobCreateRequest {
             gpu_count: 0,
@@ -246,7 +255,7 @@ impl ApiRpcHandler {
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: req.job_id,
-            batch_start_deadline_unix_ms: 0,
+            batch_start_deadline_unix_ms,
             expected_incarnation: 0,
             environment_id: 0,
             mesh_ids: [0; 4],

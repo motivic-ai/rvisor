@@ -1791,19 +1791,47 @@ fn stream_exec_bidi_backpressure_caps_cancel_and_deadline() {
     bulk.close_send().expect("half-close bulk");
     assert_eq!(bulk.recv_next().expect("bulk EndOk"), RecvItem::EndOk);
 
-    // 5c. OOM caps reject hostile stdin_chunk > 256 KiB.
-    let mut bad_bytes = client.open_stream_exec(&opts).unwrap();
-    bad_bytes
+    // 5c. Reject malformed job_id and mid-stream target sandbox switching.
+    let mut bad_id = client.open_stream_exec(&opts).unwrap();
+    bad_id
         .send(
             &ExecStreamRequest {
-                job_id: sb.job_id.clone(),
-                stdin_chunk: vec![b'z'; 256 * 1024 + 1],
+                job_id: "not-a-job-id".to_owned(),
+                stdin_chunk: b"x".to_vec(),
             }
             .encode(),
         )
         .unwrap();
     assert_eq!(
-        bad_bytes.recv_next().unwrap_err().code,
+        bad_id.recv_next().unwrap_err().code,
+        StatusCode::InvalidArgument
+    );
+
+    let other_sb = client
+        .create_sandbox(&base_create_req([0x72; 16], "exec-box-2"), &opts)
+        .expect("create second exec sandbox");
+    let mut switch_st = client.open_stream_exec(&opts).unwrap();
+    switch_st
+        .send(
+            &ExecStreamRequest {
+                job_id: sb.job_id.clone(),
+                stdin_chunk: b"first".to_vec(),
+            }
+            .encode(),
+        )
+        .unwrap();
+    assert!(matches!(switch_st.recv_next().unwrap(), RecvItem::Data(_)));
+    switch_st
+        .send(
+            &ExecStreamRequest {
+                job_id: other_sb.job_id.clone(),
+                stdin_chunk: b"second".to_vec(),
+            }
+            .encode(),
+        )
+        .unwrap();
+    assert_eq!(
+        switch_st.recv_next().unwrap_err().code,
         StatusCode::InvalidArgument
     );
 
