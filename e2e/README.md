@@ -66,7 +66,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_gpu_e2e.py --json
 
 Cases covered:
 - `gpu.broker_cli_and_ready`: starts real `rvisor-warden-gpuio`, verifies `READY`, runs an `RVGI` v6 `Attach`/`Ping`/`Detach` cycle with clean exit `0` + socket cleanup, and checks `SIGTERM` teardown.
-- `gpu.warden_cli_fail_closed`: verifies fail-closed GPU flag validation in `rvisor-warden` (missing `--gpu-broker`, missing `--nvidia-driver-layer`, refused `--snapshot-roundtrip`, invalid `--nvidia-gpu` syntax).
+- `gpu.warden_cli_fail_closed`: verifies fail-closed GPU flag validation in `rvisor-warden` (missing `--gpu-broker`, missing `--nvidia-driver-layer`, invalid `--nvidia-gpu` syntax).
 - `gpu.warden_live_broker_and_driver_layer`: stages a host-arch mock NVIDIA driver layer, runs `rvisor-warden` against a scripted `RVGI` v6 broker answering `NV_ESC_CARD_INFO`, and boots a static ELF64 guest verifying `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, absence of unassigned `/dev/nvidia1`, and staged driver layer files.
 - `gpu.bench_scoreboard_self_test`: runs `rvisor-bench gpu --self-test --save ... --json` and validates all three columns (`native`, `runsc`, `rvisor`) and virtual GPU isolation.
 - `gpu.abi_extractor_self_test`: runs `crates/rvisor-warden-gpu/tools/extract_nvidia_abi.py --self-test`.
