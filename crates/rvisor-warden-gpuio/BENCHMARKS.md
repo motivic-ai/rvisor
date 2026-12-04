@@ -319,6 +319,7 @@ wake_bench iters=2000 rounds=3 settle=300µs (us)
 | `pipe` | 3 | 30.92 | 50.05 | 75.12 | 33.33 |
 | `eventfd` | 3 | 30.76 | 47.75 | 67.11 | 32.78 |
 | `futex` | 3 | 33.24 | 51.11 | 79.55 | 35.01 |
+```
 
 ---
 
@@ -834,6 +835,7 @@ build new exit=0
 files=2286 different=0 extra=0
 ## invocation 1 base 21:55:17Z load 6.56 5.98 5.99
 ... (verbose intermediate per-invocation raw output trimmed for readability; full raw transcript preserved in git history at the recorded commit) ...
+```
 
 </details>
 

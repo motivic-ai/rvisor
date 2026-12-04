@@ -1420,7 +1420,7 @@ nvcc cuda_uvm.cu: exit=0
 native_gpu_scoreboard.sh: every cell correct
 ```
 
-Second and third invocations (`SPLIT_SPIN=4096`):
+Second (`SPLIT_SPIN=4096`) and third (`SPLIT_SPIN=65536`) invocations:
 
 ```
 ... (verbose intermediate trace/build output trimmed for readability; full raw transcript preserved in git history at the recorded commit) ...
