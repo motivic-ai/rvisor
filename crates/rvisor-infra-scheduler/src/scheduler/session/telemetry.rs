@@ -8,6 +8,7 @@ use rvisor_protocol::{
     format_worker_id,
 };
 
+use crate::billing::ActiveBilledJob;
 use crate::reservations::{TelemetryReconcileOutcome, WorkerTelemetryBatch};
 use crate::wire::WorkerOutbound;
 
@@ -22,7 +23,9 @@ pub(in crate::scheduler) fn apply_telemetry_internal(
     pending_exits_count: u32,
     frame_seq: Option<u64>,
 ) -> TelemetryReconcileOutcome {
-    let (outcome, updated_summary, stale_exits) = {
+    let billing_worker_id = batch.worker_id;
+    let billing_observed_at_ms = batch.observed_at_ms;
+    let (outcome, updated_summary, stale_exits, billed_jobs) = {
         let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
         let mut state = if reconcile_prior {
             shared.after_worker_exits(batch.worker_id, |term| term < batch.lease_term)
@@ -117,17 +120,69 @@ pub(in crate::scheduler) fn apply_telemetry_internal(
                 }
             }
 
+            let billed_jobs: Vec<ActiveBilledJob> = if shared.billing.is_some() {
+                state
+                    .jobs
+                    .iter()
+                    .filter_map(|(&job_id, job)| {
+                        if job.exiting {
+                            return None;
+                        }
+                        let active = job.active_placement.as_ref()?;
+                        if active.committing {
+                            return None;
+                        }
+                        Some(ActiveBilledJob {
+                            job_id,
+                            tenant_id: job.request.tenant_id,
+                            worker_id: active.worker_id,
+                            attempt: active.attempt,
+                            epoch: active.epoch,
+                            cpu_millis: job.request.cpu_millis,
+                            memory_mib: job.request.memory_mib,
+                            gpu_count: job.request.gpu_count,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             let summary = state.worker_summary(batch.worker_id);
             shared.placement_cv.notify_all();
             (
                 outcome,
                 summary,
                 claim_scheduler_exits(shared, &mut state, exits),
+                billed_jobs,
             )
         } else {
-            (outcome, None, Vec::new())
+            (outcome, None, Vec::new(), Vec::new())
         }
     };
+    if let Some(ref billing) = shared.billing
+        && matches!(outcome, TelemetryReconcileOutcome::Applied { .. })
+        && !billed_jobs.is_empty()
+        && !shared.is_shutdown()
+    {
+        match billing.process_worker_heartbeat(
+            billing_worker_id,
+            billing_observed_at_ms,
+            &billed_jobs,
+            Instant::now(),
+        ) {
+            Ok(report) if !report.actions.is_empty() => {
+                shared.dispatch_preemption_actions(report.actions);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: quota heartbeat debit error for worker {}: {err}",
+                    format_worker_id(billing_worker_id)
+                ));
+            }
+        }
+    }
     if let Some(summary) = updated_summary
         && !shared.is_shutdown()
     {

@@ -14,6 +14,7 @@ use rvisor_protocol::{
 };
 
 use crate::admission_policy::{WorkerCatalogSnapshot, WorkerJoinAdmissionPolicy};
+use crate::billing::QuotaBillingEnforcer;
 use crate::blackout::RegionBlackoutCoordinator;
 use crate::constraint_hooks::{ProductionPlacementConfig, build_production_placement_chain};
 use crate::hook_chain::{BurstPlacementContext, HookChainHandle};
@@ -129,6 +130,8 @@ pub struct SchedulerConfig {
     pub admission_policy: Option<Arc<WorkerJoinAdmissionPolicy>>,
     /// Optional live [`WorkerCatalogSnapshot`] shared with [`crate::admission_policy::AmiCatalogFilterHook`].
     pub worker_catalog: Option<Arc<WorkerCatalogSnapshot>>,
+    /// Optional live heartbeat-driven [`QuotaBillingEnforcer`] (`#2903`).
+    pub billing: Option<Arc<QuotaBillingEnforcer>>,
 }
 
 impl fmt::Debug for SchedulerConfig {
@@ -160,6 +163,7 @@ impl fmt::Debug for SchedulerConfig {
             .field("blackout_coordinator", &self.blackout_coordinator.is_some())
             .field("admission_policy", &self.admission_policy.is_some())
             .field("worker_catalog", &self.worker_catalog.is_some())
+            .field("billing", &self.billing.is_some())
             .finish()
     }
 }
@@ -221,6 +225,7 @@ impl SchedulerConfig {
             blackout_coordinator: None,
             admission_policy: None,
             worker_catalog: None,
+            billing: None,
         }
     }
 
@@ -263,6 +268,12 @@ impl SchedulerConfig {
     /// Attach a [`WorkerCatalogSnapshot`] shared with [`crate::admission_policy::AmiCatalogFilterHook`].
     pub fn with_worker_catalog(mut self, catalog: Arc<WorkerCatalogSnapshot>) -> Self {
         self.worker_catalog = Some(catalog);
+        self
+    }
+
+    /// Attach a live heartbeat-driven [`QuotaBillingEnforcer`] (`#2903`).
+    pub fn with_billing(mut self, billing: Arc<QuotaBillingEnforcer>) -> Self {
+        self.billing = Some(billing);
         self
     }
 

@@ -7,6 +7,7 @@ use crate::ids::{
 };
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::{ExitRecord, JobRuntime, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
+use crate::warden::WardenMaintenanceNotice;
 use crate::{
     FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
@@ -726,6 +727,32 @@ pub struct ConsoleReadResponse {
     pub data: Vec<u8>,
 }
 
+/// Request from the control plane for a worker to deliver a [`WardenMaintenanceNotice`]
+/// to a supervised running sandbox (`#2903`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceNoticeRequest {
+    pub job_id: JobId,
+    pub attempt: Attempt,
+    pub epoch: PlacementEpoch,
+    pub notice: WardenMaintenanceNotice,
+}
+
+/// Outcome of [`MaintenanceNoticeRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum MaintenanceNoticeStatus {
+    Delivered = 0,
+    NotFound = 1,
+    Failed = 2,
+}
+
+/// Worker response to [`MaintenanceNoticeRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceNoticeResponse {
+    pub job_id: JobId,
+    pub status: MaintenanceNoticeStatus,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -767,11 +794,17 @@ pub enum WorkerMessage {
     AuthenticatedTerminateRequest(AuthenticatedTerminateRequest),
     /// Peer-authenticated snapshot request (Issue #419).
     AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest),
+    /// Deliver a graceful maintenance notice to a running sandbox (`#2903`).
+    MaintenanceNoticeRequest(MaintenanceNoticeRequest),
+    /// Worker reply to [`Self::MaintenanceNoticeRequest`] (`#2903`).
+    MaintenanceNoticeResponse(MaintenanceNoticeResponse),
 }
 
 impl WorkerMessage {
     const MSG_EXEC_REQ: u16 = 25;
     const MSG_EXEC_RESP: u16 = 26;
+    const MSG_MAINTENANCE_NOTICE_REQ: u16 = 27;
+    const MSG_MAINTENANCE_NOTICE_RESP: u16 = 28;
     const MSG_JOIN_REQ: u16 = 1;
     const MSG_JOIN_RESP: u16 = 2;
     const MSG_SPAWN_BATCH: u16 = 3;
@@ -1119,6 +1152,18 @@ impl WorkerMessage {
                 payload.push(parts.0);
                 payload.extend_from_slice(&m.auth);
                 Self::MSG_AUTH_SNAPSHOT_REQ
+            }
+            Self::MaintenanceNoticeRequest(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u32(&mut payload, m.attempt.0);
+                put_u64(&mut payload, m.epoch.0);
+                m.notice.encode(&mut payload)?;
+                Self::MSG_MAINTENANCE_NOTICE_REQ
+            }
+            Self::MaintenanceNoticeResponse(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                payload.push(m.status as u8);
+                Self::MSG_MAINTENANCE_NOTICE_RESP
             }
         };
 
@@ -1692,6 +1737,33 @@ impl WorkerMessage {
                     auth,
                 })
             }
+            Self::MSG_MAINTENANCE_NOTICE_REQ => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let attempt = Attempt(cur.get_u32()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let notice = WardenMaintenanceNotice::decode(&mut cur)?;
+                Self::MaintenanceNoticeRequest(MaintenanceNoticeRequest {
+                    job_id,
+                    attempt,
+                    epoch,
+                    notice,
+                })
+            }
+            Self::MSG_MAINTENANCE_NOTICE_RESP => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let status = match cur.get_u8()? {
+                    0 => MaintenanceNoticeStatus::Delivered,
+                    1 => MaintenanceNoticeStatus::NotFound,
+                    2 => MaintenanceNoticeStatus::Failed,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "maintenance_notice_response.status",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                Self::MaintenanceNoticeResponse(MaintenanceNoticeResponse { job_id, status })
+            }
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",
@@ -1853,3 +1925,7 @@ impl<'a> Cursor<'a> {
             .map_err(|_| WireError::InvalidField(field))
     }
 }
+
+#[cfg(test)]
+#[path = "worker_test.rs"]
+mod tests;

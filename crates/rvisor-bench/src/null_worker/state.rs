@@ -414,7 +414,9 @@ impl NullWorkerState {
             | WorkerMessage::ConsoleReadRequest(_)
             | WorkerMessage::ConsoleReadResponse(_)
             | WorkerMessage::AuthenticatedTerminateRequest(_)
-            | WorkerMessage::AuthenticatedSnapshotRequest(_) => {}
+            | WorkerMessage::AuthenticatedSnapshotRequest(_)
+            | WorkerMessage::MaintenanceNoticeRequest(_)
+            | WorkerMessage::MaintenanceNoticeResponse(_) => {}
         }
     }
 

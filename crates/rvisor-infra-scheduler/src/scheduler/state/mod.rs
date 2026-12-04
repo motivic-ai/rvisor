@@ -17,6 +17,7 @@ use rvisor_protocol::{
 };
 
 use crate::batch::BatchBacklog;
+use crate::billing::QuotaBillingEnforcer;
 use crate::blackout::RegionBlackoutCoordinator;
 use crate::diagnostics::Diagnostics;
 use crate::reservations::ReservationTracker;
@@ -73,6 +74,7 @@ pub(super) struct SchedulerState {
     pub(super) pending_exit_order: VecDeque<(JobId, PlacementEpoch)>,
     pub(super) local_region: Option<String>,
     pub(super) blackout_coordinator: Option<RegionBlackoutCoordinator>,
+    pub(super) billing: Option<Arc<QuotaBillingEnforcer>>,
 }
 
 impl SchedulerState {
@@ -115,6 +117,7 @@ impl SchedulerState {
             pending_exit_order: VecDeque::new(),
             local_region: None,
             blackout_coordinator: None,
+            billing: None,
         }
     }
 

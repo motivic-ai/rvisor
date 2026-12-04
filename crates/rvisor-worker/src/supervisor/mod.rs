@@ -23,7 +23,7 @@ use rvisor_protocol::{ExitReason, ExitRecord, JobRuntime, RECORD_VERSION};
 use rvisor_warden_control::{WardenControlMessage, WardenStatus};
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
-pub use control::{SandboxControl, TerminateDelivery};
+pub use control::{MaintenanceDelivery, SandboxControl, TerminateDelivery};
 #[cfg(test)]
 pub(crate) use launch::rollback_fresh_supervisor_spawn_failure;
 pub use launch::{FreshLaunchSpec, spawn_fresh_supervisor, spawn_reattached_supervisor};
@@ -241,6 +241,10 @@ pub(super) fn monitor_warden_until_exit(
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 control.record_renew_ack();
+                continue;
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::NotifyMaintenanceAck)) => {
+                control.note_maintenance_ack();
                 continue;
             }
             Ok(FrameRead::Frame(hdr, WardenControlMessage::SnapshotCommitted(c))) => {

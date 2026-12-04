@@ -150,7 +150,7 @@ impl WardenMaintenanceNotice {
         Ok(())
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         self.validate()?;
         put_str(out, &self.id)?;
         out.push(self.kind as u8);
@@ -159,7 +159,7 @@ impl WardenMaintenanceNotice {
         Ok(())
     }
 
-    fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
+    pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         let id = get_bounded_str(cur, MAX_MAINTENANCE_TOKEN_LEN, "maintenance.id")?;
         validate_maintenance_token(&id, "maintenance.id")?;
         let kind = WardenMaintenanceKind::decode(cur)?;

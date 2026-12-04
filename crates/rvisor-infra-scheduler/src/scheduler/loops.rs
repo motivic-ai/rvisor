@@ -372,10 +372,22 @@ pub(super) fn run_placement_loop(shared: Arc<SchedulerShared>) {
                 if slow.is_some() {
                     break (dispatches, Vec::new(), slow);
                 }
+                if shared.billing.is_some() {
+                    break (dispatches, Vec::new(), slow);
+                }
             }
         };
         if let Some(slow) = slow {
             shared.report_slow_placement(slow);
+        }
+
+        if let Some(ref billing) = shared.billing
+            && !shared.is_shutdown()
+        {
+            let due = billing.poll_due_terminations(Instant::now());
+            if !due.is_empty() {
+                shared.dispatch_preemption_actions(due);
+            }
         }
 
         for (flight, rec, msg) in timed_out_exits {

@@ -434,6 +434,9 @@ pub(super) fn finish_exit(
         ExitAppendResult::Error(_) => (false, None),
     };
 
+    if should_ack && let Some(ref billing) = shared.billing {
+        billing.record_job_exited(rec.job_id, rec.attempt);
+    }
     if let Some(summary) = updated_summary
         && !shared.is_shutdown()
     {
