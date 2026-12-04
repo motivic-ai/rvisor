@@ -198,7 +198,7 @@ impl DriverCapabilities {
     /// GPUDirect RDMA / dma-buf export.
     pub const RDMA: Self = Self(1 << 7);
 
-    /// Default container capability set (`COMPUTE | UTILITY`).
+    /// Default sandbox capability set (`COMPUTE | UTILITY`).
     pub const DEFAULT: Self = Self(Self::COMPUTE.0 | Self::UTILITY.0);
     /// Standard unprivileged compute + utility + graphics + video set.
     pub const ALL_UNPRIVILEGED: Self =

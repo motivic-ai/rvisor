@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{ExtentRun, Prot};
 use rvisor_warden_gpu::abi::{AbiError, ClassId, DriverVersion, constants as nv_abi_const};
 #[cfg(target_os = "linux")]
@@ -43,12 +44,12 @@ use rvisor_warden_gpu::dxg::{
     D3dkmtCreateDevice, D3dkmtDestroyDevice, D3dkmtEnumAdapters3, D3dkmtEscape, D3dkmtHandle,
     D3dkmtIsFeatureEnabled, D3dkmtOpenAdapterFromLuid, D3dkmtQueryAdapterInfo,
     D3dkmtQueryVideoMemoryInfo, DXG_DEVICE_PATH, DXGK_FEATURE_HWSCH, DxgError, DxgProxy,
-    DxgUpgradeState, ERRNO_EACCES, ERRNO_EOPNOTSUPP, ERRNO_EOVERFLOW, KMTQAITYPE_ADAPTERTYPE,
-    KMTQAITYPE_DRIVERVERSION, LX_CREATENATIVEFENCE, LX_DXCLOSEADAPTER, LX_DXCREATEALLOCATION,
-    LX_DXCREATECONTEXTVIRTUAL, LX_DXCREATEDEVICE, LX_DXCREATEHWQUEUE, LX_DXCREATEPAGINGQUEUE,
-    LX_DXCREATESYNCHRONIZATIONOBJECT, LX_DXDESTROYDEVICE, LX_DXENUMADAPTERS3, LX_DXESCAPE,
-    LX_DXLOCK2, LX_DXOPENADAPTERFROMLUID, LX_DXQUERYADAPTERINFO, LX_DXQUERYVIDEOMEMORYINFO,
-    LX_DXSUBMITCOMMANDTOHWQUEUE, LX_ISFEATUREENABLED, MAX_DXG_NESTED_BYTES, WinLuid,
+    DxgUpgradeState, KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_DRIVERVERSION, LX_CREATENATIVEFENCE,
+    LX_DXCLOSEADAPTER, LX_DXCREATEALLOCATION, LX_DXCREATECONTEXTVIRTUAL, LX_DXCREATEDEVICE,
+    LX_DXCREATEHWQUEUE, LX_DXCREATEPAGINGQUEUE, LX_DXCREATESYNCHRONIZATIONOBJECT,
+    LX_DXDESTROYDEVICE, LX_DXENUMADAPTERS3, LX_DXESCAPE, LX_DXLOCK2, LX_DXOPENADAPTERFROMLUID,
+    LX_DXQUERYADAPTERINFO, LX_DXQUERYVIDEOMEMORYINFO, LX_DXSUBMITCOMMANDTOHWQUEUE,
+    LX_ISFEATUREENABLED, MAX_DXG_NESTED_BYTES, WinLuid,
 };
 #[cfg(target_os = "linux")]
 use rvisor_warden_gpu::dxg::{D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, probe_host_adapters};
@@ -810,7 +811,7 @@ fn mock_dxg_luid_isolation_closes_filtered_handles_and_denies_unauthorized_luid(
             luid: unassigned_luid
         }
     );
-    assert_eq!(err.errno(), ERRNO_EACCES);
+    assert_eq!(err.errno(), Errno::EACCES.raw());
     assert_eq!(
         proxy.broker().ioctl_count(),
         before_ioctls,
@@ -1165,7 +1166,7 @@ fn mock_dxg_rejects_oversized_nested_buffers_overflow_and_mm_bound_compute_ioctl
             matches!(err, DxgError::UnsupportedMmBoundIoctl { request, .. } if request == req),
             "expected UnsupportedMmBoundIoctl for 0x{req:08x}, got {err:?}"
         );
-        assert_eq!(err.errno(), ERRNO_EOPNOTSUPP);
+        assert_eq!(err.errno(), Errno::EOPNOTSUPP.raw());
     }
 
     // Unknown ioctl outside allowlist fails closed.
@@ -1447,7 +1448,8 @@ fn mock_dxg_enum_adapters3_eoverflow_when_non_null_buffer_too_small() {
         mem.write_bytes(req_addr, &too_small.to_bytes()).unwrap();
         let rc = proxy.ioctl(LX_DXENUMADAPTERS3, req_addr, &mem).unwrap();
         assert_eq!(
-            rc, -ERRNO_EOVERFLOW,
+            rc,
+            -Errno(75).raw(),
             "expected -EOVERFLOW (-75) for non-null adapters with cap={small_cap}"
         );
 
@@ -3117,7 +3119,7 @@ fn live_rtx5090_dxg_enumeration_luid_isolation_and_lifecycle() {
             .ioctl(LX_DXOPENADAPTERFROMLUID, 0x10_2000, &mem)
             .unwrap_err();
         assert_eq!(err, DxgError::PermissionDenied { luid: unassigned });
-        assert_eq!(err.errno(), ERRNO_EACCES);
+        assert_eq!(err.errno(), Errno::EACCES.raw());
         assert_eq!(proxy.dispatched_ioctl_count(), before);
     }
 
@@ -3648,7 +3650,7 @@ fn live_rtx5090_dxg_mm_bound_compute_ioctls_rejected_eopnotsupp() {
             matches!(err, DxgError::UnsupportedMmBoundIoctl { request, .. } if request == req),
             "expected UnsupportedMmBoundIoctl for 0x{req:08x}, got {err:?}"
         );
-        assert_eq!(err.errno(), ERRNO_EOPNOTSUPP);
+        assert_eq!(err.errno(), Errno::EOPNOTSUPP.raw());
     }
 
     assert_eq!(
