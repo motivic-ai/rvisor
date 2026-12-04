@@ -114,3 +114,7 @@ harness = false
 [[bench]]
 name = "vdso_x86_64"
 harness = false
+
+[[bench]]
+name = "hugepage_eval"
+harness = false

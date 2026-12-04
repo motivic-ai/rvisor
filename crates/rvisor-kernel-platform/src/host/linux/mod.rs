@@ -4,6 +4,7 @@
 //! external crate dependencies.
 
 mod dirty;
+mod hugepage;
 #[cfg(test)]
 mod tests;
 
@@ -260,16 +261,29 @@ impl LinuxHost {
         }
 
         let raw_fd = exported.fd.as_raw_fd();
-        // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping of the transferred fd.
-        let base = unsafe {
-            sys::mmap(
-                0,
-                len,
-                (PROT_READ | PROT_WRITE) as usize,
-                map_flags,
-                raw_fd,
-                exported.fd_offset,
-            )
+        // SAFETY: `addr == 0` / aligned reservation requests a fresh mapping of the transferred fd.
+        let base = if exported.kind == RegionKind::SharedMemfd {
+            unsafe {
+                hugepage::mmap_maybe_aligned_2m(
+                    len,
+                    (PROT_READ | PROT_WRITE) as usize,
+                    map_flags,
+                    raw_fd,
+                    exported.fd_offset,
+                    self.page_size,
+                )
+            }
+        } else {
+            unsafe {
+                sys::mmap(
+                    0,
+                    len,
+                    (PROT_READ | PROT_WRITE) as usize,
+                    map_flags,
+                    raw_fd,
+                    exported.fd_offset,
+                )
+            }
         }
         .map_err(errno_to_host)?;
 
@@ -371,15 +385,17 @@ impl Host for LinuxHost {
             .checked_next_multiple_of(self.page_size)
             .ok_or(HostError::InvalidArgument)?;
 
-        // SAFETY: `addr == 0` requests a fresh private anonymous kernel mapping.
+        // SAFETY: Requests a fresh private anonymous kernel mapping (2 MiB-aligned when
+        // `aligned_len` is a >= 2 MiB multiple on 4 KiB-page hosts so opt-in `advise_hugepage`
+        // covers the full region, while keeping `MADV_NOHUGEPAGE` as the default).
         let base = unsafe {
-            sys::mmap(
-                0,
+            hugepage::mmap_maybe_aligned_2m(
                 aligned_len,
                 (PROT_READ | PROT_WRITE) as usize,
                 (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
                 -1,
                 0,
+                self.page_size,
             )
         }
         .map_err(errno_to_host)?;
@@ -430,15 +446,17 @@ impl Host for LinuxHost {
 
         sys::ftruncate(raw_fd, len_i64).map_err(errno_to_host)?;
 
-        // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping.
+        // SAFETY: Requests a fresh `MAP_SHARED` mapping of the memfd (2 MiB-aligned when
+        // `aligned_len` is a >= 2 MiB multiple on 4 KiB-page hosts so opt-in `advise_hugepage` /
+        // `collapse_hugepage` satisfy Linux's `(va % 2 MiB) == (fd_offset % 2 MiB)` requirement).
         let base = unsafe {
-            sys::mmap(
-                0,
+            hugepage::mmap_maybe_aligned_2m(
                 aligned_len,
                 (PROT_READ | PROT_WRITE) as usize,
                 MAP_SHARED as usize,
                 raw_fd,
                 0,
+                self.page_size,
             )
         }
         .map_err(errno_to_host)?;

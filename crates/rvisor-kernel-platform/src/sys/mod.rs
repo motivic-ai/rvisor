@@ -52,6 +52,7 @@ pub const POLLIN: i16 = 0x0001;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub const MADV_DONTNEED: usize = 4;
+pub const MADV_HUGEPAGE: usize = 14;
 pub const MADV_NOHUGEPAGE: usize = 15;
 pub const MADV_PAGEOUT: usize = 21;
 pub const MADV_POPULATE_READ: usize = 22;
