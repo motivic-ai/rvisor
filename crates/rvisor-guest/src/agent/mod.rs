@@ -12,6 +12,7 @@
 
 mod exec;
 mod exec_handle;
+mod fs;
 mod lifecycle;
 
 use std::collections::BTreeMap;
@@ -111,12 +112,21 @@ pub fn serve_channel(
 /// `events_path`, when set, is where the agent keeps the count of the lifecycle events the host
 /// has announced, in the format of `<guest_dir>/events`. [`AgentConfig::default`] leaves it
 /// unset; the binary sets it.
+///
+/// `fs_root`, when set, confines direct filesystem operations (`FsRequest`) inside that directory
+/// (used in tests; `None` operates on the guest `/` filesystem).
+///
+/// `maintenance_path`, when set, is where `NotifyMaintenance` writes the active maintenance
+/// notice (`<id> <kind> <grace_ms>[ <reason>]\n`). [`AgentConfig::default`] leaves it unset;
+/// the binary sets it to `/run/rvisor/maintenance`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentConfig {
     pub max_concurrent_execs: usize,
     pub default_env: BTreeMap<String, String>,
     pub max_frame_payload_len: usize,
     pub events_path: Option<PathBuf>,
+    pub fs_root: Option<PathBuf>,
+    pub maintenance_path: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -129,6 +139,8 @@ impl Default for AgentConfig {
             default_env,
             max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
             events_path: None,
+            fs_root: None,
+            maintenance_path: None,
         }
     }
 }
@@ -222,6 +234,7 @@ where
             active_streams: &active_streams,
             scope,
         };
+        let mut fs_mgr = fs::FsManager::new(config.fs_root.clone());
         let outcome = loop {
             let (hdr, msg) = match read_frame(&mut reader, max_payload) {
                 Ok(Some(frame)) => frame,
@@ -262,6 +275,7 @@ where
                     // Only the quiesce it names: a release that is late leaves a later one be.
                     if quiesced == Some(operation_id) {
                         quiesced = None;
+                        writer.set_quiesced(false);
                     }
                     writer.send(hdr.version, hdr.correlation_id, &Msg::LifecycleAck)
                 }
@@ -277,6 +291,7 @@ where
                     // with it: a command from before it answers nobody.
                     quiesced = None;
                     writer.set_restore(operation_id);
+                    fs_mgr.detach_all_watches();
                     // A repeat does again only what failed, and is acknowledged once all of it
                     // has been done.
                     let clock = guest.set_wall_clock(wall_time_unix_ns);
@@ -343,7 +358,7 @@ where
                     match refusal {
                         None => {
                             quiesced = Some(operation_id);
-                            writer.send(hdr.version, hdr.correlation_id, &Msg::Quiesced)
+                            writer.send_quiesced(hdr.version, hdr.correlation_id)
                         }
                         Some(why) => writer.send_error(
                             hdr.correlation_id,
@@ -445,6 +460,36 @@ where
                     stderr_offset,
                     &mut handles,
                 ),
+                Msg::NotifyMaintenance(notice) => {
+                    match fs::write_maintenance_notice(config.maintenance_path.as_deref(), &notice)
+                    {
+                        Ok(()) => {
+                            writer.send(hdr.version, hdr.correlation_id, &Msg::NotifyMaintenanceAck)
+                        }
+                        Err(e) => writer.send_error(hdr.correlation_id, e.code, e.message),
+                    }
+                }
+                Msg::FsRequest(req) => {
+                    fs_mgr.handle_request(req, hdr.version, hdr.correlation_id, &writer, scope)
+                }
+                Msg::FsWriteChunk {
+                    stream_id,
+                    data,
+                    finish,
+                } => fs_mgr.handle_write_chunk(
+                    stream_id,
+                    data,
+                    finish,
+                    hdr.version,
+                    hdr.correlation_id,
+                    &writer,
+                ),
+                Msg::FsWriteAbort { stream_id } => {
+                    fs_mgr.handle_write_abort(stream_id, hdr.version, hdr.correlation_id, &writer)
+                }
+                Msg::FsWatchClose { watch_id } => {
+                    fs_mgr.handle_watch_close(watch_id, hdr.version, hdr.correlation_id, &writer)
+                }
                 _ => writer.send_error(
                     hdr.correlation_id,
                     CONTROL_ERR_UNEXPECTED_MESSAGE,
@@ -456,6 +501,7 @@ where
             }
         };
         writer.close();
+        fs_mgr.shutdown();
         active.shutdown_all();
         managed.shutdown_all();
         for h in handles {
@@ -482,6 +528,7 @@ struct WriterState<W> {
     inner: W,
     poisoned: Option<(ErrorKind, String)>,
     closing: bool,
+    quiesced: bool,
     /// The restore the host last announced; zero before any.
     restore: u64,
 }
@@ -499,6 +546,7 @@ impl<W: Write> FrameWriter<W> {
                 inner,
                 poisoned: None,
                 closing: false,
+                quiesced: false,
                 restore: 0,
             }),
             active,
@@ -510,12 +558,48 @@ impl<W: Write> FrameWriter<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
     }
 
+    fn set_quiesced(&self, val: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiesced = val;
+    }
+
     fn restore(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).restore
     }
 
     fn set_restore(&self, operation_id: u64) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).restore = operation_id;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.restore = operation_id;
+        g.quiesced = false;
+    }
+
+    /// Atomically write [`Msg::Quiesced`] and latch `quiesced = true` under the writer lock so
+    /// no unsolicited background frame (such as `FsWatchEvent`) can follow `Quiesced`.
+    fn send_quiesced(&self, ver: u16, corr_id: u64) -> Result<(), AgentError> {
+        let bytes = Msg::Quiesced
+            .encode_frame_with_version(ver, corr_id)
+            .map_err(|e| AgentError::Protocol(format!("failed to encode reply frame: {e}")))?;
+        let write_err = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((kind, msg)) = &g.poisoned {
+                return Err(AgentError::Io(io::Error::new(*kind, msg.clone())));
+            }
+            match g.inner.write_all(&bytes).and_then(|()| g.inner.flush()) {
+                Ok(()) => {
+                    g.quiesced = true;
+                    return Ok(());
+                }
+                Err(err) => {
+                    g.poisoned = Some((err.kind(), err.to_string()));
+                    err
+                }
+            }
+        };
+        self.active.shutdown_all();
+        self.managed.cancel_all();
+        Err(AgentError::Io(write_err))
     }
 
     fn poisoned_error(&self) -> Option<AgentError> {
@@ -542,6 +626,7 @@ impl<W: Write> FrameWriter<W> {
         let bytes = msg
             .encode_frame_with_version(ver, corr_id)
             .map_err(|e| AgentError::Protocol(format!("failed to encode reply frame: {e}")))?;
+        let unsolicited = corr_id == 0 && asked_in.is_some();
         let write_err = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((kind, msg)) = &g.poisoned {
@@ -553,9 +638,22 @@ impl<W: Write> FrameWriter<W> {
             if asked_in.is_some_and(|restore| restore != g.restore) {
                 return Ok(());
             }
+            if unsolicited && g.quiesced {
+                return Ok(());
+            }
             match g.inner.write_all(&bytes).and_then(|()| g.inner.flush()) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    if unsolicited
+                        && matches!(
+                            err.kind(),
+                            ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::UnexpectedEof
+                        )
+                    {
+                        return Err(AgentError::Io(err));
+                    }
                     g.poisoned = Some((err.kind(), err.to_string()));
                     err
                 }

@@ -49,7 +49,9 @@ pub use cgroup::{CgroupLimits, CpuMax, Limit};
 pub use error::GuestError;
 pub use events::{EventChange, EventDelta, EventWatcher, Events};
 pub use hold::{HoldGuard, HoldRequest};
-pub use maintenance::{MaintenanceEvent, MaintenanceKind, read_exit_reason, select_exit_reason};
+pub use maintenance::{
+    MaintenanceEvent, MaintenanceKind, parse_maintenance, read_exit_reason, select_exit_reason,
+};
 pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
 pub use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
 pub use signal::{

@@ -17,6 +17,7 @@ fn main() {
 
     let config = AgentConfig {
         events_path: Some(Path::new(DEFAULT_GUEST_DIR).join("events")),
+        maintenance_path: Some(Path::new(DEFAULT_GUEST_DIR).join("maintenance")),
         ..AgentConfig::default()
     };
     if process::id() == 1 {
