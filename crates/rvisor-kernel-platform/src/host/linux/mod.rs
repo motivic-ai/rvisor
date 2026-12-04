@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::mm::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_NONE, PROT_READ, PROT_WRITE,
+};
 use rvisor_kernel_abi::time::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId};
 
@@ -25,6 +27,7 @@ use super::{BackingEntry, BackingRegistry, ConsoleSink, OwnedFd, RegionKind};
 use dirty::SCAN_STATE_UNKNOWN;
 
 const GUEST_PAGE_SIZE: usize = 4096;
+const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
 struct OwnedRegion {
     base: usize,
@@ -324,6 +327,133 @@ impl LinuxHost {
             len,
         })
     }
+    /// Maps `raw_fd` with `MAP_SHARED` at a 2 MiB-aligned host virtual address by
+    /// reserving `aligned_len + 2 MiB`, placing the mapping with `MAP_FIXED`, and
+    /// releasing any unaligned leading/trailing guard space.
+    fn map_shared_aligned_2m(raw_fd: i32, aligned_len: usize) -> Result<usize, HostError> {
+        let reserve = aligned_len
+            .checked_add(HUGE_PAGE_2M)
+            .ok_or(HostError::InvalidArgument)?;
+        // SAFETY: `addr == 0` reserves fresh `PROT_NONE` address space owned solely by this call.
+        let raw = unsafe {
+            sys::mmap(
+                0,
+                reserve,
+                PROT_NONE as usize,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
+                -1,
+                0,
+            )
+        }
+        .map_err(errno_to_host)?;
+        let aligned = raw.next_multiple_of(HUGE_PAGE_2M);
+        // SAFETY: `[aligned, aligned + aligned_len)` lies strictly inside the fresh
+        // `[raw, raw + reserve)` reservation we own; `MAP_FIXED` atomically replaces only
+        // that subrange with our `memfd` mapping.
+        let mapped = unsafe {
+            sys::mmap(
+                aligned,
+                aligned_len,
+                (PROT_READ | PROT_WRITE) as usize,
+                (MAP_SHARED | MAP_FIXED) as usize,
+                raw_fd,
+                0,
+            )
+        };
+        match mapped {
+            Ok(base) => {
+                if aligned > raw {
+                    // SAFETY: Leading guard `[raw, aligned)` belongs exclusively to our reservation.
+                    let _ = unsafe { sys::munmap(raw, aligned - raw) };
+                }
+                let tail = aligned + aligned_len;
+                let raw_end = raw + reserve;
+                if raw_end > tail {
+                    // SAFETY: Trailing guard `[tail, raw_end)` belongs exclusively to our reservation.
+                    let _ = unsafe { sys::munmap(tail, raw_end - tail) };
+                }
+                Ok(base)
+            }
+            Err(err) => {
+                // SAFETY: Release the failed reservation completely.
+                let _ = unsafe { sys::munmap(raw, reserve) };
+                Err(errno_to_host(err))
+            }
+        }
+    }
+
+    fn alloc_backing_inner(&self, len: usize, hugepage: bool) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let aligned_len = len
+            .checked_next_multiple_of(self.page_size)
+            .ok_or(HostError::InvalidArgument)?;
+        let len_i64 = i64::try_from(aligned_len).map_err(|_| HostError::InvalidArgument)?;
+
+        let raw_fd =
+            sys::memfd_create(b"rvisor-backing\0", sys::MFD_CLOEXEC).map_err(errno_to_host)?;
+        let owned_fd = Arc::new(OwnedFd::new(raw_fd));
+
+        sys::ftruncate(raw_fd, len_i64).map_err(errno_to_host)?;
+
+        let use_huge = hugepage && aligned_len >= HUGE_PAGE_2M;
+        let base = if use_huge {
+            Self::map_shared_aligned_2m(raw_fd, aligned_len)?
+        } else {
+            // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping.
+            unsafe {
+                sys::mmap(
+                    0,
+                    aligned_len,
+                    (PROT_READ | PROT_WRITE) as usize,
+                    MAP_SHARED as usize,
+                    raw_fd,
+                    0,
+                )
+            }
+            .map_err(errno_to_host)?
+        };
+
+        if use_huge {
+            // Best-effort advisory hint for large dense slabs (e.g., GPU checkpoint backing).
+            // Gracefully ignored if the kernel has THP disabled (`EINVAL`) or `shmem_enabled=never`.
+            // SAFETY: `[base, base + aligned_len)` was just mapped above.
+            let _ = unsafe { sys::madvise(base, aligned_len, sys::MADV_HUGEPAGE) };
+        }
+
+        let id = RegionId(BackingRegistry::next_id());
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+        self.registry.register_owned(
+            id,
+            BackingEntry {
+                fd: raw_fd,
+                fd_offset: 0,
+                base,
+                len: aligned_len,
+                kind: RegionKind::SharedMemfd,
+            },
+            Some(Arc::clone(&owned_fd)),
+        );
+        regions.insert(
+            id,
+            OwnedRegion {
+                base,
+                len: aligned_len,
+                kind: RegionKind::SharedMemfd,
+                fd_offset: 0,
+                source_id: None,
+                fd: Some(owned_fd),
+                seek_lock: Mutex::new(()),
+            },
+        );
+
+        Ok(HostRegion {
+            id,
+            base,
+            len: aligned_len,
+        })
+    }
 }
 
 impl Drop for LinuxHost {
@@ -416,64 +546,11 @@ impl Host for LinuxHost {
     }
 
     fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
-        if len == 0 {
-            return Err(HostError::InvalidArgument);
-        }
-        let aligned_len = len
-            .checked_next_multiple_of(self.page_size)
-            .ok_or(HostError::InvalidArgument)?;
-        let len_i64 = i64::try_from(aligned_len).map_err(|_| HostError::InvalidArgument)?;
+        self.alloc_backing_inner(len, false)
+    }
 
-        let raw_fd =
-            sys::memfd_create(b"rvisor-backing\0", sys::MFD_CLOEXEC).map_err(errno_to_host)?;
-        let owned_fd = Arc::new(OwnedFd::new(raw_fd));
-
-        sys::ftruncate(raw_fd, len_i64).map_err(errno_to_host)?;
-
-        // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping.
-        let base = unsafe {
-            sys::mmap(
-                0,
-                aligned_len,
-                (PROT_READ | PROT_WRITE) as usize,
-                MAP_SHARED as usize,
-                raw_fd,
-                0,
-            )
-        }
-        .map_err(errno_to_host)?;
-
-        let id = RegionId(BackingRegistry::next_id());
-        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
-        self.registry.register_owned(
-            id,
-            BackingEntry {
-                fd: raw_fd,
-                fd_offset: 0,
-                base,
-                len: aligned_len,
-                kind: RegionKind::SharedMemfd,
-            },
-            Some(Arc::clone(&owned_fd)),
-        );
-        regions.insert(
-            id,
-            OwnedRegion {
-                base,
-                len: aligned_len,
-                kind: RegionKind::SharedMemfd,
-                fd_offset: 0,
-                source_id: None,
-                fd: Some(owned_fd),
-                seek_lock: Mutex::new(()),
-            },
-        );
-
-        Ok(HostRegion {
-            id,
-            base,
-            len: aligned_len,
-        })
+    fn alloc_backing_hugepage(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_backing_inner(len, true)
     }
 
     fn map_readonly_private(

@@ -262,18 +262,25 @@ impl PoolState {
         self.reclaimed_free_frames += range.len as usize;
     }
 
-    /// Best-fit carve of `page_count` pages from a live anonymous backing region's free list.
+    /// Best-fit carve of `page_count` pages from a live anonymous backing region's free list
+    /// whose starting page is a multiple of `align_pages` (`1` for any page).
     ///
     /// Returns `(region, start_page, host_region, dirty_pages)`, where only the first
     /// `dirty_pages` pages were ever handed out before and need zeroing.
-    pub(super) fn take_free_range(
+    pub(super) fn take_free_range_aligned(
         &mut self,
         page_count: u32,
+        align_pages: u32,
     ) -> Option<(RegionId, u32, HostRegion, u32)> {
-        let &(free_len, region_id, start_page) = self
-            .free_index
-            .range((page_count, RegionId(0), 0)..)
-            .next()?;
+        let &(free_len, region_id, start_page) = if align_pages <= 1 {
+            self.free_index
+                .range((page_count, RegionId(0), 0)..)
+                .next()?
+        } else {
+            self.free_index
+                .range((page_count, RegionId(0), 0)..)
+                .find(|&&(_, _, sp)| sp.is_multiple_of(align_pages))?
+        };
 
         self.free_index.remove(&(free_len, region_id, start_page));
         let region = self

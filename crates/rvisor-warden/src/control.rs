@@ -704,7 +704,7 @@ fn start_sandbox_from_manifest(
     )?
     .map(|(_, remapping)| remapping);
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
-    let options = match req.mode {
+    let mut options = match req.mode {
         SpawnMode::Resume if manifest.job_id == req.job_id => {
             RestoreOptions::resume(SNAPSHOT_BUILD)
         }
@@ -714,6 +714,13 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
+    if gpu_remapping.is_some() {
+        // Dense multi-GiB GPU checkpoint restore: fetch and fault-around in 2 MiB (512-page)
+        // guest-aligned units to cut page-in/mmap RPCs ~5-6x and align 1:1 with 2 MiB backing
+        // slabs (#2885).
+        options.fetch_unit_pages = 512;
+        options.blob_aligned_fetch = false;
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),

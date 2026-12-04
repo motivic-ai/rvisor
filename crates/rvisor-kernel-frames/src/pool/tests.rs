@@ -31,6 +31,7 @@ impl Drop for OwnedBuf {
 
 struct UnitPoolHost {
     next_id: AtomicU64,
+    hugepage_allocs: AtomicU64,
     regions: Mutex<HashMap<RegionId, OwnedBuf>>,
 }
 
@@ -38,6 +39,7 @@ impl UnitPoolHost {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            hugepage_allocs: AtomicU64::new(0),
             regions: Mutex::new(HashMap::new()),
         }
     }
@@ -70,6 +72,11 @@ impl Host for UnitPoolHost {
         })
     }
     fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn alloc_backing_hugepage(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.hugepage_allocs.fetch_add(1, Ordering::Relaxed);
         self.alloc_region(len)
     }
     fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
@@ -378,5 +385,53 @@ fn with_slab_pages_range_handles_oversized_alloc_and_dirty_drain() {
         pool.release_range(small).unwrap();
         assert_eq!(pool.live_frames(), 0);
         assert_eq!(pool.live_regions(), 0);
+    });
+}
+
+#[test]
+fn with_hugepage_slab_min_pages_gates_large_slabs_and_aligns_2m_carves() {
+    let host = Box::leak(Box::new(UnitPoolHost::new()));
+    with_scoped_host(host, || {
+        // Default pool never invokes `alloc_backing_hugepage`.
+        let default_pool = ExtentPool::with_slab_pages_range(512, 2048);
+        let d0 = default_pool.alloc_extent(512).unwrap();
+        let d1 = default_pool.alloc_extent(512).unwrap();
+        let d2 = default_pool.alloc_extent(512).unwrap();
+        assert_eq!(host.hugepage_allocs.load(Ordering::Relaxed), 0);
+        for s in [d0, d1, d2] {
+            default_pool.release_range(s).unwrap();
+        }
+
+        // Opt-in pool (threshold = 1024 pages = 4 MiB):
+        // - Slab 1 (2 MiB = 512p) and Slab 2 (2 MiB = 512p) stay on `alloc_backing`.
+        // - Slab 3 (4 MiB = 1024p) opts into `alloc_backing_hugepage`.
+        let hp_pool =
+            ExtentPool::with_slab_pages_range(512, 2048).with_hugepage_slab_min_pages(1024);
+        let s_small = hp_pool.alloc_extent(1).unwrap(); // triggers 512p slab 1 (unaligned tail [1..512))
+        assert_eq!(host.hugepage_allocs.load(Ordering::Relaxed), 0);
+
+        // Requesting 512 pages must NOT carve from unaligned offset 1; it allocates slab 2 (512p) at offset 0.
+        let s_2m_a = hp_pool.alloc_extent(512).unwrap();
+        assert_eq!(hp_pool.extent_run(s_2m_a).unwrap().offset, 0);
+        assert_eq!(host.hugepage_allocs.load(Ordering::Relaxed), 0);
+
+        // Next 512p allocation grows slab 3 to 1024p (>= threshold) -> calls `alloc_backing_hugepage`!
+        let s_2m_b = hp_pool.alloc_extent(512).unwrap();
+        assert_eq!(host.hugepage_allocs.load(Ordering::Relaxed), 1);
+        assert_eq!(hp_pool.extent_run(s_2m_b).unwrap().offset, 0);
+
+        // Second 512p allocation reuses aligned second half of slab 3 at page 512 (2 MiB offset).
+        let s_2m_c = hp_pool.alloc_extent(512).unwrap();
+        assert_eq!(host.hugepage_allocs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            hp_pool.extent_run(s_2m_c).unwrap().offset,
+            512 * PAGE_SIZE as u64
+        );
+
+        for s in [s_small, s_2m_a, s_2m_b, s_2m_c] {
+            hp_pool.release_range(s).unwrap();
+        }
+        assert_eq!(hp_pool.live_frames(), 0);
+        assert_eq!(hp_pool.live_regions(), 0);
     });
 }

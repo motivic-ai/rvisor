@@ -129,6 +129,17 @@ pub trait Host: Send + Sync + 'static {
     /// via [`crate::ExtentRun`].
     fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError>;
 
+    /// Allocate a zero-initialized shareable read/write guest backing region of at
+    /// least `len` bytes with 2 MiB virtual-address alignment and an advisory
+    /// `MADV_HUGEPAGE` hint when supported by the host OS.
+    ///
+    /// Intended strictly for large, known-dense regions (such as multi-GiB GPU
+    /// checkpoint backing slabs) so sparse 4 KiB workloads keep their default
+    /// page granularity. Defaults to [`Self::alloc_backing`].
+    fn alloc_backing_hugepage(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_backing(len)
+    }
+
     /// Map `len` bytes at `offset` from read-only source `source_id` privately
     /// (copy-on-write in the warden) while remaining backed by the registered
     /// read-only source fd so [`crate::Platform::map`] may map it without ever

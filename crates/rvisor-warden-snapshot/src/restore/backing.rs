@@ -548,6 +548,19 @@ impl SnapshotExtentBacking {
                     .ok_or(MmError::BackingIo)?;
                 (logical_page - back, forward_end.min(unit_end))
             }
+            _ if self.fetch_unit_pages >= 512 => {
+                // Align large (>= 2 MiB) non-blob-aligned fetch windows to the guest VMA's
+                // `fetch_unit_pages` boundary so 2 MiB fault-around installs a single
+                // 2 MiB-aligned `ExtentRun` matching the backing slab's 2 MiB PMDs.
+                let unit = u64::from(self.fetch_unit_pages);
+                let into_unit = file_page % unit;
+                let in_entry = logical_page - entry.page_start;
+                let back = into_unit.min(in_entry).min(file_page);
+                let unit_end = logical_page
+                    .checked_add(unit - into_unit)
+                    .ok_or(MmError::BackingIo)?;
+                (logical_page - back, forward_end.min(unit_end))
+            }
             _ => (logical_page, forward_end),
         };
         let avail_pages = (sub_end - sub_start) as u32;
