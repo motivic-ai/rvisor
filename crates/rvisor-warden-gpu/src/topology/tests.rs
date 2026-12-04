@@ -408,12 +408,15 @@ fn sysfs_numa_cpulist_pcie_symlink_and_root_containment() {
     write_file(&plain_pci1.join("numa_node"), "-1\n");
     write_file(&plain_pci1.join("local_cpulist"), "   \n");
 
-    // GPU 2: symlink escaping <root> into an outside tempdir must be ignored safely.
+    // GPU 2: symlink escaping <root> into an outside tempdir must be ignored safely
+    // (neither PCI IDs, NUMA, cpulist, nor PCIe path may leak from outside <root>).
     let outside = tempfile::tempdir().unwrap();
     let escaped_target = outside
         .path()
         .join("sys/devices/pci0000:ff/0000:ff:01.0/0000:04:00.0");
     write_file(&escaped_target.join("vendor"), "0x10de\n");
+    write_file(&escaped_target.join("numa_node"), "3\n");
+    write_file(&escaped_target.join("local_cpulist"), "0-7\n");
     let bus2 = "0000:04:00.0";
     write_file(
         &root.join(format!("proc/driver/nvidia/gpus/{bus2}/information")),
@@ -448,8 +451,27 @@ fn sysfs_numa_cpulist_pcie_symlink_and_root_containment() {
     assert!(g1.pci_switch_path.is_empty());
 
     let g2 = &host.gpus[2];
+    assert_eq!(g2.pci_vendor_id, None);
+    assert_eq!(g2.numa_node, None);
+    assert_eq!(g2.local_cpulist, None);
     assert_eq!(g2.pci_root_complex, None);
     assert!(g2.pci_switch_path.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p2p_caps_constants_match_gpuio_wire_bits() {
+    use rvisor_warden_gpuio::nv_query as io_q;
+
+    assert_eq!(P2P_CAPS_WRITES_SUPPORTED, io_q::P2P_CAPS_WRITES_SUPPORTED);
+    assert_eq!(P2P_CAPS_READS_SUPPORTED, io_q::P2P_CAPS_READS_SUPPORTED);
+    assert_eq!(P2P_CAPS_NVLINK_SUPPORTED, io_q::P2P_CAPS_NVLINK_SUPPORTED);
+    assert_eq!(P2P_CAPS_PCI_SUPPORTED, io_q::P2P_CAPS_PCI_SUPPORTED);
+    assert_eq!(
+        P2P_CAPS_INDIRECT_NVLINK_SUPPORTED,
+        io_q::P2P_CAPS_INDIRECT_NVLINK_SUPPORTED
+    );
+    assert_eq!(P2P_CAPS_C2C_SUPPORTED, io_q::P2P_CAPS_C2C_SUPPORTED);
 }
 
 #[cfg(target_os = "linux")]

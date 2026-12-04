@@ -344,7 +344,8 @@ fn query_p2p_caps_matrix(ctl_fd: BorrowedFd<'_>, gpus: &[QueriedNvidiaGpu]) -> V
     let mut out = Vec::new();
 
     for (i, chunk_a) in chunks.iter().enumerate() {
-        if let Some(mut buf) = encode_p2p_caps_matrix_req(chunk_a, None)
+        if chunk_a.len() >= 2
+            && let Some(mut buf) = encode_p2p_caps_matrix_req(chunk_a, None)
             && rm_control(
                 ctl_fd,
                 h_client,

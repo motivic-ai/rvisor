@@ -611,15 +611,19 @@ fn read_gpu(root: &Path, dir: &Path) -> io::Result<NvidiaGpu> {
     let info = fs::read_to_string(dir.join("information"))?;
     let mut gpu = parse_gpu_information(root, &info)?;
     let pci = root.join("sys/bus/pci/devices").join(&gpu.bus_location);
-    gpu.pci_vendor_id = read_pci_id(&pci.join("vendor"))?;
-    gpu.pci_device_id = read_pci_id(&pci.join("device"))?;
-    gpu.pci_subsystem_vendor_id = read_pci_id(&pci.join("subsystem_vendor"))?;
-    gpu.pci_subsystem_device_id = read_pci_id(&pci.join("subsystem_device"))?;
-    gpu.numa_node = read_numa_node(&pci.join("numa_node"))?;
-    gpu.local_cpulist = read_trimmed_nonempty(&pci.join("local_cpulist"))?;
-    let (pci_root_complex, pci_switch_path) = read_pci_topology_path(root, &pci);
-    gpu.pci_root_complex = pci_root_complex;
-    gpu.pci_switch_path = pci_switch_path;
+    if let Some((canon_pci, is_symlink, rel)) = resolve_contained_pci_dir(root, &pci) {
+        gpu.pci_vendor_id = read_pci_id(&canon_pci.join("vendor"))?;
+        gpu.pci_device_id = read_pci_id(&canon_pci.join("device"))?;
+        gpu.pci_subsystem_vendor_id = read_pci_id(&canon_pci.join("subsystem_vendor"))?;
+        gpu.pci_subsystem_device_id = read_pci_id(&canon_pci.join("subsystem_device"))?;
+        gpu.numa_node = read_numa_node(&canon_pci.join("numa_node"))?;
+        gpu.local_cpulist = read_trimmed_nonempty(&canon_pci.join("local_cpulist"))?;
+        if is_symlink {
+            let (pci_root_complex, pci_switch_path) = parse_pci_topology_rel(&rel);
+            gpu.pci_root_complex = pci_root_complex;
+            gpu.pci_switch_path = pci_switch_path;
+        }
+    }
     Ok(gpu)
 }
 
@@ -645,24 +649,22 @@ fn is_pci_root_complex_segment(seg: &str) -> bool {
         .is_some_and(|rest| rest.contains(':'))
 }
 
-/// Resolves `<root>/sys/bus/pci/devices/<bus>` safely without escaping `root` and extracts
-/// `(pci_root_complex, pci_switch_path)` (excluding the leaf GPU bus address itself).
-fn read_pci_topology_path(root: &Path, pci_device_path: &Path) -> (Option<String>, Vec<String>) {
-    let Ok(meta) = fs::symlink_metadata(pci_device_path) else {
-        return (None, Vec::new());
-    };
-    if !meta.file_type().is_symlink() {
-        return (None, Vec::new());
-    }
-    let Ok(canon_root) = fs::canonicalize(root) else {
-        return (None, Vec::new());
-    };
-    let Ok(canon_pci) = fs::canonicalize(pci_device_path) else {
-        return (None, Vec::new());
-    };
-    let Ok(rel) = canon_pci.strip_prefix(&canon_root) else {
-        return (None, Vec::new());
-    };
+/// Resolves `<root>/sys/bus/pci/devices/<bus>` and enforces that its canonical target stays
+/// strictly inside canonical `root` so escaping symlinks cannot read host sysfs outside `root`.
+fn resolve_contained_pci_dir(
+    root: &Path,
+    pci_device_path: &Path,
+) -> Option<(PathBuf, bool, PathBuf)> {
+    let meta = fs::symlink_metadata(pci_device_path).ok()?;
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_pci = fs::canonicalize(pci_device_path).ok()?;
+    let rel = canon_pci.strip_prefix(&canon_root).ok()?.to_path_buf();
+    Some((canon_pci, meta.file_type().is_symlink(), rel))
+}
+
+/// Extracts `(pci_root_complex, pci_switch_path)` (excluding the leaf GPU bus address itself)
+/// from a root-relative path under `sys/devices`.
+fn parse_pci_topology_rel(rel: &Path) -> (Option<String>, Vec<String>) {
     let Ok(under_devices) = rel.strip_prefix("sys/devices") else {
         return (None, Vec::new());
     };
