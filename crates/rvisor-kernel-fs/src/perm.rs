@@ -120,6 +120,25 @@ impl DacCred {
         }
         Err(Errno::EACCES)
     }
+
+    /// Linux `check_sticky` (`fs/namei.c`): when `S_ISVTX` is set on `dir_mode`, only the
+    /// directory owner, the entry owner, or a privileged caller may unlink, rmdir, or
+    /// rename/replace/exchange the entry.
+    #[inline]
+    pub const fn check_sticky(
+        self,
+        dir_mode: u32,
+        dir_uid: u32,
+        entry_uid: u32,
+    ) -> Result<(), Errno> {
+        if (dir_mode & crate::abi::S_ISVTX) == 0 {
+            return Ok(());
+        }
+        if self.cap_dac_override || self.fsuid == dir_uid || self.fsuid == entry_uid {
+            return Ok(());
+        }
+        Err(Errno::EPERM)
+    }
 }
 
 /// Clear `S_ISUID` (and `S_ISGID` when `S_IXGRP` is set) on non-directory modes

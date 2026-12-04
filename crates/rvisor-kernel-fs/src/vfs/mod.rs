@@ -782,3 +782,23 @@ fn child_mode(
     fs.unpin_dentry(thread, child);
     mode.ok_or(Errno::ENOENT)
 }
+
+fn child_uid(
+    thread: &RegisteredThread,
+    fs: &Filesystem,
+    parent: Handle<rvisor_kernel_core::kind::Dentry>,
+    name: &[u8],
+) -> Result<u32, Errno> {
+    let child = fs.lookup_child_pinned(thread, parent, name)?;
+    let ino = {
+        let pin = thread.pin();
+        fs.dentry_cold
+            .get(&pin, &fs.dentries, child)
+            .map(|c| c.inode.load(Ordering::Acquire))
+    };
+    let uid = ino
+        .ok_or(Errno::ENOENT)
+        .and_then(|h| fs.read_inode_meta(h).map(|m| m.uid));
+    fs.unpin_dentry(thread, child);
+    uid
+}
