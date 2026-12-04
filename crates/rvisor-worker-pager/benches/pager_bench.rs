@@ -16,7 +16,7 @@
 //!
 //! Run in release mode for settlement measurements:
 //! ```sh
-//! cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-worker-pager --bench pager_bench
 //! ```
 
 use std::fs;
@@ -93,8 +93,6 @@ fn summarize_ns(mut samples: Vec<u64>) -> (f64, f64, f64, f64) {
     (mean_us, p50_us, p95_us, p99_us)
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_verify_modes_and_cache_hit_latency() {
     let unit_bytes: usize = 256 * 1024;
     #[cfg(debug_assertions)]
@@ -178,8 +176,6 @@ fn bench_verify_modes_and_cache_hit_latency() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_fetch_unit_sweep_and_put_memfd() {
     #[cfg(debug_assertions)]
     let total_bytes: usize = 2 * 1024 * 1024;
@@ -283,8 +279,6 @@ fn bench_fetch_unit_sweep_and_put_memfd() {
     );
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_cold_vs_prefetched_latency_injected_s3() {
     let tmp = BenchTempDir::new("s3-prefetch");
     let srv = MockS3Server::start_with_bucket("bench-blobs", true).unwrap();
@@ -369,8 +363,6 @@ fn bench_cold_vs_prefetched_latency_injected_s3() {
     );
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_concurrent_warm_resolve() {
     const UNIT: usize = 256 * 1024;
     const UNITS: usize = 4;
@@ -453,8 +445,6 @@ fn bench_concurrent_warm_resolve() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
 fn bench_warm_resolve_spin_policy() {
     const UNIT_BYTES: usize = 256 * 1024;
     const NUM_UNITS: usize = 16;
@@ -657,8 +647,6 @@ fn median_min_max(values: &[f64]) -> (f64, f64, f64) {
     (sorted[mid], sorted[0], sorted[sorted.len() - 1])
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_concurrent_warm_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
 fn bench_concurrent_warm_resolve_spin_policy() {
     const UNIT: usize = 256 * 1024;
     const UNITS: usize = 4;
@@ -864,8 +852,6 @@ fn bench_concurrent_warm_resolve_spin_policy() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-pager --test bench bench_cold_resolve_spin_policy -- --ignored --nocapture --test-threads=1"]
 fn bench_cold_resolve_spin_policy() {
     const UNIT: usize = 256 * 1024;
     const NUM_BLOBS: usize = 8;
@@ -1092,4 +1078,54 @@ fn bench_cold_resolve_spin_policy() {
             }
         }
     }
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let benchmarks: &[(&str, fn())] = &[
+        (
+            "bench_verify_modes_and_cache_hit_latency",
+            bench_verify_modes_and_cache_hit_latency,
+        ),
+        (
+            "bench_fetch_unit_sweep_and_put_memfd",
+            bench_fetch_unit_sweep_and_put_memfd,
+        ),
+        (
+            "bench_cold_vs_prefetched_latency_injected_s3",
+            bench_cold_vs_prefetched_latency_injected_s3,
+        ),
+        (
+            "bench_concurrent_warm_resolve",
+            bench_concurrent_warm_resolve,
+        ),
+        (
+            "bench_warm_resolve_spin_policy",
+            bench_warm_resolve_spin_policy,
+        ),
+        (
+            "bench_concurrent_warm_resolve_spin_policy",
+            bench_concurrent_warm_resolve_spin_policy,
+        ),
+        (
+            "bench_cold_resolve_spin_policy",
+            bench_cold_resolve_spin_policy,
+        ),
+    ];
+    let mut ran = 0usize;
+    for &(name, func) in benchmarks {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            println!("=== running {name} ===");
+            func();
+            ran += 1;
+        }
+    }
+    assert!(
+        ran > 0,
+        "no benchmarks matched filter(s): {filters:?}; available: {:?}",
+        benchmarks.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+    );
 }
