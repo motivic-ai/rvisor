@@ -248,7 +248,7 @@ impl StandinGpuEnv {
             .unwrap()
             .0;
 
-        let (boot, _) = resolve_cold_boot_from_store(&store, &spec_blob).unwrap();
+        let (boot, _) = resolve_cold_boot_from_store(&store, &spec_blob, false).unwrap();
         let sandbox = RunningSandbox::launch_with_fs(
             PlatformBackend::host_default(),
             boot,
@@ -586,6 +586,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         pager_socket: None,
         platform: PlatformBackend::host_default(),
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,

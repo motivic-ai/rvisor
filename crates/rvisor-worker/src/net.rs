@@ -103,7 +103,8 @@ pub fn nic_socket_path(control_socket: &Path) -> PathBuf {
     control_socket.with_extension("nic")
 }
 
-/// `--nic-socket` for a warden started on `control_socket`, when the worker has a switch.
+/// `--nic-socket` and `--net-policy-enforced` for a warden started on `control_socket`,
+/// when the worker has a switch.
 pub fn warden_nic_args(enabled: bool, control_socket: &Path) -> Vec<OsString> {
     if !enabled {
         return Vec::new();
@@ -111,6 +112,7 @@ pub fn warden_nic_args(enabled: bool, control_socket: &Path) -> Vec<OsString> {
     vec![
         "--nic-socket".into(),
         nic_socket_path(control_socket).into(),
+        "--net-policy-enforced".into(),
     ]
 }
 
@@ -1783,5 +1785,19 @@ mod tests {
             (0..3).any(|_| second_bind_fails_and_drop_frees_the_address()),
             "dropping BoundWorkerNet without start must close socket"
         );
+    }
+
+    #[test]
+    fn warden_nic_args_includes_net_policy_enforced_only_when_enabled() {
+        let ctrl = Path::new("/tmp/rvisor-test-w.sock");
+        assert_eq!(
+            warden_nic_args(true, ctrl),
+            vec![
+                OsString::from("--nic-socket"),
+                OsString::from("/tmp/rvisor-test-w.nic"),
+                OsString::from("--net-policy-enforced"),
+            ]
+        );
+        assert!(warden_nic_args(false, ctrl).is_empty());
     }
 }

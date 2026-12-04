@@ -848,7 +848,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         options: Default::default(),
     };
     let (raw_spec_id, _) = store.put_cold_boot_spec(&raw_spec).unwrap();
-    let (resolved_raw, _) = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
+    let (resolved_raw, _) = resolve_cold_boot_from_store(&store, &raw_spec_id, false).unwrap();
     assert_eq!(resolved_raw.elf_bytes, elf);
     assert_eq!(
         resolved_raw.argv,
@@ -880,7 +880,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         options: Default::default(),
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
-    let (resolved_img, _) = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
+    let (resolved_img, _) = resolve_cold_boot_from_store(&store, &img_spec_id, false).unwrap();
     assert!(resolved_img.elf_bytes.is_empty());
     assert!(resolved_img.rootfs.is_some());
     assert_eq!(
@@ -986,6 +986,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
@@ -1108,6 +1109,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
@@ -1221,6 +1223,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             pager_socket: None,
             platform: PlatformBackend::Auto,
             nic_socket: None,
+            net_policy_enforced: false,
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
@@ -1320,6 +1323,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             pager_socket: None,
             platform: PlatformBackend::Auto,
             nic_socket: None,
+            net_policy_enforced: false,
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
@@ -1396,6 +1400,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             pager_socket: None,
             platform: PlatformBackend::Auto,
             nic_socket: None,
+            net_policy_enforced: false,
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
@@ -1613,6 +1618,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
@@ -1711,6 +1717,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             pager_socket: None,
             platform: PlatformBackend::Auto,
             nic_socket: None,
+            net_policy_enforced: false,
             data_socket: None,
             data_worker_socket: None,
             data_namespace: None,
@@ -1859,6 +1866,7 @@ fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_so
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: Some(nic_sock.clone()),
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
