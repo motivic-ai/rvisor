@@ -7,14 +7,13 @@
 //! trigger path, the cheap no-op filter, the explicit snapshot-path call, and
 //! deterministic concurrency gates.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{FileDescription, FsContext};
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, host, init_host};
 use rvisor_kernel_fs::{
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, EpollWaitOutcome, FdTable,
     FileDescDropAction, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, PollEvents,
@@ -30,119 +29,8 @@ use rvisor_kernel_net::vfs_seam::{NetSubsystem, SendMsgControl};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet};
 
-// ---------------------------------------------------------------------------
-// 100% safe `#![forbid(unsafe_code)]` Rule-H1 TestHost & TestSandbox
-// ---------------------------------------------------------------------------
-
-#[repr(C, align(4096))]
-#[derive(Clone)]
-struct AlignedPage([u8; 4096]);
-
-struct SafeTestHost {
-    next_id: AtomicU64,
-    regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
-    start: Instant,
-}
-
-impl SafeTestHost {
-    fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            regions: Mutex::new(HashMap::new()),
-            start: Instant::now(),
-        }
-    }
-}
-
-impl Host for SafeTestHost {
-    fn page_size(&self) -> usize {
-        4096
-    }
-
-    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
-        if len == 0 {
-            return Err(HostError::InvalidArgument);
-        }
-        let pages = len.div_ceil(4096);
-        let actual_len = pages * 4096;
-        let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
-        let base = backing.as_ptr() as usize;
-        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.regions.lock().unwrap().insert(id, backing);
-        Ok(HostRegion {
-            id,
-            base,
-            len: actual_len,
-        })
-    }
-
-    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
-        self.alloc_region(len)
-    }
-
-    fn map_readonly_private(
-        &self,
-        _source_id: u64,
-        _offset: u64,
-        _len: usize,
-    ) -> Result<HostRegion, HostError> {
-        Err(HostError::Unsupported)
-    }
-
-    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
-        self.regions
-            .lock()
-            .unwrap()
-            .remove(&region)
-            .ok_or(HostError::NotFound)?;
-        Ok(())
-    }
-
-    fn discard_pages(
-        &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-    ) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    fn dirty_pages(
-        &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-        _bitmap_out: &mut [u64],
-    ) -> Result<usize, HostError> {
-        Err(HostError::Unsupported)
-    }
-
-    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(37).wrapping_add(13);
-        }
-        Ok(())
-    }
-
-    fn monotonic_nanos(&self) -> u64 {
-        self.start.elapsed().as_nanos() as u64
-    }
-
-    fn boottime_nanos(&self) -> u64 {
-        self.monotonic_nanos()
-    }
-
-    fn realtime_nanos(&self) -> u64 {
-        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
-    }
-
-    fn write_console(&self, _bytes: &[u8]) {}
-}
-
-fn ensure_host() {
-    static HOST: OnceLock<SafeTestHost> = OnceLock::new();
-    let _ = init_host(HOST.get_or_init(SafeTestHost::new));
-}
+mod common;
+use common::ensure_test_host as ensure_host;
 
 struct TestSandbox {
     _domain: Arc<QuiescenceDomain>,

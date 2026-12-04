@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
@@ -15,11 +16,18 @@ rvisor-kernel-task = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 ring = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
 
 [[bench]]
 name = "t2_tcp_bench"
+harness = false
+
+[[bench]]
+name = "t3_t4_bench"
 harness = false
 
 [[bench]]

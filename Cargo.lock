@@ -1382,11 +1382,13 @@ name = "rvisor-kernel-net"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-common",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
+ "tempfile",
 ]
 
 [[package]]

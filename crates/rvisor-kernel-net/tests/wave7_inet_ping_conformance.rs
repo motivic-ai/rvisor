@@ -13,13 +13,10 @@
 //! - `socketpair(AF_INET, 0, 0)` returns `ESOCKTNOSUPPORT`
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, Vfs};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
@@ -47,116 +44,8 @@ const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVPKTINFO: i32 = 49;
 const TCP_INFO: i32 = 11;
 
-#[repr(C, align(4096))]
-#[derive(Clone)]
-struct AlignedPage([u8; 4096]);
-
-struct SafeTestHost {
-    next_id: AtomicU64,
-    regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
-    start: Instant,
-}
-
-impl SafeTestHost {
-    fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            regions: Mutex::new(HashMap::new()),
-            start: Instant::now(),
-        }
-    }
-}
-
-impl Host for SafeTestHost {
-    fn page_size(&self) -> usize {
-        4096
-    }
-
-    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
-        if len == 0 {
-            return Err(HostError::InvalidArgument);
-        }
-        let pages = len.div_ceil(4096);
-        let actual_len = pages * 4096;
-        let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
-        let base = backing.as_ptr() as usize;
-        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.regions.lock().unwrap().insert(id, backing);
-        Ok(HostRegion {
-            id,
-            base,
-            len: actual_len,
-        })
-    }
-
-    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
-        self.alloc_region(len)
-    }
-
-    fn map_readonly_private(
-        &self,
-        _source_id: u64,
-        _offset: u64,
-        _len: usize,
-    ) -> Result<HostRegion, HostError> {
-        Err(HostError::Unsupported)
-    }
-
-    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
-        self.regions
-            .lock()
-            .unwrap()
-            .remove(&region)
-            .ok_or(HostError::NotFound)?;
-        Ok(())
-    }
-
-    fn discard_pages(
-        &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-    ) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    fn dirty_pages(
-        &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
-        _bitmap_out: &mut [u64],
-    ) -> Result<usize, HostError> {
-        Err(HostError::Unsupported)
-    }
-
-    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
-        for (idx, b) in buf.iter_mut().enumerate() {
-            *b = (idx as u8).wrapping_mul(17).wrapping_add(3);
-        }
-        Ok(())
-    }
-
-    fn monotonic_nanos(&self) -> u64 {
-        self.start.elapsed().as_nanos() as u64
-    }
-
-    fn boottime_nanos(&self) -> u64 {
-        self.monotonic_nanos()
-    }
-
-    fn realtime_nanos(&self) -> u64 {
-        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
-    }
-
-    fn write_console(&self, _bytes: &[u8]) {}
-}
-
-fn ensure_test_host() {
-    static HOST: OnceLock<SafeTestHost> = OnceLock::new();
-    let h = HOST.get_or_init(SafeTestHost::new);
-    let _ = init_host(h);
-}
+mod common;
+use common::ensure_test_host;
 
 struct TestSandbox {
     _domain: Arc<QuiescenceDomain>,
