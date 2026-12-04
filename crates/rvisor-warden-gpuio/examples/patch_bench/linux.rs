@@ -214,9 +214,11 @@ pub fn run() {
         .and_then(|i| args.get(i + 1))
         .map_or(1, |v| v.parse::<usize>().expect("--rounds <n>"));
 
-    let dir = std::env::temp_dir().join(format!("rvisor-patch-bench-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let socket = dir.join("broker.sock");
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-patch-bench-")
+        .tempdir()
+        .expect("temp dir");
+    let socket = dir.path().join("broker.sock");
     let broker = spawn_broker(&socket);
     let client = Arc::new(BrokerClient::connect(&socket).expect("attach active"));
     let fd = client
@@ -243,5 +245,4 @@ pub fn run() {
         Err(_) => unreachable!("bench threads joined"),
     }
     drop(broker);
-    let _ = std::fs::remove_dir_all(&dir);
 }

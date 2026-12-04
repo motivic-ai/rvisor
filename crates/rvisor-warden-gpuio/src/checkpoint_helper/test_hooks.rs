@@ -1,7 +1,6 @@
 //! Test-only / `test-hooks`-gated scripted callee and fault-injection helpers.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -148,7 +147,13 @@ impl CudaCheckpointCallee for ScriptedCallee {
         {
             let pairs: Vec<String> = uuid_pairs
                 .iter()
-                .map(|(old, new)| format!("{}={}", hex_bytes(old), hex_bytes(new)))
+                .map(|(old, new)| {
+                    format!(
+                        "{}={}",
+                        rvisor_common::hex::encode_lower(old),
+                        rvisor_common::hex::encode_lower(new)
+                    )
+                })
                 .collect();
             let _ = writeln!(f, "restore {pid} {}", pairs.join(","));
         }
@@ -169,12 +174,4 @@ impl CudaCheckpointCallee for ScriptedCallee {
         self.states.remove(&pid);
         Ok(())
     }
-}
-
-fn hex_bytes(bytes: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }

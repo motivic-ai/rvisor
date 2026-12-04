@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -100,28 +98,6 @@ pub fn broker_err(e: BrokerError) -> io::Error {
     }
 }
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-pub struct TempDir(pub PathBuf);
-
-impl TempDir {
-    pub fn new(label: &str) -> io::Result<Self> {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-native-probe-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Reaps a spawned child on drop.
 pub struct ChildGuard(pub Option<Child>);
 
@@ -139,13 +115,15 @@ pub struct Broker {
     pub client: BrokerClient,
     pub use_uds: bool,
     _child: ChildGuard,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Broker {
     pub fn spawn() -> io::Result<Self> {
-        let dir = TempDir::new("broker")?;
-        let socket = dir.0.join("gpuio.sock");
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-native-probe-broker-")
+            .tempdir()?;
+        let socket = dir.path().join("gpuio.sock");
         let child = Command::new(std::env::current_exe()?)
             .arg("--broker-child")
             .arg("--socket")

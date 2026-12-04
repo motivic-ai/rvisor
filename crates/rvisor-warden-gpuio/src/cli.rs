@@ -9,6 +9,10 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rvisor_common::cli::{
+    format_version,
+    lexopt::{Arg, Parser},
+};
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId};
 
 #[cfg(not(target_os = "linux"))]
@@ -104,27 +108,12 @@ enum CliAction {
     Version,
 }
 
-fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
-    if arg.starts_with("--")
-        && let Some((flag, val)) = arg.split_once('=')
-    {
-        (flag, Some(val))
-    } else {
-        (arg, None)
-    }
-}
-
-fn take_value(
-    flag: &str,
-    inline_val: Option<&str>,
-    iter: &mut impl Iterator<Item = String>,
-) -> std::result::Result<String, String> {
-    match inline_val {
-        Some(val) => Ok(val.to_owned()),
-        None => iter
-            .next()
-            .ok_or_else(|| format!("missing value for {flag}")),
-    }
+fn next_string_value(parser: &mut Parser, flag: &str) -> std::result::Result<String, String> {
+    let val = parser
+        .value()
+        .map_err(|_| format!("missing value for {flag}"))?;
+    val.into_string()
+        .map_err(|v| format!("non-UTF-8 value for {flag}: `{}`", v.to_string_lossy()))
 }
 
 fn parse_cli_action<I, S>(args: I) -> std::result::Result<CliAction, String>
@@ -132,7 +121,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+    let mut parser = Parser::from_args(args.into_iter().map(|s| s.as_ref().to_owned()));
     let mut socket_path: Option<PathBuf> = None;
     let mut job_id: JobId = JobId::ZERO;
     let mut arena_size: usize = DEFAULT_ARENA_SIZE;
@@ -143,68 +132,79 @@ where
     let mut require_char_devices = false;
     let mut ready_fd: Option<RawFd> = None;
 
-    while let Some(arg) = iter.next() {
-        let (flag, inline_val) = split_long_flag(&arg);
-        match flag {
-            "-h" | "--help" => {
-                if inline_val.is_some() {
-                    return Err(format!("{flag} does not take a value\n\n{USAGE}"));
+    while let Some(arg) = parser.next().map_err(|e| format!("{e}\n\n{USAGE}"))? {
+        match arg {
+            Arg::Short('h') => {
+                if parser.optional_value().is_some() {
+                    return Err(format!("-h does not take a value\n\n{USAGE}"));
                 }
                 return Ok(CliAction::Help);
             }
-            "-V" | "--version" => {
-                if inline_val.is_some() {
-                    return Err(format!("{flag} does not take a value\n\n{USAGE}"));
+            Arg::Long("help") => {
+                if parser.optional_value().is_some() {
+                    return Err(format!("--help does not take a value\n\n{USAGE}"));
+                }
+                return Ok(CliAction::Help);
+            }
+            Arg::Short('V') => {
+                if parser.optional_value().is_some() {
+                    return Err(format!("-V does not take a value\n\n{USAGE}"));
                 }
                 return Ok(CliAction::Version);
             }
-            "--socket" => {
-                let val = take_value("--socket", inline_val, &mut iter)?;
+            Arg::Long("version") => {
+                if parser.optional_value().is_some() {
+                    return Err(format!("--version does not take a value\n\n{USAGE}"));
+                }
+                return Ok(CliAction::Version);
+            }
+            Arg::Long("socket") => {
+                let val = next_string_value(&mut parser, "--socket")?;
                 socket_path = Some(PathBuf::from(val));
             }
-            "--job-id" => {
-                let val = take_value("--job-id", inline_val, &mut iter)?;
+            Arg::Long("job-id") => {
+                let val = next_string_value(&mut parser, "--job-id")?;
                 job_id = val
                     .parse::<JobId>()
                     .map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
             }
-            "--arena-size" => {
-                let val = take_value("--arena-size", inline_val, &mut iter)?;
+            Arg::Long("arena-size") => {
+                let val = next_string_value(&mut parser, "--arena-size")?;
                 arena_size = parse_u64_flexible(&val)
                     .and_then(|v| usize::try_from(v).map_err(|_| "overflow".to_owned()))
                     .map_err(|e| format!("invalid --arena-size `{val}`: {e}"))?;
             }
-            "--arena-base" => {
-                let val = take_value("--arena-base", inline_val, &mut iter)?;
+            Arg::Long("arena-base") => {
+                let val = next_string_value(&mut parser, "--arena-base")?;
                 arena_base = parse_u64_flexible(&val)
                     .map_err(|e| format!("invalid --arena-base `{val}`: {e}"))?;
             }
-            "--workers" => {
-                let val = take_value("--workers", inline_val, &mut iter)?;
+            Arg::Long("workers") => {
+                let val = next_string_value(&mut parser, "--workers")?;
                 workers = val
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --workers `{val}`: {e}"))?;
             }
-            "--max-ioctl-param" => {
-                let val = take_value("--max-ioctl-param", inline_val, &mut iter)?;
+            Arg::Long("max-ioctl-param") => {
+                let val = next_string_value(&mut parser, "--max-ioctl-param")?;
                 max_ioctl_param_len = parse_u64_flexible(&val)
                     .and_then(|v| u32::try_from(v).map_err(|_| "overflow".to_owned()))
                     .map_err(|e| format!("invalid --max-ioctl-param `{val}`: {e}"))?;
             }
-            "--allow-prefix" => {
-                let val = take_value("--allow-prefix", inline_val, &mut iter)?;
+            Arg::Long("allow-prefix") => {
+                let val = next_string_value(&mut parser, "--allow-prefix")?;
                 allowed_prefixes.push(PathBuf::from(val));
             }
-            "--require-char-devices" => {
-                if inline_val.is_some() {
+            Arg::Long("require-char-devices") => {
+                if parser.optional_value().is_some() {
                     return Err(format!(
                         "--require-char-devices does not take a value\n\n{USAGE}"
                     ));
                 }
                 require_char_devices = true;
             }
-            "--ready-fd" => {
-                let val = take_value("--ready-fd", inline_val, &mut iter)?;
+            Arg::Long("ready-fd") => {
+                let val = next_string_value(&mut parser, "--ready-fd")?;
                 let fd = val
                     .parse::<RawFd>()
                     .map_err(|e| format!("invalid --ready-fd `{val}`: {e}"))?;
@@ -213,8 +213,17 @@ where
                 }
                 ready_fd = Some(fd);
             }
-            _ => {
-                return Err(format!("unknown argument `{arg}`\n\n{USAGE}"));
+            Arg::Short(c) => {
+                return Err(format!("unknown argument `-{c}`\n\n{USAGE}"));
+            }
+            Arg::Long(flag) => {
+                return Err(format!("unknown argument `--{flag}`\n\n{USAGE}"));
+            }
+            Arg::Value(v) => {
+                return Err(format!(
+                    "unknown argument `{}`\n\n{USAGE}",
+                    v.to_string_lossy()
+                ));
             }
         }
     }
@@ -319,7 +328,10 @@ where
             return 0;
         }
         Ok(CliAction::Version) => {
-            println!("rvisor-warden-gpuio {BINARY_VERSION_TAG}");
+            println!(
+                "{}",
+                format_version("rvisor-warden-gpuio", BINARY_VERSION_TAG)
+            );
             return 0;
         }
         Err(msg) => {

@@ -93,29 +93,6 @@ impl Options {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        for n in 0..1024 {
-            let name = format!("gpuio-commit-{}-{n}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("create benchmark directory: {e}"),
-            }
-        }
-        panic!("could not allocate a fresh benchmark directory");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Case {
     k: usize,
@@ -407,8 +384,11 @@ pub fn run() {
     let dir = match &options.dir {
         Some(dir) => dir.as_path(),
         None => {
-            own_dir = TempDir::new();
-            &own_dir.0
+            own_dir = tempfile::Builder::new()
+                .prefix("gpuio-commit-")
+                .tempdir()
+                .expect("create benchmark directory");
+            own_dir.path()
         }
     };
     let socket = dir.join("broker.sock");

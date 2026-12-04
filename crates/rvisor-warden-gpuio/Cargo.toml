@@ -12,8 +12,12 @@ test-hooks = []
 
 [dependencies]
 libc = { workspace = true }
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 signal-hook = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [[bin]]
 name = "rvisor-warden-gpuio"

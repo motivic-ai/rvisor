@@ -774,7 +774,10 @@ where
             EXIT_OK
         }
         Ok(Command::Version) => {
-            println!("rvisor-gpu-checkpoint {BINARY_VERSION_TAG}");
+            println!(
+                "{}",
+                rvisor_common::cli::format_version("rvisor-gpu-checkpoint", BINARY_VERSION_TAG)
+            );
             EXIT_OK
         }
         Ok(Command::Quiesce { timeout_ms, pids }) => {

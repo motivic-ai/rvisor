@@ -38,7 +38,6 @@ use rvisor_warden_gpuio::{
     DEFAULT_MAX_IOCTL_PARAM_LEN, IoctlExecutor, PROTOCOL_VERSION, WardenRole,
 };
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ARENA_SLOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[allow(clippy::unnecessary_cast)]
@@ -54,31 +53,23 @@ fn next_test_arena_base() -> u64 {
 }
 
 /// Unique temporary directory removed automatically on drop.
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-gpuio-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create unique test tempdir");
-        Self { path }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-gpuio-{label}-"))
+            .tempdir()
+            .expect("create unique test tempdir");
+        Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 
     fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path().join(name)
     }
 }
 
@@ -2865,7 +2856,7 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     }
 
     let dir = TempDir::new("scatter-mmap");
-    let sock = dir.path.join("broker.sock");
+    let sock = dir.path().join("broker.sock");
     // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let mut cfg = BrokerConfig::new(&sock);
@@ -2880,8 +2871,8 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     let dev = client.open_device("/dev/null", libc::O_RDWR).unwrap();
 
     // Two distinct backing files: f1 has 2 pages ([0xC3..., 0xA1...]), f2 has 2 pages ([0xB2..., 0xB2...]).
-    let p1 = dir.path.join("extent1.bin");
-    let p2 = dir.path.join("extent2.bin");
+    let p1 = dir.path().join("extent1.bin");
+    let p2 = dir.path().join("extent2.bin");
     let mut b1 = vec![0xC3u8; page];
     b1.extend(std::iter::repeat_n(0xA1u8, page));
     std::fs::write(&p1, &b1).unwrap();

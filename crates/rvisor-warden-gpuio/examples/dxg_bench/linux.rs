@@ -14,13 +14,11 @@
 //! `cargo run --release -p rvisor-warden-gpuio --example dxg_bench`
 
 use std::ffi::CString;
-use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_warden_gpuio::BrokerClient;
@@ -52,40 +50,14 @@ const FILTER_INCLUDE_ALL: u64 = 0x3;
 const BENCH_ARENA_BASE: u64 = 0x0000_3700_0000_0000;
 const BENCH_ARENA_SIZE: usize = 4 * 1024 * 1024;
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-gpuio-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 struct BrokerChild {
     child: Option<Child>,
     socket_path: PathBuf,
 }
 
 impl BrokerChild {
-    fn spawn(dir: &TempDir) -> Self {
-        let socket_path = dir.join("dxg-bench.sock");
+    fn spawn(dir: &tempfile::TempDir) -> Self {
+        let socket_path = dir.path().join("dxg-bench.sock");
         let exe = std::env::current_exe().expect("current_exe");
 
         let child = Command::new(exe)
@@ -529,7 +501,10 @@ pub(crate) fn run() {
     let adapter_meta = discover_best_adapter_direct(&direct_fd);
     let direct_adapter = open_adapter_direct(&direct_fd, adapter_meta.luid_a, adapter_meta.luid_b);
 
-    let dir = TempDir::new("dxg-bench");
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-gpuio-dxg-bench-")
+        .tempdir()
+        .expect("create temp dir");
     let mut broker_child = BrokerChild::spawn(&dir);
     let client = BrokerClient::connect(&broker_child.socket_path).expect("connect broker");
     let broker_dxg_fd = client

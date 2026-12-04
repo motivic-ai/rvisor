@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::BINARY_VERSION_TAG;
 use rvisor_warden_gpuio::checkpoint_helper::{EXIT_OK, EXIT_USAGE, MAX_STDOUT_LINE_BYTES};
@@ -21,26 +18,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::thread;
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor-gpu-checkpoint")
@@ -184,8 +161,11 @@ fn non_utf8_argument_exits_usage_with_single_line() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = TempDir::new("ckpt-non-utf8");
-    let mut bad_sock = dir.0.join("missing-dir").into_os_string();
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-ckpt-non-utf8-")
+        .tempdir()
+        .expect("create temp dir");
+    let mut bad_sock = dir.path().join("missing-dir").into_os_string();
     bad_sock.push(OsStr::from_bytes(b"/sock\xff\x1b\n"));
 
     let bad = OsStr::from_bytes(b"bogus\xff\x1b\n");
@@ -267,8 +247,11 @@ fn serve_self_test_and_unix_socket_round_trip() {
         .expect("run serve --self-test");
     assert_eq!(self_test.status.code(), Some(EXIT_OK));
 
-    let dir = TempDir::new("ckpt-helper-serve");
-    let sock = dir.0.join("ckpt.sock");
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-ckpt-helper-serve-")
+        .tempdir()
+        .expect("create temp dir");
+    let sock = dir.path().join("ckpt.sock");
     let listener = UnixListener::bind(&sock).expect("bind unix socket");
     let server = thread::spawn(move || {
         let (mut reader, _) = listener.accept().expect("accept client");
