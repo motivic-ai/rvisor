@@ -317,7 +317,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
     let dir = super::tests::fresh_dir("export-boundary");
     let (peer, peer_id) = peer();
     let addr = peer.bound_addr().to_string();
-    let stderr = dir.0.join("stderr");
+    let stderr = dir.path().join("stderr");
     let mut child = Reap(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -325,7 +325,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
                 "service::export_boundary::foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort",
                 "--nocapture",
             ])
-            .current_dir(&dir.0)
+            .current_dir(dir.path())
             .env(CHILD, &addr)
             .env("RUST_BACKTRACE", "0")
             .stderr(std::fs::File::create(&stderr).unwrap())
@@ -350,7 +350,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
         "{diagnostic}"
     );
     assert!(
-        dir.0.join("observed").is_file() && keys(peer.service(), peer_id).is_empty(),
+        dir.path().join("observed").is_file() && keys(peer.service(), peer_id).is_empty(),
         "{diagnostic}"
     );
 }

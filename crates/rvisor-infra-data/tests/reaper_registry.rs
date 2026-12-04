@@ -12,7 +12,6 @@
 //!   nothing that can expire unregistered.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;

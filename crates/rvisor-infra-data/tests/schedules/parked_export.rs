@@ -386,10 +386,10 @@ fn resolver_unwind_refuses_both_snapshots_and_regional_export_until_abort() {
     let dir = super::tests::fresh_dir("parked-export");
     let (peer, id) = peer();
     let addr = peer.bound_addr().to_string();
-    let stderr = dir.0.join("stderr");
+    let stderr = dir.path().join("stderr");
     let mut child = Reap(Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "service::parked_export::resolver_unwind_refuses_both_snapshots_and_regional_export_until_abort", "--nocapture"])
-        .current_dir(&dir.0).env(CHILD, &addr).env("RUST_BACKTRACE","0")
+        .current_dir(dir.path()).env(CHILD, &addr).env("RUST_BACKTRACE","0")
         .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(35);
@@ -408,7 +408,7 @@ fn resolver_unwind_refuses_both_snapshots_and_regional_export_until_abort() {
     );
     let before = keys(peer.service(), id);
     let log = LocalWalDataLog::open(
-        dir.0.join("wal"),
+        dir.path().join("wal"),
         crate::DurabilityMode::WalFdatasyncGroupCommit,
     )
     .unwrap();
@@ -422,7 +422,7 @@ fn resolver_unwind_refuses_both_snapshots_and_regional_export_until_abort() {
     assert_eq!(replay.sync_cross_region_once(), 1, "{diagnostic}");
     assert_eq!(keys(peer.service(), id), [b"a", b"b"]);
     assert!(
-        dir.0.join("observed").is_file() && before.is_empty(),
+        dir.path().join("observed").is_file() && before.is_empty(),
         "{diagnostic}"
     );
 }

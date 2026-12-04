@@ -43,7 +43,8 @@ fn unsupported_wal_versions_are_rejected() {
     let dir = fresh_dir("version");
     let wal = dir.path().join("data.wal");
     {
-        let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let log =
+            LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
         log.append(b"record").unwrap();
     }
     let mut bytes = fs::read(&wal).unwrap();
@@ -53,7 +54,7 @@ fn unsupported_wal_versions_are_rejected() {
         bytes[4..6].copy_from_slice(&bad_ver.to_le_bytes());
         fs::write(&wal, &bytes).unwrap();
         let err =
-            LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
+            LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
         assert!(
             err.to_string().contains("unsupported WAL version"),
             "ver {bad_ver}: {err}"
@@ -214,7 +215,7 @@ fn group_commit_writes_the_same_wal_bytes_as_the_buffered_writer() {
     let wal_bytes = |mode| {
         let dir = fresh_dir("format");
         {
-            let log = LocalWalDataLog::open(&*dir, mode).unwrap();
+            let log = LocalWalDataLog::open(dir.path(), mode).unwrap();
             log.append(b"one").unwrap();
             log.append_enqueue_prefixed(b"pre", b"fixed").unwrap();
             log.append_batch(&[b"a".to_vec(), vec![7u8; 5_000]])
@@ -374,7 +375,7 @@ fn payloads(dir: &Path) -> Vec<Vec<u8>> {
 fn fail_after_kept(dir: &Path, fails: u32, batch: &[Vec<u8>]) -> (DataError, DataError, u64) {
     let log = LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
     log.append(b"kept").unwrap();
-    let len = fs::metadata(dir.path().join("data.wal")).unwrap().len();
+    let len = fs::metadata(dir.join("data.wal")).unwrap().len();
     log.fail_next_syncs(fails);
     let failed = log.append_batch(batch).unwrap_err();
     let refused = log.append(b"refused").unwrap_err();
@@ -384,7 +385,7 @@ fn fail_after_kept(dir: &Path, fails: u32, batch: &[Vec<u8>]) -> (DataError, Dat
 #[test]
 fn failed_sync_is_cut_off_the_log_and_reported_not_applied() {
     let dir = fresh_dir("cut-off");
-    let (failed, refused, len) = fail_after_kept(&dir, 1, &[b"lost".to_vec()]);
+    let (failed, refused, len) = fail_after_kept(dir.path(), 1, &[b"lost".to_vec()]);
     assert!(matches!(failed, DataError::Io(_)), "{failed:?}");
     assert!(failed.to_string().contains("injected"), "{failed}");
     assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
@@ -392,24 +393,24 @@ fn failed_sync_is_cut_off_the_log_and_reported_not_applied() {
         fs::metadata(dir.path().join("data.wal")).unwrap().len(),
         len
     );
-    assert_eq!(payloads(&dir), [b"kept".to_vec()]);
+    assert_eq!(payloads(dir.path()), [b"kept".to_vec()]);
 }
 
 #[test]
 fn failed_sync_that_cannot_be_cut_off_is_reported_outcome_unknown() {
     let dir = fresh_dir("unknown");
-    let (failed, refused, _) = fail_after_kept(&dir, 2, &[b"maybe".to_vec()]);
+    let (failed, refused, _) = fail_after_kept(dir.path(), 2, &[b"maybe".to_vec()]);
     assert!(matches!(failed, DataError::Timeout(_)), "{failed:?}");
     assert!(failed.to_string().contains("outcome unknown"), "{failed}");
     assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
-    assert_eq!(payloads(&dir), [b"kept".to_vec(), b"maybe".to_vec()]);
+    assert_eq!(payloads(dir.path()), [b"kept".to_vec(), b"maybe".to_vec()]);
 }
 
 #[test]
 fn torn_tail_of_a_failed_batch_is_dropped_on_restart() {
     let dir = fresh_dir("torn");
     let batch = [b"whole".to_vec(), vec![7u8; 64]];
-    let (failed, _, _) = fail_after_kept(&dir, 2, &batch);
+    let (failed, _, _) = fail_after_kept(dir.path(), 2, &batch);
     assert!(matches!(failed, DataError::Timeout(_)), "{failed:?}");
     let wal = dir.path().join("data.wal");
     let torn_len = fs::metadata(&wal).unwrap().len() - 30;
@@ -422,18 +423,22 @@ fn torn_tail_of_a_failed_batch_is_dropped_on_restart() {
 
     let whole = [b"kept".to_vec(), b"whole".to_vec()];
     {
-        let log = LocalWalDataLog::open(&dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let log =
+            LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
         assert!(fs::metadata(&wal).unwrap().len() < torn_len);
         assert_eq!(log.last_index(), 2);
         assert_eq!(log.append(b"after").unwrap(), 3);
     }
-    assert_eq!(payloads(&dir), [&whole[..], &[b"after".to_vec()]].concat());
+    assert_eq!(
+        payloads(dir.path()),
+        [&whole[..], &[b"after".to_vec()]].concat()
+    );
 }
 
 #[test]
 fn buffered_mid_batch_failure_truncates_written_prefix_and_reports_not_applied() {
     let dir = fresh_dir("buffered-truncate");
-    let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalBuffered).unwrap();
+    let log = LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).unwrap();
     log.append(b"kept").unwrap();
     let wal = dir.path().join("data.wal");
     let len_before = fs::metadata(&wal).unwrap().len();
@@ -452,13 +457,13 @@ fn buffered_mid_batch_failure_truncates_written_prefix_and_reports_not_applied()
     assert_eq!(fs::metadata(&wal).unwrap().len(), len_before);
     drop(log);
 
-    assert_eq!(payloads(&dir), [b"kept".to_vec()]);
+    assert_eq!(payloads(dir.path()), [b"kept".to_vec()]);
 }
 
 #[test]
 fn buffered_mid_batch_failure_when_truncate_fails_reports_prefix_timeout() {
     let dir = fresh_dir("buffered-truncate-fail");
-    let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalBuffered).unwrap();
+    let log = LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).unwrap();
     log.append(b"kept").unwrap();
 
     log.fail_buffered_write_after(1, true);
@@ -477,7 +482,7 @@ fn buffered_mid_batch_failure_when_truncate_fails_reports_prefix_timeout() {
     assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
     drop(log);
 
-    assert_eq!(payloads(&dir), [b"kept".to_vec(), b"first".to_vec()]);
+    assert_eq!(payloads(dir.path()), [b"kept".to_vec(), b"first".to_vec()]);
 }
 
 #[test]

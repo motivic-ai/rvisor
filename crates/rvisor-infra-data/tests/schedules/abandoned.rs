@@ -233,7 +233,7 @@ fn local_close_with_a_delayed_receipt(expiry: bool) {
         DataService::open(
             DataServiceConfig::default(),
             Arc::new(
-                LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit)
+                LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit)
                     .unwrap(),
             ),
             Arc::new(MemoryStore::new()),
@@ -379,8 +379,8 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
             "service::abandoned::durable_apply_panic_aborts_and_reopens_from_the_wal",
             "--nocapture",
         ])
-        .current_dir(&dir.0)
-        .env(WAL_DIR, &dir.0)
+        .current_dir(dir.path())
+        .env(WAL_DIR, dir.path())
         .env_remove(REPLAY)
         .env("RUST_BACKTRACE", "0")
         .stderr(Stdio::piped())
@@ -417,7 +417,7 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
         );
     };
     check_abort(false, 1);
-    let (log, recovered) = group_commit_service(&dir.0);
+    let (log, recovered) = group_commit_service(dir.path());
     recovered.start_serving().unwrap();
     let mut out = BinWriter::new();
     recovered
@@ -451,7 +451,7 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
 fn an_abandoned_local_burst_finishes_its_submitted_adds() {
     let dir = super::tests::fresh_dir("burst-unwind");
     let log = Arc::new(
-        LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     );
     let service = DataService::open(
         DataServiceConfig::default(),
@@ -519,7 +519,8 @@ fn partial_local_session_close_can_finish_after_wal_repair_and_restart() {
     let dir = super::tests::fresh_dir("partial-close");
     let open = || {
         let log = Arc::new(
-            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+            LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit)
+                .unwrap(),
         );
         let service = DataService::open(
             DataServiceConfig::default(),
@@ -619,7 +620,7 @@ fn delete_count(log: &LocalWalDataLog, id: u64) -> usize {
 fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
     use crate::{DataClient, DataServer, ListenEndpoint};
     let dir = super::tests::fresh_dir("restart-before-retry");
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     let sid = if fenced {
         open_fenced_session(&service)
     } else {
@@ -655,7 +656,7 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
     }
     drop((entry, service, log));
     if !fenced && fail_sync {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         log.fail_next_syncs(1);
         let service = Arc::new(service);
         let endpoint = || ListenEndpoint::Tcp("127.0.0.1:0".into());
@@ -670,7 +671,7 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
         assert!(matches!(rpc, Err(DataError::Io(_))));
     }
     for restart in 1..=2 {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(service))
             .unwrap()
             .with_reaper(false)
@@ -731,7 +732,7 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
 fn retried_close_and_heartbeat_after_restart_do_not_act_on_new_session() {
     let dir = super::tests::fresh_dir("session-id-floor-retry");
     let (s1, c1) = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let s1 = ordinary_session(&service);
         assert_eq!(s1, 1);
         let c1 = attached_counter(&service, s1);
@@ -743,7 +744,7 @@ fn retried_close_and_heartbeat_after_restart_do_not_act_on_new_session() {
         (s1, c1)
     };
 
-    let (_log, service) = group_commit_service(&dir.0);
+    let (_log, service) = group_commit_service(dir.path());
     let (server, mut client) = serve_without_reaper(service);
     // Recovery deleted the unattached ordinary session's counter.
     assert!(matches!(
@@ -779,14 +780,14 @@ fn retried_close_and_heartbeat_after_restart_do_not_act_on_new_session() {
 fn ordinary_session_owning_nothing_durable_never_repeats_id_across_restarts() {
     let dir = super::tests::fresh_dir("ordinary-empty-restart");
     let s1 = {
-        let (_log, service) = group_commit_service(&dir.0);
+        let (_log, service) = group_commit_service(dir.path());
         let s1 = ordinary_session(&service);
         assert_eq!(s1, 1);
         s1
     };
 
     let (s2, s3) = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let s2 = ordinary_session(&service);
         assert!(s2 > s1, "boot 2 session ID {s2} must exceed boot 1 {s1}");
         let idx_after_s2 = log.last_index();
@@ -797,7 +798,7 @@ fn ordinary_session_owning_nothing_durable_never_repeats_id_across_restarts() {
         (s2, s3)
     };
 
-    let (_log, service) = group_commit_service(&dir.0);
+    let (_log, service) = group_commit_service(dir.path());
     let s4 = ordinary_session(&service);
     assert!(s4 > s3 && s4 > s2 && s4 > s1);
 }
@@ -806,7 +807,7 @@ fn ordinary_session_owning_nothing_durable_never_repeats_id_across_restarts() {
 fn snapshot_carries_session_id_floor_across_compaction() {
     let dir = super::tests::fresh_dir("snapshot-session-floor");
     let (snapshot, s3) = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let s1 = ordinary_session(&service);
         let s2 = ordinary_session(&service);
         assert_eq!((s1, s2), (1, 2));
@@ -833,7 +834,7 @@ fn snapshot_carries_session_id_floor_across_compaction() {
         (snap, s3)
     };
 
-    let (_log, service) = group_commit_service(&dir.0);
+    let (_log, service) = group_commit_service(dir.path());
     service.restore_snapshot(&snapshot).unwrap();
     service.sync_from_log().unwrap();
     let s_after = ordinary_session(&service);
@@ -932,7 +933,7 @@ fn installed_session_replacing_a_different_open_keeps_its_counter() {
 fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
     let dir = super::tests::fresh_dir("compacted-open");
     let (snapshot, id, tail) = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let (server, mut client) = serve_without_reaper(service);
         let (sid, _) = client
             .session_open_fenced(60_000, JobId::new(1, 1), 1, 1)
@@ -955,12 +956,12 @@ fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
 
     {
         // Without the compacted prefix, a server cannot establish orphan ownership.
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let (_server, mut client) = serve_without_reaper(service);
         assert_eq!(client.counter_get(id, false).unwrap(), 7);
         assert_eq!(log.last_index(), tail);
     }
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     let reopened = log.last_index();
     assert_eq!(service.restore_snapshot(&snapshot).unwrap().0, 1);
     let replayed = service.sync_from_log().unwrap();
@@ -976,11 +977,11 @@ fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
 fn replay_without_serving_leaves_the_ordinary_orphan_in_the_wal() {
     let dir = super::tests::fresh_dir("replay-only");
     let id = {
-        let (_, service) = group_commit_service(&dir.0);
+        let (_, service) = group_commit_service(dir.path());
         attached_counter(&service, ordinary_session(&service))
     };
     for _ in 0..2 {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         assert_eq!(service.sync_from_log().unwrap(), 2);
         assert!(service.lookup_object_unchecked(id).is_ok());
         assert_eq!((log.last_index(), delete_count(&log, id)), (2, 0));
@@ -990,7 +991,7 @@ fn replay_without_serving_leaves_the_ordinary_orphan_in_the_wal() {
 #[test]
 fn replay_collects_only_until_the_first_server_takes_the_service() {
     let dir = super::tests::fresh_dir("first-server");
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     let empty = service.encode_snapshot(0, log.leader_term()).unwrap();
     let sid = ordinary_session(&service);
     let first = attached_counter(&service, sid);
@@ -1280,13 +1281,13 @@ fn publisher_reports_timeout_when_a_helpers_timed_out_create_commits() {
 fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     let dir = super::tests::fresh_dir("reused-session");
     let (sid, orphan) = {
-        let (_log, service) = group_commit_service(&dir.0);
+        let (_log, service) = group_commit_service(dir.path());
         let sid = ordinary_session(&service);
         (sid, attached_counter(&service, sid))
     };
     let owned = {
-        let log =
-            LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let log = LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit)
+            .unwrap();
         // Model the second boot of an older service (pre-#2276), which had no session ID floor
         // and replayed CREATE without a sweep. Append its real OPEN and CREATE payloads to the
         // same on-disk WAL so recovery still handles a legacy WAL with a reused session ID.
@@ -1311,7 +1312,7 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         owned
     };
     let after_close = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         assert_eq!(log.last_index(), 4);
         service.start_serving().unwrap();
         assert_eq!(log.last_index(), 5);
@@ -1344,7 +1345,7 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         );
         log.last_index()
     };
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     service.start_serving().unwrap();
     assert!(!service.sessions.lock().unwrap().contains(sid));
     for id in [orphan, owned] {
@@ -1363,7 +1364,7 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
 fn recovery_deletes_an_object_created_before_the_fenced_open() {
     let dir = super::tests::fresh_dir("late-open");
     {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", 44);
         req.durable_default = true;
         req.home_region = DataServiceConfig::default().region_name;
@@ -1373,7 +1374,7 @@ fn recovery_deletes_an_object_created_before_the_fenced_open() {
         service.sessions.lock().unwrap().raise_next_session_id(44);
         assert_eq!(open_fenced_session(&service), 44);
     }
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     assert_eq!(log.last_index(), 2);
     service.start_serving().unwrap();
     assert_eq!(log.last_index(), 3);
@@ -1393,7 +1394,7 @@ fn recovery_deletes_an_object_created_before_the_fenced_open() {
 #[test]
 fn simultaneous_local_closes_count_each_object_once() {
     let dir = super::tests::fresh_dir("two-closes");
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     let service = Arc::new(service);
     let sid = ordinary_session(&service);
     let a = attached_counter(&service, sid);
@@ -1429,7 +1430,7 @@ fn simultaneous_local_closes_count_each_object_once() {
         2
     );
     drop((entry, service, log));
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     assert!(!service.sessions.lock().unwrap().contains(sid));
     for id in [a, b] {
         assert!(matches!(
@@ -1444,7 +1445,7 @@ fn simultaneous_local_closes_count_each_object_once() {
 fn binding_after_seed_checkpoint_replay_deletes_the_ordinary_sessions_counter() {
     let dir = super::tests::fresh_dir("seed-checkpoint");
     let (checkpoint, id) = {
-        let (log, service) = group_commit_service(&dir.0);
+        let (log, service) = group_commit_service(dir.path());
         let (server, mut client) = serve_without_reaper(service);
         client
             .create_or_open(&CreateOrOpenReq::named(
@@ -1464,7 +1465,7 @@ fn binding_after_seed_checkpoint_replay_deletes_the_ordinary_sessions_counter() 
         assert_eq!(log.last_index(), 4);
         (checkpoint, id)
     };
-    let (log, boot) = group_commit_service(&dir.0);
+    let (log, boot) = group_commit_service(dir.path());
     assert_eq!(boot.restore_snapshot(&checkpoint).unwrap().0, 1);
     assert_eq!(boot.sync_from_log().unwrap(), 4);
     assert_eq!(log.last_index(), 4);
@@ -1650,8 +1651,8 @@ fn with_paused_publisher(
 #[test]
 fn named_opener_before_publication_refuses_without_appending() {
     let dir = super::tests::fresh_dir("publisher-voters");
-    let (nodes, leader) = three_voters_in(Some(&dir.0));
-    let wal = dir.0.join((leader + 1).to_string()).join("raft.wal");
+    let (nodes, leader) = three_voters_in(Some(dir.path()));
+    let wal = dir.path().join((leader + 1).to_string()).join("raft.wal");
     // RaftNode::last_index reports the commit index and cannot see an isolated proposal.
     let tail = || {
         let copy = super::tests::fresh_dir("publisher-tail");
@@ -1903,7 +1904,7 @@ fn retire_after_failed_lazy_create(end: EphemeralEnd) {
     let dir = super::tests::fresh_dir("lazy-create");
     let clock = Arc::new(crate::ManualClock::new(1000));
     let log = Arc::new(
-        LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     );
     let svc = DataService::open(
         DataServiceConfig::default(),
@@ -1971,7 +1972,7 @@ fn expiry_after_failed_lazy_create_retires_the_published_counter() {
 #[test]
 fn local_named_opener_waits_for_the_publishers_group_commit() {
     let dir = super::tests::fresh_dir("waiting-opener");
-    let (log, mut service) = group_commit_service(&dir.0);
+    let (log, mut service) = group_commit_service(dir.path());
     service.cfg.time_durable_writes = true;
     let (server, mut publisher) = serve_without_reaper(service);
     let mut opener = crate::DataClient::connect(server.bound_addr()).unwrap();
@@ -1998,7 +1999,7 @@ fn local_named_opener_waits_for_the_publishers_group_commit() {
     assert!(published.created && !opened.created);
     assert_eq!(published.object_id, opened.object_id);
     drop((server, log));
-    let (log, service) = group_commit_service(&dir.0);
+    let (log, service) = group_commit_service(dir.path());
     assert_eq!(log.last_index(), 1);
     assert_eq!(create_indices(&service, opened.object_id), [1]);
 }

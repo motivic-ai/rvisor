@@ -16,7 +16,8 @@ fn encode_dict_put(object_id: u64, key: &[u8], val: &[u8]) -> Vec<u8> {
 #[test]
 fn pending_named_dict_is_not_reachable_by_id_or_burst() {
     let dir = super::super::tests::fresh_dir("pending-by-id");
-    let log = Arc::new(LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalBuffered).unwrap());
+    let log =
+        Arc::new(LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalBuffered).unwrap());
     let svc = DataService::open(
         DataServiceConfig::default(),
         log.clone(),
@@ -94,7 +95,8 @@ fn pending_named_dict_is_not_reachable_by_id_or_burst() {
     drop((client, server, log));
 
     // Reopen from WAL: id=2 was never logged, so a replacement takes id=2 with len 0.
-    let log2 = Arc::new(LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalBuffered).unwrap());
+    let log2 =
+        Arc::new(LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalBuffered).unwrap());
     let svc2 = DataService::open(
         DataServiceConfig::default(),
         log2,
@@ -131,7 +133,8 @@ fn pending_local_regional_dict_emits_no_cross_region_delta() {
     let (peer_server, mut peer_client) = serve_without_reaper(peer_svc);
 
     let dir = super::super::tests::fresh_dir("pending-local-delta");
-    let log = Arc::new(LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalBuffered).unwrap());
+    let log =
+        Arc::new(LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalBuffered).unwrap());
     let mut src_cfg = DataServiceConfig::default();
     src_cfg
         .remote_regions
@@ -211,7 +214,7 @@ fn pending_local_regional_dict_emits_no_cross_region_delta() {
 #[test]
 fn replicated_delete_after_timed_out_create_logs_delete_and_does_not_resurrect() {
     let dir = super::super::tests::fresh_dir("ctrl1-delete-after-timeout");
-    let (nodes, leader_idx) = three_voters_in(Some(&dir.0));
+    let (nodes, leader_idx) = three_voters_in(Some(dir.path()));
     let (nodes, leader, service) = publisher_on((nodes, leader_idx));
     let (server, mut client) = serve_without_reaper(service);
 
@@ -329,7 +332,7 @@ fn replicated_delete_after_timed_out_create_logs_delete_and_does_not_resurrect()
 fn local_wal_delete_after_failed_lazy_create_returns_true_without_delete_record() {
     let dir = super::super::tests::fresh_dir("local-lazy-create-delete");
     let log = Arc::new(
-        LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        LocalWalDataLog::open(dir.path(), crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     );
     let svc = DataService::open(
         DataServiceConfig::default(),

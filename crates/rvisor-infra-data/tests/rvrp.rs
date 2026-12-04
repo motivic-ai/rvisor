@@ -27,7 +27,9 @@ use rvisor_rpc::{
     UnaryCall,
 };
 
-fn temp_dir(tag: &str) -> tempfile::TempDir {
+use tempfile::TempDir;
+
+fn temp_dir(tag: &str) -> TempDir {
     tempfile::Builder::new()
         .prefix(&format!("rvisor-data-rvrp-{tag}-"))
         .tempdir()

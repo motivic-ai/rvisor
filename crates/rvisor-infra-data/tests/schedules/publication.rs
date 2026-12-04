@@ -565,7 +565,7 @@ fn list_and_scan_wait_for_committed_creation_outside_the_catalog() {
 #[test]
 fn local_open_list_and_scan_wait_for_group_commit_publication() {
     let dir = super::super::tests::fresh_dir("publication-reads");
-    let (log, mut svc) = group_commit_service(&dir.0);
+    let (log, mut svc) = group_commit_service(dir.path());
     svc.cfg.time_durable_writes = true;
     let (server, mut c) = serve_without_reaper(svc);
     let svc = server.service();
@@ -1411,7 +1411,7 @@ fn ordinary_publication_on_three_voters() {
 #[test]
 fn ordinary_publication_on_group_commit_wal() {
     let dir = super::super::tests::fresh_dir("ordinary-publication");
-    let (_log, svc) = group_commit_service(&dir.0);
+    let (_log, svc) = group_commit_service(dir.path());
     ordinary_publication(svc);
 }
 
