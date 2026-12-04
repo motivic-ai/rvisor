@@ -11,7 +11,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,22 +24,11 @@ use rvisor_protocol::{
 use rvisor_worker::{JobLifecycleHook, JobSpawnContext, PagerLifecycleHook};
 use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, PagerError};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -383,10 +371,10 @@ fn wait_for_exit_report_and_ack(stream: &mut TcpStream, job_id: JobId) -> ExitRe
 
 #[test]
 fn direct_pager_hook_so_peercred_stale_teardown_and_restart_recovery() {
-    let tmp = TempDir::new("rvisor-pager-hook-direct");
-    let cache_dir = tmp.0.join("cache");
-    let admin_sock = tmp.0.join("pager-admin.sock");
-    let ring_sock = tmp.0.join("pager-ring.sock");
+    let tmp = new_temp_dir("rvisor-pager-hook-direct");
+    let cache_dir = tmp.path().join("cache");
+    let admin_sock = tmp.path().join("pager-admin.sock");
+    let ring_sock = tmp.path().join("pager-ring.sock");
 
     let store = Arc::new(MemoryStore::new());
     let payload = vec![0x5Au8; 4096];
@@ -545,13 +533,13 @@ fn direct_pager_hook_so_peercred_stale_teardown_and_restart_recovery() {
 
 #[test]
 fn worker_cli_pager_admin_sock_end_to_end_registers_before_start_and_unregisters_on_exit() {
-    let tmp = TempDir::new("rvisor-worker-pager-e2e");
-    let cache_dir = tmp.0.join("pager-cache");
-    let admin_sock = tmp.0.join("pager-admin.sock");
-    let ring_sock = tmp.0.join("pager-ring.sock");
-    let blob_dir = tmp.0.join("blobs");
-    let journal_dir = tmp.0.join("journal");
-    let start_marker = tmp.0.join("warden-started.marker");
+    let tmp = new_temp_dir("rvisor-worker-pager-e2e");
+    let cache_dir = tmp.path().join("pager-cache");
+    let admin_sock = tmp.path().join("pager-admin.sock");
+    let ring_sock = tmp.path().join("pager-ring.sock");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("journal");
+    let start_marker = tmp.path().join("warden-started.marker");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
 
@@ -576,7 +564,7 @@ fn worker_cli_pager_admin_sock_end_to_end_registers_before_start_and_unregisters
 
     // 3. Write fake warden launcher that connects to `ring_sock` upon StartColdBoot.
     let warden_bin =
-        write_warden_launcher(&tmp.0, Some(&ring_sock), Some(&blob_hex), &start_marker);
+        write_warden_launcher(tmp.path(), Some(&ring_sock), Some(&blob_hex), &start_marker);
 
     // 4. Spawn real `rvisor-worker` subprocess with `--pager-admin-sock`.
     let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
@@ -689,18 +677,18 @@ fn worker_cli_pager_admin_sock_end_to_end_registers_before_start_and_unregisters
 
 #[test]
 fn worker_cli_pager_admin_sock_unreachable_fails_closed_before_start() {
-    let tmp = TempDir::new("rvisor-worker-pager-fail-closed");
-    let missing_admin_sock = tmp.0.join("does-not-exist-pager-admin.sock");
-    let blob_dir = tmp.0.join("blobs");
-    let journal_dir = tmp.0.join("journal");
-    let start_marker = tmp.0.join("warden-must-not-start.marker");
+    let tmp = new_temp_dir("rvisor-worker-pager-fail-closed");
+    let missing_admin_sock = tmp.path().join("does-not-exist-pager-admin.sock");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("journal");
+    let start_marker = tmp.path().join("warden-must-not-start.marker");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
 
     let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind fake control plane");
     let cp_addr = cp_listener.local_addr().unwrap();
 
-    let warden_bin = write_warden_launcher(&tmp.0, None, None, &start_marker);
+    let warden_bin = write_warden_launcher(tmp.path(), None, None, &start_marker);
 
     let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
     let child = Command::new(worker_bin)

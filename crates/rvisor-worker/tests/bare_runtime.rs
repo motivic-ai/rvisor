@@ -14,7 +14,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,22 +38,11 @@ const SCRIPT: &str = "(trap '' TERM; exec sleep 60) & echo $! > helper; \
 
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// One worker with its blob and journal directories and a mock control plane.
@@ -64,7 +52,7 @@ struct Stack {
     store: LocalDirStore,
     image: BlobId,
     spec: BlobId,
-    tmp: TempDir,
+    tmp: tempfile::TempDir,
 }
 
 impl Drop for Stack {
@@ -110,8 +98,8 @@ impl Stack {
     }
 
     fn with_script(prefix: &str, script: &str) -> Self {
-        let tmp = TempDir::new(prefix);
-        let store = LocalDirStore::open(tmp.0.join("blobs")).expect("open blob dir");
+        let tmp = new_temp_dir(prefix);
+        let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open blob dir");
         let (image, _) = store
             .put_data(&fs::read("/bin/sh").expect("read /bin/sh"))
             .expect("put image");
@@ -142,13 +130,13 @@ impl Stack {
     }
 
     fn journal_dir(&self) -> PathBuf {
-        self.tmp.0.join("journal")
+        self.tmp.path().join("journal")
     }
 
     /// The worker's `--listen` address, once it has written it.
     fn listen_addr(&self) -> SocketAddr {
         wait_until(Duration::from_secs(5), || {
-            fs::read_to_string(self.tmp.0.join("worker.addr"))
+            fs::read_to_string(self.tmp.path().join("worker.addr"))
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
         })
@@ -171,13 +159,13 @@ impl Stack {
             .arg("--control-plane")
             .arg(self.cp.local_addr().unwrap().to_string())
             .args(["--listen", "127.0.0.1:0", "--blob-dir"])
-            .arg(self.tmp.0.join("blobs"))
+            .arg(self.tmp.path().join("blobs"))
             .arg("--journal-dir")
             .arg(self.journal_dir())
             .arg("--warden-bin")
-            .arg(self.tmp.0.join("no-warden"))
+            .arg(self.tmp.path().join("no-warden"))
             .arg("--addr-file")
-            .arg(self.tmp.0.join("worker.addr"))
+            .arg(self.tmp.path().join("worker.addr"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

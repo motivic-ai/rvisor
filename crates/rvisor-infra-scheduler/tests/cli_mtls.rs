@@ -18,7 +18,6 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,26 +45,11 @@ use rvisor_protocol::{
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -174,7 +158,7 @@ fn find_log_binary() -> Option<PathBuf> {
 }
 
 fn start_mtls_log(
-    tmp: &TempDir,
+    tmp: &tempfile::TempDir,
     shard_id: u16,
     log_leaf: &LeafSvid,
     bundle: &TrustBundle,
@@ -323,7 +307,7 @@ fn read_msg<R: Read>(stream: &mut R) -> WorkerMessage {
 
 #[test]
 fn cli_mtls_remote_log_worker_placement_authz_and_sighup_rotation() {
-    let tmp = TempDir::new("rvisor-sched-cli-mtls");
+    let tmp = new_temp_dir("rvisor-sched-cli-mtls");
     let shard_id = 3u16;
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
@@ -647,7 +631,7 @@ fn run_expect_failure(args: &[&str], timeout: Duration) -> (std::process::ExitSt
 
 #[test]
 fn cli_binary_rejects_partial_tls_flags() {
-    let tmp = TempDir::new("rvisor-sched-cli-partial-tls");
+    let tmp = new_temp_dir("rvisor-sched-cli-partial-tls");
     let state_dir = tmp.path().join("state");
 
     let (status, stderr) = run_expect_failure(
@@ -676,7 +660,7 @@ fn cli_binary_rejects_partial_tls_flags() {
 
 #[test]
 fn cli_binary_rejects_tls_log_shard_without_tls_flags() {
-    let tmp = TempDir::new("rvisor-sched-cli-shard-only");
+    let tmp = new_temp_dir("rvisor-sched-cli-shard-only");
     let state_dir = tmp.path().join("state");
 
     let (status, stderr) = run_expect_failure(
@@ -703,7 +687,7 @@ fn cli_binary_rejects_tls_log_shard_without_tls_flags() {
 
 #[test]
 fn cli_binary_rejects_non_scheduler_leaf_svid() {
-    let tmp = TempDir::new("rvisor-sched-cli-wrong-role");
+    let tmp = new_temp_dir("rvisor-sched-cli-wrong-role");
     let state_dir = tmp.path().join("state");
 
     let now = now_unix_secs();
@@ -750,7 +734,7 @@ fn cli_binary_rejects_non_scheduler_leaf_svid() {
 
 #[test]
 fn cli_binary_rejects_wrong_region_leaf_svid() {
-    let tmp = TempDir::new("rvisor-sched-cli-wrong-region");
+    let tmp = new_temp_dir("rvisor-sched-cli-wrong-region");
     let state_dir = tmp.path().join("state");
 
     let now = now_unix_secs();
@@ -794,7 +778,7 @@ fn cli_binary_rejects_wrong_region_leaf_svid() {
 
 #[test]
 fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separation() {
-    let tmp = TempDir::new("rvisor-sched-cli-role-sep");
+    let tmp = new_temp_dir("rvisor-sched-cli-role-sep");
     let state_dir = tmp.path().join("state");
     let addr_file = tmp.path().join("sched.addr");
 

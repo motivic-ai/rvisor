@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,25 +19,11 @@ use rvisor_warden_control::{ControlCommand, WardenControlServer};
 
 const UNKNOWN_SPEC: &str = "abababababababababababababababababababababababababababababababab";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-placed-terminal-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-placed-terminal-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -166,7 +151,7 @@ struct Stack {
     _api: ChildGuard,
     _scheduler: ChildGuard,
     api: SocketAddr,
-    tmp: TempDir,
+    tmp: tempfile::TempDir,
 }
 
 /// The scheduler runs with a 10 min lease by default: it does not answer `LeaseRenewRequest`
@@ -177,8 +162,8 @@ fn start_stack(label: &str) -> Stack {
 
 fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> Stack {
     let bins = profile_dir();
-    let tmp = TempDir::new(label);
-    let path = |p: &str| tmp.0.join(p);
+    let tmp = new_temp_dir(label);
+    let path = |p: &str| tmp.path().join(p);
     for d in ["sched", "api", "blobs", "journal"] {
         fs::create_dir_all(path(d)).unwrap();
     }
@@ -213,7 +198,7 @@ fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> 
             .arg("--journal-dir")
             .arg(path("journal"))
             .arg("--warden-bin")
-            .arg(write_warden_launcher(&tmp.0, warden_mode)),
+            .arg(write_warden_launcher(tmp.path(), warden_mode)),
     );
     Stack {
         worker,
@@ -363,7 +348,7 @@ fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
 fn a_spawn_refused_for_an_unusable_spec_ends_in_an_exit_record() {
     let stack = start_stack("refused");
     let junk_spec = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    let blobs = stack.tmp.0.join("blobs").join("i");
+    let blobs = stack.tmp.path().join("blobs").join("i");
     fs::create_dir_all(&blobs).unwrap();
     fs::write(blobs.join(junk_spec), b"junk").unwrap();
     let (status, body) = create(
@@ -386,7 +371,7 @@ fn a_spawn_on_a_worker_that_departs_ends_in_an_exit_record() {
     assert!(status == 200 || status == 201, "{body}");
     let id = job_id(&body);
     assert!(
-        wait_for_file(&stack.tmp.0.join("started"), Duration::from_secs(60)),
+        wait_for_file(&stack.tmp.path().join("started"), Duration::from_secs(60)),
         "the silent warden never received its start"
     );
     let _ = stack.worker.0.kill();

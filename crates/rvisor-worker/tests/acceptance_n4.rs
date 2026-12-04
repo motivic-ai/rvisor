@@ -11,9 +11,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
@@ -22,22 +20,11 @@ use rvisor_protocol::{
     PlacementEpoch, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -129,9 +116,9 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
 
 #[test]
 fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
-    let tmp = TempDir::new("rvisor-n4");
-    let blob_dir = tmp.0.join("blobs");
-    let journal_dir = tmp.0.join("journal");
+    let tmp = new_temp_dir("rvisor-n4");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
 

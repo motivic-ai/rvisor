@@ -17,7 +17,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,28 +38,13 @@ use rvisor_worker::{
     is_broker_alive, is_not_checkpointable_error,
 };
 
-static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir");
+    let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755));
+    dir
 }
 
 fn non_root_uid_gid() -> (u32, u32) {
@@ -379,7 +363,7 @@ fn sample_sandbox_record(dir: &Path, job_id: JobId, epoch: PlacementEpoch) -> Ac
 
 #[test]
 fn non_checkpointable_gpu_sandbox_defaults_to_terminate_and_zero_exposure() {
-    let tmp = TempDir::new("rvisor-step13-non-ckpt");
+    let tmp = new_temp_dir("rvisor-step13-non-ckpt");
     let backend = Arc::new(RecordingSnapshotBackend::new());
     let exposure_cfg =
         ExposureConfig::from_worker_flags(true, 120_000, Some(15_000), Some(10 * 1024 * 1024));
@@ -469,7 +453,7 @@ fn non_checkpointable_gpu_sandbox_defaults_to_terminate_and_zero_exposure() {
 
 #[test]
 fn checkpointable_gpu_sandbox_uses_memory_and_gpu_parts_on_reclaim() {
-    let tmp = TempDir::new("rvisor-step13-gpu-parts");
+    let tmp = new_temp_dir("rvisor-step13-gpu-parts");
     let backend = Arc::new(RecordingSnapshotBackend::new());
     let exposure_cfg =
         ExposureConfig::from_worker_flags(true, 120_000, Some(15_000), Some(100 * 1024 * 1024));
@@ -526,7 +510,7 @@ fn checkpointable_gpu_sandbox_uses_memory_and_gpu_parts_on_reclaim() {
 
 #[test]
 fn reclaim_drain_falls_back_to_terminate_on_warden_not_checkpointable_refusal() {
-    let tmp = TempDir::new("rvisor-step13-fallback");
+    let tmp = new_temp_dir("rvisor-step13-fallback");
     let backend = Arc::new(RecordingSnapshotBackend::new());
     let exposure_cfg =
         ExposureConfig::from_worker_flags(true, 120_000, Some(15_000), Some(100 * 1024 * 1024));
@@ -613,7 +597,7 @@ fn reclaim_drain_falls_back_to_terminate_on_warden_not_checkpointable_refusal() 
 
 #[test]
 fn live_upgrade_preserves_running_gpu_broker_and_slot_lease_across_cutover() {
-    let tmp = TempDir::new("rvisor-step13-live-upgrade");
+    let tmp = new_temp_dir("rvisor-step13-live-upgrade");
     let sysfs = tmp.path().join("sysfs");
     let cgroup_parent = tmp.path().join("cgroup");
     let state_dir = tmp.path().join("brokers");
@@ -853,7 +837,7 @@ fn live_upgrade_preserves_running_gpu_broker_and_slot_lease_across_cutover() {
 
 #[test]
 fn live_upgrade_cleans_up_dead_handed_over_broker_and_marks_slot_dirty() {
-    let tmp = TempDir::new("rvisor-step13-dead-broker");
+    let tmp = new_temp_dir("rvisor-step13-dead-broker");
     let sysfs = tmp.path().join("sysfs");
     let cgroup_parent = tmp.path().join("cgroup");
     let state_dir = tmp.path().join("brokers");

@@ -9,7 +9,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,22 +31,11 @@ use rvisor_worker::{
     SnapshotCommittedHook, WorkerConfig,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn manifest_id(seed: u8) -> BlobId {
@@ -97,8 +85,8 @@ fn constructor_rejects_invalid_ttl_and_default_ttl_succeeds() {
 
 #[test]
 fn first_snapshot_creates_family_and_persists_lease_across_reload() {
-    let tmp = TempDir::new("rvisor-family-hook-persist");
-    let state_dir = tmp.0.join("registry");
+    let tmp = new_temp_dir("rvisor-family-hook-persist");
+    let state_dir = tmp.path().join("registry");
     let now_ms = 10_000_000u64;
     let clock = Arc::new(ManualClock::new(now_ms));
 
@@ -140,8 +128,8 @@ fn first_snapshot_creates_family_and_persists_lease_across_reload() {
 
 #[test]
 fn subsequent_snapshots_across_all_modes_attach_to_same_family() {
-    let tmp = TempDir::new("rvisor-family-hook-modes");
-    let state_dir = tmp.0.join("registry");
+    let tmp = new_temp_dir("rvisor-family-hook-modes");
+    let state_dir = tmp.path().join("registry");
     let clock = Arc::new(ManualClock::new(20_000_000));
     let registry = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
     let hook = FamilyRegistrySnapshotHook::with_default_ttl(Arc::clone(&registry));
@@ -232,10 +220,10 @@ fn unbind_job_clears_tracking_without_dropping_registry_leases() {
 
 #[test]
 fn error_resilience_with_root_stores_records_error_without_panicking() {
-    let tmp = TempDir::new("rvisor-family-hook-err");
-    let blob_dir = tmp.0.join("blobs");
-    let arena_dir = tmp.0.join("arenas");
-    let state_dir = tmp.0.join("registry");
+    let tmp = new_temp_dir("rvisor-family-hook-err");
+    let blob_dir = tmp.path().join("blobs");
+    let arena_dir = tmp.path().join("arenas");
+    let state_dir = tmp.path().join("registry");
 
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
     let arena = Arc::new(FamilyArenaStore::open(&arena_dir).unwrap());
@@ -580,14 +568,14 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
 
 #[test]
 fn live_worker_snapshot_commits_durably_into_family_registry() {
-    let tmp = TempDir::new("rvisor-live-family-hook");
-    let blob_dir = tmp.0.join("blobs");
-    let arena_dir = tmp.0.join("arenas");
-    let registry_dir = tmp.0.join("registry");
-    let journal_dir = tmp.0.join("journal");
+    let tmp = new_temp_dir("rvisor-live-family-hook");
+    let blob_dir = tmp.path().join("blobs");
+    let arena_dir = tmp.path().join("arenas");
+    let registry_dir = tmp.path().join("registry");
+    let journal_dir = tmp.path().join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
-    let warden_bin = write_fake_warden_launcher(&tmp.0);
+    let warden_bin = write_fake_warden_launcher(tmp.path());
 
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
     let arena = Arc::new(FamilyArenaStore::open(&arena_dir).unwrap());

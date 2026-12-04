@@ -9,9 +9,8 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,22 +23,11 @@ use rvisor_protocol::{
     WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -211,9 +199,9 @@ fn join_mock_worker(
 
 #[test]
 fn n3_one_round_trip_join_and_worker_table_registration() {
-    let tmp = TempDir::new("rvisor-n3");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("sched.addr");
+    let tmp = new_temp_dir("rvisor-n3");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("sched.addr");
     fs::create_dir_all(&state_dir).unwrap();
 
     let _sched = ChildGuard::spawn(
@@ -286,9 +274,9 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
     // (2) When worker A answers SpawnAdmitReply::Refused(NoCapacity), scheduler
     //     re-places onto worker B (excluding worker A) and accepts Admitted + Ready.
     // (3) Duplicate ExitReport for the same JobId is acknowledged and recorded once.
-    let tmp = TempDir::new("rvisor-n3-place");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("sched.addr");
+    let tmp = new_temp_dir("rvisor-n3-place");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("sched.addr");
     fs::create_dir_all(&state_dir).unwrap();
 
     let _sched = ChildGuard::spawn(

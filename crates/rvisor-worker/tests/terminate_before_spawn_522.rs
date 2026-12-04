@@ -12,7 +12,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,22 +25,11 @@ use rvisor_warden_control::{ControlCommand, WardenControlServer};
 
 const MAX_TERMINATE_TOMBSTONES: usize = 8192;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -221,15 +209,15 @@ fn send_inbound(addr: SocketAddr, msg: &WorkerMessage, corr: u64) -> WorkerMessa
 }
 
 fn spawn_and_join_worker(
-    tmp: &TempDir,
+    tmp: &tempfile::TempDir,
     launcher: &Path,
     telemetry_interval_ms: u32,
 ) -> (ChildGuard, TcpStream, SocketAddr, LeaseTerm) {
     let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind fake cp");
     let cp_addr = cp_listener.local_addr().unwrap();
 
-    let journal_dir = tmp.0.join("journal");
-    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.path().join("journal");
+    let blob_dir = tmp.path().join("blobs");
     fs::create_dir_all(&blob_dir).unwrap();
     let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
 
@@ -411,9 +399,9 @@ fn read_telemetry_sample(stream: &mut TcpStream) -> rvisor_protocol::TelemetryBa
 /// the same `job_id` at `epoch + 1` succeeds normally.
 #[test]
 fn terminate_before_spawn_tombstones_epoch_and_allows_higher_epoch() {
-    let tmp = TempDir::new("rvisor-522-pre-spawn");
-    let spawn_log = tmp.0.join("warden-launches.log");
-    let launcher = write_fake_warden_launcher(&tmp.0, &spawn_log);
+    let tmp = new_temp_dir("rvisor-522-pre-spawn");
+    let spawn_log = tmp.path().join("warden-launches.log");
+    let launcher = write_fake_warden_launcher(tmp.path(), &spawn_log);
     let (_child, mut cp_stream, listen_addr, lease_term) =
         spawn_and_join_worker(&tmp, &launcher, 50);
     let baseline = read_telemetry_sample(&mut cp_stream);
@@ -497,9 +485,9 @@ fn terminate_before_spawn_tombstones_epoch_and_allows_higher_epoch() {
 /// a subsequent `SpawnBatch` for that `(job_id, epoch)` must still be admitted and run.
 #[test]
 fn fenced_or_stale_terminate_does_not_tombstone_late_spawn() {
-    let tmp = TempDir::new("rvisor-522-fenced");
-    let spawn_log = tmp.0.join("warden-launches.log");
-    let launcher = write_fake_warden_launcher(&tmp.0, &spawn_log);
+    let tmp = new_temp_dir("rvisor-522-fenced");
+    let spawn_log = tmp.path().join("warden-launches.log");
+    let launcher = write_fake_warden_launcher(tmp.path(), &spawn_log);
     let (_child, mut cp_stream, listen_addr, lease_term) =
         spawn_and_join_worker(&tmp, &launcher, 60_000);
 
@@ -588,9 +576,9 @@ fn fenced_or_stale_terminate_does_not_tombstone_late_spawn() {
 /// while retaining the newest `MAX_TERMINATE_TOMBSTONES` entries.
 #[test]
 fn terminate_tombstones_bounded_eviction_over_wire() {
-    let tmp = TempDir::new("rvisor-522-bounded");
-    let spawn_log = tmp.0.join("warden-launches.log");
-    let launcher = write_fake_warden_launcher(&tmp.0, &spawn_log);
+    let tmp = new_temp_dir("rvisor-522-bounded");
+    let spawn_log = tmp.path().join("warden-launches.log");
+    let launcher = write_fake_warden_launcher(tmp.path(), &spawn_log);
     let (_child, mut cp_stream, listen_addr, lease_term) =
         spawn_and_join_worker(&tmp, &launcher, 60_000);
 
