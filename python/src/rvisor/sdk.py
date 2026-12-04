@@ -617,7 +617,7 @@ class Tunnel:
                 info.port,
                 tunnel_id=info.tunnel_id,
             )
-            removed = resp.removed
+            removed = resp.deleted
         except NotFoundError:
             removed = False
         with self._lock:
@@ -1096,8 +1096,11 @@ class Sandbox:
 
     def untunnel(self, port: int) -> bool:
         """Stop whatever tunnel is currently on `port` (`DELETE /v1/sandboxes/<id>/tunnels/<port>`)."""
-        resp = self._client.delete_tunnel(self._info.job_id, port)
-        return resp.removed
+        try:
+            resp = self._client.delete_tunnel(self._info.job_id, port)
+            return resp.deleted
+        except NotFoundError:
+            return False
 
     def exec(
         self,

@@ -129,7 +129,7 @@ class ServiceTokensTest(unittest.TestCase):
                     },
                 )
             if (method, path) == ("DELETE", "/v1/services/svc-1/tokens/t-svc?tenant_id=7"):
-                return 200, {"revoked": True, "token_id": "t-svc"}
+                return 200, {"deleted": True, "id": "t-svc"}
             if (method, path) == ("POST", "/v1/service-tokens"):
                 return (
                     201,
@@ -159,7 +159,7 @@ class ServiceTokensTest(unittest.TestCase):
                     },
                 )
             if (method, path) == ("DELETE", "/v1/service-tokens/t-ws?tenant_id=9"):
-                return 200, {"revoked": True, "token_id": "t-ws"}
+                return 200, {"deleted": True, "id": "t-ws"}
             if (method, path) == ("POST", "/v1/ingress/routes"):
                 return (
                     201,
@@ -198,7 +198,8 @@ class ServiceTokensTest(unittest.TestCase):
 
                 revoked_svc = client.revoke_service_token("svc-1", "t-svc", tenant_id=7)
                 self.assertIsInstance(revoked_svc, RevokedServiceToken)
-                self.assertTrue(revoked_svc.revoked)
+                self.assertTrue(revoked_svc.deleted)
+                self.assertEqual(revoked_svc.id, "t-svc")
 
                 issued_ws = client.issue_workspace_service_token()
                 self.assertEqual(issued_ws.scope, "workspace")
@@ -211,8 +212,8 @@ class ServiceTokensTest(unittest.TestCase):
                 revoked_ws = client.revoke_workspace_service_token(
                     "t-ws", tenant_id=9
                 )
-                self.assertTrue(revoked_ws.revoked)
-                self.assertEqual(revoked_ws.token_id, "t-ws")
+                self.assertTrue(revoked_ws.deleted)
+                self.assertEqual(revoked_ws.id, "t-ws")
 
                 # Ingress route upsert with auth
                 route = client.upsert_ingress_route(

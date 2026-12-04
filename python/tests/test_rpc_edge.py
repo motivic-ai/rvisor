@@ -342,14 +342,13 @@ class LiveApiTest(unittest.TestCase):
         self.assertGreater(c.ping(), 0.0)
         req_id = generate_request_id()
         created = c.create_sandbox(
-            request_id=req_id,
+            idempotency_key=req_id,
             tier=JobTier.SPOT,
             preemption_outcome=PreemptionOutcome.STOP,
-            spec_digest="ab" * 32,
             wait=False,
         )
         self.assertEqual((created.state, created.tier), ("pending", JobTier.SPOT))
-        self.assertEqual(c.create_sandbox(request_id=req_id, wait=False).id, created.id)
+        self.assertEqual(c.create_sandbox(idempotency_key=req_id, wait=False).id, created.id)
 
         got = c.get_sandbox(created.id)
         self.assertEqual((got.id, got.preemption_outcome), (created.id, PreemptionOutcome.STOP))
@@ -372,26 +371,37 @@ class LiveApiTest(unittest.TestCase):
         self.assertEqual([ch.seq for ch in chunks], [0])
 
         with self.assertRaises(NotFoundError) as resume:
-            c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait=False)
+            c.resume_sandbox("job-0000000000xsnjfy", wait=False)
         self.assertIn("rvrp:RestoreSandbox", str(resume.exception))
 
         # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
         with self.assertRaises(NotFoundError) as clone_err:
-            c.create_sandbox(
-                mode="clone",
+            c._require_rpc().restore_sandbox(
+                request_id=generate_request_id(),
                 manifest_digest="ab" * 32,
+                mode=CreateMode.CLONE,
+                job_id=None,
                 tier=JobTier.SPOT,
-                name="py-clone",
+                preemption_outcome=PreemptionOutcome.MOVE,
+                cpu_millis=None,
+                memory_mib=None,
                 wait=False,
+                name="py-clone",
             )
         self.assertIn("rvrp:RestoreSandbox", str(clone_err.exception))
 
         with self.assertRaises(NotFoundError) as resume_manifest_err:
-            c.create_sandbox(
-                mode="resume",
-                job_id="job-0000000000xsnjfx",
+            c._require_rpc().restore_sandbox(
+                request_id=generate_request_id(),
                 manifest_digest="ab" * 32,
+                mode=CreateMode.RESUME,
+                job_id="job-0000000000xsnjfx",
+                tier=JobTier.ON_DEMAND,
+                preemption_outcome=PreemptionOutcome.MOVE,
+                cpu_millis=None,
+                memory_mib=None,
                 wait=False,
+                name=None,
             )
         self.assertIn("rvrp:RestoreSandbox", str(resume_manifest_err.exception))
 

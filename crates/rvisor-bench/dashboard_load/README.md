@@ -163,7 +163,7 @@ This harness measures HTTP API read-path cost and list consistency only. Browser
 
 ## Output Tailer (`tail.py`)
 
-`tail.py` is a standard-library-only open-loop reader for `GET /v1/sandboxes/<id>/output?offset=<next>` that feeds `ChatterChecker` (`chatter_check.py`) to verify stream continuity and measure read latency. It opens one HTTP/1.1 keep-alive connection (`http.client`, no SDK, no silent retry: a failed read is recorded without advancing the offset, and the next poll reconnects) and reads credentials from the same environment variables as `load.py` (`RVISOR_API_URL`, and `RVISOR_API_KEY` or `RVISOR_API_KEY_FILE`; the key is never written to any output).
+`tail.py` is a standard-library-only open-loop reader for `GET /v1/sandboxes/<id>/logs?offset=<next>` that feeds `ChatterChecker` (`chatter_check.py`) to verify stream continuity and measure read latency. It opens one HTTP/1.1 keep-alive connection (`http.client`, no SDK, no silent retry: a failed read is recorded without advancing the offset, and the next poll reconnects) and reads credentials from the same environment variables as `load.py` (`RVISOR_API_URL`, and `RVISOR_API_KEY` or `RVISOR_API_KEY_FILE`; the key is never written to any output).
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/dashboard_load/tail.py \
@@ -225,7 +225,7 @@ At the end of the run, `tail.py` emits one `type: "complete"` record:
 
 ### What `tail.py` Cannot Tell Today
 
-- **No gap reason:** `GET /v1/sandboxes/<id>/output` returns only `X-Rvisor-Output-Offset` and `X-Rvisor-Output-Next`; it does not state why a gap occurred (ring eviction vs. another cause).
+- **No gap reason:** `GET /v1/sandboxes/<id>/logs` returns only `X-Rvisor-Output-Offset` and `X-Rvisor-Output-Next`; it does not state why a gap occurred (ring eviction vs. another cause).
 - **No end-of-stream signal:** `Console::read` (`crates/rvisor-worker/src/console.rs`) returns only `(offset, bytes)`, `ConsoleReadResponse` carries no EOF, exit, or total-length field, and `handle_output` (`crates/rvisor-infra-api/src/console.rs`) emits no completion header. An empty `200 OK` at the current offset after exit is indistinguishable from a live sandbox that is temporarily quiet. `tail.py` therefore ends on `--duration` only (or `SIGINT`/`SIGTERM`) and calls `checker.finish(complete=False)`.
 - **No "not yet" answer:** Asking past the worker's current end (`offset > inner.end`) is clamped back to `inner.end` by `Console::read`, returning `200 OK` with an empty body and `X-Rvisor-Output-Offset < offset_asked` (recorded as `served_before_asked`). A reader gets there with `--from-offset` beyond the end, or when the attempt it follows was replaced by a new one whose console starts again at 0.
 - **A new attempt is not announced:** once the new attempt has written past the offset the reader is at, the route serves the new attempt's bytes at that offset (no gap), or from a later offset (a gap), and nothing says they belong to another attempt. Only the checker can notice, from the lines themselves.

@@ -100,6 +100,7 @@ from .types import (
     WorkerInfo,
     X_RVISOR_BINARY_VERSION_HEADER,
     parse_kv_lines,
+    validate_cron_id,
     validate_cron_trigger_name,
     validate_digest,
     validate_function_name,
@@ -1680,19 +1681,19 @@ class Client(WorkflowsMixin):
             raise TransportError("expected JSON object from GET /v1/triggers/cron")
         return CronTriggerList.from_dict(parsed)
 
-    def get_cron_trigger(self, name: str, *, tenant_id: int | None = None) -> CronTrigger:
-        """Fetch one cron trigger (`GET /v1/triggers/cron/<name>[?tenant_id=...]`)."""
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+    def get_cron_trigger(self, trigger_id: str, *, tenant_id: int | None = None) -> CronTrigger:
+        """Fetch one cron trigger (`GET /v1/triggers/cron/<id>[?tenant_id=...]`)."""
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
         resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from GET /v1/triggers/cron/<id>")
         return CronTrigger.from_dict(parsed)
 
     def update_cron_trigger(
         self,
-        name: str,
+        trigger_id: str,
         *,
         expr: str | None = None,
         target_function: str | None = _UNSET,
@@ -1703,13 +1704,13 @@ class Client(WorkflowsMixin):
         enabled: bool | None = None,
         tenant_id: int | None = None,
     ) -> CronTrigger:
-        """Atomically patch a cron trigger (`PATCH /v1/triggers/cron/<name>[?tenant_id=...]`).
+        """Atomically patch a cron trigger (`PATCH /v1/triggers/cron/<id>[?tenant_id=...]`).
 
         Pass ``target_function=None``, ``target_image=None``, or ``spec_digest=None`` to explicitly
         clear those optional fields with JSON ``null``.
         """
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
 
         payload: dict[str, Any] = {}
         if expr is not None:
@@ -1754,22 +1755,22 @@ class Client(WorkflowsMixin):
         resp = self._request("PATCH", path, json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from PATCH /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from PATCH /v1/triggers/cron/<id>")
         return CronTrigger.from_dict(parsed)
 
     def delete_cron_trigger(
         self,
-        name: str,
+        trigger_id: str,
         *,
         tenant_id: int | None = None,
     ) -> DeleteCronTriggerResponse:
-        """Delete a cron trigger (`DELETE /v1/triggers/cron/<name>[?tenant_id=...]`)."""
-        seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{seg}", tenant_id)
+        """Delete a cron trigger (`DELETE /v1/triggers/cron/<id>[?tenant_id=...]`)."""
+        cid = validate_cron_id(trigger_id, "trigger_id")
+        path = self._with_optional_tenant_query(f"/v1/triggers/cron/{cid}", tenant_id)
         resp = self._request("DELETE", path, idempotent=True)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<name>")
+            raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<id>")
         return DeleteCronTriggerResponse.from_dict(parsed)
 
     # ------------------------------------------------------------------

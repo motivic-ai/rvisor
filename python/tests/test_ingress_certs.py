@@ -98,24 +98,39 @@ class _MockIngressCertsServer:
                     if path == "/v1/ingress/certs":
                         body = self._read_json()
                         assert "cert_id" not in body
+                        assert not body.get("is_wildcard", False)
                         parent.next_cert_seq += 1
                         cert_id = format_opaque_id_u64(ID_PREFIX_CERT, parent.next_cert_seq)
-                        is_wildcard = bool(body.get("is_wildcard", False))
-                        tenant_id = 0 if is_wildcard else int(body.get("tenant_id") or 1)
+                        tenant_id = int(body.get("tenant_id") or 1)
                         meta: dict[str, Any] = {
                             "tenant_id": tenant_id,
                             "cert_id": cert_id,
-                            "is_wildcard": is_wildcard,
+                            "is_wildcard": False,
                             "cert_chain_pem": body["cert_chain_pem"],
                             "created_at_unix_ms": 1700000000000,
                         }
-                        if is_wildcard:
-                            meta["hostname"] = "*.apps.rvisor.local"
-                        elif body.get("hostname"):
+                        if body.get("hostname"):
                             meta["hostname"] = body["hostname"]
                         if body.get("expires_at_unix_ms") is not None:
                             meta["expires_at_unix_ms"] = int(body["expires_at_unix_ms"])
                         parent.certs[(tenant_id, cert_id)] = meta
+                        self._send_json(201, meta)
+                        return
+                    if path == "/internal/v1/ingress/wildcard-certs":
+                        body = self._read_json()
+                        parent.next_cert_seq += 1
+                        cert_id = format_opaque_id_u64(ID_PREFIX_CERT, parent.next_cert_seq)
+                        meta = {
+                            "tenant_id": 0,
+                            "cert_id": cert_id,
+                            "is_wildcard": True,
+                            "hostname": "*.apps.rvisor.local",
+                            "cert_chain_pem": body["cert_chain_pem"],
+                            "created_at_unix_ms": 1700000000000,
+                        }
+                        if body.get("expires_at_unix_ms") is not None:
+                            meta["expires_at_unix_ms"] = int(body["expires_at_unix_ms"])
+                        parent.certs[(0, cert_id)] = meta
                         self._send_json(201, meta)
                         return
                 self._send_json(404, {"error": "not_found", "message": "unknown route"})
@@ -148,6 +163,21 @@ class _MockIngressCertsServer:
                                 "directory_version": parent.dir_version,
                             },
                         )
+                        return
+                    if path == "/internal/v1/ingress/wildcard-certs":
+                        items = [m for (t, _), m in parent.certs.items() if t == 0]
+                        self._send_json(200, {"certificates": items})
+                        return
+                    if path.startswith("/internal/v1/ingress/wildcard-certs/"):
+                        cid = path.removeprefix("/internal/v1/ingress/wildcard-certs/")
+                        meta = parent.certs.get((0, cid))
+                        if meta is None:
+                            self._send_json(
+                                404,
+                                {"error": "not_found", "message": "certificate not found"},
+                            )
+                            return
+                        self._send_json(200, meta)
                         return
                     if path == "/v1/ingress/certs":
                         tid = self._tenant_id_from_query(parsed)
@@ -309,7 +339,7 @@ class IngressCertsSdkTests(unittest.TestCase):
                 got_t7 = client.get_cert(meta2.cert_id, tenant_id=7)
                 self.assertEqual(got_t7.tenant_id, 7)
 
-                # Store platform wildcard cert (stored under tenant_id=0) and list/get via tenant_id=0.
+                # Store platform wildcard cert (stored under tenant_id=0) on /internal/v1/ingress/wildcard-certs.
                 meta_wc = client.store_cert(
                     SAMPLE_CERT_PEM,
                     SAMPLE_KEY_PEM,
@@ -318,17 +348,18 @@ class IngressCertsSdkTests(unittest.TestCase):
                 self.assertTrue(meta_wc.cert_id.startswith("cert-"))
                 self.assertEqual(meta_wc.tenant_id, 0)
                 self.assertTrue(meta_wc.is_wildcard)
+                self.assertIn(("POST", "/internal/v1/ingress/wildcard-certs"), srv.last_requests)
 
-                listed_wc = client.list_certs(tenant_id=0)
+                listed_wc = client.list_wildcard_certs()
                 self.assertEqual(listed_wc.tenant_id, 0)
                 self.assertEqual([c.cert_id for c in listed_wc.certificates], [meta_wc.cert_id])
-                self.assertIn(("GET", "/v1/ingress/certs?tenant_id=0"), srv.last_requests)
+                self.assertIn(("GET", "/internal/v1/ingress/wildcard-certs"), srv.last_requests)
 
-                got_wc = client.get_cert(meta_wc.cert_id, tenant_id=0)
+                got_wc = client.get_wildcard_cert(meta_wc.cert_id)
                 self.assertEqual(got_wc.cert_id, meta_wc.cert_id)
                 self.assertEqual(got_wc.tenant_id, 0)
                 self.assertTrue(got_wc.is_wildcard)
-                self.assertIn(("GET", f"/v1/ingress/certs/{meta_wc.cert_id}?tenant_id=0"), srv.last_requests)
+                self.assertIn(("GET", f"/internal/v1/ingress/wildcard-certs/{meta_wc.cert_id}"), srv.last_requests)
 
                 with self.assertRaises(NotFoundError):
                     client.get_cert(format_opaque_id_u64(ID_PREFIX_CERT, 9999))

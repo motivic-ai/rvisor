@@ -97,7 +97,7 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                         {
                             "job_id": "job-0000000000000001",
                             "state": "stopped",
-                            "last_snapshot": snap_a,
+                            "last_snapshot_id": snap_a,
                         }
                     ),
                 )
@@ -111,7 +111,7 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 return (
                     200,
                     "text/plain",
-                    f"job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_b}\n",
+                    f"job_id=job-0000000000000003\nstate=stopped\nlast_snapshot_id={snap_b}\n",
                 )
             if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes":
                 return (
@@ -123,12 +123,12 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                                 {
                                     "job_id": "job-0000000000000001",
                                     "state": "stopped",
-                                    "last_snapshot": snap_a,
+                                    "last_snapshot_id": snap_a,
                                 },
                                 {
                                     "job_id": "job-0000000000000002",
                                     "state": "running",
-                                    "last_snapshot": None,
+                                    "last_snapshot_id": None,
                                 },
                             ]
                         }
@@ -142,12 +142,12 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 self.assertEqual(stopped.state, "stopped")
                 self.assertEqual(stopped.last_snapshot, snap_a)
                 stopped_dict = stopped.to_dict()
-                self.assertEqual(stopped_dict["last_snapshot"], snap_a)
+                self.assertEqual(stopped_dict["last_snapshot_id"], snap_a)
                 self.assertEqual(SandboxInfo.from_dict(stopped_dict), stopped)
 
                 running = client.get_sandbox("job-0000000000000002")
                 self.assertIsNone(running.last_snapshot)
-                self.assertNotIn("last_snapshot", running.to_dict())
+                self.assertNotIn("last_snapshot_id", running.to_dict())
                 self.assertEqual(SandboxInfo.from_dict(running.to_dict()), running)
 
                 kv_stopped = client.get_sandbox("job-0000000000000003")
@@ -163,10 +163,10 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             SandboxInfo.from_dict(
-                {"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": "not-snap"}
+                {"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot_id": "not-snap"}
             )
         with self.assertRaises(ValueError):
-            SandboxInfo.from_dict({"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": 123})
+            SandboxInfo.from_dict({"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot_id": 123})
 
     def test_delete_snapshot_success_tenant_id_and_404(self) -> None:
         snap_a = format_opaque_id_u64(ID_PREFIX_SNAP, 10)

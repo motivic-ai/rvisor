@@ -314,20 +314,22 @@ class DeleteWorkflowResponse:
     """Response payload for `DELETE /v1/workflows/<name>`."""
 
     deleted: bool
-    tenant_id: int
-    name: str
-    cancelled_runs: int
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteWorkflowResponse:
         if not isinstance(data, Mapping):
             raise TransportError("expected JSON object for DeleteWorkflowResponse")
-        return cls(
-            deleted=bool(data["deleted"]),
-            tenant_id=int(data["tenant_id"]),
-            name=str(data["name"]),
-            cancelled_runs=int(data["cancelled_runs"]),
-        )
+        deleted = data.get("deleted")
+        if not isinstance(deleted, bool):
+            raise ValueError("delete workflow response missing boolean 'deleted'")
+        raw_id = data.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("delete workflow response missing 'id'")
+        return cls(deleted=deleted, id=raw_id.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "id": self.id}
 
 
 @dataclass(frozen=True)

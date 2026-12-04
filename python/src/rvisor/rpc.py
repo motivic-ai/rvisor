@@ -367,5 +367,5 @@ def _info_from_record(r: edge.SandboxRecord) -> SandboxInfo:
             "exit_count": max(1, r.exit_count),
         }
     if any(r.last_snapshot):
-        data["last_snapshot"] = r.last_snapshot.hex()
+        data["last_snapshot_id"] = r.last_snapshot.hex()
     return SandboxInfo.from_dict(data)

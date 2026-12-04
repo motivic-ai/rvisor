@@ -405,12 +405,12 @@ class _FakeTunnelApiServer:
                 if method == "DELETE":
                     existing = self.tunnels.get(key)
                     if existing is None:
-                        return 200, "OK", {"removed": False}
+                        return 404, "Not Found", {"error": "not_found", "message": f"tunnel on port {port} not found"}
                     req_tid = qs.get("tunnel_id", [None])[0]
                     if req_tid is not None and existing["tunnel_id"] != req_tid:
-                        return 200, "OK", {"removed": False}
+                        return 404, "Not Found", {"error": "not_found", "message": f"tunnel on port {port} not found"}
                     del self.tunnels[key]
-                    return 200, "OK", {"removed": True}
+                    return 200, "OK", {"deleted": True, "id": existing["tunnel_id"]}
 
             if method == "POST" and len(parts) == 4 and parts[3] == "rotate":
                 if self.rotate_override_status is not None:
@@ -763,9 +763,11 @@ class TunnelSdkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TunnelList.from_dict({"tunnels": "not-a-list"})
         with self.assertRaises(ValueError):
-            DeleteTunnelResponse.from_dict({"removed": "true"})
+            DeleteTunnelResponse.from_dict({"deleted": "true", "id": "tunnel-00000000000000000001"})
         with self.assertRaises(ValueError):
-            DeleteTunnelResponse.from_dict({"removed": 1})
+            DeleteTunnelResponse.from_dict({"deleted": 1, "id": "tunnel-00000000000000000001"})
+        with self.assertRaises(ValueError):
+            DeleteTunnelResponse.from_dict({"deleted": True})
         with self.assertRaises(ValueError):
             TunnelCurrent.from_dict({"tunnel_id": "short", "auth": "token"})
         with self.assertRaises(ValueError):

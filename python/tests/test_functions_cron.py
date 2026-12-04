@@ -413,9 +413,12 @@ class _MockFunctionsCronServer:
                         self._send_json(200, {"triggers": items})
                         return
                     if path.startswith("/v1/triggers/cron/"):
-                        name = path.removeprefix("/v1/triggers/cron/")
+                        cron_id = path.removeprefix("/v1/triggers/cron/")
                         tid = qtid or 1
-                        rec = parent.triggers.get((tid, name))
+                        rec = next(
+                            (v for (t, _), v in parent.triggers.items() if t == tid and v["id"] == cron_id),
+                            None,
+                        )
                         if rec is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
                             return
@@ -521,9 +524,12 @@ class _MockFunctionsCronServer:
                         self._send_json(200, public_entry(entry))
                         return
                     if path.startswith("/v1/triggers/cron/"):
-                        name = path.removeprefix("/v1/triggers/cron/")
+                        cron_id = path.removeprefix("/v1/triggers/cron/")
                         tid = qtid or 1
-                        rec = parent.triggers.get((tid, name))
+                        rec = next(
+                            (v for (t, _), v in parent.triggers.items() if t == tid and v["id"] == cron_id),
+                            None,
+                        )
                         if rec is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
                             return
@@ -588,15 +594,20 @@ class _MockFunctionsCronServer:
                         if parent.functions.pop((tid, name), None) is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
                             return
-                        self._send_json(200, {"deleted": True, "name": name})
+                        self._send_json(200, {"deleted": True, "id": name})
                         return
                     if path.startswith("/v1/triggers/cron/"):
-                        name = path.removeprefix("/v1/triggers/cron/")
+                        cron_id = path.removeprefix("/v1/triggers/cron/")
                         tid = qtid or 1
-                        if parent.triggers.pop((tid, name), None) is None:
+                        match_key = next(
+                            (k for k, v in parent.triggers.items() if k[0] == tid and v["id"] == cron_id),
+                            None,
+                        )
+                        if match_key is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
                             return
-                        self._send_json(200, {"deleted": True, "name": name})
+                        parent.triggers.pop(match_key, None)
+                        self._send_json(200, {"deleted": True, "id": cron_id})
                         return
                 self._send_json(404, {"error": "not_found", "message": "unknown route"})
 
@@ -872,15 +883,15 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     {"deleted": bad_deleted, "name": "infer", "revision": 2}
                 )
             with self.assertRaises(ValueError):
-                DeleteFunctionPoolResponse.from_dict({"deleted": bad_deleted, "name": "infer"})
+                DeleteFunctionPoolResponse.from_dict({"deleted": bad_deleted, "id": "infer"})
         with self.assertRaises(ValueError):
             RetireFunctionRevisionResponse.from_dict({"name": "infer", "revision": 2})
         with self.assertRaises(ValueError):
-            DeleteFunctionPoolResponse.from_dict({"name": "infer"})
+            DeleteFunctionPoolResponse.from_dict({"id": "infer"})
         with self.assertRaises(ValueError):
             RetireFunctionRevisionResponse.from_dict({"deleted": True, "name": 123, "revision": 2})
         with self.assertRaises(ValueError):
-            DeleteFunctionPoolResponse.from_dict({"deleted": True, "name": 123})
+            DeleteFunctionPoolResponse.from_dict({"deleted": True, "id": 123})
 
     def test_conflict_current_revision_parser_ascii_boundary_and_u64_bounds(self) -> None:
         parse = Client._extract_conflict_current_revision
@@ -1096,7 +1107,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 deleted = client.delete_function("infer")
                 self.assertIsInstance(deleted, DeleteFunctionPoolResponse)
                 self.assertTrue(deleted.deleted)
-                self.assertEqual(deleted.name, "infer")
+                self.assertEqual(deleted.id, "infer")
 
                 with self.assertRaises(NotFoundError):
                     client.get_function("infer")
@@ -1142,7 +1153,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 self.assertEqual(client.list_internal_cron_triggers(), trig_list)
 
                 patched_trig = client.update_cron_trigger(
-                    "nightly-backup",
+                    trig.id,
                     expr="*/15 * * * *",
                     target_function=None,
                     target_image="ghcr.io/rvisor/backup:v2",
@@ -1158,11 +1169,12 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 self.assertFalse(patched_trig.enabled)
                 self.assertIsNone(patched_trig.next_firing_unix_ms)
 
-                del_trig = client.delete_cron_trigger("nightly-backup")
+                del_trig = client.delete_cron_trigger(trig.id)
                 self.assertIsInstance(del_trig, DeleteCronTriggerResponse)
                 self.assertTrue(del_trig.deleted)
+                self.assertEqual(del_trig.id, trig.id)
                 with self.assertRaises(NotFoundError):
-                    client.get_cron_trigger("nightly-backup")
+                    client.get_cron_trigger(trig.id)
             finally:
                 client.close()
 
@@ -1387,9 +1399,9 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     with self.assertRaises(ApiError) as ctx:
                         client.create_cron_trigger("py-nightly", "0 3 * * *", target_function="py-infer")
                     self.assertEqual(ctx.exception.status, 409)
-                    disabled = client.update_cron_trigger("py-nightly", enabled=False)
-                    self.assertIsNone(disabled.next_firing_unix_sec)
-                    self.assertTrue(client.delete_cron_trigger("py-nightly").deleted)
+                    disabled = client.update_cron_trigger(trig.id, enabled=False)
+                    self.assertIsNone(disabled.next_firing_unix_ms)
+                    self.assertTrue(client.delete_cron_trigger(trig.id).deleted)
                 finally:
                     client.close()
             finally:

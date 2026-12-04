@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.parse
 from typing import Any
 
 from .client import Client
@@ -196,16 +197,27 @@ class AdminClient(Client):
         return [WorkerInfo.from_dict(item) for item in items]
 
     # ------------------------------------------------------------------
-    # Aliases (`/internal/v1/aliases*`)
+    # Aliases (`/v1/aliases` & `/internal/v1/aliases*`)
     # ------------------------------------------------------------------
 
     def list_aliases(self) -> AliasListResponse:
-        """List alias bindings (`GET /internal/v1/aliases`)."""
-        resp = self._internal_request("GET", "/internal/v1/aliases")
+        """List alias bindings for the caller's tenant (`GET /v1/aliases`)."""
+        resp = self._request("GET", "/v1/aliases")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/aliases")
+        return AliasListResponse.from_dict(parsed)
+
+    def lookup_alias(self, network_id: int, alias: str) -> AliasBinding:
+        """Resolve one alias on a tenant network (`GET /internal/v1/aliases?network_id=...&alias=...`)."""
+        nid = self._validate_u64(network_id, "network_id")
+        seg = validate_path_segment(alias, "alias")
+        q = urllib.parse.urlencode({"network_id": str(nid), "alias": seg})
+        resp = self._internal_request("GET", f"/internal/v1/aliases?{q}")
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /internal/v1/aliases")
-        return AliasListResponse.from_dict(parsed)
+        return AliasBinding.from_dict(parsed)
 
     def get_alias(self, alias: str) -> AliasBinding:
         """Inspect one alias binding (`GET /internal/v1/aliases/<alias>`)."""
@@ -501,19 +513,68 @@ class AdminClient(Client):
             "cert_chain_pem": pem_val,
             "private_key": key_val,
         }
-        if host_val is not None:
-            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
-        if wildcard_val:
-            payload["is_wildcard"] = True
-        if tid_val is not None:
-            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
         if exp_val is not None:
             payload["expires_at_unix_ms"] = self._validate_u64(exp_val, "expires_at_unix_ms")
+
+        if wildcard_val:
+            resp = self._internal_request(
+                "POST",
+                "/internal/v1/ingress/wildcard-certs",
+                json_body=payload,
+                idempotent=False,
+            )
+            parsed = self._try_parse_json(resp)
+            if not isinstance(parsed, dict):
+                raise TransportError(
+                    "expected JSON object from POST /internal/v1/ingress/wildcard-certs"
+                )
+            return CertificateMetadata.from_dict(parsed)
+
+        if host_val is not None:
+            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
+        if tid_val is not None:
+            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
 
         resp = self._request("POST", "/v1/ingress/certs", json_body=payload, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/ingress/certs")
+        return CertificateMetadata.from_dict(parsed)
+
+    def store_wildcard_cert(
+        self,
+        cert_chain_pem: str,
+        private_key: str,
+        *,
+        expires_at_unix_ms: int | None = None,
+    ) -> CertificateMetadata:
+        """Store a platform wildcard TLS certificate (`POST /internal/v1/ingress/wildcard-certs`)."""
+        return self.store_cert(
+            cert_chain_pem,
+            private_key,
+            is_wildcard=True,
+            expires_at_unix_ms=expires_at_unix_ms,
+        )
+
+    def list_wildcard_certs(self) -> CertificateList:
+        """List stored platform wildcard TLS certificates (`GET /internal/v1/ingress/wildcard-certs`)."""
+        resp = self._internal_request("GET", "/internal/v1/ingress/wildcard-certs")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from GET /internal/v1/ingress/wildcard-certs"
+            )
+        return CertificateList.from_dict(parsed, default_tenant_id=0)
+
+    def get_wildcard_cert(self, cert_id: str) -> CertificateMetadata:
+        """Fetch metadata for one platform wildcard TLS certificate (`GET /internal/v1/ingress/wildcard-certs/<cert_id>`)."""
+        cid = validate_cert_id(cert_id)
+        resp = self._internal_request("GET", f"/internal/v1/ingress/wildcard-certs/{cid}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from GET /internal/v1/ingress/wildcard-certs/<id>"
+            )
         return CertificateMetadata.from_dict(parsed)
 
     def list_certs(self, *, tenant_id: int | None = None) -> CertificateList:

@@ -647,7 +647,7 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     run2 = client_a.start_workflow_run("nightly-etl")
                     del_resp = client_a.delete_workflow("nightly-etl")
                     self.assertTrue(del_resp.deleted)
-                    self.assertEqual(del_resp.cancelled_runs, 1)
+                    self.assertEqual(del_resp.id, "nightly-etl")
 
                     hist = client_a.get_workflow_run("nightly-etl", run2.run_id)
                     self.assertEqual(hist.status, WorkflowRunRecordStatus.CANCELLED)

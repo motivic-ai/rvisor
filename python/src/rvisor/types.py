@@ -19,6 +19,7 @@ AuthModeLiteral = Literal["public", "token"]
 
 from .ids import (
     ID_PREFIX_CERT,
+    ID_PREFIX_CRON,
     ID_PREFIX_SNAP,
     ID_PREFIX_TUNNEL,
     parse_job_id,
@@ -240,6 +241,13 @@ def validate_cert_id(cert_id: str, label: str = "cert_id") -> str:
     if not isinstance(cert_id, str):
         raise ValueError(f"invalid {label} {cert_id!r} (expected cert-* string)")
     return validate_opaque_id(ID_PREFIX_CERT, cert_id)
+
+
+def validate_cron_id(trigger_id: str, label: str = "trigger_id") -> str:
+    """Validate an opaque `cron-*` cron trigger ID."""
+    if not isinstance(trigger_id, str):
+        raise ValueError(f"invalid {label} {trigger_id!r} (expected cron-* string)")
+    return validate_opaque_id(ID_PREFIX_CRON, trigger_id)
 
 
 def parse_kv_lines(text: str) -> dict[str, str]:
@@ -776,24 +784,24 @@ class SandboxInfo:
                 exit_count=int(data.get("exit_count", 1)),
             )
 
-        raw_last_snapshot = data.get("last_snapshot")
+        raw_last_snapshot = data.get("last_snapshot_id")
         if raw_last_snapshot is None:
             last_snapshot: str | None = None
         elif not isinstance(raw_last_snapshot, str):
             raise ValueError(
-                f"invalid last_snapshot {raw_last_snapshot!r} (expected snap-* string)"
+                f"invalid last_snapshot_id {raw_last_snapshot!r} (expected snap-* string)"
             )
         elif not raw_last_snapshot.strip():
             last_snapshot = None
         else:
             trimmed_snap = raw_last_snapshot.strip()
             if trimmed_snap.startswith(ID_PREFIX_SNAP):
-                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot")
+                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot_id")
             elif len(trimmed_snap) == 64:
                 # Bridge for untouched rpc.py::_info_from_record until #3085 merges.
-                last_snapshot = validate_digest(trimmed_snap, "last_snapshot")
+                last_snapshot = validate_digest(trimmed_snap, "last_snapshot_id")
             else:
-                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot")
+                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot_id")
 
         return cls(
             job_id=job_id,
@@ -853,7 +861,7 @@ class SandboxInfo:
         if self.region is not None:
             out["region"] = self.region
         if self.last_snapshot is not None:
-            out["last_snapshot"] = self.last_snapshot
+            out["last_snapshot_id"] = self.last_snapshot
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out
@@ -1393,23 +1401,19 @@ class DeleteAliasResponse:
     """Response from `DELETE /v1/aliases/<alias>`."""
 
     deleted: bool
-    alias: str
-    tenant_id: int
-    job_id: str
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteAliasResponse:
-        alias = _opt_str(data, "alias")
-        jid = _opt_str(data, "job_id")
-        if not alias or not jid:
-            raise ValueError("delete alias response missing 'alias' or 'job_id'")
-        tid = _opt_int(data, "tenant_id")
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for delete alias response")
         return cls(
-            deleted=bool(_opt_bool(data, "deleted")),
-            alias=alias,
-            tenant_id=1 if tid is None else tid,
-            job_id=validate_job_id(jid),
+            deleted=_strict_bool(data, "deleted"),
+            id=_strict_str(data, "id", non_empty=True),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "id": self.id}
 
 
 @dataclass(frozen=True)
@@ -1585,17 +1589,19 @@ class DeleteIngressRouteResponse:
     """Response from `DELETE /v1/ingress/routes?host=<hostname>`."""
 
     deleted: bool
-    hostname: str
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteIngressRouteResponse:
-        host = _opt_str(data, "hostname")
-        if not host:
-            raise ValueError("delete ingress route response missing 'hostname'")
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for delete ingress route response")
         return cls(
-            deleted=bool(_opt_bool(data, "deleted")),
-            hostname=host,
+            deleted=_strict_bool(data, "deleted"),
+            id=_strict_str(data, "id", non_empty=True),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "id": self.id}
 
 
 @dataclass(frozen=True)
@@ -1770,18 +1776,20 @@ class ServiceTokenList:
 class RevokedServiceToken:
     """Response from `DELETE /v1/services/<id>/tokens/<tid>` or `/v1/service-tokens/<tid>`."""
 
-    revoked: bool
-    token_id: str
+    deleted: bool
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RevokedServiceToken:
-        token_id = _opt_str(data, "token_id")
-        if not token_id:
-            raise ValueError("revoked service token response missing 'token_id'")
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for revoked service token response")
         return cls(
-            revoked=bool(_opt_bool(data, "revoked")),
-            token_id=token_id,
+            deleted=_strict_bool(data, "deleted"),
+            id=_strict_str(data, "id", non_empty=True),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "id": self.id}
 
 
 def validate_ingress_segment(value: str, field_name: str = "segment") -> str:
@@ -1915,13 +1923,18 @@ class CertificateList:
     certificates: tuple[CertificateMetadata, ...]
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> CertificateList:
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        default_tenant_id: int = 1,
+    ) -> CertificateList:
         raw_items = data.get("certificates")
         if not isinstance(raw_items, list):
             raise ValueError("certificate list response missing 'certificates' array")
         tid = _opt_int(data, "tenant_id")
         return cls(
-            tenant_id=1 if tid is None else tid,
+            tenant_id=default_tenant_id if tid is None else tid,
             certificates=tuple(CertificateMetadata.from_dict(item) for item in raw_items),
         )
 
@@ -2404,7 +2417,7 @@ class DeleteFunctionPoolResponse:
     """Response from `DELETE /v1/functions/<name>`."""
 
     deleted: bool
-    name: str
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteFunctionPoolResponse:
@@ -2412,11 +2425,11 @@ class DeleteFunctionPoolResponse:
             raise ValueError("expected JSON object for delete function pool response")
         return cls(
             deleted=_strict_bool(data, "deleted"),
-            name=_strict_str(data, "name", non_empty=True),
+            id=_strict_str(data, "id", non_empty=True),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"deleted": self.deleted, "name": self.name}
+        return {"deleted": self.deleted, "id": self.id}
 
 
 # ---------------------------------------------------------------------------
@@ -2529,20 +2542,22 @@ class CronTriggerList:
 
 @dataclass(frozen=True)
 class DeleteCronTriggerResponse:
-    """Response from `DELETE /v1/triggers/cron/<name>`."""
+    """Response from `DELETE /v1/triggers/cron/<id>`."""
 
     deleted: bool
-    name: str
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteCronTriggerResponse:
-        name = _opt_str(data, "name")
-        if not name:
-            raise ValueError("delete cron trigger response missing 'name'")
-        return cls(deleted=bool(_opt_bool(data, "deleted")), name=name)
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for delete cron trigger response")
+        return cls(
+            deleted=_strict_bool(data, "deleted"),
+            id=_strict_str(data, "id", non_empty=True),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"deleted": self.deleted, "name": self.name}
+        return {"deleted": self.deleted, "id": self.id}
 
 
 # ---------------------------------------------------------------------------
@@ -2741,13 +2756,17 @@ class TunnelList:
 class DeleteTunnelResponse:
     """Response from `DELETE /v1/sandboxes/<id>/tunnels/<port>`."""
 
-    removed: bool
+    deleted: bool
+    id: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteTunnelResponse:
         if not isinstance(data, Mapping):
             raise ValueError("expected JSON object for delete tunnel response")
-        return cls(removed=_strict_bool(data, "removed"))
+        return cls(
+            deleted=_strict_bool(data, "deleted"),
+            id=_strict_str(data, "id", non_empty=True),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"removed": self.removed}
+        return {"deleted": self.deleted, "id": self.id}

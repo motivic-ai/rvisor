@@ -645,7 +645,7 @@ class _MockControlPlane:
                             "control_endpoint": f"sim://worker-1/{jid}",
                             "tier": payload.get("tier", "on-demand"),
                             "preemption_outcome": payload.get("preemption_outcome", "move"),
-                            "last_snapshot": snap_id,
+                            "last_snapshot_id": snap_id,
                             "vcpus": vcpus,
                             "ram_mib": ram_mib,
                         }
@@ -692,7 +692,7 @@ class _MockControlPlane:
                             sb["attempt"] = sb.get("attempt", 1) + 1
                             sb.pop("exit", None)
                             if payload.get("snapshot_id"):
-                                sb["last_snapshot"] = payload["snapshot_id"]
+                                sb["last_snapshot_id"] = payload["snapshot_id"]
                             if req_id:
                                 parent.idempotency[req_id] = jid
                         self._send_json(200, dict(sb), force_close=force_close)
@@ -744,7 +744,7 @@ class _MockControlPlane:
                         snap_mode = payload.get("mode", "fork")
                         with parent._lock:
                             if sb["state"] == "stopped" and snap_mode == "stop":
-                                snap_id = sb.get("last_snapshot")
+                                snap_id = sb.get("last_snapshot_id")
                                 if not snap_id or snap_id not in parent.snapshots:
                                     self._send_json(
                                         409,
@@ -759,7 +759,7 @@ class _MockControlPlane:
                                 n = parent._next_snap
                                 parent._next_snap += 1
                                 snap_id = format_opaque_id_u64(ID_PREFIX_SNAP, n)
-                                sb["last_snapshot"] = snap_id
+                                sb["last_snapshot_id"] = snap_id
                                 parent.snapshots[snap_id] = jid
                                 if snap_mode == "stop":
                                     sb["state"] = "stopped"
@@ -1151,12 +1151,7 @@ class _MockControlPlane:
                         return
                     self._send_json(
                         200,
-                        {
-                            "deleted": True,
-                            "alias": removed["alias"],
-                            "tenant_id": removed["tenant_id"],
-                            "job_id": removed["job_id"],
-                        },
+                        {"deleted": True, "id": removed["alias"]},
                         force_close=force_close,
                     )
                     return
@@ -1174,7 +1169,7 @@ class _MockControlPlane:
                         return
                     self._send_json(
                         200,
-                        {"deleted": True, "hostname": host},
+                        {"deleted": True, "id": host},
                         force_close=force_close,
                     )
                     return
@@ -1186,7 +1181,7 @@ class _MockControlPlane:
                     if removed is None:
                         self._send_json(404, {"error": "not_found", "message": "service token not found"})
                         return
-                    self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
+                    self._send_json(200, {"deleted": True, "id": tok_id}, force_close=force_close)
                     return
                 if path.startswith("/v1/services/") and "/tokens/" in path:
                     rest = path.removeprefix("/v1/services/")
@@ -1197,7 +1192,7 @@ class _MockControlPlane:
                     if removed is None:
                         self._send_json(404, {"error": "not_found", "message": "service token not found"})
                         return
-                    self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
+                    self._send_json(200, {"deleted": True, "id": tok_id}, force_close=force_close)
                     return
                 if path.startswith("/v1/sandboxes/"):
                     jid = path.removeprefix("/v1/sandboxes/")

@@ -149,7 +149,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                 ws_revoked = adm.revoke_workspace_service_token(
                     ws_issued.token_id, tenant_id=1
                 )
-                if not ws_revoked.revoked or ws_revoked.token_id != ws_issued.token_id:
+                if not ws_revoked.deleted or ws_revoked.id != ws_issued.token_id:
                     raise AssertionError(f"unexpected workspace token revoke response: {ws_revoked}")
                 ws_after = {t.token_id for t in adm.list_workspace_service_tokens(tenant_id=1).tokens}
                 if ws_issued.token_id in ws_after:
@@ -192,7 +192,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                 svc_revoked = adm.revoke_service_token(
                     svc_id, svc_issued.token_id, tenant_id=1
                 )
-                if not svc_revoked.revoked or svc_revoked.token_id != svc_issued.token_id:
+                if not svc_revoked.deleted or svc_revoked.id != svc_issued.token_id:
                     raise AssertionError(f"unexpected service token revoke response: {svc_revoked}")
                 svc_after = {
                     t.token_id for t in adm.list_service_tokens(svc_id, tenant_id=1).tokens
@@ -269,18 +269,17 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                 if key_sentinel in raw_text:
                     raise AssertionError("private key material leaked in raw GET /v1/ingress/certs JSON")
 
-                wc_meta = adm.store_cert(
+                wc_meta = adm.store_wildcard_cert(
                     cert_pem,
                     key_pem,
-                    is_wildcard=True,
                     expires_at_unix_ms=expires_ms,
                 )
                 wc_cert_id = wc_meta.cert_id
                 if not wc_cert_id.startswith("cert-") or wc_meta.tenant_id != 0 or not wc_meta.is_wildcard:
                     raise AssertionError(f"unexpected wildcard cert metadata: {wc_meta}")
-                wc_got = adm.get_cert(wc_cert_id, tenant_id=0)
+                wc_got = adm.get_wildcard_cert(wc_cert_id)
                 if wc_got.cert_id != wc_cert_id or not wc_got.is_wildcard:
-                    raise AssertionError(f"wildcard get_cert mismatch: {wc_got}")
+                    raise AssertionError(f"wildcard get_wildcard_cert mismatch: {wc_got}")
 
                 try:
                     adm.get_cert("cert-000000000000000zzzzz")
@@ -420,7 +419,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
 
             # Tenant key cannot store a platform wildcard cert (admin-only -> 403).
             try:
-                client_a.store_cert(cert_pem, key_pem, is_wildcard=True)
+                client_a.store_wildcard_cert(cert_pem, key_pem)
             except rvisor.ApiError as exc:
                 if exc.status != 403:
                     raise AssertionError(

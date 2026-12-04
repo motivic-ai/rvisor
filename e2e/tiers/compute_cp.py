@@ -128,7 +128,7 @@ def run_compute_control_plane_cases(
 
                 deleted = client.delete_function(fn_name)
                 deleted_ok = True
-                if not deleted.deleted or deleted.name != fn_name:
+                if not deleted.deleted or deleted.id != fn_name:
                     raise AssertionError(f"unexpected delete_function response: {deleted}")
 
                 try:
@@ -312,7 +312,7 @@ def run_compute_control_plane_cases(
 
                     deleted = tenant_client.delete_function(fn_name)
                     deleted_ok = True
-                    if not deleted.deleted or deleted.name != fn_name:
+                    if not deleted.deleted or deleted.id != fn_name:
                         raise AssertionError(f"unexpected delete_function response: {deleted}")
 
                     try:
@@ -402,7 +402,8 @@ def run_compute_control_plane_cases(
                 ):
                     raise AssertionError(f"unexpected created cron trigger: {created}")
 
-                fetched = client.get_cron_trigger(cron_name)
+                cron_id = created.id
+                fetched = client.get_cron_trigger(cron_id)
                 if fetched != created:
                     raise AssertionError(f"get_cron_trigger mismatch: {fetched} != {created}")
 
@@ -410,12 +411,12 @@ def run_compute_control_plane_cases(
                 if cron_name not in {t.name for t in listed.triggers}:
                     raise AssertionError(f"{cron_name} missing from GET /v1/triggers/cron")
 
-                paused = client.update_cron_trigger(cron_name, enabled=False)
+                paused = client.update_cron_trigger(cron_id, enabled=False)
                 if paused.enabled is not False or paused.next_firing_unix_ms is not None:
                     raise AssertionError(f"expected paused cron trigger, got: {paused}")
 
                 resumed = client.update_cron_trigger(
-                    cron_name,
+                    cron_id,
                     enabled=True,
                     expr="*/10 * * * *",
                 )
@@ -439,20 +440,20 @@ def run_compute_control_plane_cases(
                         )
                     internal_note = "internal=ok"
 
-                deleted = client.delete_cron_trigger(cron_name)
+                deleted = client.delete_cron_trigger(cron_id)
                 deleted_ok = True
-                if not deleted.deleted or deleted.name != cron_name:
+                if not deleted.deleted or deleted.id != cron_id:
                     raise AssertionError(f"unexpected delete_cron_trigger response: {deleted}")
 
                 try:
-                    client.get_cron_trigger(cron_name)
+                    client.get_cron_trigger(cron_id)
                 except rvisor.ApiError as exc:
                     if exc.status != 404:
                         raise AssertionError(
                             f"expected 404 after delete_cron_trigger, got {exc.status}"
                         )
                 else:
-                    raise AssertionError(f"deleted cron trigger {cron_name} still resolved on GET")
+                    raise AssertionError(f"deleted cron trigger {cron_id} still resolved on GET")
 
                 return (
                     f"name={cron_name}, schedule_id={created.schedule_id}, "
@@ -461,19 +462,20 @@ def run_compute_control_plane_cases(
             finally:
                 if created_ok and not deleted_ok:
                     try:
-                        client.delete_cron_trigger(cron_name)
+                        client.delete_cron_trigger(created.id)
                     except rvisor.RvisorError:
                         pass
 
     def case_version_endpoint_and_binary_version_header() -> str:
-        status, headers, body = _http_request(api_url, "GET", "/v1/version")
+        internal_url = os.environ.get("RVISOR_INTERNAL_URL") or api_url
+        status, headers, body = _http_request(internal_url, "GET", "/internal/v1/version")
         if status == 404:
             raise UnsupportedOperationError(
                 501,
-                "control plane does not implement /v1/version (HTTP 404)",
+                "control plane does not implement /internal/v1/version (HTTP 404)",
             )
         if status != 200:
-            raise AssertionError(f"GET /v1/version expected 200, got {status}: {body}")
+            raise AssertionError(f"GET /internal/v1/version expected 200, got {status}: {body}")
         hdr_ver = headers.get("x-rvisor-binary-version")
         if hdr_ver != _BINARY_VERSION:
             raise AssertionError(
@@ -481,10 +483,10 @@ def run_compute_control_plane_cases(
             )
         data = json.loads(body)
         if data.get("binary_version") != 1:
-            raise AssertionError(f"/v1/version binary_version expected 1, got {data!r}")
+            raise AssertionError(f"/internal/v1/version binary_version expected 1, got {data!r}")
         tag_val = data.get("binary_version_tag") or data.get("version_tag")
         if tag_val != _BINARY_VERSION:
-            raise AssertionError(f"/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
+            raise AssertionError(f"/internal/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
 
         hz_status, hz_headers, _ = _http_request(api_url, "GET", "/healthz", accept="text/plain")
         if hz_status != 200 or hz_headers.get("x-rvisor-binary-version") != _BINARY_VERSION:

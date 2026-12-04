@@ -53,7 +53,7 @@ Tiers:
                 `--local-stack` (sim or `--worker real --shell`) or a running stack (`--client-env` /
                 `--api-url` + `--api-key-file` + `--spec-digest`): measures time to first prompt, runs a
                 command (`echo` in sim, `cat /etc/os-release` in Ubuntu), verifies `exit 7` propagates,
-                verifies ephemeral cleanup (no live sandbox left) and `GET /v1/sandboxes/<id>/output`,
+                verifies ephemeral cleanup (no live sandbox left) and `GET /v1/sandboxes/<id>/logs`,
                 and emits `shell_summary=<json>`.
 """
 
