@@ -607,11 +607,13 @@ def submit(n, decision, cpu=250, memory=256, *, gpu_kind=None, spec_digest=None)
     request = secrets.token_hex(16)
     name = f"create-{n}"
     argv = [cli, "--url", api_url, "create", "--request-id", request, "--no-wait",
-            "--spec-digest", spec_digest or spec, "--cpu-millis", cpu, "--memory-mib", memory]
+            "--spec-digest", spec_digest or spec]
     if gpu_kind is not None:
-        # Setting --gpu populates JobSchedulingConstraints, whose defaults (125 mCPU / 256 MiB)
-        # overwrite --cpu-millis and --memory-mib in the API unless --vcpus and --ram-mib are set.
+        # --gpu populates JobSchedulingConstraints, which cannot be combined with legacy
+        # --cpu-millis/--memory-mib; pass --vcpus/--ram-mib so constraints carry the limits.
         argv.extend(["--vcpus", f"{cpu / 1000:g}", "--ram-mib", memory, "--gpu", gpu_kind])
+    else:
+        argv.extend(["--cpu-millis", cpu, "--memory-mib", memory])
     command(name, argv)
     job = re.search(r"^job_id: (job-[0-9a-z]{16})$", contents(name+".stdout"), re.M)
     if not job:
