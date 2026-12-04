@@ -80,6 +80,9 @@ pub(crate) fn read_http_request<R: Read>(
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find_crlf_crlf(&buf) {
+                    if pos > max_header_bytes {
+                        return Err(HttpParseError::BadRequest("headers too large"));
+                    }
                     break pos;
                 }
                 if buf.len() > max_header_bytes {
@@ -112,19 +115,39 @@ pub(crate) fn read_http_request<R: Read>(
         .to_owned();
 
     let mut headers = BTreeMap::new();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            let trimmed = val.trim();
-            if key == "content-length" {
-                content_length = trimmed
-                    .parse::<usize>()
-                    .map_err(|_| HttpParseError::BadRequest("invalid content-length"))?;
-            }
-            headers.insert(key, trimmed.to_owned());
+        if line.is_empty() {
+            continue;
         }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(HttpParseError::BadRequest("malformed header line"));
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let trimmed = val.trim();
+        if key == "transfer-encoding" {
+            return Err(HttpParseError::BadRequest(
+                "transfer-encoding not supported",
+            ));
+        }
+        if key == "content-length" {
+            if content_length.is_some() {
+                return Err(HttpParseError::BadRequest("duplicate content-length"));
+            }
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpParseError::BadRequest("invalid content-length"));
+            }
+            let parsed = trimmed
+                .parse::<usize>()
+                .map_err(|_| HttpParseError::BadRequest("invalid content-length"))?;
+            content_length = Some(parsed);
+        }
+        if key == "authorization" && headers.contains_key("authorization") {
+            return Err(HttpParseError::BadRequest("duplicate authorization header"));
+        }
+        headers.insert(key, trimmed.to_owned());
     }
+    let content_length = content_length.unwrap_or(0);
 
     if content_length > max_body_bytes {
         return Err(HttpParseError::PayloadTooLarge);

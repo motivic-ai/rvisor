@@ -652,3 +652,125 @@ fn daemon_wires_region_blackout_and_rollout_controller_end_to_end() {
     handle.shutdown();
     let _ = handle.join().unwrap();
 }
+
+#[test]
+fn server_http_parser_rejects_smuggling_and_oversized_headers() {
+    use crate::http_util::{HttpParseError, read_http_request};
+
+    // 1. Transfer-Encoding is rejected.
+    let mut te_req =
+        &b"POST /v1/shutdown HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
+    assert!(matches!(
+        read_http_request(&mut te_req, 4096, 4096),
+        Err(HttpParseError::BadRequest(
+            "transfer-encoding not supported"
+        ))
+    ));
+
+    // 2. Duplicate Content-Length is rejected.
+    let mut dup_cl =
+        &b"POST /v1/notices HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..];
+    assert!(matches!(
+        read_http_request(&mut dup_cl, 4096, 4096),
+        Err(HttpParseError::BadRequest("duplicate content-length"))
+    ));
+
+    // 3. Leading '+' in Content-Length is rejected.
+    let mut signed_cl = &b"POST /v1/notices HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}"[..];
+    assert!(matches!(
+        read_http_request(&mut signed_cl, 4096, 4096),
+        Err(HttpParseError::BadRequest("invalid content-length"))
+    ));
+
+    // 4. Duplicate Authorization header is rejected.
+    let mut dup_auth = &b"POST /v1/shutdown HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"[..];
+    assert!(matches!(
+        read_http_request(&mut dup_auth, 4096, 4096),
+        Err(HttpParseError::BadRequest("duplicate authorization header"))
+    ));
+
+    // 5. Header block exceeding max_header_bytes within the first read chunk is rejected.
+    let big_hdr = format!("GET /status HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "a".repeat(200));
+    let mut big_slice = big_hdr.as_bytes();
+    assert!(matches!(
+        read_http_request(&mut big_slice, 64, 4096),
+        Err(HttpParseError::BadRequest("headers too large"))
+    ));
+}
+
+#[test]
+fn mtls_startup_rejects_wrong_role_and_wrong_region_leaf_svid() {
+    let tmp = TempDir::new("mtls-startup-validate");
+    let now_s = now_unix_secs();
+    let authority = TwoLoopAuthority::new(
+        "cluster.local",
+        now_s,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("bootstrap svid authority");
+    let trust_store = authority.trust_bundle_store();
+
+    // 1. Wrong role (Worker instead of Autoscaler).
+    let worker_id =
+        SvidId::from_role("cluster.local", &SvidRole::worker("us-east-1", "w-1")).unwrap();
+    let worker_leaf = authority
+        .issue_leaf(&worker_id, now_s, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let wrong_role_paths = SvidPemPaths {
+        cert_chain: tmp.path.join("worker.crt"),
+        private_key: tmp.path.join("worker.key"),
+        trust_bundle: tmp.path.join("ca.crt"),
+        trust_domain: "cluster.local".to_owned(),
+    };
+    write_svid_pem_files(&wrong_role_paths, &worker_leaf, &trust_store.current()).unwrap();
+    let wrong_role_cfg = TlsCliConfig {
+        cert_path: wrong_role_paths.cert_chain,
+        key_path: wrong_role_paths.private_key,
+        ca_path: wrong_role_paths.trust_bundle,
+        trust_domain: "cluster.local".to_owned(),
+        region: "us-east-1".to_owned(),
+        reload_interval_secs: 0,
+    };
+    let err = super::mtls::build_mtls_runtime(&wrong_role_cfg)
+        .err()
+        .expect("wrong-role leaf must fail startup");
+    assert!(
+        err.to_string().contains("expected Autoscaler"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Wrong region (eu-west-1 instead of us-east-1).
+    let wrong_region_id =
+        SvidId::from_role("cluster.local", &SvidRole::autoscaler("eu-west-1", "as-1")).unwrap();
+    let wrong_region_leaf = authority
+        .issue_leaf(&wrong_region_id, now_s, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let wrong_region_paths = SvidPemPaths {
+        cert_chain: tmp.path.join("eu.crt"),
+        private_key: tmp.path.join("eu.key"),
+        trust_bundle: tmp.path.join("ca2.crt"),
+        trust_domain: "cluster.local".to_owned(),
+    };
+    write_svid_pem_files(
+        &wrong_region_paths,
+        &wrong_region_leaf,
+        &trust_store.current(),
+    )
+    .unwrap();
+    let wrong_region_cfg = TlsCliConfig {
+        cert_path: wrong_region_paths.cert_chain,
+        key_path: wrong_region_paths.private_key,
+        ca_path: wrong_region_paths.trust_bundle,
+        trust_domain: "cluster.local".to_owned(),
+        region: "us-east-1".to_owned(),
+        reload_interval_secs: 0,
+    };
+    let err = super::mtls::build_mtls_runtime(&wrong_region_cfg)
+        .err()
+        .expect("wrong-region leaf must fail startup");
+    assert!(
+        err.to_string().contains("does not match --tls-region"),
+        "unexpected error: {err}"
+    );
+}
