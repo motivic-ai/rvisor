@@ -12,7 +12,7 @@ docker build --platform linux/arm64 -t rvisor-dev:arm64 -f docker/dev.Dockerfile
 
 ## Run Flags
 
-Default G1 run flags used by `cargo xtask linux-test <crate>`:
+Default run flags used by `cargo xtask linux-test <crate>`:
 
 ```sh
 docker run --rm \
@@ -26,14 +26,14 @@ docker run --rm \
 
 Why these flags:
 
-- **No `--privileged` or extra capabilities are needed for G1.** Docker's default seccomp profile on Linux >= 4.8 allows `ptrace` (`PTRACE_TRACEME`, `PTRACE_SYSEMU`, `PTRACE_GETREGSET` for `NT_PRSTATUS`, `NT_PRFPREG`, and `NT_ARM_TLS`, `PTRACE_SEIZE`) and `process_vm_readv`.
+- **No `--privileged` or extra capabilities are needed for default test runs.** Docker's default seccomp profile on Linux >= 4.8 allows `ptrace` (`PTRACE_TRACEME`, `PTRACE_SYSEMU`, `PTRACE_GETREGSET` for `NT_PRSTATUS`, `NT_PRFPREG`, and `NT_ARM_TLS`, `PTRACE_SEIZE`) and `process_vm_readv`.
 - **Optional `--unconfined`:** Pass `--unconfined` to `cargo xtask linux-test` when testing features blocked by Docker's default seccomp profile (`unshare`, `personality(ADDR_NO_RANDOMIZE)`, or seccomp jails). This adds `--security-opt seccomp=unconfined`.
 - **Isolated target directory:** `CARGO_TARGET_DIR=/work/target/linux-arm64` keeps Linux artifacts separate from macOS host artifacts and separate per git worktree.
 - **No fixed names, ports, or host `/tmp` mounts:** Each invocation runs a fresh `--rm` container with isolated `/tmp`, PID, and network namespaces so parallel agents on one machine do not collide.
 
 ## Fixture Downloads
 
-`cargo xtask fixtures` downloads its pinned inputs with `curl` (in the image) and checks each one's SHA-256 before use. Without network in the container, seed the cache from the host: put the files at the paths below under the repository's `target/fixtures/`, with the names and digests pinned in `crates/xtask/src/main.rs`; a file whose digest matches is used and nothing is downloaded.
+`cargo xtask fixtures` downloads its pinned inputs with `curl` (in the image) and checks each one's SHA-256 before use. Without network in the container, seed the cache from the host: put the files at the paths below under the repository's `target/fixtures/`, with the names and digests pinned in `crates/xtask/src/`; a file whose digest matches is used and nothing is downloaded.
 
 - `downloads/<arch>-busybox-static-1.37.0-r15.apk` (`<arch>` is `aarch64` or `x86_64`)
 - `<arch>-linux-gnu/ubuntu-base.tar.gz` for `fixtures --ubuntu`
