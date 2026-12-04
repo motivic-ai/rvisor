@@ -15,6 +15,11 @@ use std::sync::Arc;
 
 use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootOptions, VolumeMountSpec};
 use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
+use rvisor_kernel_table::{Handle, RegisteredThread};
+use rvisor_kernel_task::NGROUPS_MAX;
 
 use crate::error::WardenError;
 use crate::rootfs::RvimExtentImageSource;
@@ -44,10 +49,287 @@ pub struct ResolvedColdBoot {
 pub struct SpecOptions {
     /// Working directory of the entry program, replacing the image's.
     pub cwd: Option<String>,
+    /// Guest user specification (`<uid|user>[:<gid|group>]`), overriding the image's `USER`.
+    pub user: Option<String>,
     /// Export the root as a new image when the guest exits with status 0.
     pub export_root: bool,
     /// Shared volumes to mount over the sandbox's pager session.
     pub volume_mounts: Vec<VolumeMountSpec>,
+}
+
+/// Resolved Linux credentials from a Dockerfile `USER` specification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedGuestUser {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+}
+
+const MAX_PASSWD_GROUP_BYTES: usize = 1024 * 1024;
+
+/// Resolve a Dockerfile `USER` specification (`<uid|user>[:<gid|group>]`) against
+/// `/etc/passwd` and `/etc/group` in the mounted guest `vfs`.
+pub fn resolve_guest_user(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    user_spec: &str,
+) -> Result<ResolvedGuestUser, WardenError> {
+    let passwd = read_vfs_text_file(vfs, thread, fs_ctx, b"/etc/passwd")?;
+    let group = read_vfs_text_file(vfs, thread, fs_ctx, b"/etc/group")?;
+    resolve_guest_user_from_files(user_spec, passwd.as_deref(), group.as_deref())
+}
+
+fn read_vfs_text_file(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    path: &[u8],
+) -> Result<Option<String>, WardenError> {
+    let fds = FdTable::new(4);
+    let fd = match vfs.open(thread, fs_ctx, &fds, path, OpenFlags::RDONLY, 0) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT | Errno::ENOTDIR) => return Ok(None),
+        Err(err) => {
+            return Err(WardenError::ImageResolve(format!(
+                "cannot open `{}` to resolve user: {err:?}",
+                String::from_utf8_lossy(path)
+            )));
+        }
+    };
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let res = loop {
+        match vfs.read(thread, &fds, fd, &mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if data.len().saturating_add(n) > MAX_PASSWD_GROUP_BYTES {
+                    break Err(WardenError::ImageResolve(format!(
+                        "`{}` exceeds {} byte limit",
+                        String::from_utf8_lossy(path),
+                        MAX_PASSWD_GROUP_BYTES
+                    )));
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            Err(err) => {
+                break Err(WardenError::ImageResolve(format!(
+                    "cannot read `{}` to resolve user: {err:?}",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+        }
+    };
+    let _ = vfs.close(thread, &fds, fd);
+    res?;
+    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+}
+
+/// Pure Dockerfile `USER` parser and resolver against optional `/etc/passwd` and
+/// `/etc/group` contents.
+pub fn resolve_guest_user_from_files(
+    user_spec: &str,
+    passwd: Option<&str>,
+    group: Option<&str>,
+) -> Result<ResolvedGuestUser, WardenError> {
+    if user_spec.is_empty() || user_spec.contains('\0') || user_spec.trim().is_empty() {
+        return Err(WardenError::ImageResolve(
+            "invalid user specification: empty or NUL byte".into(),
+        ));
+    }
+    let (user_part, group_part) = match user_spec.split_once(':') {
+        Some((u, g)) => {
+            if u.is_empty() || g.is_empty() || g.contains(':') {
+                return Err(WardenError::ImageResolve(format!(
+                    "invalid user specification `{user_spec}`"
+                )));
+            }
+            (u, Some(g))
+        }
+        None => (user_spec, None),
+    };
+
+    let parse_numeric = |s: &str, label: &str| -> Result<Option<u32>, WardenError> {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            let id = s.parse::<u32>().map_err(|_| {
+                WardenError::ImageResolve(format!("numeric {label} `{s}` out of range"))
+            })?;
+            if id == u32::MAX {
+                return Err(WardenError::ImageResolve(format!(
+                    "numeric {label} `{s}` is reserved (u32::MAX)"
+                )));
+            }
+            Ok(Some(id))
+        } else {
+            Ok(None)
+        }
+    };
+
+    let (uid, passwd_gid, matched_username) = match parse_numeric(user_part, "uid")? {
+        Some(uid) => {
+            if group_part.is_none() {
+                if let Some((name, gid)) = passwd.and_then(|p| find_passwd_by_uid(p, uid)) {
+                    (uid, gid, Some(name))
+                } else {
+                    (uid, 0, None)
+                }
+            } else {
+                (uid, 0, None)
+            }
+        }
+        None => {
+            let passwd_text = passwd.ok_or_else(|| {
+                WardenError::ImageResolve(format!(
+                    "cannot resolve username `{user_part}`: /etc/passwd is absent"
+                ))
+            })?;
+            let (uid, gid) = find_passwd_by_name(passwd_text, user_part).ok_or_else(|| {
+                WardenError::ImageResolve(format!("unknown username `{user_part}` in /etc/passwd"))
+            })?;
+            (uid, gid, Some(user_part))
+        }
+    };
+
+    let (gid, groups) = match group_part {
+        Some(g) => {
+            let gid = match parse_numeric(g, "gid")? {
+                Some(gid) => gid,
+                None => {
+                    let group_text = group.ok_or_else(|| {
+                        WardenError::ImageResolve(format!(
+                            "cannot resolve group `{g}`: /etc/group is absent"
+                        ))
+                    })?;
+                    find_group_by_name(group_text, g).ok_or_else(|| {
+                        WardenError::ImageResolve(format!("unknown group `{g}` in /etc/group"))
+                    })?
+                }
+            };
+            // Per Docker/OCI spec, an explicit `:group` clears supplementary groups.
+            (gid, Vec::new())
+        }
+        None => {
+            let groups = match (matched_username, group) {
+                (Some(name), Some(group_text)) => collect_supplementary_groups(group_text, name),
+                _ => Vec::new(),
+            };
+            (passwd_gid, groups)
+        }
+    };
+
+    Ok(ResolvedGuestUser { uid, gid, groups })
+}
+
+fn iter_colon_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+fn parse_valid_id(field: &str) -> Option<u32> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = field.parse::<u32>().ok()?;
+    (id != u32::MAX).then_some(id)
+}
+
+fn find_passwd_by_name(passwd: &str, username: &str) -> Option<(u32, u32)> {
+    for line in iter_colon_lines(passwd) {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(_pw) = fields.next() else {
+            continue;
+        };
+        let Some(uid_str) = fields.next() else {
+            continue;
+        };
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
+        if name == username {
+            let uid = parse_valid_id(uid_str)?;
+            let gid = parse_valid_id(gid_str)?;
+            return Some((uid, gid));
+        }
+    }
+    None
+}
+
+fn find_passwd_by_uid(passwd: &str, target_uid: u32) -> Option<(&str, u32)> {
+    for line in iter_colon_lines(passwd) {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(_pw) = fields.next() else {
+            continue;
+        };
+        let Some(uid_str) = fields.next() else {
+            continue;
+        };
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
+        if let Some(uid) = parse_valid_id(uid_str)
+            && uid == target_uid
+            && let Some(gid) = parse_valid_id(gid_str)
+        {
+            return Some((name, gid));
+        }
+    }
+    None
+}
+
+fn find_group_by_name(group: &str, groupname: &str) -> Option<u32> {
+    for line in iter_colon_lines(group) {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(_pw) = fields.next() else {
+            continue;
+        };
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
+        if name == groupname {
+            return parse_valid_id(gid_str);
+        }
+    }
+    None
+}
+
+fn collect_supplementary_groups(group: &str, username: &str) -> Vec<u32> {
+    let mut gids = Vec::new();
+    for line in iter_colon_lines(group) {
+        let mut fields = line.split(':');
+        let Some(_name) = fields.next() else {
+            continue;
+        };
+        let Some(_pw) = fields.next() else {
+            continue;
+        };
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
+        let Some(members) = fields.next() else {
+            continue;
+        };
+        if let Some(gid) = parse_valid_id(gid_str)
+            && members.split(',').any(|m| m == username)
+        {
+            gids.push(gid);
+        }
+    }
+    gids.sort_unstable();
+    gids.dedup();
+    if gids.len() > NGROUPS_MAX {
+        gids.truncate(NGROUPS_MAX);
+    }
+    gids
 }
 
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
@@ -66,13 +348,10 @@ pub fn resolve_cold_boot_from_store(
         net_policy,
         volume_mounts,
     } = spec.options;
-    let refused: Vec<&str> = [
-        (user.is_some(), "user"),
-        (!net_policy_enforced && net_policy.is_some(), "net_policy"),
-    ]
-    .into_iter()
-    .filter_map(|(set, name)| set.then_some(name))
-    .collect();
+    let refused: Vec<&str> = [(!net_policy_enforced && net_policy.is_some(), "net_policy")]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect();
     if !refused.is_empty() {
         return Err(WardenError::ImageResolve(format!(
             "cold-boot spec sets options this warden cannot apply: {}",
@@ -119,10 +398,17 @@ pub fn resolve_cold_boot_from_store(
             resolved
         }
     };
+    let effective_user = user.or_else(|| {
+        boot.rootfs
+            .as_ref()
+            .map(|r| r.reader().config().user.clone())
+            .filter(|u| !u.is_empty())
+    });
     Ok((
         boot,
         SpecOptions {
             cwd,
+            user: effective_user,
             export_root,
             volume_mounts,
         },
@@ -455,10 +741,7 @@ mod tests {
         else {
             panic!("a spec with options must be refused");
         };
-        assert!(
-            message.ends_with("cannot apply: user, net_policy"),
-            "{message}"
-        );
+        assert!(message.ends_with("cannot apply: net_policy"), "{message}");
     }
 
     #[test]
@@ -732,6 +1015,7 @@ mod tests {
             options,
             SpecOptions {
                 cwd: Some("/usr/bin".into()),
+                user: Some("0:0".into()),
                 export_root: true,
                 volume_mounts: Vec::new(),
             }
@@ -781,11 +1065,156 @@ mod tests {
             options: Default::default(),
         };
         let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
-        let (resolved_rel, _) = resolve_cold_boot_from_store(&store, &spec_rel_id, false).unwrap();
+        let (resolved_rel, opts_rel) =
+            resolve_cold_boot_from_store(&store, &spec_rel_id, false).unwrap();
         assert_eq!(resolved_rel.execfn, b"/usr/bin/app".to_vec());
         assert_eq!(
             resolved_rel.envp,
             vec![b"PATH=/usr/bin/app:bin".to_vec(), b"DUP=override".to_vec()]
         );
+        // ImageConfig::user fallback is carried into SpecOptions::user.
+        assert_eq!(opts_rel.user.as_deref(), Some("0:0"));
+    }
+
+    #[test]
+    fn resolve_guest_user_matrix() {
+        let passwd = "\
+# comment line
+malformed_line_without_colons
+root:x:0:0:root:/root:/bin/sh
+alice:x:1000:1000:Alice:/home/alice:/bin/sh\r
+bob:x:1001:2000:Bob:/home/bob:/bin/sh
+";
+        let group = "\
+# groups
+malformed_group
+root:x:0:
+wheel:x:10:alice,bob
+staff:x:50:alice
+dup:x:10:alice
+empty:x:99:
+";
+
+        // 1. Numeric UID matching /etc/passwd gets primary gid + supplementary groups.
+        assert_eq!(
+            resolve_guest_user_from_files("1000", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![10, 50],
+            }
+        );
+
+        // 2. Numeric UID:GID clears supplementary groups.
+        assert_eq!(
+            resolve_guest_user_from_files("1000:2000", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 2000,
+                groups: vec![],
+            }
+        );
+
+        // 3. Named user gets primary gid + supplementary groups.
+        assert_eq!(
+            resolve_guest_user_from_files("alice", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![10, 50],
+            }
+        );
+
+        // 4. Named user with explicit named group clears supplementary groups.
+        assert_eq!(
+            resolve_guest_user_from_files("alice:staff", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 50,
+                groups: vec![],
+            }
+        );
+
+        // 5. Named user with explicit numeric gid clears supplementary groups.
+        assert_eq!(
+            resolve_guest_user_from_files("alice:2000", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 2000,
+                groups: vec![],
+            }
+        );
+
+        // 6. Numeric uid with explicit named group.
+        assert_eq!(
+            resolve_guest_user_from_files("1000:staff", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 50,
+                groups: vec![],
+            }
+        );
+
+        // 7. Numeric UID not in /etc/passwd defaults to gid=0, groups=[].
+        assert_eq!(
+            resolve_guest_user_from_files("4242", Some(passwd), Some(group)).unwrap(),
+            ResolvedGuestUser {
+                uid: 4242,
+                gid: 0,
+                groups: vec![],
+            }
+        );
+
+        // 8. Numeric UID works even when /etc/passwd and /etc/group are absent.
+        assert_eq!(
+            resolve_guest_user_from_files("1000", None, None).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 0,
+                groups: vec![],
+            }
+        );
+        assert_eq!(
+            resolve_guest_user_from_files("1000:2000", None, None).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 2000,
+                groups: vec![],
+            }
+        );
+
+        // 9. Named user with missing /etc/group still succeeds using primary gid from /etc/passwd.
+        assert_eq!(
+            resolve_guest_user_from_files("alice", Some(passwd), None).unwrap(),
+            ResolvedGuestUser {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![],
+            }
+        );
+
+        // 10. Error cases: unknown user, unknown group, missing /etc/passwd or /etc/group, malformed syntax, overflow/u32::MAX.
+        for bad in [
+            "",
+            "   ",
+            "alice\0",
+            ":1000",
+            "alice:",
+            "alice:staff:extra",
+            "nosuchuser",
+            "alice:nosuchgroup",
+            "1000:nosuchgroup",
+            "4294967295",
+            "1000:4294967295",
+            "99999999999",
+            "1000:99999999999",
+        ] {
+            assert!(
+                resolve_guest_user_from_files(bad, Some(passwd), Some(group)).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
+        assert!(resolve_guest_user_from_files("alice", None, Some(group)).is_err());
+        assert!(resolve_guest_user_from_files("1000:staff", Some(passwd), None).is_err());
     }
 }

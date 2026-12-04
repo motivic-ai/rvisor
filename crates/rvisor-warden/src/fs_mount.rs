@@ -317,6 +317,8 @@ pub struct SandboxFsConfig {
     pub export_root_at_exit: bool,
     /// Initial working directory, overriding the image config's `working_dir`.
     pub cwd: Option<String>,
+    /// Guest user specification (`<uid|user>[:<gid|group>]`), overriding the image config's `user`.
+    pub user: Option<String>,
     /// Shared volumes mounted over the sandbox's pager session on cold boot (`--volume`).
     pub volume_mounts: Vec<VolumeMountSpec>,
     /// Pager session shared with image blob reads for volume RPC relay and extent I/O.
@@ -349,6 +351,7 @@ impl Default for SandboxFsConfig {
             guest_cgroup_dir: None,
             export_root_at_exit: false,
             cwd: None,
+            user: None,
             volume_mounts: Vec::new(),
             volume_pager: None,
             volume_placement_epoch: PlacementEpoch(1),

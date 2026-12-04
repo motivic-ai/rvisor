@@ -509,6 +509,8 @@ impl TaskTables {
         self.set_comm(spawned.task, &self.comm(parent_task));
         self.set_task_identity_flags(spawned.task, self.task_identity_flags(parent_task));
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
+        self.set_task_credentials_by_handle(spawned.task, self.task_credentials(parent_owner));
+        self.set_task_groups_by_handle(spawned.task, self.task_groups(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
         self.set_fp_ext_state(&mut spawned.owner, child_fp_ext);
@@ -594,6 +596,8 @@ impl TaskTables {
         self.set_comm(spawned.task, &self.comm(parent_task));
         self.set_task_identity_flags(spawned.task, self.task_identity_flags(parent_task));
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
+        self.set_task_credentials_by_handle(spawned.task, self.task_credentials(parent_owner));
+        self.set_task_groups_by_handle(spawned.task, self.task_groups(parent_task));
         {
             let mut pt_guard = self.process_tree_lock.write();
             if options.clone_parent {
@@ -728,6 +732,7 @@ impl TaskTables {
         let Some(meta) = self.task_meta(thread, task) else {
             owner.unbind(&self.task_ownership, &self.tasks);
             self.waiters.unbind_task(task);
+            self.clear_task_groups(task);
             return ExitTaskResult {
                 task,
                 thread_group: Handle::INVALID,
@@ -763,6 +768,7 @@ impl TaskTables {
         owner.unbind(&self.task_ownership, &self.tasks);
         self.waiters.unbind_task(task);
         self.remove_tid_index(tid);
+        self.clear_task_groups(task);
 
         let mut items_to_free = Vec::new();
         let mut parent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;

@@ -2135,3 +2135,62 @@ fn proc_maps_dynamic_executable_names_exe_and_interp() {
         let _ = env.mm.put_address_space(&env.thread, new_as);
     }
 }
+
+#[test]
+fn proc_status_credentials_groups_and_created_file_ownership() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let grp_buf = env.alloc(16);
+        env.write(
+            grp_buf,
+            &[
+                10u32.to_le_bytes(),
+                42u32.to_le_bytes(),
+                100u32.to_le_bytes(),
+            ]
+            .concat(),
+        );
+        env.ok("setgroups", &[3, grp_buf]);
+        env.ok("setresgid", &[2000, 2001, 2002]);
+        env.ok("setresuid", &[1000, 1001, 1002]);
+
+        assert_eq!(env.status_field("Uid"), "1000\t1001\t1002\t1001");
+        assert_eq!(env.status_field("Gid"), "2000\t2001\t2002\t2001");
+        assert_eq!(env.status_field("Groups"), "10 42 100");
+
+        // Created regular file, directory, symlink, and fifo inherit (fsuid, fsgid) = (1001, 2001).
+        let file_path = env.cstr("/tmp/owned-file");
+        let fd = env.ok("openat", &[AT_FDCWD, file_path, O_CREAT | O_RDWR, 0o644]);
+        env.ok("close", &[fd]);
+        let st_file = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/tmp/owned-file")
+            .unwrap();
+        assert_eq!((st_file.uid, st_file.gid), (1001, 2001));
+
+        let dir_path = env.cstr("/tmp/owned-dir");
+        env.ok("mkdirat", &[AT_FDCWD, dir_path, 0o755]);
+        let st_dir = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/tmp/owned-dir")
+            .unwrap();
+        assert_eq!((st_dir.uid, st_dir.gid), (1001, 2001));
+
+        let target = env.cstr("/tmp/owned-file");
+        let link = env.cstr("/tmp/owned-link");
+        env.ok("symlinkat", &[target, AT_FDCWD, link]);
+        let st_link = env
+            .vfs
+            .lstat(&env.thread, env.fs_ctx, b"/tmp/owned-link")
+            .unwrap();
+        assert_eq!((st_link.uid, st_link.gid), (1001, 2001));
+
+        let fifo = env.cstr("/tmp/owned-fifo");
+        env.ok("mknodat", &[AT_FDCWD, fifo, 0o010000 | 0o644, 0]);
+        let st_fifo = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/tmp/owned-fifo")
+            .unwrap();
+        assert_eq!((st_fifo.uid, st_fifo.gid), (1001, 2001));
+    }
+}

@@ -17,6 +17,7 @@ use rvisor_kernel_abi::signal::{SIGKILL, SigSet};
 use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread, RowWriteGuard};
 
+use crate::creds::{NGROUPS_MAX, TaskCredentials};
 use crate::futex::FUTEX_TID_MASK;
 use crate::resources::{NR_OPEN_HARD_MAX, RLIM_NLIMITS, RLIMIT_NOFILE, RLimit, TASK_COMM_LEN};
 use crate::signal::{PendingSignalQueue, PlainSigAction, QueuedSigInfo};
@@ -105,6 +106,13 @@ impl TaskTables {
             .is_some_and(|a| a.ptrace_resume_sig.load(Ordering::Acquire) != 0)
         {
             return Err("the process has a pending ptrace substitute signal");
+        }
+        if !self
+            .task_credentials_by_handle(thread, task)
+            .is_some_and(TaskCredentials::is_root)
+            || !self.task_groups(task).is_empty()
+        {
+            return Err("the process has non-root credentials or supplementary groups");
         }
         let resources = *tg_guard.read(&self.tg_resources);
         let actions = {
@@ -243,8 +251,8 @@ const VALID_RESTART_FLAGS: u32 = RESTART_FLAG_ACTIVE
     | RESTART_FLAG_SAVED_SIGMASK
     | RESTART_FLAG_BYPASS_SECCOMP;
 
-/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0004`).
-pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0004";
+/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0005`).
+pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0005";
 
 /// Strict upper bounds enforced before any `Vec::with_capacity` allocation during decode.
 pub const MAX_SNAPSHOT_SIGNAL_HANDLERS: u32 = 65_536;
@@ -254,6 +262,7 @@ pub const MAX_SNAPSHOT_ACTIONS_PER_TABLE: u32 = 64;
 pub const MAX_SNAPSHOT_PENDING_PER_QUEUE: u32 = 4_096;
 pub const MAX_SNAPSHOT_MEMBERS_PER_GROUP: u32 = 65_536;
 pub const MAX_SNAPSHOT_CHILDREN_PER_GROUP: u32 = 65_536;
+pub const MAX_SNAPSHOT_GROUPS_PER_TASK: u32 = NGROUPS_MAX as u32;
 
 /// Errors returned by [`TaskTreeSnapshot`] capture, codec, validation, or restore.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -316,18 +325,18 @@ impl fmt::Display for TaskTreeSnapshotError {
             }
             Self::Host(e) => write!(f, "host/table error during task-tree snapshot: {e:?}"),
             Self::Errno(e) => write!(f, "kernel errno during task-tree snapshot: {}", e.raw()),
-            Self::InvalidMagic => write!(f, "invalid RVPT0004 task-tree snapshot magic"),
-            Self::Truncated => write!(f, "truncated RVPT0004 task-tree snapshot"),
+            Self::InvalidMagic => write!(f, "invalid RVPT0005 task-tree snapshot magic"),
+            Self::Truncated => write!(f, "truncated RVPT0005 task-tree snapshot"),
             Self::TrailingBytes(n) => {
-                write!(f, "unexpected {n} trailing bytes after RVPT0004 snapshot")
+                write!(f, "unexpected {n} trailing bytes after RVPT0005 snapshot")
             }
             Self::BoundExceeded { field, value, max } => {
                 write!(
                     f,
-                    "RVPT0004 bound exceeded for {field}: {value} > max {max}"
+                    "RVPT0005 bound exceeded for {field}: {value} > max {max}"
                 )
             }
-            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0004 encoding: {msg}"),
+            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0005 encoding: {msg}"),
             Self::Validation(msg) => write!(f, "task-tree snapshot validation failed: {msg}"),
         }
     }
@@ -457,6 +466,10 @@ pub struct TaskSnapshot {
     /// Pending signal substituted by a tracer on `PTRACE_CONT` / `PTRACE_DETACH`
     /// (`0` when none).
     pub ptrace_resume_sig: i32,
+    /// Per-task Linux UID/GID credentials.
+    pub credentials: TaskCredentials,
+    /// Per-task supplementary group IDs.
+    pub groups: Vec<u32>,
     /// Thread-directed pending signals in queue order.
     pub task_pending: Vec<QueuedSigInfo>,
 }
@@ -820,6 +833,11 @@ impl TaskTreeSnapshot {
                     "out-of-range pdeathsig in task",
                 ));
             }
+            check_bound(
+                "task.groups.len",
+                task.groups.len() as u64,
+                u64::from(MAX_SNAPSHOT_GROUPS_PER_TASK),
+            )?;
             if let Some(ref ext) = task.fp_ext {
                 if ext.feature_mask == 0 {
                     return Err(TaskTreeSnapshotError::Validation(
@@ -1079,6 +1097,18 @@ impl TaskTreeSnapshot {
             put_u32(&mut out, task.restart.phase);
 
             put_i32(&mut out, task.ptrace_resume_sig);
+            put_u32(&mut out, task.credentials.ruid);
+            put_u32(&mut out, task.credentials.euid);
+            put_u32(&mut out, task.credentials.suid);
+            put_u32(&mut out, task.credentials.fsuid);
+            put_u32(&mut out, task.credentials.rgid);
+            put_u32(&mut out, task.credentials.egid);
+            put_u32(&mut out, task.credentials.sgid);
+            put_u32(&mut out, task.credentials.fsgid);
+            put_u32(&mut out, task.groups.len() as u32);
+            for &gid in &task.groups {
+                put_u32(&mut out, gid);
+            }
             put_u32(&mut out, task.task_pending.len() as u32);
             for info in &task.task_pending {
                 encode_siginfo(&mut out, info);
@@ -1116,7 +1146,7 @@ impl TaskTreeSnapshot {
         // BEFORE calling `Vec::with_capacity`.
         const MIN_SH_BYTES: usize = 8;
         const MIN_TG_BYTES: usize = 20 + 4 + 16 + RLIM_NLIMITS * 16 + 12;
-        const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 1 + 72 + 128 + 4 + 4;
+        const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 1 + 72 + 128 + 4 + 32 + 4 + 4;
         const SIGACTION_BYTES: usize = 36;
         const SIGINFO_BYTES: usize = 124;
 
@@ -1390,6 +1420,27 @@ impl TaskTreeSnapshot {
             };
 
             let ptrace_resume_sig = r.take_i32()?;
+            let credentials = TaskCredentials {
+                ruid: r.take_u32()?,
+                euid: r.take_u32()?,
+                suid: r.take_u32()?,
+                fsuid: r.take_u32()?,
+                rgid: r.take_u32()?,
+                egid: r.take_u32()?,
+                sgid: r.take_u32()?,
+                fsgid: r.take_u32()?,
+            };
+            let groups_count = r.take_u32()?;
+            check_bound(
+                "task.groups.len",
+                u64::from(groups_count),
+                u64::from(MAX_SNAPSHOT_GROUPS_PER_TASK),
+            )?;
+            r.ensure_at_least((groups_count as usize).saturating_mul(4))?;
+            let mut groups = Vec::with_capacity(groups_count as usize);
+            for _ in 0..groups_count {
+                groups.push(r.take_u32()?);
+            }
             let task_pending_count = r.take_u32()?;
             check_bound(
                 "task_pending_count",
@@ -1414,6 +1465,8 @@ impl TaskTreeSnapshot {
                 private_state,
                 restart,
                 ptrace_resume_sig,
+                credentials,
+                groups,
                 task_pending,
             });
         }
@@ -1466,6 +1519,8 @@ struct PendingTaskCapture {
     private_state: TaskPrivateState,
     restart: RestartRecord,
     ptrace_resume_sig: i32,
+    credentials: TaskCredentials,
+    groups: Vec<u32>,
     task_pending: Vec<QueuedSigInfo>,
 }
 
@@ -1858,6 +1913,10 @@ impl TaskTables {
                         private_state,
                         restart,
                         ptrace_resume_sig,
+                        credentials: self
+                            .task_credentials_by_handle(thread, cur)
+                            .unwrap_or(TaskCredentials::ROOT),
+                        groups: self.task_groups(cur),
                         task_pending,
                     });
 
@@ -1919,6 +1978,8 @@ impl TaskTables {
                     private_state: pt.private_state,
                     restart: pt.restart,
                     ptrace_resume_sig: pt.ptrace_resume_sig,
+                    credentials: pt.credentials,
+                    groups: pt.groups,
                     task_pending: pt.task_pending,
                 });
             }
@@ -2224,6 +2285,8 @@ fn restore_task_fields(
     let task = owner.handle();
     tables.set_comm(task, &snap.comm);
     tables.set_pdeathsig(task, snap.pdeathsig)?;
+    tables.set_task_credentials(owner, snap.credentials);
+    tables.set_task_groups(owner, snap.groups.clone());
     *tables.general_regs_mut(owner) = snap.general_regs;
     *tables.fp_state_mut(owner) = snap.fp_state;
     tables.set_fp_ext_state(owner, snap.fp_ext.clone());

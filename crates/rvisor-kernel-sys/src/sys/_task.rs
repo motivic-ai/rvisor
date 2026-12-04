@@ -214,12 +214,6 @@ pub(crate) fn over_as_limit(ctx: &SyscallCtx<'_>, bytes: u64) -> bool {
         .is_ok_and(|l| l.cur != RLIM_INFINITY && bytes > l.cur)
 }
 
-/// Fixed root identity: an id argument may only keep the identity (`0`) or be `-1`.
-#[inline]
-pub(crate) const fn is_root_or_unchanged(id: u32) -> bool {
-    id == 0 || id == u32::MAX
-}
-
 /// Block interruptibly until a signal is deliverable (`rt_sigsuspend`, `pause`).
 ///
 /// Returns `ERESTARTNOHAND` semantics on a signal (handler -> `-EINTR`, ignored

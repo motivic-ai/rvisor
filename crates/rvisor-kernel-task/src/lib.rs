@@ -47,6 +47,7 @@
 pub mod caps;
 pub mod clock;
 pub mod cputime;
+pub mod creds;
 pub mod futex;
 pub mod itimer;
 pub mod process;
@@ -69,6 +70,7 @@ pub use clock::{
     apply_signed_offset, timespec_to_nanos,
 };
 pub use cputime::{CpuTimes, GroupCpuTime, TaskCpuTime, set_user_time_accounting};
+pub use creds::{NGROUPS_MAX, TaskCredentials, TaskCredsRow};
 pub use futex::{
     DEFAULT_FUTEX_BUCKETS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
     FUTEX_CMP_REQUEUE, FUTEX_LOCK_PI, FUTEX_OP_ADD, FUTEX_OP_ANDN, FUTEX_OP_CMP_EQ,
@@ -116,7 +118,7 @@ pub use signal::{
     is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
 };
 pub use snapshot::{
-    MAX_SNAPSHOT_ACTIONS_PER_TABLE, MAX_SNAPSHOT_CHILDREN_PER_GROUP,
+    MAX_SNAPSHOT_ACTIONS_PER_TABLE, MAX_SNAPSHOT_CHILDREN_PER_GROUP, MAX_SNAPSHOT_GROUPS_PER_TASK,
     MAX_SNAPSHOT_MEMBERS_PER_GROUP, MAX_SNAPSHOT_PENDING_PER_QUEUE, MAX_SNAPSHOT_SIGNAL_HANDLERS,
     MAX_SNAPSHOT_TASKS, MAX_SNAPSHOT_THREAD_GROUPS, ProcessSnapshotState, RestoredTaskTree,
     SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskResourceIds, TaskSnapshot,

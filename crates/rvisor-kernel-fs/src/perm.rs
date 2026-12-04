@@ -54,9 +54,15 @@ impl DacCred {
     /// Construct from a task's effective capability sets (sandbox runs as `uid=0, gid=0`).
     #[inline]
     pub const fn from_caps(caps: CapSets) -> Self {
+        Self::from_caps_and_ids(caps, 0, 0)
+    }
+
+    /// Construct from a task's effective capability sets and `(fsuid, fsgid)`.
+    #[inline]
+    pub const fn from_caps_and_ids(caps: CapSets, fsuid: u32, fsgid: u32) -> Self {
         Self {
-            fsuid: 0,
-            fsgid: 0,
+            fsuid,
+            fsgid,
             cap_dac_override: caps.has_effective(CAP_DAC_OVERRIDE),
             cap_dac_read_search: caps.has_effective(CAP_DAC_READ_SEARCH),
             cap_fsetid: caps.has_effective(CAP_FSETID),

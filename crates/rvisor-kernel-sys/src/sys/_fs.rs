@@ -86,10 +86,11 @@ pub(crate) fn read_path(ctx: &SyscallCtx<'_>, ptr: u64) -> Result<Vec<u8>, Errno
     Ok(path)
 }
 
-/// Caller DAC credentials derived from the current task's effective capability sets.
+/// Caller DAC credentials derived from the current task's capabilities and `(fsuid, fsgid)`.
 #[inline]
 pub(crate) fn caller_cred(ctx: &SyscallCtx<'_>) -> DacCred {
-    DacCred::from_caps(ctx.tasks.caps(ctx.owner.handle()))
+    let creds = ctx.tasks.task_credentials(ctx.owner);
+    DacCred::from_caps_and_ids(ctx.tasks.caps(ctx.owner.handle()), creds.fsuid, creds.fsgid)
 }
 
 /// Attached `(Vfs, FdTable, FsContext)`, or `ENOSYS`.
