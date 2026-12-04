@@ -27,6 +27,7 @@ mod exec;
 mod function_store;
 pub mod functions;
 mod http;
+pub mod idle_pause;
 pub mod image_build_contexts;
 pub mod image_builds;
 pub mod internal;
@@ -78,6 +79,10 @@ pub use functions::{
     FunctionPoolStore, FunctionPoolUpdate, FunctionRevision, MAX_ADMISSION_COUNT,
     MAX_FUNCTION_MAX_QUEUED, MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS,
     QueueSample, validate_function_name,
+};
+pub use idle_pause::{
+    ActivityGuard, DEFAULT_IDLE_PAUSE_SWEEP_INTERVAL, DEFAULT_IDLE_TIMEOUT_MS, IdleActivityTracker,
+    IdlePausePolicy, MAX_IDLE_TIMEOUT_MS, MIN_IDLE_TIMEOUT_MS,
 };
 pub use image_build_contexts::{
     CONTEXT_UPLOAD_DEADLINE, ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES,
@@ -285,6 +290,9 @@ pub struct ApiConfig {
     pub admission_sample_stale: Duration,
     /// Optional wall-clock override (Unix ms) for admission hold and sample staleness checks.
     pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Optional background sweep interval for idle auto-pause (`None` disables the background
+    /// sweeper so callers/tests can drive [`ApiServer::sweep_idle_pauses_once`] explicitly).
+    pub idle_pause_sweep_interval: Option<Duration>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -363,6 +371,7 @@ impl fmt::Debug for ApiConfig {
             .field("admission_valid_ms", &self.admission_valid_ms)
             .field("admission_sample_stale", &self.admission_sample_stale)
             .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
+            .field("idle_pause_sweep_interval", &self.idle_pause_sweep_interval)
             .finish()
     }
 }
@@ -417,6 +426,7 @@ impl ApiConfig {
             admission_valid_ms: ADMISSION_VALID,
             admission_sample_stale: ADMISSION_SAMPLE_STALE,
             clock: None,
+            idle_pause_sweep_interval: Some(DEFAULT_IDLE_PAUSE_SWEEP_INTERVAL),
         }
     }
 
@@ -466,6 +476,12 @@ impl ApiConfig {
     /// Override the wall clock (Unix milliseconds) used for admission hold and staleness checks.
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Override (or disable with `None`) the background idle-pause sweep interval.
+    pub fn with_idle_pause_sweep_interval(mut self, interval: Option<Duration>) -> Self {
+        self.idle_pause_sweep_interval = interval;
         self
     }
 
@@ -744,6 +760,8 @@ pub struct ApiServer {
     internal_accept_thread: Option<JoinHandle<()>>,
     tunnel_watch_wake: Arc<(Mutex<bool>, Condvar)>,
     tunnel_watch_thread: Option<JoinHandle<()>>,
+    idle_pause_wake: Arc<(Mutex<bool>, Condvar)>,
+    idle_pause_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
     rpc_server: Option<rvisor_rpc::RvrpServer>,
 }
@@ -885,6 +903,7 @@ impl ApiServer {
             admission_hold: config.admission_hold,
             admission_valid_ms: config.admission_valid_ms,
             admission_sample_stale: config.admission_sample_stale,
+            idle_tracker: Arc::new(IdleActivityTracker::with_clock(config.clock.clone())),
             clock: config.clock,
             snapshots: routes::SnapshotIdMap::new(),
         });
@@ -1209,6 +1228,40 @@ impl ApiServer {
             }
         };
 
+        let idle_pause_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let idle_pause_thread = match config.idle_pause_sweep_interval {
+            Some(interval) => match idle_pause::spawn_idle_pause_sweeper(
+                Arc::clone(&state),
+                Arc::clone(&idle_pause_wake),
+                interval,
+            ) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    stop.store(true, Ordering::Release);
+                    if wake_accept(local_addr) {
+                        let _ = accept_thread.join();
+                    }
+                    if let Some(handle) = internal_accept_thread
+                        && wake_accept(internal_addr)
+                    {
+                        let _ = handle.join();
+                    }
+                    {
+                        let (lock, cv) = &*tunnel_watch_wake;
+                        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *stopped = true;
+                        cv.notify_all();
+                    }
+                    let _ = tunnel_watch_thread.join();
+                    drop(rpc_server);
+                    state.functions.shutdown();
+                    state.backend.shutdown();
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
         Ok(Self {
             addr: local_addr,
             internal_addr,
@@ -1218,6 +1271,8 @@ impl ApiServer {
             internal_accept_thread,
             tunnel_watch_wake,
             tunnel_watch_thread: Some(tunnel_watch_thread),
+            idle_pause_wake,
+            idle_pause_thread,
             active_clients,
             rpc_server,
         })
@@ -1298,6 +1353,17 @@ impl ApiServer {
         &self.state.workflows
     }
 
+    /// Access the server's live per-sandbox [`IdleActivityTracker`].
+    pub fn idle_tracker(&self) -> &Arc<IdleActivityTracker> {
+        &self.state.idle_tracker
+    }
+
+    /// Run one idle auto-pause sweep at `now_ms`, triggering `SnapshotMode::Stop` for every
+    /// eligible idle sandbox and returning the number of sandboxes paused.
+    pub fn sweep_idle_pauses_once(&self, now_ms: u64) -> usize {
+        idle_pause::sweep_idle_pauses_once(&self.state, now_ms)
+    }
+
     /// Return the currently active (non-expired) wake demand recorded for `service_id`, if any.
     pub fn wake_demand(&self, service_id: &str) -> Option<ServiceWakeDemand> {
         self.state.wake_demand.get(service_id, Instant::now())
@@ -1335,7 +1401,16 @@ impl ApiServer {
             *stopped = true;
             cv.notify_all();
         }
+        {
+            let (lock, cv) = &*self.idle_pause_wake;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
         self.state.ingress.notify_waiters();
+        if let Some(handle) = self.idle_pause_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.tunnel_watch_thread.take() {
             let _ = handle.join();
         }

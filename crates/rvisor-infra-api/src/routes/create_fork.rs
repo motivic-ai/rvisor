@@ -925,6 +925,19 @@ fn execute_create_sandbox(
         (201, "Created")
     };
 
+    let tracker_now_ms = state.now_unix_ms();
+    if parsed.mode == CreateMode::Resume {
+        state
+            .idle_tracker
+            .mark_resumed(outcome.job_id, tracker_now_ms);
+    } else if !outcome.deduplicated
+        && let Some(policy) = parsed.idle_policy
+    {
+        state
+            .idle_tracker
+            .register(outcome.job_id, effective_tenant_id, policy, tracker_now_ms);
+    }
+
     let effective_gpu_count = verified_dedup_status
         .as_ref()
         .and_then(|q| q.create_request)
@@ -998,7 +1011,8 @@ fn execute_create_sandbox(
             Some(tier),
             Some(preemption),
         )
-        .with_batch_start_deadline(batch_deadline);
+        .with_batch_start_deadline(batch_deadline)
+        .with_idle_policy(state.idle_tracker.policy_for(outcome.job_id));
         return format_sandbox_response(&view, status_code, reason);
     }
 
@@ -1015,7 +1029,8 @@ fn execute_create_sandbox(
     } else {
         SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
-    };
+    }
+    .with_idle_policy(state.idle_tracker.policy_for(outcome.job_id));
 
     format_sandbox_response(&view, status_code, reason)
 }

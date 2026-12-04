@@ -19,6 +19,7 @@ use rvisor_protocol::{
 };
 
 use crate::http::{HttpRequest, HttpResponse};
+use crate::idle_pause::ActivityGuard;
 use crate::routes::{
     ApiState, DEFAULT_TERMINATE_GRACE_MS, TerminateWait, WorkerLookupError,
     backend_unavailable_response, execute_terminate_at_epoch, parse_job_id, resolve_worker,
@@ -79,6 +80,7 @@ pub(crate) struct ConsoleUpgrade {
     kill_on_close: bool,
     auth: AuthIdentity,
     _slot: AttachSlot,
+    _activity: ActivityGuard,
 }
 
 pub(crate) struct Target {
@@ -348,6 +350,9 @@ pub(crate) fn handle_output(
         Ok(t) => t,
         Err(resp) => return resp,
     };
+    let _activity = state
+        .idle_tracker
+        .begin_activity(job_id, state.now_unix_ms());
     let read = ConsoleReadRequest {
         leader_term: target.leader_term,
         lease_term: target.lease_term,
@@ -450,6 +455,9 @@ pub(crate) fn handle_attach(
             "too many console streams are open on this API server",
         );
     };
+    let activity = state
+        .idle_tracker
+        .begin_activity(job_id, state.now_unix_ms());
     let attach = ConsoleAttachRequest {
         leader_term: target.leader_term,
         lease_term: target.lease_term,
@@ -478,6 +486,7 @@ pub(crate) fn handle_attach(
                     kill_on_close,
                     auth,
                     _slot: slot,
+                    _activity: activity,
                 },
             )
         }
@@ -529,6 +538,7 @@ pub(crate) fn relay(
         kill_on_close,
         auth,
         _slot,
+        _activity,
     } = up;
     match worker {
         WorkerStream::Plain(worker_tcp) => {

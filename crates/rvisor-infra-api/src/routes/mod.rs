@@ -71,7 +71,7 @@ pub(crate) use parse_helpers::{
 };
 pub(crate) use snapshot::{
     SnapshotIdMap, SnapshotOpError, execute_snapshot, format_snapshot_id, quota_denial_response,
-    snapshot_error_response,
+    snapshot_error_response, trigger_idle_stop,
 };
 use snapshot::{handle_delete_snapshot, handle_snapshot};
 use tenants::handle_public_quotas;
@@ -186,6 +186,8 @@ pub(crate) struct ApiState {
     pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// Deterministic opaque `snap-*` <-> `(TenantId, Digest)` mapping for public snapshot routes.
     pub(crate) snapshots: SnapshotIdMap,
+    /// Per-sandbox idle auto-pause policy & RAII in-flight activity coordinator.
+    pub(crate) idle_tracker: std::sync::Arc<crate::idle_pause::IdleActivityTracker>,
 }
 
 impl ApiState {

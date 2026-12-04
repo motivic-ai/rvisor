@@ -6,6 +6,7 @@ use rvisor_protocol::{CreateMode, Digest, JobId, JobKind, JobRuntime, JobTier, P
 
 use crate::constraints::parse_scheduling_constraints_json;
 use crate::http::{HttpRequest, parse_bool_str};
+use crate::idle_pause::IdlePausePolicy;
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::spec::{InlineSpec, parse_argv, parse_env};
 
@@ -45,6 +46,7 @@ pub(super) struct ParsedCreate {
     pub(super) scheduling_constraints: Option<JobSchedulingConstraints>,
     pub(super) explicit_vcpus: bool,
     pub(super) explicit_ram_mib: bool,
+    pub(super) idle_policy: Option<IdlePausePolicy>,
 }
 
 impl Default for ParsedCreate {
@@ -73,6 +75,7 @@ impl Default for ParsedCreate {
             scheduling_constraints: None,
             explicit_vcpus: false,
             explicit_ram_mib: false,
+            idle_policy: None,
         }
     }
 }
@@ -203,6 +206,12 @@ pub(super) fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), S
             {
                 return Err(
                     "a `bare` job cannot be moved or stopped: `preemption_outcome` is `terminate`"
+                        .to_owned(),
+                );
+            }
+            if parsed.idle_policy.is_some() {
+                return Err(
+                    "a `bare` job has no snapshot: it cannot use `auto_pause` or `auto_resume`"
                         .to_owned(),
                 );
             }
@@ -359,6 +368,9 @@ fn is_allowed_create_field(key: &str, runtime: JobRuntime) -> bool {
             | "deadline_unix_ms"
             | "wait"
             | "wait_timeout_ms"
+            | "idle_timeout_ms"
+            | "auto_pause"
+            | "auto_resume"
             | "scheduling_constraints"
             | constraint_fields::ARCH
             | constraint_fields::OS
@@ -512,6 +524,29 @@ pub(super) fn parse_create_json(
                 .ok_or_else(|| "`wait_timeout_ms` must be an unsigned integer".to_owned())?,
         );
     }
+    let idle_timeout_ms = match get_non_null(obj, "idle_timeout_ms") {
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "`idle_timeout_ms` must be an unsigned integer".to_owned())?,
+        ),
+        None => None,
+    };
+    let auto_pause = match get_non_null(obj, "auto_pause") {
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| "`auto_pause` must be a boolean".to_owned())?,
+        ),
+        None => None,
+    };
+    let auto_resume = match get_non_null(obj, "auto_resume") {
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| "`auto_resume` must be a boolean".to_owned())?,
+        ),
+        None => None,
+    };
+    out.idle_policy =
+        IdlePausePolicy::from_create_fields(idle_timeout_ms, auto_pause, auto_resume)?;
     if let Some(sc_val) = get_non_null(obj, "scheduling_constraints") {
         let sc_obj = sc_val
             .as_object()

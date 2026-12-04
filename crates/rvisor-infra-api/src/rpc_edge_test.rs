@@ -57,6 +57,7 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         admission_sample_stale: crate::functions::ADMISSION_SAMPLE_STALE,
         clock: None,
         snapshots: crate::routes::SnapshotIdMap::new(),
+        idle_tracker: Arc::new(crate::idle_pause::IdleActivityTracker::new()),
     }
 }
 

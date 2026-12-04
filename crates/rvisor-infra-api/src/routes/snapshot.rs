@@ -366,6 +366,20 @@ pub(crate) fn execute_snapshot(
     snapshot_job(job_id, mode, auth, state, true)
 }
 
+/// Internal idle-pause helper reusing the `SnapshotMode::Stop` worker RPC path.
+pub(crate) fn trigger_idle_stop(
+    state: &ApiState,
+    job_id: JobId,
+    tenant_id: TenantId,
+) -> Result<SnapshotOk, SnapshotOpError> {
+    execute_snapshot(
+        job_id,
+        SnapshotMode::Stop,
+        AuthIdentity::Tenant(tenant_id),
+        state,
+    )
+}
+
 fn snapshot_target(
     job_id: JobId,
     auth: AuthIdentity,
@@ -563,6 +577,9 @@ pub(super) fn snapshot_job(
                 )));
             }
         }
+        state
+            .idle_tracker
+            .finish_pause_attempt(job_id, true, state.now_unix_ms());
     }
     Ok(SnapshotOk {
         manifest: resp.manifest,
@@ -688,9 +705,9 @@ pub(super) fn map_log_create_error(msg: &str, _wants_json: bool) -> HttpResponse
         HttpResponse::error(true, 404, "Not Found", "not_found", msg)
     } else if msg.starts_with("resume precondition failed") {
         HttpResponse::error(true, 409, "Conflict", "resume_conflict", msg)
-    } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
-        || msg.starts_with("request_id conflict:")
-    {
+    } else if msg.starts_with("job ") && msg.ends_with(" is already live") {
+        HttpResponse::error(true, 409, "Conflict", "already_live", msg)
+    } else if msg.starts_with("request_id conflict:") {
         HttpResponse::error(true, 409, "Conflict", "conflict", msg)
     } else {
         HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg)

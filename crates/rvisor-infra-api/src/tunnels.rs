@@ -146,6 +146,7 @@ fn reconcile_job_status(state: &ApiState, job_id: JobId, status: &JobQueryStatus
             &state.service_tokens,
             &state.router_tokens,
         );
+        state.idle_tracker.unregister(job_id);
         return;
     }
     let has_live_placement = status.state != JobState::Exited && status.placement.is_some();
