@@ -141,7 +141,8 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         .with_preemption_outcome(PreemptionOutcome::Move);
     if let Some(guest) = stack.guest() {
         create_req = create_req
-            .with_spec_digest(guest.spec_digest)
+            .with_image(rvisor_blob::hex_encode(&guest.image_id))
+            .with_command(vec![guest.name.clone()])
             .with_wait(true);
     }
     let create_start = Instant::now();

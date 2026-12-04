@@ -329,7 +329,8 @@ fn local_edge_routes_to_sandbox() {
     let job = client
         .create_sandbox(
             &CreateSandboxRequest::new()
-                .with_spec_digest(rvisor_sdk::parse_digest(env["RVISOR_SPEC_DIGEST"]).unwrap())
+                .with_image(env["RVISOR_IMAGE_ID"])
+                .with_command(vec![DEFAULT_GUEST.to_owned()])
                 .with_wait(true),
         )
         .unwrap()

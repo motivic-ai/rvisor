@@ -250,8 +250,9 @@ impl LocalStack {
             }
             if let Some(ref guest) = stack.guest {
                 content.push_str(&format!(
-                    "RVISOR_SPEC_DIGEST={}\n",
-                    hex_encode(&guest.spec_digest)
+                    "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_ID={}\n",
+                    hex_encode(&guest.spec_digest),
+                    hex_encode(&guest.image_id)
                 ));
             }
             if let Some(ref shell) = stack.shell_guest {

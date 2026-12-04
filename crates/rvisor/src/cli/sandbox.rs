@@ -304,6 +304,13 @@ pub(crate) fn parse_create_args(
                 cf.sensitive = true;
                 cf.any_set = true;
             }
+            "--" => {
+                let cmd: Vec<String> = args[i + 1..].to_vec();
+                if !cmd.is_empty() {
+                    req.command = Some(cmd);
+                }
+                break;
+            }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
                     return Err(CliExit::usage(format!(
