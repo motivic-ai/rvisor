@@ -1997,8 +1997,9 @@ fn consecutive_frames_do_not_inherit_observations_or_effects() {
     server.shutdown();
 }
 
-/// An empty put can expire a waiting message, and deleting a pending name can retire its
-/// entry before CREATE reaches the log. A failed final barrier leaves either outcome unknown.
+/// An empty put can expire a waiting message so a failed final barrier leaves its outcome
+/// unknown, whereas deleting a pending name whose CREATE never committed has no effect and
+/// reports the barrier's refusal directly.
 #[test]
 fn a_failed_barrier_after_an_unlogged_queue_sweep_or_delete_reports_unknown() {
     let (log, server, mut c, q) = setup_server(ObjectKind::Queue, true, false);
@@ -2047,9 +2048,9 @@ fn a_failed_barrier_after_an_unlogged_queue_sweep_or_delete_reports_unknown() {
     );
     wait_for(&log.entered);
     log.release.store(true, Ordering::Release);
-    assert!(matches!(join(delete), Err(DataError::Timeout(_))));
-    assert!(join(creator).is_err());
-    assert_eq!(log.last_index(), 2);
+    assert!(matches!(join(delete), Err(DataError::NotLeader { .. })));
+    assert_eq!(join(creator).unwrap().object_id, q + 1);
+    assert_eq!(log.last_index(), 3);
     server.shutdown();
 }
 
