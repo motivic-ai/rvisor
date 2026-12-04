@@ -136,7 +136,7 @@ class CliAndDiscoveryTests(unittest.TestCase):
 class WardenControlProtocolTests(unittest.TestCase):
     def test_warden_control_frame_wire_roundtrip(self) -> None:
         self.assertEqual(gpu_e2e.WARDEN_FRAME_MAGIC, b"RVSP")
-        self.assertEqual(gpu_e2e.WARDEN_PROTOCOL_VERSION, 6)
+        self.assertEqual(gpu_e2e.WARDEN_PROTOCOL_VERSION, 7)
         self.assertEqual(gpu_e2e.WARDEN_FRAME_HEADER_LEN, 20)
 
         # StartColdBoot (msg_type = 101, payload = 71 bytes)
@@ -152,7 +152,7 @@ class WardenControlProtocolTests(unittest.TestCase):
             correlation_id=1,
         )
         ver, mtype, corr, payload = gpu_e2e._unpack_warden_frame(start_frame)
-        self.assertEqual((ver, mtype, corr), (6, 101, 1))
+        self.assertEqual((ver, mtype, corr), (7, 101, 1))
         self.assertEqual(len(payload), 71)
         self.assertEqual(struct.unpack_from("<HQQIQ", payload, 0), (4, 2, 1, 1, 1))
         self.assertEqual(payload[30:63], spec_blob_id)
@@ -166,7 +166,7 @@ class WardenControlProtocolTests(unittest.TestCase):
             correlation_id=2,
         )
         ver, mtype, corr, payload = gpu_e2e._unpack_warden_frame(snap_frame)
-        self.assertEqual((ver, mtype, corr), (6, 112, 2))
+        self.assertEqual((ver, mtype, corr), (7, 112, 2))
         self.assertEqual(struct.unpack("<QBB", payload), (1, 0, 7))
 
         # Error (msg_type = 107)
@@ -178,13 +178,13 @@ class WardenControlProtocolTests(unittest.TestCase):
             2,
         )
         ver, mtype, corr, payload = gpu_e2e._unpack_warden_frame(err_frame)
-        self.assertEqual((ver, mtype, corr), (6, 107, 2))
+        self.assertEqual((ver, mtype, corr), (7, 107, 2))
         self.assertEqual(gpu_e2e._decode_warden_error_payload(payload), (-2, err_msg))
 
         # Terminate (msg_type = 103, grace_ms = 0)
         term_frame = gpu_e2e._encode_warden_terminate(grace_ms=0, correlation_id=3)
         ver, mtype, corr, payload = gpu_e2e._unpack_warden_frame(term_frame)
-        self.assertEqual((ver, mtype, corr), (6, 103, 3))
+        self.assertEqual((ver, mtype, corr), (7, 103, 3))
         self.assertEqual(struct.unpack("<I", payload), (0,))
 
         # Exited (msg_type = 106, 64-byte ExitRecord)
@@ -205,7 +205,7 @@ class WardenControlProtocolTests(unittest.TestCase):
         )
         exit_frame = gpu_e2e._pack_warden_frame(gpu_e2e.WARDEN_MSG_EXITED, exit_payload, 0)
         ver, mtype, corr, payload = gpu_e2e._unpack_warden_frame(exit_frame)
-        self.assertEqual((ver, mtype, corr), (6, 106, 0))
+        self.assertEqual((ver, mtype, corr), (7, 106, 0))
         rec = gpu_e2e._decode_warden_exited_payload(payload)
         self.assertEqual(rec["record_version"], 2)
         self.assertEqual(rec["job_shard"], 4)
