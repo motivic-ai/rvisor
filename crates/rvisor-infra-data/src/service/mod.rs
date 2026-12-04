@@ -60,6 +60,7 @@ mod catalog;
 mod commit;
 mod counter;
 mod ctx;
+mod debit;
 mod dict;
 mod dispatch;
 mod entry;
@@ -92,6 +93,7 @@ use burst::StoredBatchWithWire;
 use burst::{BurstOpAction, PreparedBurstItem};
 use counter::encode_counter_add_wal;
 use ctx::{JobCallerInfo, RequestCtx};
+use debit::decode_dict_debit_wal;
 use dispatch::{is_replicated_mutating_opcode, is_replicated_read_opcode};
 use entry::{
     CatalogState, DurableGate, ObjectEntry, PrimitiveBody, Retirement, build_primitive_body,
@@ -109,9 +111,9 @@ use reaper::{NEXT_REAPER_KEY, REAPER_IDLE, REAPER_REGISTERED, ReaperMap, ReaperR
 use snapshot::{effective_raft_compact_bytes, effective_raft_snapshot_ceiling};
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-/// v3 adds `total_expired` to the queue snapshot header and `expire_at_ms` to each queue entry.
+/// v5 adds the bounded FIFO `DictDebit` idempotency dedup log to each dict snapshot body.
 /// Older versions are refused.
-const DATA_SNAPSHOT_VERSION: u16 = 4;
+const DATA_SNAPSHOT_VERSION: u16 = 5;
 /// Dedicated non-colliding ID space for unlogged local handles of remote `Consistency::Global`
 /// objects homed in another region. Local/logged object IDs occupy `1..REMOTE_ALIAS_ID_BASE`,
 /// while remote-global alias handles occupy `REMOTE_ALIAS_ID_BASE..u64::MAX` and are allocated
@@ -152,6 +154,7 @@ const WAL_CMD_QUEUE_WITH_EXPIRY: u8 = 27;
 /// A job's fence raised by a presented grant; persisted in both modes, as the fenced open is.
 const WAL_CMD_FENCE_RAISE: u8 = 28;
 const WAL_CMD_SESSION_ID_FLOOR: u8 = 29;
+const WAL_CMD_DICT_DEBIT: u8 = 30;
 
 /// Number of session IDs reserved per `WAL_CMD_SESSION_ID_FLOOR` record on a local WAL.
 const LOCAL_SESSION_ID_FLOOR_STRIDE: u64 = 1 << 20;
@@ -800,6 +803,7 @@ impl DataService {
                     | Opcode::DictCas
                     | Opcode::DictTx
                     | Opcode::DictClear
+                    | Opcode::DictDebit
                     | Opcode::CounterAdd
                     | Opcode::CounterSet
                     | Opcode::CounterCas

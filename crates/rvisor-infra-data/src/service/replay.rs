@@ -501,6 +501,19 @@ impl DataService {
                     d.clear(now_ms);
                 }
             }
+            WAL_CMD_DICT_DEBIT => {
+                let (object_id, now_ms, items) = decode_dict_debit_wal(&mut r)?;
+                finish(r)?;
+                if let Ok(entry) = self.lookup_object_unchecked(object_id)
+                    && let PrimitiveBody::Dict(ref d) = entry.body
+                {
+                    d.debit_batch(&items, now_ms, &self.spiller)
+                        .map_err(|e| match e {
+                            DataError::InvalidArgument(_) => WalApplyError::Rejected(e),
+                            other => WalApplyError::Storage(other),
+                        })?;
+                }
+            }
             WAL_CMD_DICT_MERGE_DELTA => {
                 let object_id = r.read_u64()?;
                 let count = r.read_checked_count(25)?;

@@ -40,6 +40,7 @@ fn every_opcode_has_its_grant_rule() {
         (Opcode::DictTx, bit1),
         (Opcode::DictLen, bit0),
         (Opcode::DictClear, bit1),
+        (Opcode::DictDebit, bit1),
         (Opcode::CounterAdd, bit1),
         (Opcode::CounterGet, bit0),
         (Opcode::CounterSet, bit1),
@@ -105,6 +106,7 @@ fn exhaustive_opcode_rule_table() {
         (Opcode::DictTx, false),
         (Opcode::DictLen, true),
         (Opcode::DictClear, false),
+        (Opcode::DictDebit, false),
         // Counter (0x04xx)
         (Opcode::CounterAdd, false),
         (Opcode::CounterGet, true),

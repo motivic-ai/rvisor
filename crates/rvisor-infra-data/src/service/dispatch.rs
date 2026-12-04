@@ -617,6 +617,9 @@ impl DataService {
             Opcode::DictClear => {
                 self.handle_dict_clear(ctx, caller, flags, durable_flag, &req_payload, out)
             }
+            Opcode::DictDebit => {
+                self.handle_dict_debit(ctx, caller, flags, durable_flag, &req_payload, out)
+            }
 
             Opcode::CounterAdd => {
                 self.handle_counter_add(ctx, caller, flags, durable_flag, &req_payload, out)
@@ -804,6 +807,7 @@ pub(super) const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
             | Opcode::DictCas
             | Opcode::DictTx
             | Opcode::DictClear
+            | Opcode::DictDebit
             | Opcode::CounterAdd
             | Opcode::CounterSet
             | Opcode::CounterCas

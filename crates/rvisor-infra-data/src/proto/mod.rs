@@ -4,10 +4,17 @@
 //! status codes `0..=21`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
 
 mod codec;
+mod debit;
 mod frame;
 mod messages;
 
 pub use codec::{BinReader, BinWriter, decode_error_payload, encode_error_payload};
+pub use debit::{
+    DICT_DEBIT_FLAG_CREATE_IF_MISSING, DICT_DEBIT_FLAG_SATURATING, DICT_DEBIT_OUTCOME_WIRE_LEN,
+    DictDebitItem, DictDebitOutcome, DictDebitResp, DictDebitStatus, KNOWN_DICT_DEBIT_FLAGS_MASK,
+    MAX_DICT_DEBIT_BATCH, MAX_DICT_DEBIT_KEY_LEN, MIN_DICT_DEBIT_ITEM_WIRE_LEN,
+    QUOTA_ACCOUNT_VALUE_LEN, QuotaAccountValue,
+};
 pub use frame::{
     FrameHeader, RawFrameHeader, read_raw_frame, write_all_retry, write_frame,
     write_raw_error_frame,
@@ -212,6 +219,7 @@ pub enum Opcode {
     DictLen = 0x0307,
     DictClear = 0x0308,
     DictScan = 0x0309,
+    DictDebit = 0x030B,
 
     // Counter (0x04xx)
     CounterAdd = 0x0401,
@@ -275,6 +283,7 @@ impl Opcode {
             0x0307 => Some(Self::DictLen),
             0x0308 => Some(Self::DictClear),
             0x0309 => Some(Self::DictScan),
+            0x030B => Some(Self::DictDebit),
 
             0x0401 => Some(Self::CounterAdd),
             0x0402 => Some(Self::CounterGet),
