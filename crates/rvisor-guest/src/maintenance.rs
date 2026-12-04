@@ -79,6 +79,8 @@ pub struct MaintenanceEvent {
     pub kind: MaintenanceKind,
     /// Milliseconds remaining until the event deadline.
     pub remaining_ms: u64,
+    /// Optional single-token reason (e.g., `quota_exhausted`, `preempted`, `idle_pause`).
+    pub reason: Option<String>,
 }
 
 impl MaintenanceEvent {
@@ -87,17 +89,29 @@ impl MaintenanceEvent {
         Duration::from_millis(self.remaining_ms)
     }
 
+    /// Optional single-token reason as a string slice.
+    pub fn reason_str(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
     /// Encode this event as a JSON object.
+    ///
+    /// Includes `"reason"` only when present, preserving backwards compatibility
+    /// for 3-token maintenance notices.
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::Object(vec![
+        let mut fields = vec![
             ("id".into(), JsonValue::str(self.id.clone())),
             ("kind".into(), JsonValue::str(self.kind.as_str())),
             ("remaining_ms".into(), JsonValue::Number(self.remaining_ms)),
-        ])
+        ];
+        if let Some(reason) = &self.reason {
+            fields.push(("reason".into(), JsonValue::str(reason.clone())));
+        }
+        JsonValue::Object(fields)
     }
 }
 
-/// Parse zero or more `<id> <kind> <remaining_ms>` lines.
+/// Parse zero or more `<id> <kind> <remaining_ms> [<reason>]` lines.
 pub fn parse_maintenance(content: &str, path: &Path) -> Result<Vec<MaintenanceEvent>, GuestError> {
     let mut events = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
@@ -114,15 +128,22 @@ pub fn parse_maintenance(content: &str, path: &Path) -> Result<Vec<MaintenanceEv
             return Err(GuestError::parse(
                 path,
                 Some(line_no),
-                "expected `<id> <kind> <remaining_ms>`, missing `<kind>` and `<remaining_ms>`",
+                "expected `<id> <kind> <remaining_ms> [<reason>]`, missing `<kind>` and `<remaining_ms>`",
             ));
         };
         let Some(raw_remaining) = parts.next() else {
             return Err(GuestError::parse(
                 path,
                 Some(line_no),
-                "expected `<id> <kind> <remaining_ms>`, missing `<remaining_ms>`",
+                "expected `<id> <kind> <remaining_ms> [<reason>]`, missing `<remaining_ms>`",
             ));
+        };
+        let reason = match parts.next() {
+            Some(raw_reason) => {
+                validate_reason_token(raw_reason, path, line_no)?;
+                Some(raw_reason.to_owned())
+            }
+            None => None,
         };
         if let Some(extra) = parts.next() {
             return Err(GuestError::parse(
@@ -146,9 +167,55 @@ pub fn parse_maintenance(content: &str, path: &Path) -> Result<Vec<MaintenanceEv
             id: id.to_owned(),
             kind,
             remaining_ms,
+            reason,
         });
     }
     Ok(events)
+}
+
+fn validate_reason_token(token: &str, path: &Path, line_no: usize) -> Result<(), GuestError> {
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
+        return Err(GuestError::parse(
+            path,
+            Some(line_no),
+            format!("invalid maintenance reason `{token}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Select the most relevant exit reason from a slice of active maintenance events.
+///
+/// Prefers the most urgent `terminate` event if present, falling back to the
+/// most urgent active event overall. Returns the event's optional 4th-token
+/// `reason`, or its `kind` string for 3-token notices.
+pub fn select_exit_reason(events: &[MaintenanceEvent]) -> Option<&str> {
+    let chosen = events
+        .iter()
+        .filter(|ev| ev.kind == MaintenanceKind::Terminate)
+        .min_by_key(|ev| ev.remaining_ms)
+        .or_else(|| events.iter().min_by_key(|ev| ev.remaining_ms))?;
+    Some(
+        chosen
+            .reason
+            .as_deref()
+            .unwrap_or_else(|| chosen.kind.as_str()),
+    )
+}
+
+/// Read the active termination/exit reason from `<guest_dir>/maintenance`.
+///
+/// Returns the selected event's 4th-token `reason` if set, or its `kind` string
+/// for 3-token notices. Returns `None` if `<guest_dir>/maintenance` is absent,
+/// empty, or cannot be parsed.
+pub fn read_exit_reason(guest_dir: &Path) -> Option<String> {
+    let path = guest_dir.join("maintenance");
+    let events = read_maintenance_file(guest_dir, &path).ok()?;
+    select_exit_reason(&events).map(str::to_owned)
 }
 
 /// Read `<guest_dir>/maintenance` starting from offset `0`.
@@ -172,3 +239,7 @@ pub(crate) fn read_maintenance_file(
         .map_err(|e| GuestError::from_guest_io(guest_dir, path.to_path_buf(), e))?;
     parse_maintenance(&content, path)
 }
+
+#[cfg(test)]
+#[path = "maintenance_test.rs"]
+mod tests;

@@ -348,11 +348,27 @@ fn cli_events_snapshot_watch_streaming_and_timeout() {
 fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
     let fx = CliFixture::new("commands");
 
-    // `maintenance`
+    // `maintenance` (3-token and 4-token with reason, JSON + human output)
     let maint = fx.run_cli(&["maintenance", "--json"]);
     assert!(maint.status.success());
     assert!(stdout_str(&maint).contains("\"kind\": \"migrate\""));
     assert!(stdout_str(&maint).contains("\"kind\": \"pause\""));
+    assert!(!stdout_str(&maint).contains("\"reason\""));
+
+    fs::write(
+        fx.guest_dir.join("maintenance"),
+        "m-12 terminate 5000 quota_exhausted\nm-13 migrate 10000\n",
+    )
+    .unwrap();
+    let maint_reason_text = fx.run_cli(&["maintenance"]);
+    assert!(maint_reason_text.status.success());
+    assert_eq!(
+        stdout_str(&maint_reason_text),
+        "m-12 terminate 5000ms quota_exhausted\nm-13 migrate 10000ms\n"
+    );
+    let maint_reason_json = fx.run_cli(&["maintenance", "--json"]);
+    assert!(maint_reason_json.status.success());
+    assert!(stdout_str(&maint_reason_json).contains("\"reason\": \"quota_exhausted\""));
 
     fs::write(fx.guest_dir.join("maintenance"), "").unwrap();
     let maint_empty = fx.run_cli(&["maintenance"]);

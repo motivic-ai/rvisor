@@ -47,7 +47,12 @@ pub(super) fn cmd_info(
         println!("  (none)");
     } else {
         for ev in &info.maintenance {
-            println!("  {} {} {}ms", ev.id, ev.kind, ev.remaining_ms);
+            match ev.reason_str() {
+                Some(reason) => {
+                    println!("  {} {} {}ms {reason}", ev.id, ev.kind, ev.remaining_ms);
+                }
+                None => println!("  {} {} {}ms", ev.id, ev.kind, ev.remaining_ms),
+            }
         }
     }
     Ok(())
