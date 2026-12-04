@@ -10,6 +10,7 @@ use crate::{Arch, ArchKind, FpStateLayout};
 use rvisor_kernel_abi::elf::EM_AARCH64;
 
 pub mod signal;
+pub mod syscall;
 pub mod trampoline;
 
 pub use signal::{
@@ -488,109 +489,6 @@ impl Arch for Arm64 {
     fn set_tls(regs: &mut Self::Regs, value: u64) {
         regs.tpidr_el0 = value;
     }
-}
-
-/// Linux arm64 (`uapi/asm-generic/unistd.h`) syscall numbers.
-///
-/// arm64 intentionally omits x86-64 legacy syscalls (`open`, `dup2`, `pipe`,
-/// `fork`, `arch_prctl`); binaries use `openat`, `dup3`, `pipe2`, `clone`, and
-/// direct `TPIDR_EL0` access.
-pub mod syscall {
-    pub const SYS_GETCWD: u64 = 17;
-    pub const SYS_EVENTFD2: u64 = 19;
-    pub const SYS_EPOLL_CREATE1: u64 = 20;
-    pub const SYS_EPOLL_CTL: u64 = 21;
-    pub const SYS_EPOLL_PWAIT: u64 = 22;
-    pub const SYS_DUP: u64 = 23;
-    pub const SYS_DUP3: u64 = 24;
-    pub const SYS_FCNTL: u64 = 25;
-    pub const SYS_IOCTL: u64 = 29;
-    pub const SYS_MKDIRAT: u64 = 34;
-    pub const SYS_UNLINKAT: u64 = 35;
-    pub const SYS_RENAMEAT: u64 = 38;
-    pub const SYS_FACCESSAT: u64 = 48;
-    pub const SYS_CHDIR: u64 = 49;
-    pub const SYS_OPENAT: u64 = 56;
-    pub const SYS_CLOSE: u64 = 57;
-    pub const SYS_PIPE2: u64 = 59;
-    pub const SYS_GETDENTS64: u64 = 61;
-    pub const SYS_LSEEK: u64 = 62;
-    pub const SYS_READ: u64 = 63;
-    pub const SYS_WRITE: u64 = 64;
-    pub const SYS_READV: u64 = 65;
-    pub const SYS_WRITEV: u64 = 66;
-    pub const SYS_PSELECT6: u64 = 72;
-    pub const SYS_PPOLL: u64 = 73;
-    pub const SYS_READLINKAT: u64 = 78;
-    pub const SYS_NEWFSTATAT: u64 = 79;
-    pub const SYS_FSTAT: u64 = 80;
-    pub const SYS_EXIT: u64 = 93;
-    pub const SYS_EXIT_GROUP: u64 = 94;
-    pub const SYS_SET_TID_ADDRESS: u64 = 96;
-    pub const SYS_FUTEX: u64 = 98;
-    pub const SYS_SET_ROBUST_LIST: u64 = 99;
-    pub const SYS_GET_ROBUST_LIST: u64 = 100;
-    pub const SYS_NANOSLEEP: u64 = 101;
-    pub const SYS_CLOCK_GETTIME: u64 = 113;
-    pub const SYS_CLOCK_GETRES: u64 = 114;
-    pub const SYS_CLOCK_NANOSLEEP: u64 = 115;
-    pub const SYS_SCHED_SETAFFINITY: u64 = 122;
-    pub const SYS_SCHED_GETAFFINITY: u64 = 123;
-    pub const SYS_SCHED_YIELD: u64 = 124;
-    pub const SYS_RESTART_SYSCALL: u64 = 128;
-    pub const SYS_KILL: u64 = 129;
-    pub const SYS_TKILL: u64 = 130;
-    pub const SYS_TGKILL: u64 = 131;
-    pub const SYS_SIGALTSTACK: u64 = 132;
-    pub const SYS_RT_SIGSUSPEND: u64 = 133;
-    pub const SYS_RT_SIGACTION: u64 = 134;
-    pub const SYS_RT_SIGPROCMASK: u64 = 135;
-    pub const SYS_RT_SIGPENDING: u64 = 136;
-    pub const SYS_RT_SIGTIMEDWAIT: u64 = 137;
-    pub const SYS_RT_SIGQUEUEINFO: u64 = 138;
-    pub const SYS_RT_SIGRETURN: u64 = 139;
-    pub const SYS_SETGID: u64 = 144;
-    pub const SYS_SETUID: u64 = 146;
-    pub const SYS_SETRESUID: u64 = 147;
-    pub const SYS_GETRESUID: u64 = 148;
-    pub const SYS_SETRESGID: u64 = 149;
-    pub const SYS_GETRESGID: u64 = 150;
-    pub const SYS_TIMES: u64 = 153;
-    pub const SYS_SETPGID: u64 = 154;
-    pub const SYS_GETPGID: u64 = 155;
-    pub const SYS_GETSID: u64 = 156;
-    pub const SYS_SETSID: u64 = 157;
-    pub const SYS_GETGROUPS: u64 = 158;
-    pub const SYS_SETGROUPS: u64 = 159;
-    pub const SYS_UNAME: u64 = 160;
-    pub const SYS_GETRLIMIT: u64 = 163;
-    pub const SYS_SETRLIMIT: u64 = 164;
-    pub const SYS_GETRUSAGE: u64 = 165;
-    pub const SYS_PRCTL: u64 = 167;
-    pub const SYS_GETCPU: u64 = 168;
-    pub const SYS_GETTIMEOFDAY: u64 = 169;
-    pub const SYS_GETPID: u64 = 172;
-    pub const SYS_GETPPID: u64 = 173;
-    pub const SYS_GETUID: u64 = 174;
-    pub const SYS_GETEUID: u64 = 175;
-    pub const SYS_GETGID: u64 = 176;
-    pub const SYS_GETEGID: u64 = 177;
-    pub const SYS_GETTID: u64 = 178;
-    pub const SYS_SYSINFO: u64 = 179;
-    pub const SYS_BRK: u64 = 214;
-    pub const SYS_MUNMAP: u64 = 215;
-    pub const SYS_MREMAP: u64 = 216;
-    pub const SYS_CLONE: u64 = 220;
-    pub const SYS_EXECVE: u64 = 221;
-    pub const SYS_MMAP: u64 = 222;
-    pub const SYS_MPROTECT: u64 = 226;
-    pub const SYS_MADVISE: u64 = 233;
-    pub const SYS_WAIT4: u64 = 260;
-    pub const SYS_PRLIMIT64: u64 = 261;
-    pub const SYS_GETRANDOM: u64 = 278;
-    pub const SYS_MEMBARRIER: u64 = 283;
-    pub const SYS_RSEQ: u64 = 293;
-    pub const SYS_CLONE3: u64 = 435;
 }
 
 #[cfg(test)]
