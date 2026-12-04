@@ -55,7 +55,10 @@ Last full pass at `origin/main` `25f1cf313` (2026-12-04; post-Train 1 and `#2830
 4. **Dashboard (`#1543`, `#1580`):** Rebase `#1646` when control's metrics route lands (`#1543`), data primitive browser (`#1580`), and browser pass (DevTools heap/input/event-to-screen lag).
 5. **Staged images, Volume, & Project access (`#1366`, `#1379`, `#2287`):** Image build SDK submit/poll and `e2e --tier image` once `#1366` lands; `rvisor local up` volume service and `e2e --tier volume` once mount carrier lands; project/environment naming (`#1379`); add `Batch` to RVRP tier enum in one `[contract]` PR when batch scheduling is in review (`#2287`).
 6. **Hardware- & host-gated measurements (`#261`, `#1383`, `#1581`, `#1978`, `#2097`):** Rerun two-machine build-context upload (`#1581`, using `#2726` `--rate-limit-mbps`); bare-metal non-nested x86-64 KVM (`#261`); native arm64 KVM; NVIDIA GPU + MIG / KVM+GPU runs (`#1383`, `#1978`); verify page residency or tmpfs for warm-read benchmarks (`#2097`).
-7. **Carried forward (route-gated):** `rvisor worker cordon|uncordon|drain`, hook-chain CLI, SVID mTLS in `rvisor local up`.
+7. **Tunnel UX & L4 modes (owner direction, 2026-12-04):**
+   - **Local CLI port-forward (`rvisor forward <sandbox> <port>` → `localhost:<port>`):** Orthogonally expose a sandbox port locally over an authenticated HTTPS/WebSocket stream through the edge/API with zero public URL exposure, working for both browser previews (Jupyter, Vite, TensorBoard) and raw TCP (Postgres, SSH, debuggers).
+   - **SDK `protocol` parameter (`sb.tunnel(port, *, public=False, protocol="http")`):** Default to L7 HTTPS (`"http"`), and extend the Rust/Python SDKs and CLI to support `"tls"` (L4 TLS-SNI passthrough on `:443`) and `"tcp"` (L4 raw TCP) when control/network add those modes.
+8. **Carried forward (route-gated):** `rvisor worker cordon|uncordon|drain`, hook-chain CLI, SVID mTLS in `rvisor local up`.
 
 ---
 
