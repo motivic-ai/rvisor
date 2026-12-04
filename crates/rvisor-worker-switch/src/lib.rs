@@ -50,9 +50,9 @@ pub use api_location::{
 pub use cli::run_cli;
 pub use crypto::{
     AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, INTRA_REGION_MAC_LABEL, SHA256_LEN,
-    Sha256, aead_open, aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block,
-    chacha20_xor_in_place, ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts,
-    intra_region_mac_key, poly1305_mac, sha256, verify_hmac_sha256, verify_hmac_sha256_parts,
+    Sha256, aead_open, aead_open_in_place, aead_seal, aead_seal_in_place, ct_eq, derive_subkey,
+    hmac_sha256, hmac_sha256_parts, intra_region_mac_key, sha256, verify_hmac_sha256,
+    verify_hmac_sha256_parts,
 };
 pub use dns::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
@@ -79,10 +79,10 @@ pub use location_resolver::{
     LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
 };
 pub use nic::{
-    DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
-    NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
-    NicHello, NicPort, PacketRing, TxWake, UnixNicConnection, UnixNicListener, UnixNicPort,
-    VirtNicFrameHeader, WardenNicHandle, is_supported_nic_version, negotiate_nic_version,
+    DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NIC_HELLO_MAGIC,
+    NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicHello, NicPort, PacketRing, TxWake,
+    UnixNicConnection, UnixNicListener, UnixNicPort, VirtNicFrameHeader, WardenNicHandle,
+    is_supported_nic_version,
 };
 pub use policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DeniedDestination, DomainPattern, DomainRule,
@@ -120,11 +120,10 @@ pub use switch::{
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
     DEFAULT_UDP_SOCKET_BUF_BYTES, HMAC_TRAILER_LEN, MAX_GSO_BYTES, MAX_GSO_SEGMENTS,
-    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator,
-    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
-    TunnelMessageType, TunnelTransport, UdpTunnelTransport, configure_udp_socket_buffers,
-    decode_tunnel_datagram, encode_moved_frame, encode_tunnel_datagram,
-    encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
+    MAX_TUNNEL_PAYLOAD_LEN, MovedPayload, NonceGenerator, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
+    TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader, TunnelMessageType, TunnelTransport,
+    UdpTunnelTransport, configure_udp_socket_buffers, decode_tunnel_datagram, encode_moved_frame,
+    encode_tunnel_datagram, encode_unknown_sandbox_frame, is_supported_tunnel_version,
 };
 pub use upgrade::{
     ImportAnchor, ImportedSwitch, LeftOutJob, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION,

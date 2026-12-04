@@ -20,14 +20,14 @@ use rvisor_ring::{
 };
 use rvisor_worker_switch::{
     EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory,
-    LocationEntry, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION, ManualClock, MeshSet,
-    MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort,
-    RateLimits, SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration,
-    SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
-    VirtNicFrameHeader, WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats,
-    WardenShmNicHandle, WardenShmNicPump, build_ipv4_tcp_packet, build_ipv6_tcp_packet,
-    build_ipv6_udp_packet, decode_shm_frame, default_shm_nic_ring_config, encode_shm_frame,
-    nic_frame_from_meta, nic_frame_meta_from_header, nic_frame_to_meta, parse_ip_packet, tcp_flags,
+    LocationEntry, MAX_NIC_PAYLOAD_LEN, ManualClock, MeshSet, MockUpstreamResolver,
+    NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort, RateLimits,
+    SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration, SharedMemNicPort,
+    ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport, VirtNicFrameHeader,
+    WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats, WardenShmNicHandle, WardenShmNicPump,
+    build_ipv4_tcp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_shm_frame,
+    default_shm_nic_ring_config, encode_shm_frame, nic_frame_from_meta, nic_frame_meta_from_header,
+    nic_frame_to_meta, parse_ip_packet, tcp_flags,
 };
 
 static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
@@ -200,16 +200,21 @@ fn shm_nic_bidirectional_64k_gso_gro_pair_and_scm_rights_peercred() {
     let seq0 = warden.tx_send(&gso_frame).expect("tx send 64k GSO");
     assert_eq!(seq0, 0);
 
-    // Also send N-1 version frame with maximum MAX_NIC_PAYLOAD_LEN (65,536 + 256 = 65,792 B)
+    // Also send v2 frame with maximum MAX_NIC_PAYLOAD_LEN (65,536 + 256 = 65,792 B)
     let max_payload: Vec<u8> = (0..MAX_NIC_PAYLOAD_LEN)
         .map(|i| (i.wrapping_mul(17) & 0xFF) as u8)
         .collect();
-    let mut v1_max_frame = NicFrame::new_gso_tcp(max_payload.clone(), 1440, true);
-    v1_max_frame.header.version = MIN_NIC_PROTOCOL_VERSION;
-    let seq1 = warden
-        .tx_send(&v1_max_frame)
-        .expect("tx send max payload N-1");
+    let max_frame = NicFrame::new_gso_tcp(max_payload.clone(), 1440, true);
+    let seq1 = warden.tx_send(&max_frame).expect("tx send max payload v2");
     assert_eq!(seq1, 1);
+
+    // v1 frames must be rejected under pre-1.0 v2-only RVNC.
+    let mut v1_frame = NicFrame::new_ip(b"legacy-v1".to_vec());
+    v1_frame.header.version = 1;
+    assert!(matches!(
+        warden.tx_send(&v1_frame),
+        Err(ShmNicError::InvalidFrame(NicError::UnsupportedVersion(1)))
+    ));
 
     let mut tx_batch = Vec::new();
     assert_eq!(port.tx_dequeue_batch(&mut tx_batch, 8), 2);
@@ -227,7 +232,7 @@ fn shm_nic_bidirectional_64k_gso_gro_pair_and_scm_rights_peercred() {
     );
     assert_eq!(tx_batch[0].payload, gso_v6_pkt);
 
-    assert_eq!(tx_batch[1].header.version, MIN_NIC_PROTOCOL_VERSION);
+    assert_eq!(tx_batch[1].header.version, NIC_PROTOCOL_VERSION);
     assert_eq!(tx_batch[1].header.seq, 1);
     assert_eq!(tx_batch[1].payload.len(), MAX_NIC_PAYLOAD_LEN);
     assert_eq!(tx_batch[1].payload, max_payload);
