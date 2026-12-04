@@ -26,48 +26,48 @@ use rvisor_protocol::{HostArch, JobTier};
 
 fn sample_catalog() -> Vec<MachineCatalogEntry> {
     vec![
-        MachineCatalogEntry {
-            machine_type: "c7g.4xlarge".to_owned(),
-            arch: HostArch::Arm64,
-            cpu_millis: 16_000,
-            ram_mib: 32_768,
-            disk_mib: 204_800,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 120,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 580_000,
-        },
-        MachineCatalogEntry {
-            machine_type: "m7g.4xlarge".to_owned(),
-            arch: HostArch::Arm64,
-            cpu_millis: 16_000,
-            ram_mib: 65_536,
-            disk_mib: 204_800,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 115,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 650_000,
-        },
-        MachineCatalogEntry {
-            machine_type: "g5.2xlarge".to_owned(),
-            arch: HostArch::X86_64,
-            cpu_millis: 8_000,
-            ram_mib: 32_768,
-            disk_mib: 450_000,
-            gpu_kind: Some("nvidia-a10g".to_owned()),
-            gpu_count: 1,
-            cpu_perf_score: 100,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 1_212_000,
-        },
+        MachineCatalogEntry::new(
+            "c7g.4xlarge".to_owned(),
+            HostArch::Arm64,
+            16_000,
+            32_768,
+            204_800,
+            None,
+            0,
+            120,
+            1,
+            true,
+            true,
+            580_000,
+        ),
+        MachineCatalogEntry::new(
+            "m7g.4xlarge".to_owned(),
+            HostArch::Arm64,
+            16_000,
+            65_536,
+            204_800,
+            None,
+            0,
+            115,
+            1,
+            true,
+            true,
+            650_000,
+        ),
+        MachineCatalogEntry::new(
+            "g5.2xlarge".to_owned(),
+            HostArch::X86_64,
+            8_000,
+            32_768,
+            450_000,
+            Some("nvidia-a10g".to_owned()),
+            1,
+            100,
+            1,
+            true,
+            true,
+            1_212_000,
+        ),
     ]
 }
 
@@ -862,20 +862,20 @@ fn spot_interruption_notice_transitions_active_to_draining_and_terminates_after_
 #[test]
 fn bare_metal_reservation_driver_1_to_1_behavior() {
     let clock = Arc::new(ManualClock::new(5_000));
-    let catalog = vec![MachineCatalogEntry {
-        machine_type: "bm.arm64.64c".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 64_000,
-        ram_mib: 262_144,
-        disk_mib: 2_048_000,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 200,
-        numa_nodes: 2,
-        supports_spot: false,
-        supports_on_demand: true,
-        hourly_cost_micros: 0,
-    }];
+    let catalog = vec![MachineCatalogEntry::new(
+        "bm.arm64.64c".to_owned(),
+        HostArch::Arm64,
+        64_000,
+        262_144,
+        2_048_000,
+        None,
+        0,
+        200,
+        2,
+        false,
+        true,
+        0,
+    )];
     let inventory = vec![
         BareMetalHostSlot {
             host_id: "bm-rack1-01".to_owned(),
@@ -1046,20 +1046,20 @@ fn zero_capacity_catalog_entry_does_not_cause_unbounded_launch_loop() {
 
     // Case 1: Only a zero-disk catalog entry exists while disk_mib > 0 is demanded.
     // Must NEVER launch in an unbounded loop; must report a clean shortfall and 0 launches.
-    let zero_disk_catalog = vec![MachineCatalogEntry {
-        machine_type: "diskless.4xlarge".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 16_000,
-        ram_mib: 32_768,
-        disk_mib: 0,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 100,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 100_000,
-    }];
+    let zero_disk_catalog = vec![MachineCatalogEntry::new(
+        "diskless.4xlarge".to_owned(),
+        HostArch::Arm64,
+        16_000,
+        32_768,
+        0,
+        None,
+        0,
+        100,
+        1,
+        true,
+        true,
+        100_000,
+    )];
     let driver = SimulatedCloudDriver::new(
         "us-east-1",
         zero_disk_catalog,
@@ -1093,34 +1093,34 @@ fn zero_capacity_catalog_entry_does_not_cause_unbounded_launch_loop() {
     // Case 2: Cheaper catalog entry has gpu_count == 0 (misconfigured) while a pricier entry has
     // gpu_count == 1. Must skip the zero-GPU entry and launch the valid GPU entry exactly once.
     let mixed_gpu_catalog = vec![
-        MachineCatalogEntry {
-            machine_type: "g5.broken".to_owned(),
-            arch: HostArch::X86_64,
-            cpu_millis: 8_000,
-            ram_mib: 32_768,
-            disk_mib: 450_000,
-            gpu_kind: Some("nvidia-a10g".to_owned()),
-            gpu_count: 0,
-            cpu_perf_score: 120,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 100_000,
-        },
-        MachineCatalogEntry {
-            machine_type: "g5.2xlarge".to_owned(),
-            arch: HostArch::X86_64,
-            cpu_millis: 8_000,
-            ram_mib: 32_768,
-            disk_mib: 450_000,
-            gpu_kind: Some("nvidia-a10g".to_owned()),
-            gpu_count: 1,
-            cpu_perf_score: 100,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 1_212_000,
-        },
+        MachineCatalogEntry::new(
+            "g5.broken".to_owned(),
+            HostArch::X86_64,
+            8_000,
+            32_768,
+            450_000,
+            Some("nvidia-a10g".to_owned()),
+            0,
+            120,
+            1,
+            true,
+            true,
+            100_000,
+        ),
+        MachineCatalogEntry::new(
+            "g5.2xlarge".to_owned(),
+            HostArch::X86_64,
+            8_000,
+            32_768,
+            450_000,
+            Some("nvidia-a10g".to_owned()),
+            1,
+            100,
+            1,
+            true,
+            true,
+            1_212_000,
+        ),
     ];
     let driver2 = SimulatedCloudDriver::new(
         "us-east-1",
@@ -1159,34 +1159,34 @@ fn zero_capacity_catalog_entry_does_not_cause_unbounded_launch_loop() {
 fn phase_5b_spot_to_on_demand_fallback_credits_non_reclaimable_capacity() {
     let clock = Arc::new(ManualClock::new(100_000));
     let catalog = vec![
-        MachineCatalogEntry {
-            machine_type: "c7g.4xlarge".to_owned(),
-            arch: HostArch::Arm64,
-            cpu_millis: 16_000,
-            ram_mib: 32_768,
-            disk_mib: 204_800,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 120,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 580_000,
-        },
-        MachineCatalogEntry {
-            machine_type: "c7g.8xlarge".to_owned(),
-            arch: HostArch::Arm64,
-            cpu_millis: 32_000,
-            ram_mib: 65_536,
-            disk_mib: 409_600,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 120,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 1_160_000,
-        },
+        MachineCatalogEntry::new(
+            "c7g.4xlarge".to_owned(),
+            HostArch::Arm64,
+            16_000,
+            32_768,
+            204_800,
+            None,
+            0,
+            120,
+            1,
+            true,
+            true,
+            580_000,
+        ),
+        MachineCatalogEntry::new(
+            "c7g.8xlarge".to_owned(),
+            HostArch::Arm64,
+            32_000,
+            65_536,
+            409_600,
+            None,
+            0,
+            120,
+            1,
+            true,
+            true,
+            1_160_000,
+        ),
     ];
     // Spot quota is 0 so Phase 5b must fall back to OnDemand.
     let quota = CloudQuota {
@@ -1274,20 +1274,20 @@ fn phase_5b_spot_to_on_demand_fallback_credits_non_reclaimable_capacity() {
 #[test]
 fn bare_metal_host_reuse_readopted_by_reconcile_startup_without_double_launch() {
     let clock = Arc::new(ManualClock::new(10_000));
-    let catalog = vec![MachineCatalogEntry {
-        machine_type: "bm.arm64.64c".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 64_000,
-        ram_mib: 262_144,
-        disk_mib: 2_048_000,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 200,
-        numa_nodes: 2,
-        supports_spot: false,
-        supports_on_demand: true,
-        hourly_cost_micros: 0,
-    }];
+    let catalog = vec![MachineCatalogEntry::new(
+        "bm.arm64.64c".to_owned(),
+        HostArch::Arm64,
+        64_000,
+        262_144,
+        2_048_000,
+        None,
+        0,
+        200,
+        2,
+        false,
+        true,
+        0,
+    )];
     let inventory = vec![BareMetalHostSlot {
         host_id: "bm-rack1-01".to_owned(),
         machine_type: "bm.arm64.64c".to_owned(),
@@ -1389,20 +1389,20 @@ fn bare_metal_host_reuse_readopted_by_reconcile_startup_without_double_launch() 
 #[test]
 fn bare_metal_reservation_driver_deduplicates_host_ids() {
     let clock = Arc::new(ManualClock::new(5_000));
-    let catalog = vec![MachineCatalogEntry {
-        machine_type: "bm.arm64.64c".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 64_000,
-        ram_mib: 262_144,
-        disk_mib: 2_048_000,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 200,
-        numa_nodes: 2,
-        supports_spot: false,
-        supports_on_demand: true,
-        hourly_cost_micros: 0,
-    }];
+    let catalog = vec![MachineCatalogEntry::new(
+        "bm.arm64.64c".to_owned(),
+        HostArch::Arm64,
+        64_000,
+        262_144,
+        2_048_000,
+        None,
+        0,
+        200,
+        2,
+        false,
+        true,
+        0,
+    )];
     let inventory = vec![
         BareMetalHostSlot {
             host_id: "bm-dup-01".to_owned(),

@@ -18,6 +18,7 @@ pub mod function_actuator;
 pub mod function_discovery;
 pub mod gcp_spot;
 pub mod host;
+pub(crate) mod http_util;
 pub mod json;
 pub mod membership_adapter;
 pub mod policy;
@@ -51,9 +52,11 @@ pub use cloud::{
     parse_imds_rebalance, parse_imds_spot_action,
 };
 pub use daemon::{
-    AutoscalerCliConfig, AutoscalerDaemonHandle, CliAction, DEFAULT_RECONCILE_INTERVAL_MS,
-    DEFAULT_REGION, DEFAULT_TICK_INTERVAL_MS, DaemonStatusSnapshot, DriverKind,
-    MAX_HTTP_BODY_BYTES, parse_args_from, usage_text,
+    AutoscalerCliConfig, AutoscalerDaemonHandle, CliAction, ControlAuthMode,
+    DEFAULT_RECONCILE_INTERVAL_MS, DEFAULT_REGION, DEFAULT_TICK_INTERVAL_MS,
+    DEFAULT_TLS_RELOAD_INTERVAL_SECS, DaemonStatusSnapshot, DriverCliOptions, DriverKind,
+    MAX_HTTP_BODY_BYTES, RegionBlackoutStatusSnapshot, RolloutStatusSnapshot, TlsCliConfig,
+    parse_args_from, usage_text,
 };
 pub use des::{
     DesScorecard, DesSimulator, InstanceClassProfile, LatencyRange, PolicyComparison,
@@ -77,11 +80,12 @@ pub use ec2_fleet::{
 };
 pub use error::AutoscalerError;
 pub use fleet_cloud::{
-    BareMetalHostSlot, BareMetalReservationDriver, CapacityType, Clock,
-    CloudDriver as FleetCloudDriver, CloudError, CloudInstance as FleetCloudInstance, CloudQuota,
-    FleetLaunchRequest, FleetLaunchResult, InstanceSpec, InsufficientCapacityError,
-    MachineCatalogEntry, ManualClock, ProviderInstanceState, QuotaLimit, SimulatedCloudDriver,
-    SimulatedSpotInterruption, SystemClock,
+    AmiCloudProvider, AmiMachineCatalogEntry, BareMetalHostSlot, BareMetalReservationDriver,
+    CapacityType, Clock, CloudDriver as FleetCloudDriver, CloudError,
+    CloudInstance as FleetCloudInstance, CloudQuota, FleetLaunchRequest, FleetLaunchResult,
+    InstanceSpec, InsufficientCapacityError, MachineCatalogEntry, MachineProfile, ManualClock,
+    NumaGeometry, ProviderInstanceState, QuotaLimit, SimulatedCloudDriver,
+    SimulatedSpotInterruption, SystemClock, ami_arch_to_host_arch, host_arch_to_ami_str,
 };
 pub use fleet_core::{
     AutoscalerCore, AutoscalerCoreConfig, AutoscalerFleetError, AutoscalerTickReport, DemandBucket,

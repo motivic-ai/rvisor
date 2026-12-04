@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_membership::{
     DepartureReason, MAX_LEASE_DURATION_MS, MembershipClient, MembershipError, MembershipEvent,
-    MembershipNode, RemoteEventStream, WorkerRecord,
+    MembershipNode, RegionStatusRecord, RemoteEventStream, WorkerRecord,
 };
 use rvisor_protocol::{
     BlobId, JobId, LeaseTerm, PlacementEpoch, ShapeClassId, WorkerId, format_worker_id,
@@ -266,6 +266,18 @@ impl MembershipAutoscalerClient {
             .iter()
             .map(|rec| worker_record_to_rollout_state(rec, false))
             .collect())
+    }
+
+    /// Fetch the replicated regional health statuses from membership via linearizable leader read.
+    pub fn list_region_statuses(&self) -> Result<Vec<RegionStatusRecord>, AutoscalerError> {
+        match &*self.backend {
+            ClientBackend::InProcess { node } => {
+                node.list_region_statuses().map_err(map_membership_error)
+            }
+            ClientBackend::Tcp { .. } => {
+                self.execute_on_tcp_leader(MembershipClient::list_region_statuses)
+            }
+        }
     }
 
     /// Open a live TCP event stream subscribed to the current C0 membership leader

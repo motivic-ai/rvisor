@@ -17,6 +17,9 @@ const U64_UPPER_BOUND_EXCLUSIVE: f64 = 18_446_744_073_709_551_616.0;
 pub enum JsonValue {
     Null,
     Bool(bool),
+    /// Exact unsigned 64-bit integer parsed directly from a non-negative integer literal
+    /// (preserves full 64-bit precision for IDs and timestamps above `2^53`).
+    Uint(u64),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -59,6 +62,7 @@ impl JsonValue {
     /// Return this value as a `u64` if it is a non-negative finite integer strictly below `2^64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
+            Self::Uint(u) => Some(*u),
             Self::Number(n)
                 if n.is_finite()
                     && *n >= 0.0
@@ -67,6 +71,23 @@ impl JsonValue {
             {
                 Some(*n as u64)
             }
+            _ => None,
+        }
+    }
+
+    /// Return this value as an exact `u64` only when parsed from an unrounded integer literal.
+    pub fn as_u64_exact(&self) -> Option<u64> {
+        match self {
+            Self::Uint(u) => Some(*u),
+            _ => None,
+        }
+    }
+
+    /// Return this value as an `f64` if numeric.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Uint(u) => Some(*u as f64),
+            Self::Number(n) => Some(*n),
             _ => None,
         }
     }
@@ -82,12 +103,21 @@ impl JsonValue {
     }
 }
 
-/// Parse a complete RFC 8259 JSON document.
+/// Parse a complete RFC 8259 JSON document using the default nesting depth limit (`64`).
 pub fn parse_json(input: &str) -> Result<JsonValue, AutoscalerError> {
+    parse_json_with_max_depth(input, MAX_JSON_DEPTH)
+}
+
+/// Parse a complete RFC 8259 JSON document with a custom maximum nesting depth.
+pub fn parse_json_with_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> Result<JsonValue, AutoscalerError> {
     let mut parser = JsonParser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
+        max_depth,
     };
     parser.skip_ws();
     let value = parser.parse_value(0)?;
@@ -126,6 +156,7 @@ struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    max_depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -144,7 +175,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, AutoscalerError> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(AutoscalerError::Parse(
                 "JSON nesting depth limit exceeded".to_owned(),
             ));
@@ -359,6 +390,15 @@ impl<'a> JsonParser<'a> {
             }
         }
         let s = &self.src[start..self.pos];
+        // Preserve exact 64-bit precision for non-negative integer literals.
+        if !s.starts_with('-')
+            && !s.contains('.')
+            && !s.contains('e')
+            && !s.contains('E')
+            && let Ok(u) = s.parse::<u64>()
+        {
+            return Ok(JsonValue::Uint(u));
+        }
         let num: f64 = s
             .parse()
             .map_err(|_| AutoscalerError::Parse(format!("invalid JSON number `{s}`")))?;

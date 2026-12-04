@@ -331,6 +331,11 @@ impl RegionBlackoutScaler {
         self.regions.get(region)
     }
 
+    /// Borrow all tracked regional health entries keyed by region ID.
+    pub fn all_regions(&self) -> &BTreeMap<String, RegionHealthEntry> {
+        &self.regions
+    }
+
     /// Returns `false` if and only if `region` is currently in [`RegionState::Blackout`].
     pub fn is_provisioning_allowed(&self, region: &str) -> bool {
         self.region_state(region) != RegionState::Blackout

@@ -103,27 +103,37 @@ impl CapacityType {
     }
 }
 
+/// Re-export canonical machine catalog types from `rvisor-infra-ami`.
+pub use rvisor_infra_ami::{
+    ARCH_AARCH64, ARCH_X86_64, CloudProvider as AmiCloudProvider,
+    MachineCatalogEntry as AmiMachineCatalogEntry, MachineProfile, NumaGeometry,
+};
+
+/// Convert a [`HostArch`] to the canonical `rvisor-infra-ami` architecture string.
+pub const fn host_arch_to_ami_str(arch: HostArch) -> &'static str {
+    match arch {
+        HostArch::Arm64 => ARCH_AARCH64,
+        HostArch::X86_64 => ARCH_X86_64,
+    }
+}
+
+/// Convert a `rvisor-infra-ami` architecture string to [`HostArch`].
+pub fn ami_arch_to_host_arch(arch: &str) -> HostArch {
+    match arch.to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => HostArch::Arm64,
+        _ => HostArch::X86_64,
+    }
+}
+
 /// Hardware and pricing specification for a provider machine type.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Composes [`rvisor_infra_ami::MachineProfile`] (the single source of truth for hardware specs)
+/// with autoscaler-specific capacity and pricing metadata.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MachineCatalogEntry {
-    /// Provider machine type name (e.g. `"c7g.4xlarge"`, `"g5.2xlarge"`, `"bm.arm64.64c"`).
-    pub machine_type: String,
-    /// Host CPU architecture.
-    pub arch: HostArch,
-    /// Total allocatable CPU in millicores (1000 = 1 vCPU).
-    pub cpu_millis: u32,
-    /// Total allocatable RAM in MiB.
-    pub ram_mib: u32,
-    /// Total local ephemeral disk in MiB.
-    pub disk_mib: u32,
-    /// Optional GPU model identifier (e.g. `"nvidia-a10g"`, `"nvidia-h100"`).
-    pub gpu_kind: Option<String>,
-    /// Number of GPUs attached to this machine type.
-    pub gpu_count: u16,
-    /// Relative single-core / CPU performance score for ranking candidates.
-    pub cpu_perf_score: u32,
-    /// Number of NUMA nodes on the machine.
-    pub numa_nodes: u8,
+    /// Canonical hardware specification (`machine_type`, `arch`, `cpu_millis`, `ram_mib`,
+    /// `disk_mib`, `cpu_perf_score`, `numa_nodes`, `gpu_kind`, `gpu_count`).
+    pub profile: MachineProfile,
     /// Whether this machine type can be launched as [`CapacityType::Spot`].
     pub supports_spot: bool,
     /// Whether this machine type can be launched as [`CapacityType::OnDemand`].
@@ -136,17 +146,116 @@ pub struct MachineCatalogEntry {
 pub type InstanceSpec = MachineCatalogEntry;
 
 impl MachineCatalogEntry {
+    /// Construct a [`MachineCatalogEntry`] from unified hardware and pricing parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        machine_type: impl Into<String>,
+        arch: HostArch,
+        cpu_millis: u32,
+        memory_mib: u64,
+        disk_mib: u64,
+        gpu_kind: Option<String>,
+        gpu_count: u16,
+        cpu_perf_score: u32,
+        numa_nodes: u16,
+        supports_spot: bool,
+        supports_on_demand: bool,
+        hourly_cost_micros: u64,
+    ) -> Self {
+        Self {
+            profile: MachineProfile {
+                machine_type: machine_type.into(),
+                arch: host_arch_to_ami_str(arch).to_owned(),
+                cpu_millis,
+                ram_mib: memory_mib,
+                disk_mib,
+                cpu_perf_score: cpu_perf_score as f32,
+                numa_nodes,
+                gpu_kind,
+                gpu_count,
+            },
+            supports_spot,
+            supports_on_demand,
+            hourly_cost_micros,
+        }
+    }
+
+    /// Build an autoscaler [`MachineCatalogEntry`] from a canonical
+    /// [`rvisor_infra_ami::MachineCatalogEntry`].
+    pub fn from_ami_entry(entry: &AmiMachineCatalogEntry) -> Self {
+        let supports_spot = entry.supports_spot();
+        // AMI stores millicents (`100_000` = $1.00/hr); autoscaler stores micro-dollars (`1_000_000` = $1.00/hr).
+        let hourly_cost_micros = entry.hourly_on_demand_millicents.saturating_mul(10);
+        Self {
+            profile: entry.profile.clone(),
+            supports_spot,
+            supports_on_demand: true,
+            hourly_cost_micros,
+        }
+    }
+
+    /// Provider machine type name (e.g. `"c7g.4xlarge"`).
+    pub fn machine_type(&self) -> &str {
+        self.profile.machine_type.as_str()
+    }
+
+    /// Host CPU architecture.
+    pub fn arch(&self) -> HostArch {
+        ami_arch_to_host_arch(&self.profile.arch)
+    }
+
+    /// Total allocatable CPU in millicores (`1000` = 1 vCPU).
+    pub const fn cpu_millis(&self) -> u32 {
+        self.profile.cpu_millis
+    }
+
+    /// Total allocatable memory in MiB.
+    pub const fn memory_mib(&self) -> u64 {
+        self.profile.ram_mib
+    }
+
+    /// Total local ephemeral disk in MiB.
+    pub const fn disk_mib(&self) -> u64 {
+        self.profile.disk_mib
+    }
+
+    /// Optional GPU model identifier.
+    pub fn gpu_kind(&self) -> Option<&str> {
+        self.profile.gpu_kind.as_deref()
+    }
+
+    /// Number of GPUs attached to this machine type.
+    pub const fn gpu_count(&self) -> u16 {
+        self.profile.gpu_count
+    }
+
+    /// Relative CPU performance score for candidate ranking.
+    pub fn cpu_perf_score(&self) -> u32 {
+        let raw = self.profile.cpu_perf_score;
+        if !raw.is_finite() || raw <= 0.0 {
+            0
+        } else {
+            raw.round() as u32
+        }
+    }
+
+    /// Number of NUMA nodes on the machine.
+    pub const fn numa_nodes(&self) -> u16 {
+        self.profile.numa_nodes
+    }
+
     /// Machine family prefix derived from `machine_type` (segment before the first `.`).
     pub fn family(&self) -> &str {
-        self.machine_type
+        self.profile
+            .machine_type
             .split('.')
             .next()
-            .unwrap_or(self.machine_type.as_str())
+            .unwrap_or(self.profile.machine_type.as_str())
     }
 
     /// Number of vCPUs accounted against provider vCPU quotas.
     pub const fn vcpus(&self) -> u32 {
-        let v = self.cpu_millis.div_ceil(1000);
+        let v = self.profile.cpu_millis.div_ceil(1000);
         if v == 0 { 1 } else { v }
     }
 
@@ -157,6 +266,12 @@ impl MachineCatalogEntry {
             CapacityType::Spot => self.supports_spot,
             CapacityType::ReservedBareMetal => self.supports_on_demand,
         }
+    }
+}
+
+impl From<&AmiMachineCatalogEntry> for MachineCatalogEntry {
+    fn from(entry: &AmiMachineCatalogEntry) -> Self {
+        Self::from_ami_entry(entry)
     }
 }
 
@@ -600,7 +715,7 @@ impl SimulatedCloudDriver {
     fn catalog_entry(&self, machine_type: &str) -> Option<&MachineCatalogEntry> {
         self.catalog
             .iter()
-            .find(|entry| entry.machine_type == machine_type)
+            .find(|entry| entry.machine_type() == machine_type)
     }
 }
 
@@ -887,7 +1002,7 @@ impl BareMetalReservationDriver {
     fn catalog_entry(&self, machine_type: &str) -> Option<&MachineCatalogEntry> {
         self.catalog
             .iter()
-            .find(|entry| entry.machine_type == machine_type)
+            .find(|entry| entry.machine_type() == machine_type)
     }
 }
 

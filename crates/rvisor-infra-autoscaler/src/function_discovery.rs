@@ -16,13 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use rvisor_protocol::{JobRuntime, JobTier, ShapeClassId, TenantId};
 
 use crate::error::AutoscalerError;
+use crate::http_util::{self, HttpClientError};
+use crate::json::{JsonValue, parse_json_with_max_depth};
 use crate::pool_scaler::{PoolAutoscaler, PoolScalerConfig, PoolSpec};
 
 /// Internal API path serving the active function registry snapshot.
@@ -39,12 +40,6 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum accepted HTTP response header block size (64 KiB).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-
-/// Maximum JSON nesting depth accepted by the function-snapshot parser.
-const MAX_JSON_DEPTH: usize = 32;
-
-/// Maximum length of the response-body preview included in `UnexpectedStatus` errors.
-const ERROR_BODY_PREVIEW_BYTES: usize = 256;
 
 /// Deterministically derive the [`PoolAutoscaler`] pool ID for one revision of a function.
 ///
@@ -364,8 +359,6 @@ impl FunctionDiscoveryClient {
         functions: Vec<DiscoveredFunction>,
         autoscaler: &mut PoolAutoscaler,
     ) -> Result<FunctionSyncReport, FunctionDiscoveryError> {
-        // Validate every PoolSpec before mutating `autoscaler` or `self.managed_pools`
-        // so a corrupt/invalid record never causes a partial update or pool wipe.
         let mut next_entries = Vec::with_capacity(functions.len());
         let mut seen_pool_ids = BTreeSet::new();
         for func in functions {
@@ -403,8 +396,6 @@ impl FunctionDiscoveryClient {
                     report.added += 1;
                 }
                 Some(prev) if prev == &func => {
-                    // Definition is unchanged; still ensure the pool spec is present in place
-                    // without disturbing any accumulated PoolScaler history.
                     autoscaler.upsert_pool(pool_id.clone(), spec).map_err(|e| {
                         FunctionDiscoveryError::InvalidPoolConfig {
                             pool_id: pool_id.clone(),
@@ -426,7 +417,6 @@ impl FunctionDiscoveryClient {
             next_managed.insert(pool_id, func);
         }
 
-        // Remove ONLY previously managed function pools absent from the new snapshot.
         for old_pool_id in self.managed_pools.keys() {
             if !next_managed.contains_key(old_pool_id) {
                 autoscaler.remove_pool(old_pool_id);
@@ -447,10 +437,7 @@ pub(crate) struct RawHttpResponse {
 
 /// Truncate and trim an HTTP error body for logging and error messages.
 pub(crate) fn error_body_preview(body: &[u8]) -> String {
-    let preview_len = body.len().min(ERROR_BODY_PREVIEW_BYTES);
-    String::from_utf8_lossy(&body[..preview_len])
-        .trim()
-        .to_owned()
+    http_util::error_body_preview(body)
 }
 
 /// Perform a bounded HTTP/1.1 `GET /v1/internal/functions` request.
@@ -484,436 +471,42 @@ pub(crate) fn http_request(
             "request timeout must be > 0".to_owned(),
         ));
     }
-    let deadline = Instant::now() + timeout;
-    let connect_timeout = config.connect_timeout.min(timeout);
-    let mut stream =
-        TcpStream::connect_timeout(&config.api_addr, connect_timeout).map_err(|err| {
-            FunctionDiscoveryError::Transport(format!(
-                "connect to {} failed: {err}",
-                config.api_addr
-            ))
-        })?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(FunctionDiscoveryError::Transport(
-            "HTTP request timed out before write".to_owned(),
-        ));
-    }
-    stream.set_read_timeout(Some(remaining)).map_err(|err| {
-        FunctionDiscoveryError::Transport(format!("set_read_timeout failed: {err}"))
-    })?;
-    stream.set_write_timeout(Some(remaining)).map_err(|err| {
-        FunctionDiscoveryError::Transport(format!("set_write_timeout failed: {err}"))
-    })?;
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
-        config.api_addr
-    );
-    if let Some(token) = &config.admin_token {
-        req.push_str("Authorization: Bearer ");
-        req.push_str(token);
-        req.push_str("\r\n");
-    }
-    if let Some(payload) = body {
-        req.push_str("Content-Type: application/json\r\n");
-        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
-    }
-    req.push_str("\r\n");
-
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|err| FunctionDiscoveryError::Transport(format!("write request failed: {err}")))?;
-    if let Some(payload) = body {
-        stream.write_all(payload).map_err(|err| {
-            FunctionDiscoveryError::Transport(format!("write body failed: {err}"))
-        })?;
-    }
-    stream
-        .flush()
-        .map_err(|err| FunctionDiscoveryError::Transport(format!("flush request failed: {err}")))?;
-
-    let mut reader = DeadlineReader::new(stream, deadline);
-
-    // 1. Read HTTP response header block up to `\r\n\r\n`.
-    let mut raw = Vec::with_capacity(1024);
-    let header_end = loop {
-        if let Some(pos) = find_crlf_crlf(&raw) {
-            break pos;
-        }
-        if raw.len() >= MAX_HEADER_BYTES {
-            return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                "response headers exceeded {MAX_HEADER_BYTES} bytes"
-            )));
-        }
-        let remaining_header_budget = MAX_HEADER_BYTES - raw.len();
-        let mut chunk = [0u8; 4096];
-        let to_read = chunk.len().min(remaining_header_budget);
-        let n = reader.read_chunk(&mut chunk[..to_read])?;
-        if n == 0 {
-            return Err(FunctionDiscoveryError::Transport(
-                "connection closed before complete HTTP headers".to_owned(),
-            ));
-        }
-        raw.extend_from_slice(&chunk[..n]);
-    };
-
-    let header_bytes = &raw[..header_end];
-    let leftover = &raw[header_end + 4..];
-
-    let headers = parse_response_headers(header_bytes)?;
-
-    // 2. Read response body according to framing mode, enforcing `max_response_bytes`.
-    let body = match headers.framing {
-        BodyFraming::Chunked => {
-            read_chunked_body(&mut reader, leftover, config.max_response_bytes)?
-        }
-        BodyFraming::ContentLength(len) => {
-            if len > config.max_response_bytes {
-                return Err(FunctionDiscoveryError::ResponseTooLarge {
-                    limit: config.max_response_bytes,
-                });
-            }
-            read_exact_body(&mut reader, leftover, len)?
-        }
-        BodyFraming::CloseDelimited => {
-            read_close_delimited_body(&mut reader, leftover, config.max_response_bytes)?
-        }
-    };
-
-    Ok(RawHttpResponse {
-        status: headers.status,
+    let (status, resp_body) = http_util::send_http_request(
+        config.api_addr,
+        config.connect_timeout,
+        method,
+        path,
+        config.admin_token.as_deref(),
         body,
+        timeout,
+        MAX_HEADER_BYTES,
+        config.max_response_bytes,
+    )
+    .map_err(|err| match err {
+        HttpClientError::Transport(msg) => FunctionDiscoveryError::Transport(msg),
+        HttpClientError::Protocol(msg) => FunctionDiscoveryError::HttpProtocol(msg),
+        HttpClientError::ResponseTooLarge { limit } => {
+            FunctionDiscoveryError::ResponseTooLarge { limit }
+        }
+    })?;
+    Ok(RawHttpResponse {
+        status,
+        body: resp_body,
     })
-}
-
-struct DeadlineReader {
-    stream: TcpStream,
-    deadline: Instant,
-}
-
-impl DeadlineReader {
-    fn new(stream: TcpStream, deadline: Instant) -> Self {
-        Self { stream, deadline }
-    }
-
-    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, FunctionDiscoveryError> {
-        loop {
-            let now = Instant::now();
-            if now >= self.deadline {
-                return Err(FunctionDiscoveryError::Transport(
-                    "HTTP response read timed out".to_owned(),
-                ));
-            }
-            let remaining = self.deadline.saturating_duration_since(now);
-            let _ = self.stream.set_read_timeout(Some(remaining));
-            match self.stream.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    return Err(FunctionDiscoveryError::Transport(format!(
-                        "read response failed: {err}"
-                    )));
-                }
-            }
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum BodyFraming {
-    ContentLength(usize),
-    Chunked,
-    CloseDelimited,
-}
-
-struct ParsedResponseHeaders {
-    status: u16,
-    framing: BodyFraming,
-}
-
-fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(2).position(|w| w == b"\r\n")
-}
-
-fn parse_response_headers(
-    header_bytes: &[u8],
-) -> Result<ParsedResponseHeaders, FunctionDiscoveryError> {
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
-        FunctionDiscoveryError::HttpProtocol("HTTP response headers are not valid UTF-8".to_owned())
-    })?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| {
-        FunctionDiscoveryError::HttpProtocol("missing HTTP status line".to_owned())
-    })?;
-
-    let status = parse_status_line(status_line)?;
-
-    let mut content_length: Option<usize> = None;
-    let mut transfer_encoding_chunked = false;
-    let mut saw_transfer_encoding = false;
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                "malformed HTTP header line `{line}`"
-            )));
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                    "invalid Content-Length header `{value}`"
-                )));
-            }
-            let parsed = value.parse::<usize>().map_err(|_| {
-                FunctionDiscoveryError::HttpProtocol(format!(
-                    "invalid Content-Length header `{value}`"
-                ))
-            })?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "conflicting Content-Length headers".to_owned(),
-                ));
-            }
-            content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if saw_transfer_encoding {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "duplicate Transfer-Encoding header".to_owned(),
-                ));
-            }
-            saw_transfer_encoding = true;
-            if value.is_empty() {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "empty Transfer-Encoding header".to_owned(),
-                ));
-            }
-            if value.eq_ignore_ascii_case("chunked") {
-                transfer_encoding_chunked = true;
-            } else {
-                return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                    "unsupported Transfer-Encoding `{value}`"
-                )));
-            }
-        }
-    }
-
-    if saw_transfer_encoding && content_length.is_some() {
-        return Err(FunctionDiscoveryError::HttpProtocol(
-            "response contains both Transfer-Encoding and Content-Length".to_owned(),
-        ));
-    }
-
-    let framing = if transfer_encoding_chunked {
-        BodyFraming::Chunked
-    } else if let Some(len) = content_length {
-        BodyFraming::ContentLength(len)
-    } else {
-        BodyFraming::CloseDelimited
-    };
-
-    Ok(ParsedResponseHeaders { status, framing })
-}
-
-fn parse_status_line(line: &str) -> Result<u16, FunctionDiscoveryError> {
-    let mut parts = line.splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    let code_str = parts.next().ok_or_else(|| {
-        FunctionDiscoveryError::HttpProtocol(format!("malformed HTTP status line `{line}`"))
-    })?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(FunctionDiscoveryError::HttpProtocol(format!(
-            "unsupported HTTP version `{version}`"
-        )));
-    }
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(FunctionDiscoveryError::HttpProtocol(format!(
-            "invalid HTTP status code `{code_str}`"
-        )));
-    }
-    code_str.parse::<u16>().map_err(|_| {
-        FunctionDiscoveryError::HttpProtocol(format!("invalid HTTP status code `{code_str}`"))
-    })
-}
-
-fn read_exact_body(
-    reader: &mut DeadlineReader,
-    leftover: &[u8],
-    len: usize,
-) -> Result<Vec<u8>, FunctionDiscoveryError> {
-    if leftover.len() > len {
-        return Ok(leftover[..len].to_vec());
-    }
-    let mut body = Vec::with_capacity(len);
-    body.extend_from_slice(leftover);
-    let mut buf = [0u8; 8192];
-    while body.len() < len {
-        let need = (len - body.len()).min(buf.len());
-        let n = reader.read_chunk(&mut buf[..need])?;
-        if n == 0 {
-            return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                "truncated HTTP body: expected {len} bytes, got {}",
-                body.len()
-            )));
-        }
-        body.extend_from_slice(&buf[..n]);
-    }
-    Ok(body)
-}
-
-fn read_close_delimited_body(
-    reader: &mut DeadlineReader,
-    leftover: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, FunctionDiscoveryError> {
-    if leftover.len() > max_bytes {
-        return Err(FunctionDiscoveryError::ResponseTooLarge { limit: max_bytes });
-    }
-    let mut body = Vec::with_capacity(leftover.len().min(max_bytes));
-    body.extend_from_slice(leftover);
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read_chunk(&mut buf)?;
-        if n == 0 {
-            return Ok(body);
-        }
-        if body.len().saturating_add(n) > max_bytes {
-            return Err(FunctionDiscoveryError::ResponseTooLarge { limit: max_bytes });
-        }
-        body.extend_from_slice(&buf[..n]);
-    }
-}
-
-fn read_chunked_body(
-    reader: &mut DeadlineReader,
-    leftover: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, FunctionDiscoveryError> {
-    const MAX_CHUNK_LINE_BYTES: usize = 4096;
-    let mut buf = leftover.to_vec();
-    let mut out = Vec::new();
-    let mut scratch = [0u8; 8192];
-
-    loop {
-        // Read chunk-size line terminated by CRLF.
-        let line_end = loop {
-            if let Some(pos) = find_crlf(&buf) {
-                break pos;
-            }
-            if buf.len() > MAX_CHUNK_LINE_BYTES {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "chunk size line too long".to_owned(),
-                ));
-            }
-            let n = reader.read_chunk(&mut scratch)?;
-            if n == 0 {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "unexpected EOF while reading chunk size".to_owned(),
-                ));
-            }
-            buf.extend_from_slice(&scratch[..n]);
-        };
-
-        let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| {
-            FunctionDiscoveryError::HttpProtocol("chunk size line is not valid UTF-8".to_owned())
-        })?;
-        // Strip optional chunk extensions (`;...`).
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(FunctionDiscoveryError::HttpProtocol(format!(
-                "invalid chunk size `{size_line}`"
-            )));
-        }
-        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            FunctionDiscoveryError::HttpProtocol(format!("chunk size overflow `{size_hex}`"))
-        })?;
-        buf.drain(..line_end + 2);
-
-        if chunk_size == 0 {
-            // Consume trailing headers until empty CRLF line, enforcing a cumulative
-            // byte cap across all trailer lines.
-            let mut total_trailer_bytes: usize = 0;
-            loop {
-                let trailer_end = loop {
-                    if let Some(pos) = find_crlf(&buf) {
-                        break pos;
-                    }
-                    if total_trailer_bytes.saturating_add(buf.len()) > MAX_HEADER_BYTES {
-                        return Err(FunctionDiscoveryError::HttpProtocol(
-                            "chunked trailers exceeded limit".to_owned(),
-                        ));
-                    }
-                    let n = reader.read_chunk(&mut scratch)?;
-                    if n == 0 {
-                        return Err(FunctionDiscoveryError::HttpProtocol(
-                            "unexpected EOF in chunked trailers".to_owned(),
-                        ));
-                    }
-                    buf.extend_from_slice(&scratch[..n]);
-                };
-                total_trailer_bytes = total_trailer_bytes.saturating_add(trailer_end + 2);
-                if total_trailer_bytes > MAX_HEADER_BYTES {
-                    return Err(FunctionDiscoveryError::HttpProtocol(
-                        "chunked trailers exceeded limit".to_owned(),
-                    ));
-                }
-                buf.drain(..trailer_end + 2);
-                if trailer_end == 0 {
-                    return Ok(out);
-                }
-            }
-        }
-
-        if out.len().saturating_add(chunk_size) > max_bytes {
-            return Err(FunctionDiscoveryError::ResponseTooLarge { limit: max_bytes });
-        }
-
-        let need_total = chunk_size.checked_add(2).ok_or_else(|| {
-            FunctionDiscoveryError::HttpProtocol("chunk size overflow".to_owned())
-        })?;
-        while buf.len() < need_total {
-            let n = reader.read_chunk(&mut scratch)?;
-            if n == 0 {
-                return Err(FunctionDiscoveryError::HttpProtocol(
-                    "unexpected EOF inside chunk payload".to_owned(),
-                ));
-            }
-            buf.extend_from_slice(&scratch[..n]);
-        }
-
-        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
-            return Err(FunctionDiscoveryError::HttpProtocol(
-                "missing CRLF terminator after chunk payload".to_owned(),
-            ));
-        }
-
-        out.extend_from_slice(&buf[..chunk_size]);
-        buf.drain(..need_total);
-    }
 }
 
 /// Parse the JSON body of `GET /v1/internal/functions` into validated [`DiscoveredFunction`]s.
 ///
-/// Uses an exact-integer JSON parser so full 64-bit identifiers (`tenant_id`,
-/// `queue_object_id`, timestamps) never lose precision through `f64`.
+/// Uses [`crate::json::parse_json`] with exact 64-bit integer preservation so full 64-bit
+/// identifiers (`tenant_id`, `queue_object_id`, timestamps) never lose precision through `f64`.
 pub fn parse_functions_snapshot(
     body: &[u8],
 ) -> Result<Vec<DiscoveredFunction>, FunctionDiscoveryError> {
     let text = std::str::from_utf8(body).map_err(|err| {
         FunctionDiscoveryError::Parse(format!("response is not valid UTF-8: {err}"))
     })?;
-    let root = parse_exact_json(text)?;
+    let root = parse_json_with_max_depth(text, 32)
+        .map_err(|err| FunctionDiscoveryError::Parse(err.to_string()))?;
     let root_obj = root.as_object().ok_or_else(|| {
         FunctionDiscoveryError::Parse("top-level JSON value must be an object".to_owned())
     })?;
@@ -942,7 +535,7 @@ pub fn parse_functions_snapshot(
 }
 
 fn parse_discovered_function(
-    value: &ExactJson,
+    value: &JsonValue,
     index: usize,
 ) -> Result<DiscoveredFunction, FunctionDiscoveryError> {
     let obj = value.as_object().ok_or_else(|| {
@@ -1050,12 +643,12 @@ fn parse_job_runtime(raw: &str, index: usize) -> Result<JobRuntime, FunctionDisc
 }
 
 fn req_string(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<String, FunctionDiscoveryError> {
     match obj.get(field) {
-        Some(ExactJson::String(s)) => Ok(s.clone()),
+        Some(JsonValue::String(s)) => Ok(s.clone()),
         Some(_) => Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].{field} must be a string"
         ))),
@@ -1066,13 +659,13 @@ fn req_string(
 }
 
 fn opt_string(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<Option<String>, FunctionDiscoveryError> {
     match obj.get(field) {
-        None | Some(ExactJson::Null) => Ok(None),
-        Some(ExactJson::String(s)) => Ok(Some(s.clone())),
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].{field} must be a string or null"
         ))),
@@ -1080,19 +673,16 @@ fn opt_string(
 }
 
 fn req_u64(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<u64, FunctionDiscoveryError> {
     match obj.get(field) {
-        Some(ExactJson::Number(raw)) => raw.parse::<u64>().map_err(|_| {
+        Some(val) => val.as_u64_exact().ok_or_else(|| {
             FunctionDiscoveryError::Parse(format!(
-                "functions[{index}].{field} must be a valid u64 integer, got `{raw}`"
+                "functions[{index}].{field} must be a valid u64 integer"
             ))
         }),
-        Some(_) => Err(FunctionDiscoveryError::Parse(format!(
-            "functions[{index}].{field} must be a u64 integer"
-        ))),
         None => Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].{field} is required"
         ))),
@@ -1100,30 +690,27 @@ fn req_u64(
 }
 
 fn opt_u64(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<Option<u64>, FunctionDiscoveryError> {
     match obj.get(field) {
-        None | Some(ExactJson::Null) => Ok(None),
-        Some(ExactJson::Number(raw)) => raw.parse::<u64>().map(Some).map_err(|_| {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(val) => val.as_u64_exact().map(Some).ok_or_else(|| {
             FunctionDiscoveryError::Parse(format!(
-                "functions[{index}].{field} must be a valid u64 integer or null, got `{raw}`"
+                "functions[{index}].{field} must be a valid u64 integer or null"
             ))
         }),
-        Some(_) => Err(FunctionDiscoveryError::Parse(format!(
-            "functions[{index}].{field} must be a u64 integer or null"
-        ))),
     }
 }
 
 fn req_bool(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<bool, FunctionDiscoveryError> {
     match obj.get(field) {
-        Some(ExactJson::Bool(b)) => Ok(*b),
+        Some(JsonValue::Bool(b)) => Ok(*b),
         Some(_) => Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].{field} must be a boolean"
         ))),
@@ -1134,7 +721,7 @@ fn req_bool(
 }
 
 fn req_u32(
-    obj: &BTreeMap<String, ExactJson>,
+    obj: &BTreeMap<String, JsonValue>,
     field: &str,
     index: usize,
 ) -> Result<u32, FunctionDiscoveryError> {
@@ -1144,359 +731,4 @@ fn req_u32(
             "functions[{index}].{field} value {val} exceeds u32::MAX"
         ))
     })
-}
-
-/// Minimal RFC 8259 JSON AST that keeps raw number lexemes for exact 64-bit integer parsing.
-#[derive(Debug)]
-pub(crate) enum ExactJson {
-    Null,
-    Bool(bool),
-    Number(String),
-    String(String),
-    Array(Vec<ExactJson>),
-    Object(BTreeMap<String, ExactJson>),
-}
-
-impl ExactJson {
-    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, ExactJson>> {
-        match self {
-            Self::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_array(&self) -> Option<&[ExactJson]> {
-        match self {
-            Self::Array(a) => Some(a.as_slice()),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn parse_exact_json(input: &str) -> Result<ExactJson, FunctionDiscoveryError> {
-    let mut parser = ExactJsonParser {
-        src: input,
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(FunctionDiscoveryError::Parse(format!(
-            "unexpected trailing JSON bytes at offset {}",
-            parser.pos
-        )));
-    }
-    Ok(value)
-}
-
-struct ExactJsonParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ExactJsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<ExactJson, FunctionDiscoveryError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(FunctionDiscoveryError::Parse(
-                "JSON nesting depth limit exceeded".to_owned(),
-            ));
-        }
-        self.skip_ws();
-        let Some(b) = self.peek() else {
-            return Err(FunctionDiscoveryError::Parse(
-                "unexpected end of JSON input".to_owned(),
-            ));
-        };
-        match b {
-            b'n' => self.parse_literal(b"null", ExactJson::Null),
-            b't' => self.parse_literal(b"true", ExactJson::Bool(true)),
-            b'f' => self.parse_literal(b"false", ExactJson::Bool(false)),
-            b'"' => self.parse_string().map(ExactJson::String),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(FunctionDiscoveryError::Parse(format!(
-                "unexpected JSON byte 0x{other:02x} at offset {}",
-                self.pos
-            ))),
-        }
-    }
-
-    fn parse_literal(
-        &mut self,
-        lit: &[u8],
-        val: ExactJson,
-    ) -> Result<ExactJson, FunctionDiscoveryError> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(FunctionDiscoveryError::Parse(format!(
-                "invalid JSON literal at offset {}",
-                self.pos
-            )))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, FunctionDiscoveryError> {
-        if self.peek() != Some(b'"') {
-            return Err(FunctionDiscoveryError::Parse(format!(
-                "expected '\"' at offset {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let run_start = self.pos;
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if self.pos > run_start {
-                out.push_str(&self.src[run_start..self.pos]);
-            }
-
-            let Some(b) = self.peek() else {
-                return Err(FunctionDiscoveryError::Parse(
-                    "unterminated JSON string".to_owned(),
-                ));
-            };
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let Some(esc) = self.peek() else {
-                        return Err(FunctionDiscoveryError::Parse(
-                            "unterminated JSON string escape".to_owned(),
-                        ));
-                    };
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(FunctionDiscoveryError::Parse(
-                                        "missing low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(FunctionDiscoveryError::Parse(
-                                        "invalid low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                let scalar = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(scalar).ok_or_else(|| {
-                                    FunctionDiscoveryError::Parse(
-                                        "invalid Unicode scalar in JSON string".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(FunctionDiscoveryError::Parse(
-                                    "unexpected lone low surrogate in JSON string".to_owned(),
-                                ));
-                            } else {
-                                let ch = char::from_u32(code as u32).ok_or_else(|| {
-                                    FunctionDiscoveryError::Parse(
-                                        "invalid Unicode escape in JSON string".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            }
-                        }
-                        other => {
-                            return Err(FunctionDiscoveryError::Parse(format!(
-                                "invalid JSON escape '\\{}' at offset {}",
-                                other as char, self.pos
-                            )));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(FunctionDiscoveryError::Parse(format!(
-                        "unescaped control character in JSON string at offset {}",
-                        self.pos
-                    )));
-                }
-                _ => unreachable!("bulk run stops only on '\"', '\\\\', or 0x00..=0x1F"),
-            }
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, FunctionDiscoveryError> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-            FunctionDiscoveryError::Parse("truncated \\uXXXX escape in JSON string".to_owned())
-        })?;
-        self.pos += 4;
-        if !slice.iter().all(u8::is_ascii_hexdigit) {
-            return Err(FunctionDiscoveryError::Parse(
-                "invalid hex digits in \\uXXXX escape".to_owned(),
-            ));
-        }
-        let mut val = 0u16;
-        for &b in slice {
-            let nibble = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a') + 10,
-                b'A'..=b'F' => u16::from(b - b'A') + 10,
-                _ => unreachable!("verified ascii hexdigit"),
-            };
-            val = (val << 4) | nibble;
-        }
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<ExactJson, FunctionDiscoveryError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => {
-                return Err(FunctionDiscoveryError::Parse(format!(
-                    "invalid JSON number at offset {start}"
-                )));
-            }
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(FunctionDiscoveryError::Parse(format!(
-                    "missing fractional digits in JSON number at offset {}",
-                    self.pos
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(FunctionDiscoveryError::Parse(format!(
-                    "missing exponent digits in JSON number at offset {}",
-                    self.pos
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        Ok(ExactJson::Number(self.src[start..self.pos].to_owned()))
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<ExactJson, FunctionDiscoveryError> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(ExactJson::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(ExactJson::Array(items));
-                }
-                _ => {
-                    return Err(FunctionDiscoveryError::Parse(format!(
-                        "expected ',' or ']' in JSON array at offset {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<ExactJson, FunctionDiscoveryError> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(ExactJson::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(FunctionDiscoveryError::Parse(format!(
-                    "expected ':' after JSON object key at offset {}",
-                    self.pos
-                )));
-            }
-            self.pos += 1;
-            let value = self.parse_value(depth)?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(ExactJson::Object(map));
-                }
-                _ => {
-                    return Err(FunctionDiscoveryError::Parse(format!(
-                        "expected ',' or '}}' in JSON object at offset {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-    }
 }

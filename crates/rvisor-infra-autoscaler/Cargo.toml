@@ -9,9 +9,11 @@ readme.workspace = true
 
 [dependencies]
 rvisor-protocol = { workspace = true }
+rvisor-infra-ami = { workspace = true }
 rvisor-infra-data = { workspace = true }
 rvisor-infra-membership = { workspace = true }
 rvisor-infra-scheduler = { workspace = true }
+rvisor-infra-svid = { workspace = true }
 ring = { workspace = true }
 sha2 = { workspace = true }
 rustls = { workspace = true }

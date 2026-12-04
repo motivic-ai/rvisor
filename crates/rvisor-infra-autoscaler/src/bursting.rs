@@ -221,7 +221,7 @@ impl BurstingCloudRouter {
         let mut merged_catalog = Vec::new();
         for tier in &tiers {
             for entry in tier.driver.catalog() {
-                if seen_machine_types.insert(entry.machine_type.clone()) {
+                if seen_machine_types.insert(entry.machine_type().to_owned()) {
                     merged_catalog.push(entry.clone());
                 }
             }
@@ -502,13 +502,13 @@ fn build_tier_request(
         let matching: Vec<String> = req
             .candidate_machine_types
             .iter()
-            .filter(|mt| tier_catalog.iter().any(|e| e.machine_type == **mt))
+            .filter(|mt| tier_catalog.iter().any(|e| e.machine_type() == *mt))
             .cloned()
             .collect();
         if matching.is_empty() {
             tier_catalog
                 .iter()
-                .map(|e| e.machine_type.clone())
+                .map(|e| e.machine_type().to_owned())
                 .collect()
         } else {
             matching
