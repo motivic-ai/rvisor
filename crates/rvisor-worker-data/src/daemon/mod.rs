@@ -203,7 +203,7 @@ pub struct WorkerDataSnapshot {
 /// shared memory.
 #[derive(Clone)]
 pub struct WorkerDataDaemon {
-    pub(super) shared: Arc<DaemonShared>,
+    shared: Arc<DaemonShared>,
 }
 
 impl fmt::Debug for WorkerDataDaemon {

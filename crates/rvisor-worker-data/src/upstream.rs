@@ -93,33 +93,32 @@ const ALERT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 /// Fail-safe default: every opcode not in this explicit allowlist (all mutating operations and any
 /// unknown/future opcodes) returns `false`.
 pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
+    use rvisor_protocol::wire::rvdt::*;
     matches!(
         opcode,
-        0x0001 // Hello
-            | 0x0002 // Ping
-            | 0x0008 // ListObjects
-            | 0x000A // BlobRoots
-            | 0x0104 // RingStats
-            | 0x0206 // QueueStats
-            | 0x0301 // DictGet
-            | 0x0305 // DictKeys
-            | 0x0307 // DictLen
-            | 0x0402 // CounterGet
-            | 0x0504 // LockCheck
-            | 0x0602 // FutureAwait
+        OP_HELLO
+            | OP_PING
+            | OP_LIST_OBJECTS
+            | OP_BLOB_ROOTS
+            | OP_RING_STATS
+            | OP_QUEUE_STATS
+            | OP_DICT_GET
+            | OP_DICT_KEYS
+            | OP_DICT_LEN
+            | OP_COUNTER_GET
+            | OP_LOCK_CHECK
+            | OP_FUTURE_AWAIT
     )
 }
 
 /// Opcodes that change nothing: [`is_idempotent_read_opcode`] and four reads that are not
 /// retried. An unusable answer to one of them is a protocol error, not an unknown outcome.
 pub const fn is_pure_read_opcode(opcode: u16) -> bool {
+    use rvisor_protocol::wire::rvdt::*;
     is_idempotent_read_opcode(opcode)
         || matches!(
             opcode,
-            0x000C // OpenObject
-                | 0x000D // ObjectScan
-                | 0x0207 // QueuePeek
-                | 0x0309 // DictScan
+            OP_OPEN_OBJECT | OP_OBJECT_SCAN | OP_QUEUE_PEEK | OP_DICT_SCAN
         )
 }
 

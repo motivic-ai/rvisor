@@ -1422,6 +1422,7 @@ dependencies = [
 name = "rvisor-lease"
 version = "0.1.0"
 dependencies = [
+ "rvisor-common",
  "rvisor-protocol",
 ]
 
@@ -1531,6 +1532,7 @@ version = "0.1.0"
 dependencies = [
  "mio",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-svid",
@@ -1547,6 +1549,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
+ "tempfile",
 ]
 
 [[package]]
@@ -1656,6 +1659,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-svid",
@@ -1666,6 +1670,7 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-ring",
+ "tempfile",
 ]
 
 [[package]]

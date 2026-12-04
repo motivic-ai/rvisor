@@ -340,7 +340,7 @@ fn a_write_whose_answer_is_lost_is_outcome_unknown_and_one_never_sent_is_not() {
 
     // Nothing listens, so the request was never written.
     let dir = temp_test_dir("upstream-absent");
-    let err = relay_to(UpstreamEndpoint::Unix(dir.path.join("absent.sock")))
+    let err = relay_to(UpstreamEndpoint::Unix(dir.path().join("absent.sock")))
         .forward(job, 7, &add)
         .expect_err("no upstream");
     assert!(
