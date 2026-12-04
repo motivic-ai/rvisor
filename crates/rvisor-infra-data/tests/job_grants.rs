@@ -1272,6 +1272,44 @@ fn a_first_touch_blocked_in_settle_before_is_refused_when_its_grant_ends() {
 }
 
 #[test]
+fn a_first_open_blocked_in_settle_before_is_refused_when_its_grant_ends() {
+    const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let log = Arc::new(PauseOnWalCmdLog::new());
+        let node = Node::start_arc(log.clone());
+        let mut api = node.api();
+        let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let mut writer = node.api();
+        log.arm(WAL_CMD_QUEUE_PUT_V2);
+        let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
+        log.wait_until_paused(Duration::from_secs(8));
+        // Present the grant while the writer holds durable_gate, then send a first-touch
+        // OpenObject that blocks inside handle_open_object::settle_before.
+        let mut worker = node.worker();
+        let handle = worker
+            .present_grant(&node.issuer.issue(&grant).unwrap())
+            .unwrap();
+        let mut frame = BinWriter::with_capacity(32);
+        frame.write_str(NS);
+        frame.write_str("q");
+        frame.write_u8(ObjectKind::Queue as u8);
+        frame.write_u32(handle);
+        worker
+            .send_pipelined(Opcode::OpenObject, FLAG_GRANT, frame.as_slice())
+            .unwrap();
+        worker.flush().unwrap();
+        // Give the server thread time to enter settle_before on durable_gate.
+        std::thread::sleep(Duration::from_millis(100));
+        let refused = ended.end(&node, &grant);
+        log.release();
+        put.join().unwrap().unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        take_original(&mut api, queue);
+    }
+}
+
+#[test]
 fn a_sleeping_get_whose_grant_ended_neither_removes_nor_claims_the_next_message() {
     for ended in [Ended::Expired, Ended::Superseded] {
         for (durable, auto_ack) in [(false, true), (true, false)] {
