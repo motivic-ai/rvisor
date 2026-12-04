@@ -37,7 +37,8 @@ pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 pub use auth::{
     Caller, FenceCell, GrantRule, JobGrant, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES,
     ReservedAccess, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
-    can_read_reserved, grant_rule, is_read_opcode, is_reserved_namespace, role_name,
+    authorize_session_op, can_read_reserved, grant_rule, is_read_opcode, is_reserved_namespace,
+    role_name,
 };
 pub use catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, JobFence, ObjectMeta, StoredValue,

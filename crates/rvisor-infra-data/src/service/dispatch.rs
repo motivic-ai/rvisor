@@ -521,10 +521,14 @@ impl DataService {
         let res = match opcode {
             Opcode::Hello => self.handle_hello(&req_payload, out),
             Opcode::Ping => self.handle_ping(&req_payload, out),
-            Opcode::OpenSession => self.handle_open_session(ctx, &req_payload, out),
-            Opcode::SessionOpenFenced => self.handle_session_open_fenced(ctx, &req_payload, out),
-            Opcode::HeartbeatSession => self.handle_heartbeat_session(ctx, &req_payload, out),
-            Opcode::CloseSession => self.handle_close_session(ctx, &req_payload, out),
+            Opcode::OpenSession => authorize_session_op(caller, Opcode::OpenSession)
+                .and_then(|()| self.handle_open_session(ctx, &req_payload, out)),
+            Opcode::SessionOpenFenced => authorize_session_op(caller, Opcode::SessionOpenFenced)
+                .and_then(|()| self.handle_session_open_fenced(ctx, &req_payload, out)),
+            Opcode::HeartbeatSession => authorize_session_op(caller, Opcode::HeartbeatSession)
+                .and_then(|()| self.handle_heartbeat_session(ctx, &req_payload, out)),
+            Opcode::CloseSession => authorize_session_op(caller, Opcode::CloseSession)
+                .and_then(|()| self.handle_close_session(ctx, &req_payload, out)),
             Opcode::CreateOrOpenObject => {
                 self.handle_create_or_open(ctx, caller, &req_payload, out)
             }

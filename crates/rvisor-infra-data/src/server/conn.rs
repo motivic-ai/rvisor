@@ -547,12 +547,24 @@ pub(super) fn handle_connection(
                 if let Some(count) = peer_frames {
                     count.fetch_add((burst_frames.len() - 1) as u64, Ordering::Relaxed);
                 }
-                service.dispatch_durable_burst(
-                    conn_id,
-                    caller,
-                    &mut burst_frames,
-                    &mut burst_results,
-                );
+                let raised = in_dispatch
+                    .as_deref()
+                    .map(|f| InDispatch::raise(f, hdr.opcode));
+                if raised.is_some() && service.is_shutdown() {
+                    burst_results.clear();
+                    burst_results.reserve(burst_frames.len());
+                    for frame in burst_frames.drain(..) {
+                        burst_results.push((frame.hdr, Err(draining())));
+                    }
+                } else {
+                    service.dispatch_durable_burst(
+                        conn_id,
+                        caller,
+                        &mut burst_frames,
+                        &mut burst_results,
+                    );
+                }
+                drop(raised);
 
                 let mut write_failed = false;
                 for (bhdr, bres) in burst_results.drain(..) {

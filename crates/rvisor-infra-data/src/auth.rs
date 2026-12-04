@@ -510,6 +510,29 @@ pub fn authorize_blob_roots(caller: Caller<'_>) -> Result<(), DataError> {
     )))
 }
 
+/// Session lifecycle opcodes (`OpenSession`, `SessionOpenFenced`, `HeartbeatSession`,
+/// `CloseSession`) are permitted only on unauthenticated listeners ([`Caller::None`]),
+/// peer `rvisor-infra-data` nodes ([`Caller::DataNode`]), and control/execution roles
+/// (`Api`, `Worker`, `Scheduler`). Read-only or non-session roles (`Autoscaler`, `Edge`,
+/// `Switch`, non-data `Log`, `Membership`) and job grants ([`Caller::Job`]) are rejected.
+pub fn authorize_session_op(caller: Caller<'_>, opcode: Opcode) -> Result<(), DataError> {
+    match caller {
+        Caller::None
+        | Caller::DataNode
+        | Caller::Role(SvidRoleKind::Api | SvidRoleKind::Worker | SvidRoleKind::Scheduler) => {
+            Ok(())
+        }
+        Caller::Role(role) => Err(DataError::Unauthorized(format!(
+            "role '{}' is not permitted to run {opcode:?}",
+            role_name(role)
+        ))),
+        Caller::Job(grant) => Err(DataError::Unauthorized(format!(
+            "the grant for {} does not allow {opcode:?}",
+            grant.grant().job_id
+        ))),
+    }
+}
+
 #[cold]
 fn authorize_reserved_slow(caller: Caller<'_>, opcode: Opcode) -> Result<(), DataError> {
     let Some(role) = caller.rule_role() else {
