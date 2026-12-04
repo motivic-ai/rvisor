@@ -47,7 +47,9 @@ pub use proto::{
     is_supported_volume_version, negotiate_volume_version, pack_extent_page,
 };
 pub use raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine, validate_raft_state_dir};
-pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
+pub use server::{
+    BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle, write_addr_file,
+};
 pub use service::{
     SnapshotRecord, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeService,
     VolumeServiceConfig,

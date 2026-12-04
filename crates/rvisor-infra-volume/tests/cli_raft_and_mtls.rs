@@ -718,7 +718,7 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
             .arg("127.0.0.1:0")
             .arg("--addr-file")
             .arg(&client_files[idx])
-            .arg("--node-id")
+            .arg("--raft-node-id")
             .arg(id.to_string())
             .arg("--raft-listen")
             .arg(
@@ -739,7 +739,7 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
                 continue;
             }
             cmd.arg("--raft-peer").arg(format!(
-                "{}=@{}=@{}",
+                "{}=@{},@{}",
                 other + 1,
                 raft_files[other].display(),
                 client_files[other].display()
@@ -1081,7 +1081,7 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
                 .arg("127.0.0.1:0")
                 .arg("--addr-file")
                 .arg(&client_files[idx])
-                .arg("--node-id")
+                .arg("--raft-node-id")
                 .arg((idx + 1).to_string())
                 .arg("--raft-listen")
                 .arg("127.0.0.1:0")
@@ -1112,7 +1112,7 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
                     continue;
                 }
                 cmd.arg("--raft-peer").arg(format!(
-                    "{}=@{}=@{}",
+                    "{}=@{},@{}",
                     other + 1,
                     raft_files[other].display(),
                     client_files[other].display()
@@ -1753,7 +1753,7 @@ fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
                 .arg("127.0.0.1:0")
                 .arg("--addr-file")
                 .arg(&client_files[idx])
-                .arg("--node-id")
+                .arg("--raft-node-id")
                 .arg(id.to_string())
                 .arg("--raft-listen")
                 .arg("127.0.0.1:0")
@@ -1782,7 +1782,7 @@ fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
                     continue;
                 }
                 cmd.arg("--raft-peer").arg(format!(
-                    "{}=@{}=@{}",
+                    "{}=@{},@{}",
                     other + 1,
                     raft_files[other].display(),
                     client_files[other].display()
@@ -2091,7 +2091,7 @@ fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
             .arg(&blob_dir)
             .arg("--state-dir")
             .arg(&state_dir)
-            .arg("--node-id")
+            .arg("--raft-node-id")
             .arg("1")
             .arg("--listen")
             .arg("127.0.0.1:0")

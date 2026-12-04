@@ -64,14 +64,6 @@ pub trait VolumeLog: Send + Sync {
     /// Return the current consensus leader term.
     fn leader_term(&self) -> LeaderTerm;
 
-    /// Advance the leader term monotonically (for leader-change and grace-timer tests).
-    ///
-    /// Production consensus-backed [`VolumeLog`] implementations (e.g. `rvisor-infra-log` Raft
-    /// groups) advance terms strictly through leader election and may rely on this default no-op.
-    fn advance_term_for_test(&self) -> LeaderTerm {
-        self.leader_term()
-    }
-
     /// Discard retained log entries with `index <= up_to_index` while preserving the last index
     /// and current leader term.
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError>;
@@ -974,6 +966,22 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+impl LocalWalVolumeLog {
+    /// Advance the local WAL leader term monotonically and persist the term-advance record.
+    pub fn advance_term(&self) -> LeaderTerm {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let new_term = LeaderTerm(guard.term.0.saturating_add(1));
+        if let Ok(encoded) = encode_record(REC_KIND_TERM_ADVANCE, 0, new_term.0, &[])
+            && let Some(backing) = guard.backing.as_mut()
+        {
+            let _ = backing.file.write_all(&encoded);
+            let _ = backing.file.sync_data();
+        }
+        guard.term = new_term;
+        new_term
+    }
+}
+
 impl VolumeLog for LocalWalVolumeLog {
     fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1014,19 +1022,6 @@ impl VolumeLog for LocalWalVolumeLog {
     fn leader_term(&self) -> LeaderTerm {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.term
-    }
-
-    fn advance_term_for_test(&self) -> LeaderTerm {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let new_term = LeaderTerm(guard.term.0.saturating_add(1));
-        if let Ok(encoded) = encode_record(REC_KIND_TERM_ADVANCE, 0, new_term.0, &[])
-            && let Some(backing) = guard.backing.as_mut()
-        {
-            let _ = backing.file.write_all(&encoded);
-            let _ = backing.file.sync_data();
-        }
-        guard.term = new_term;
-        new_term
     }
 
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
@@ -1099,7 +1094,7 @@ mod tests {
             assert_eq!(log.last_index(), 0);
             assert_eq!(log.append(b"cmd-1").unwrap(), 1);
             assert_eq!(log.append(b"cmd-2").unwrap(), 2);
-            assert_eq!(log.advance_term_for_test(), LeaderTerm(2));
+            assert_eq!(log.advance_term(), LeaderTerm(2));
             assert_eq!(log.append(b"cmd-3").unwrap(), 3);
 
             let entries = log.replay_from(2).unwrap();
