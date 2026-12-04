@@ -22,20 +22,21 @@
 //! Full 64 KiB TCP GSO super-packets carry up to `65_536` bytes of TCP payload plus IPv6/TCP/options
 //! headers ([`MAX_NIC_PAYLOAD_LEN`] = `65_536 + 256 = 65_792` bytes). Together with the 32-byte
 //! [`VirtNicFrameHeader`], a single ring message can reach [`SHM_NIC_MAX_MSG_LEN`] (`65_824` bytes),
-//! slightly above `rvisor_ring::NIC_DEFAULT_MAX_MSG_LEN` (`16 + 65_536 = 65_552`).
-//! [`default_shm_nic_ring_config`] starts from [`RingConfig::nic_default`] (512 KiB ring) and sets
+//! slightly above `rvisor_kernel_net::wire::NIC_DEFAULT_MAX_MSG_LEN` (`16 + 65_536 = 65_552`).
+//! [`default_shm_nic_ring_config`] uses [`NIC_DEFAULT_CAPACITY`] (512 KiB ring) and sets
 //! `max_msg_len = SHM_NIC_MAX_MSG_LEN` so full 64 KiB TCP GSO payloads + IPv6/TCP headers traverse
 //! cleanly without truncation.
 //!
 //! On decode, [`decode_shm_frame`] accepts both canonical [`VirtNicFrameHeader`] (`"RVNC"`) wire
-//! frames and [`NicFrameMeta`] (16-byte `rvisor-ring` metadata) wire frames, and explicit
-//! conversion helpers ([`nic_frame_meta_from_header`], [`nic_frame_to_meta`],
+//! frames and [`rvisor_kernel_net::wire::NicFrameMeta`] (16-byte metadata) wire frames, and
+//! explicit conversion helpers ([`nic_frame_meta_from_header`], [`nic_frame_to_meta`],
 //! [`nic_frame_from_meta`]) provide clean bidirectional interoperability.
 
 use std::fmt;
 use std::io;
 
-use rvisor_ring::{NIC_DEFAULT_CAPACITY, RingConfig, RingError, RingPairConfig};
+use rvisor_kernel_net::wire::NIC_DEFAULT_CAPACITY;
+use rvisor_ring::{DEFAULT_SPIN_ITERS, RingConfig, RingError, RingPairConfig, SpinPolicy};
 
 use crate::nic::{MAX_NIC_PAYLOAD_LEN, NicError, VirtNicFrameHeader};
 
@@ -58,7 +59,7 @@ pub use wire::{
 };
 
 /// Default shared-memory ring capacity per direction (512 KiB, matching
-/// [`rvisor_ring::NIC_DEFAULT_CAPACITY`]).
+/// [`rvisor_kernel_net::wire::NIC_DEFAULT_CAPACITY`]).
 pub const SHM_NIC_DEFAULT_CAPACITY: u32 = NIC_DEFAULT_CAPACITY;
 
 /// Maximum wire message length of a framed [`NicFrame`] in a shared-memory NIC ring:
@@ -85,13 +86,15 @@ pub const SWITCH_SHM_HANDOVER_VERSION: u16 = 1;
 /// (3 TX ring fds + 3 RX ring fds + 1 companion socket fd).
 const SHM_NIC_HANDOVER_FD_COUNT: usize = 7;
 
-/// Default single-direction [`RingConfig`] for a virtual NIC ring: starts from
-/// [`RingConfig::nic_default`] (512 KiB capacity, default adaptive spin) and sizes `max_msg_len`
-/// to [`SHM_NIC_MAX_MSG_LEN`] (`65_824` bytes) for full 64 KiB TCP GSO + IPv6/TCP headers.
+/// Default single-direction [`RingConfig`] for a virtual NIC ring: 512 KiB capacity
+/// ([`NIC_DEFAULT_CAPACITY`]), default adaptive spin, and `max_msg_len` sized to
+/// [`SHM_NIC_MAX_MSG_LEN`] (`65_824` bytes) for full 64 KiB TCP GSO + IPv6/TCP headers.
 pub const fn default_shm_nic_ring_config() -> RingConfig {
-    let mut cfg = RingConfig::nic_default();
-    cfg.max_msg_len = SHM_NIC_MAX_MSG_LEN;
-    cfg
+    RingConfig {
+        capacity: NIC_DEFAULT_CAPACITY,
+        max_msg_len: SHM_NIC_MAX_MSG_LEN,
+        spin: SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
+    }
 }
 
 /// Default symmetric [`RingPairConfig`] for a shared-memory virtual NIC pair.

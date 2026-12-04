@@ -37,8 +37,8 @@ use rvisor_infra_edge::router::{
     DEFAULT_TUNNEL_RX_BATCH, DEFAULT_TUNNEL_RX_THREADS, EdgeRouter, EdgeRouterConfig, EdgeUdpNode,
     InMemoryDirectory, LookupResult, SandboxLocation,
 };
+use rvisor_kernel_net::wire::NicFrameMeta;
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta;
 use rvisor_worker_switch::{
     DEFAULT_UDP_SOCKET_BUF_BYTES, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
     InMemoryLocationDirectory, IpCidr, MockUpstreamResolver, NicPort, RateLimits,

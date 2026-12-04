@@ -13,10 +13,9 @@ use std::time::Duration;
 use rvisor_kernel_fs::attr::AttrTree;
 use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
-use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetMeta};
+use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta};
 use rvisor_kernel_table::RegisteredThread;
 use rvisor_protocol::JobId;
-use rvisor_ring::NicFrameMeta as RingMeta;
 use rvisor_worker_switch::{
     ShmNicError, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
 };
@@ -183,12 +182,11 @@ impl NetNicDriver {
     fn emit_pending(
         &self,
         pending: &mut VecDeque<CapturedFrame>,
-        emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> (usize, bool) {
         let mut emitted = 0usize;
         while let Some(frame) = pending.pop_front() {
-            let meta = RingMeta::new(frame.meta.flags, frame.meta.gso_mss, frame.meta.payload_len);
-            match emit(meta, &frame.bytes) {
+            match emit(frame.meta, &frame.bytes) {
                 Ok(()) => emitted += 1,
                 Err(e) => {
                     if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
@@ -206,29 +204,16 @@ impl NetNicDriver {
 }
 
 impl WardenNicDriver for NetNicDriver {
-    fn process_rx_batch(&self, frames: &[(RingMeta, &[u8])]) {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
         if frames.is_empty() {
             return;
         }
-        const STACK_CAP: usize = 64;
-        if frames.len() <= STACK_CAP {
-            let mut batch = [(NetMeta::new(0, 0, 0), &[][..]); STACK_CAP];
-            for (dst, &(m, b)) in batch.iter_mut().zip(frames.iter()) {
-                *dst = (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b);
-            }
-            self.net.process_nic_rx(&batch[..frames.len()]);
-        } else {
-            let batch: Vec<(NetMeta, &[u8])> = frames
-                .iter()
-                .map(|&(m, b)| (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b))
-                .collect();
-            self.net.process_nic_rx(&batch);
-        }
+        self.net.process_nic_rx(frames);
     }
 
     fn drain_tx_batch(
         &self,
-        emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let mut pending = self.pending_tx.lock().unwrap_or_else(|e| e.into_inner());
         let (mut emitted, backpressured) = self.emit_pending(&mut pending, emit);
@@ -408,7 +393,7 @@ mod tests {
         // Process empty and small RX batches cleanly without panicking.
         driver.process_rx_batch(&[]);
         let dummy = [0u8; 20];
-        let meta = RingMeta::new(0, 0, dummy.len() as u32);
+        let meta = NicFrameMeta::new(0, 0, dummy.len() as u32);
         let small = [(meta, &dummy[..]); 4];
         driver.process_rx_batch(&small);
         let large = vec![(meta, &dummy[..]); 70];

@@ -1,19 +1,26 @@
 //! Virtual NIC frame metadata (`NicFrameMeta`) and zero-copy TX sink seam.
 //!
-//! Matches `rvisor_ring::nic::NicFrameMeta`'s exact 16-byte wire layout and flag
-//! bits without depending on `rvisor-ring` (Repo Rule H1). `rvisor-warden` bridges
-//! `rvisor-ring` shared-memory rings onto [`TxFrameSink`] and [`NicDevice`].
+//! Canonical 16-byte little-endian metadata prefix for variable-length virtual NIC frames
+//! (up to 64 KiB GSO/TSO segments) crossing shared-memory `rvisor-ring` pairs between
+//! `rvisor-worker-switch` and `rvisor-warden`, without depending on `rvisor-ring` (Repo Rule H1).
+//! `rvisor-warden` bridges `rvisor-ring` shared-memory rings onto [`TxFrameSink`] and [`NicDevice`].
 
 use rvisor_kernel_abi::errno::Errno;
 
 /// Current wire version of [`NicFrameMeta`].
 pub const NIC_FRAME_META_VERSION: u16 = 1;
 
-/// Fixed wire size of [`NicFrameMeta`] in bytes (16 bytes, zero implicit padding).
+/// Fixed wire size of [`NicFrameMeta`] in bytes (16 bytes, 8-byte aligned, zero implicit padding).
 pub const NIC_FRAME_META_LEN: usize = 16;
 
 /// Maximum GSO/TSO TCP frame length (64 KiB).
 pub const NIC_MAX_GSO_PAYLOAD_LEN: u32 = 65_536;
+
+/// Default maximum message length for a virtual NIC ring (`NIC_FRAME_META_LEN + 65_536`).
+pub const NIC_DEFAULT_MAX_MSG_LEN: u32 = (NIC_FRAME_META_LEN as u32) + NIC_MAX_GSO_PAYLOAD_LEN;
+
+/// Default ring capacity for a virtual NIC ring (512 KiB, holding multiple 64 KiB GSO segments).
+pub const NIC_DEFAULT_CAPACITY: u32 = 512 * 1024;
 
 /// Flag: TX checksum offload requested by sender.
 pub const NIC_FLAG_TX_CSUM: u16 = 1 << 0;
@@ -45,7 +52,15 @@ pub enum ChecksumMode {
     Offloaded,
 }
 
-/// Fixed 16-byte little-endian metadata prefix matching `rvisor_ring::nic::NicFrameMeta`.
+/// Fixed 16-byte little-endian metadata prefix for virtual NIC frames crossing `rvisor-ring`.
+///
+/// Wire layout:
+/// - `0..2`: `version: u16` (`NIC_FRAME_META_VERSION`)
+/// - `2..4`: `flags: u16` (`NIC_FLAG_*` bitmask)
+/// - `4..6`: `gso_mss: u16` (maximum segment size when `NIC_FLAG_GSO` is set, else `0`)
+/// - `6..8`: reserved zero (`u16`)
+/// - `8..12`: `payload_len: u32` (byte length of the packet immediately following this header)
+/// - `12..16`: reserved zero (`u32`)
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct NicFrameMeta {
     pub version: u16,
@@ -120,6 +135,37 @@ impl NicFrameMeta {
         };
         meta.validate()?;
         Ok(meta)
+    }
+
+    /// Encodes `self` followed by `packet` into a single framed ring message.
+    pub fn encode_frame(&self, packet: &[u8]) -> Result<Vec<u8>, Errno> {
+        let mut out = Vec::with_capacity(NIC_FRAME_META_LEN + packet.len());
+        self.encode_frame_into(packet, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes `self` followed by `packet` into a reusable `dst` buffer without reallocating
+    /// when `dst` already has sufficient capacity.
+    pub fn encode_frame_into(&self, packet: &[u8], dst: &mut Vec<u8>) -> Result<(), Errno> {
+        if packet.len() != self.payload_len as usize {
+            return Err(Errno::EINVAL);
+        }
+        let hdr = self.encode()?;
+        dst.clear();
+        dst.reserve(NIC_FRAME_META_LEN + packet.len());
+        dst.extend_from_slice(&hdr);
+        dst.extend_from_slice(packet);
+        Ok(())
+    }
+
+    /// Decodes a complete NIC ring message into `(meta, packet_slice)` without copying.
+    pub fn decode_frame(frame: &[u8]) -> Result<(Self, &[u8]), Errno> {
+        let meta = Self::decode(frame)?;
+        let expected = NIC_FRAME_META_LEN + (meta.payload_len as usize);
+        if frame.len() != expected {
+            return Err(Errno::EINVAL);
+        }
+        Ok((meta, &frame[NIC_FRAME_META_LEN..]))
     }
 }
 
@@ -272,4 +318,86 @@ pub trait NicDevice {
     fn gso_enabled(&self) -> bool;
     fn rx_consumer_idx(&self) -> u64;
     fn set_rx_consumer_idx(&mut self, idx: u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nic_frame_meta_constants() {
+        assert_eq!(NIC_FRAME_META_VERSION, 1);
+        assert_eq!(NIC_FRAME_META_LEN, 16);
+        assert_eq!(NIC_MAX_GSO_PAYLOAD_LEN, 65_536);
+        assert_eq!(NIC_DEFAULT_MAX_MSG_LEN, 65_552);
+        assert_eq!(NIC_DEFAULT_CAPACITY, 512 * 1024);
+    }
+
+    #[test]
+    fn nic_frame_meta_encode_decode_roundtrip() {
+        let payload = b"hello virtual nic";
+        let meta = NicFrameMeta::new(
+            NIC_FLAG_TX_CSUM | NIC_FLAG_GSO | NIC_FLAG_EGRESS,
+            1448,
+            payload.len() as u32,
+        );
+        let framed = meta.encode_frame(payload).expect("encode_frame");
+        assert_eq!(framed.len(), NIC_FRAME_META_LEN + payload.len());
+        let (decoded_meta, decoded_pkt) =
+            NicFrameMeta::decode_frame(&framed).expect("decode_frame");
+        assert_eq!(decoded_meta, meta);
+        assert_eq!(decoded_pkt, payload);
+
+        let mut reuse = vec![0xAA; 8];
+        meta.encode_frame_into(payload, &mut reuse)
+            .expect("encode_frame_into");
+        assert_eq!(reuse, framed);
+    }
+
+    #[test]
+    fn nic_frame_meta_validation_errors() {
+        // Unsupported version.
+        let mut bad_ver = NicFrameMeta::new(0, 0, 10);
+        bad_ver.version = 2;
+        assert_eq!(bad_ver.validate(), Err(Errno::EINVAL));
+
+        // Unknown flags.
+        let bad_flags = NicFrameMeta::new(1 << 15, 0, 10);
+        assert_eq!(bad_flags.validate(), Err(Errno::EINVAL));
+
+        // GSO without MSS.
+        let gso_zero_mss = NicFrameMeta::new(NIC_FLAG_GSO, 0, 10);
+        assert_eq!(gso_zero_mss.validate(), Err(Errno::EINVAL));
+
+        // Non-zero MSS without GSO.
+        let mss_no_gso = NicFrameMeta::new(0, 1460, 10);
+        assert_eq!(mss_no_gso.validate(), Err(Errno::EINVAL));
+
+        // Oversized payload_len.
+        let oversized = NicFrameMeta::new(0, 0, NIC_MAX_GSO_PAYLOAD_LEN + 1);
+        assert_eq!(oversized.validate(), Err(Errno::EINVAL));
+
+        // Packet length mismatch on encode_frame.
+        let meta = NicFrameMeta::new(0, 0, 4);
+        assert_eq!(meta.encode_frame(b"123"), Err(Errno::EINVAL));
+
+        // Truncated and trailing-byte frames on decode_frame.
+        let valid = meta.encode_frame(b"1234").expect("encode_frame");
+        assert_eq!(NicFrameMeta::decode_frame(&valid[..15]), Err(Errno::EINVAL));
+        assert_eq!(
+            NicFrameMeta::decode_frame(&valid[..valid.len() - 1]),
+            Err(Errno::EINVAL)
+        );
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(NicFrameMeta::decode_frame(&trailing), Err(Errno::EINVAL));
+
+        // Non-zero reserved bytes.
+        let mut bad_r1 = valid.clone();
+        bad_r1[6] = 1;
+        assert_eq!(NicFrameMeta::decode_frame(&bad_r1), Err(Errno::EINVAL));
+        let mut bad_r2 = valid;
+        bad_r2[12] = 1;
+        assert_eq!(NicFrameMeta::decode_frame(&bad_r2), Err(Errno::EINVAL));
+    }
 }

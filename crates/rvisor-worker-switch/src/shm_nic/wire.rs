@@ -1,10 +1,11 @@
 use std::io;
 
-use rvisor_ring::{
-    MIN_NIC_FRAME_META_VERSION, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS,
-    NIC_FLAG_EGRESS, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN,
-    NIC_FRAME_META_VERSION, NicFrameMeta, RingConfig, RingError, RingPairConfig,
+use rvisor_kernel_net::wire::{
+    NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
+    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION,
+    NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta,
 };
+use rvisor_ring::{RingConfig, RingError, RingPairConfig};
 
 use crate::nic::{
     MAX_NIC_PAYLOAD_LEN, NIC_FRAME_MAGIC, NicError, NicFrame, NicFrameFlags, VirtNicFrameHeader,
@@ -14,10 +15,21 @@ use crate::nic::{
 use super::ShmNicError;
 
 // ============================================================================
-// Wire Framing & `rvisor_ring::NicFrameMeta` Interoperability
+// Wire Framing & `rvisor_kernel_net::wire::NicFrameMeta` Interoperability
 // ============================================================================
 
-/// Convert a [`VirtNicFrameHeader`] to an interoperable [`rvisor_ring::NicFrameMeta`].
+pub(super) fn validate_nic_frame_meta(meta: &NicFrameMeta) -> Result<(), ShmNicError> {
+    if meta.payload_len > NIC_MAX_GSO_PAYLOAD_LEN {
+        return Err(ShmNicError::Ring(RingError::MessageTooLarge {
+            len: meta.payload_len as usize,
+            max: NIC_MAX_GSO_PAYLOAD_LEN as usize,
+        }));
+    }
+    meta.validate()
+        .map_err(|_| ShmNicError::Ring(RingError::Protocol("invalid NicFrameMeta")))
+}
+
+/// Convert a [`VirtNicFrameHeader`] to an interoperable [`NicFrameMeta`].
 ///
 /// Validates all `NicFrameMeta` invariants, including `payload_len <= NIC_MAX_GSO_PAYLOAD_LEN`
 /// (`65_536`) and `NIC_FLAG_GSO <-> gso_mss != 0`.
@@ -46,11 +58,11 @@ pub fn nic_frame_meta_from_header(
     }
 
     let meta = NicFrameMeta::new(flags, header.gso_mss, header.payload_len);
-    meta.validate()?;
+    validate_nic_frame_meta(&meta)?;
     Ok(meta)
 }
 
-/// Convert a [`NicFrame`] to an interoperable [`rvisor_ring::NicFrameMeta`].
+/// Convert a [`NicFrame`] to an interoperable [`NicFrameMeta`].
 pub fn nic_frame_to_meta(frame: &NicFrame, is_egress: bool) -> Result<NicFrameMeta, ShmNicError> {
     let mut hdr = frame.header;
     hdr.payload_len = u32::try_from(frame.payload.len())
@@ -58,12 +70,12 @@ pub fn nic_frame_to_meta(frame: &NicFrame, is_egress: bool) -> Result<NicFrameMe
     nic_frame_meta_from_header(&hdr, is_egress)
 }
 
-/// Construct a [`NicFrame`] from a validated [`rvisor_ring::NicFrameMeta`] and raw IP packet bytes.
+/// Construct a [`NicFrame`] from a validated [`NicFrameMeta`] and raw IP packet bytes.
 ///
 /// When `NIC_FLAG_GSO` is set, inspects the packet's IP version nibble (`6` -> `GSO_TCP_V6`,
 /// otherwise `GSO_TCP_V4`) so downstream GSO segmentation handles IPv4 and IPv6 seamlessly.
 pub fn nic_frame_from_meta(meta: NicFrameMeta, payload: Vec<u8>) -> Result<NicFrame, ShmNicError> {
-    meta.validate()?;
+    validate_nic_frame_meta(&meta)?;
     if payload.len() != meta.payload_len as usize {
         return Err(ShmNicError::Ring(RingError::Protocol(
             "NicFrameMeta payload_len does not match payload bytes",
@@ -162,8 +174,10 @@ pub fn decode_shm_frame_ref(raw: &[u8]) -> Result<(VirtNicFrameHeader, &[u8]), S
 
     if raw.len() >= NIC_FRAME_META_LEN {
         let ver = u16::from_le_bytes([raw[0], raw[1]]);
-        if (MIN_NIC_FRAME_META_VERSION..=NIC_FRAME_META_VERSION).contains(&ver) {
-            let (meta, payload) = NicFrameMeta::decode_frame(raw)?;
+        if ver == NIC_FRAME_META_VERSION {
+            let (meta, payload) = NicFrameMeta::decode_frame(raw).map_err(|_| {
+                ShmNicError::Ring(RingError::Protocol("invalid NicFrameMeta frame"))
+            })?;
             let header = virt_header_from_meta(meta, payload);
             return Ok((header, payload));
         }

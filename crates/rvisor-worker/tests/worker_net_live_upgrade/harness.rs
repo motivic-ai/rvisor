@@ -12,9 +12,8 @@ use rvisor_kernel_net::abi::{AF_INET6, Errno};
 use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
-use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta, VecTxSink};
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker::live_upgrade::{HandoverEnvelope, HandoverJobRecord};
 use rvisor_worker::net::{NetConfig, WorkerNet};
 use rvisor_worker_switch::{
@@ -50,16 +49,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[inline]
-const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
-    NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
-
-#[inline]
-const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
-
 pub(crate) struct NetStackNicDriver {
     stack: Arc<NetStack>,
     epoch: Instant,
@@ -81,21 +70,17 @@ impl NetStackNicDriver {
 }
 
 impl WardenNicDriver for NetStackNicDriver {
-    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
         if frames.is_empty() {
             return;
         }
         let now_us = self.now_us();
-        let batch: Vec<(NetNicMeta, &[u8])> = frames
-            .iter()
-            .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
-            .collect();
-        let _ = self.stack.process_rx_batch(&batch, now_us);
+        let _ = self.stack.process_rx_batch(frames, now_us);
     }
 
     fn drain_tx_batch(
         &self,
-        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let now_us = self.now_us();
         let mut sink = VecTxSink::new();
@@ -106,8 +91,7 @@ impl WardenNicDriver for NetStackNicDriver {
 
         let mut emitted = 0usize;
         while let Some(frame) = pending.pop_front() {
-            let meta = net_meta_to_ring(frame.meta);
-            match emit(meta, &frame.bytes) {
+            match emit(frame.meta, &frame.bytes) {
                 Ok(()) => emitted += 1,
                 Err(_) => {
                     pending.push_front(frame);

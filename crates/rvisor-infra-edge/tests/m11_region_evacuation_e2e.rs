@@ -42,11 +42,10 @@ use rvisor_kernel_net::stack::{NetStack, SnapshotMode};
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpConfig, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
 use rvisor_kernel_net::wire::nic::{
-    CapturedFrame, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS,
-    NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta as NetNicMeta, VecTxSink,
+    CapturedFrame, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_RX_CSUM,
+    NicFrameMeta as NetNicMeta, VecTxSink,
 };
 use rvisor_protocol::{JobId, PlacementEpoch, RequestId};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock as SwitchEgressBlock, EgressPolicy, ImportedSandboxState,
     InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup,
@@ -71,23 +70,6 @@ fn next_req_id() -> RequestId {
 #[inline]
 const fn to_net_job_id(id: JobId) -> NetJobId {
     NetJobId::new(id.shard, id.sequence)
-}
-
-#[inline]
-fn net_meta_to_ring_meta(m: NetNicMeta) -> RingNicMeta {
-    debug_assert_eq!(NIC_FLAG_TX_CSUM, rvisor_ring::NIC_FLAG_TX_CSUM);
-    debug_assert_eq!(NIC_FLAG_RX_CSUM, rvisor_ring::NIC_FLAG_RX_CSUM);
-    debug_assert_eq!(NIC_FLAG_GSO, rvisor_ring::NIC_FLAG_GSO);
-    debug_assert_eq!(
-        NIC_FLAG_DEDICATED_INGRESS,
-        rvisor_ring::NIC_FLAG_DEDICATED_INGRESS
-    );
-    debug_assert_eq!(NIC_FLAG_EGRESS, rvisor_ring::NIC_FLAG_EGRESS);
-    debug_assert_eq!(
-        NIC_FLAG_CONTROL_ENDPOINT,
-        rvisor_ring::NIC_FLAG_CONTROL_ENDPOINT
-    );
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
 }
 
 #[inline]
@@ -270,8 +252,7 @@ impl WardenNetNode {
 
         let mut sent = 0usize;
         while let Some(frame) = self.pending_tx.pop_front() {
-            let meta = net_meta_to_ring_meta(frame.meta);
-            match self.warden_nic.tx_send_meta(meta, &frame.bytes) {
+            match self.warden_nic.tx_send_meta(frame.meta, &frame.bytes) {
                 Ok(_) => sent += 1,
                 Err(e) if e.is_would_block() => {
                     self.pending_tx.push_front(frame);

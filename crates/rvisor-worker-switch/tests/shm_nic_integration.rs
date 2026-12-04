@@ -12,12 +12,12 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{
-    DEFAULT_SPIN_ITERS, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS,
-    NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta,
-    RingConfig, RingError, RingPair, RingPairConfig,
+use rvisor_kernel_net::wire::{
+    NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
+    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta,
 };
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_ring::{DEFAULT_SPIN_ITERS, RingConfig, RingError, RingPair, RingPairConfig};
 use rvisor_worker_switch::{
     EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory,
     LocationEntry, MAX_NIC_PAYLOAD_LEN, ManualClock, MeshSet, MockUpstreamResolver,
@@ -270,7 +270,7 @@ fn shm_nic_bidirectional_64k_gso_gro_pair_and_scm_rights_peercred() {
     assert_eq!(rx_hdr.gso_mss, 1440);
     assert_eq!(reuse_buf, gso_v6_pkt);
 
-    // --- Part B: Interop with `rvisor_ring::NicFrameMeta` ---
+    // --- Part B: Interop with `rvisor_kernel_net::wire::NicFrameMeta` ---
     let pkt_v6_64k_total = build_ipv6_tcp_packet(
         src_v6,
         dst_v6,

@@ -1,16 +1,17 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+use rvisor_kernel_net::wire::{NIC_FRAME_META_LEN, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta};
 use rvisor_ring::{
-    DEFAULT_SPIN_ITERS, NIC_FRAME_META_LEN, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, PeerCred,
-    RingConsumer, RingEndpoint, RingError, RingPair, RingProducer, SpinPolicy, StandbyRingConsumer,
-    StandbyRingProducer, peer_cred, recv_all_fds, send_all_fds,
+    DEFAULT_SPIN_ITERS, PeerCred, RingConsumer, RingEndpoint, RingError, RingPair, RingProducer,
+    SpinPolicy, StandbyRingConsumer, StandbyRingProducer, peer_cred, recv_all_fds, send_all_fds,
 };
 
 use crate::nic::{MAX_NIC_PAYLOAD_LEN, NicError, NicFrame, VirtNicFrameHeader};
 
 use super::wire::{
-    decode_shm_frame, decode_shm_frame_ref, encode_shm_frame_into, virt_header_from_meta,
+    decode_shm_frame, decode_shm_frame_ref, encode_shm_frame_into, validate_nic_frame_meta,
+    virt_header_from_meta,
 };
 use super::{
     SHM_NIC_HANDOVER_FD_COUNT, SHM_NIC_HANDOVER_LEN, SHM_NIC_HANDOVER_MAGIC,
@@ -64,14 +65,17 @@ impl WardenShmTx {
         Ok(seq)
     }
 
-    /// Non-blocking send of a raw packet framed with [`rvisor_ring::NicFrameMeta`].
+    /// Non-blocking send of a raw packet framed with [`NicFrameMeta`].
     pub fn tx_send_meta(&mut self, meta: NicFrameMeta, packet: &[u8]) -> Result<(), ShmNicError> {
         if packet.len() != meta.payload_len as usize {
             return Err(ShmNicError::Ring(RingError::Protocol(
                 "NicFrameMeta payload_len does not match packet length",
             )));
         }
-        let hdr = meta.encode()?;
+        validate_nic_frame_meta(&meta)?;
+        let hdr = meta
+            .encode()
+            .map_err(|_| ShmNicError::Ring(RingError::Protocol("invalid NicFrameMeta")))?;
         self.scratch.clear();
         self.scratch.reserve(NIC_FRAME_META_LEN + packet.len());
         self.scratch.extend_from_slice(&hdr);
@@ -80,7 +84,7 @@ impl WardenShmTx {
         Ok(())
     }
 
-    /// Blocking send of a raw packet framed with [`rvisor_ring::NicFrameMeta`] using adaptive
+    /// Blocking send of a raw packet framed with [`NicFrameMeta`] using adaptive
     /// spin + `eventfd` wakeup up to `timeout`.
     pub fn send_meta_blocking(
         &mut self,
@@ -93,7 +97,10 @@ impl WardenShmTx {
                 "NicFrameMeta payload_len does not match packet length",
             )));
         }
-        let hdr = meta.encode()?;
+        validate_nic_frame_meta(&meta)?;
+        let hdr = meta
+            .encode()
+            .map_err(|_| ShmNicError::Ring(RingError::Protocol("invalid NicFrameMeta")))?;
         self.scratch.clear();
         self.scratch.reserve(NIC_FRAME_META_LEN + packet.len());
         self.scratch.extend_from_slice(&hdr);
@@ -119,7 +126,10 @@ impl WardenShmTx {
         }
 
         let used_virt_header = if packet.len() <= NIC_MAX_GSO_PAYLOAD_LEN as usize {
-            let hdr = meta.encode()?;
+            validate_nic_frame_meta(&meta)?;
+            let hdr = meta
+                .encode()
+                .map_err(|_| ShmNicError::Ring(RingError::Protocol("invalid NicFrameMeta")))?;
             self.scratch.clear();
             self.scratch.reserve(NIC_FRAME_META_LEN + packet.len());
             self.scratch.extend_from_slice(&hdr);
@@ -127,11 +137,10 @@ impl WardenShmTx {
             false
         } else if packet.len() <= MAX_NIC_PAYLOAD_LEN {
             // Validate version, known flags, and GSO invariants via `NicFrameMeta::validate`.
-            NicFrameMeta {
+            validate_nic_frame_meta(&NicFrameMeta {
                 payload_len: 0,
                 ..meta
-            }
-            .validate()?;
+            })?;
             let mut hdr = virt_header_from_meta(meta, packet);
             hdr.seq = self.next_seq;
             let hdr_bytes = hdr.encode()?;
@@ -516,12 +525,12 @@ impl WardenShmNicHandle {
         self.tx.tx_send(frame)
     }
 
-    /// Non-blocking send of a packet framed with [`rvisor_ring::NicFrameMeta`].
+    /// Non-blocking send of a packet framed with [`NicFrameMeta`].
     pub fn tx_send_meta(&mut self, meta: NicFrameMeta, packet: &[u8]) -> Result<(), ShmNicError> {
         self.tx.tx_send_meta(meta, packet)
     }
 
-    /// Blocking send of a packet framed with [`rvisor_ring::NicFrameMeta`] using adaptive spin +
+    /// Blocking send of a packet framed with [`NicFrameMeta`] using adaptive spin +
     /// `eventfd` wakeup.
     pub fn send_meta_blocking(
         &mut self,

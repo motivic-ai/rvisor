@@ -35,11 +35,9 @@ use rvisor_kernel_net::tls::{
     DecryptedRecord, SecretBuf, SerializableTls13State, SnapshotKind, Tls13CipherSuite,
     Tls13RecordLayer,
 };
-use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta, VecTxSink};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{
-    DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError, SpinPolicy,
-};
+use rvisor_ring::{DEFAULT_SPIN_ITERS, RingConfig, RingError, SpinPolicy};
 use rvisor_worker_switch::MonotonicClock;
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, DomainPattern,
@@ -59,16 +57,6 @@ use support::{assert_same_negative_dns_reply, parse_single_aaaa_answer};
 // ============================================================================
 // Reusable `NetStack` <-> `WardenShmNicPump` Driver
 // ============================================================================
-
-#[inline]
-const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
-    NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
-
-#[inline]
-const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
 
 struct NetStackNicDriver {
     stack: Arc<NetStack>,
@@ -91,21 +79,17 @@ impl NetStackNicDriver {
 }
 
 impl WardenNicDriver for NetStackNicDriver {
-    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
         if frames.is_empty() {
             return;
         }
         let now_us = self.now_us();
-        let batch: Vec<(NetNicMeta, &[u8])> = frames
-            .iter()
-            .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
-            .collect();
-        let _ = self.stack.process_rx_batch(&batch, now_us);
+        let _ = self.stack.process_rx_batch(frames, now_us);
     }
 
     fn drain_tx_batch(
         &self,
-        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let now_us = self.now_us();
         let mut sink = VecTxSink::new();
@@ -116,8 +100,7 @@ impl WardenNicDriver for NetStackNicDriver {
 
         let mut emitted = 0usize;
         while let Some(frame) = pending.pop_front() {
-            let meta = net_meta_to_ring(frame.meta);
-            match emit(meta, &frame.bytes) {
+            match emit(frame.meta, &frame.bytes) {
                 Ok(()) => emitted += 1,
                 Err(_) => {
                     pending.push_front(frame);
