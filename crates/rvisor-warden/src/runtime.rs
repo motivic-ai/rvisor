@@ -255,6 +255,65 @@ impl LiveSnapshotter {
     ) -> Result<CommittedSnapshot, WardenError> {
         self.0.snapshot_and_end(store, options, end)
     }
+
+    /// Return `true` when this sandbox has mounted shared volumes.
+    pub(crate) fn has_mounted_volumes(&self) -> bool {
+        self.0.has_mounted_volumes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mounted_volumes_for_test(self) -> Self {
+        struct WithVolumes(Arc<dyn LiveSnapshotOps>);
+
+        impl LiveSnapshotOps for WithVolumes {
+            fn snapshot_live(
+                &self,
+                store: &Arc<dyn BlobStore>,
+                options: CaptureOptions,
+            ) -> Result<CommittedSnapshot, WardenError> {
+                self.0.snapshot_live(store, options)
+            }
+
+            fn snapshot_and_end(
+                &self,
+                store: &Arc<dyn BlobStore>,
+                options: CaptureOptions,
+                end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
+            ) -> Result<CommittedSnapshot, WardenError> {
+                self.0.snapshot_and_end(store, options, end)
+            }
+
+            fn backing_stats(&self) -> BackingStatsSnapshot {
+                self.0.backing_stats()
+            }
+
+            fn finish_blob_profile(&self) -> Option<BlobProfile> {
+                self.0.finish_blob_profile()
+            }
+
+            fn sandbox_epoch(&self) -> u64 {
+                self.0.sandbox_epoch()
+            }
+
+            fn lineage(&self) -> SnapshotLineage {
+                self.0.lineage()
+            }
+
+            fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
+                self.0.guest_cpu()
+            }
+
+            fn fatal_error(&self) -> Option<String> {
+                self.0.fatal_error()
+            }
+
+            fn has_mounted_volumes(&self) -> bool {
+                true
+            }
+        }
+
+        Self(Arc::new(WithVolumes(self.0)))
+    }
 }
 
 enum RestoreGuestfsEvent {
@@ -267,6 +326,36 @@ enum RestoreGuestfsEvent {
         epoch: u64,
         manifest_hex: String,
     },
+}
+
+fn fire_restore_guestfs_event(guestfs: &GuestFs, ev: RestoreGuestfsEvent) {
+    match ev {
+        RestoreGuestfsEvent::Resume {
+            job_id,
+            manifest_hex,
+        } => {
+            let _ = guestfs.resolve_pending_for_resume(
+                job_id,
+                Some(manifest_hex.clone()),
+                Some(manifest_hex),
+            );
+            let _ = guestfs.record_resume();
+        }
+        RestoreGuestfsEvent::Clone {
+            job_id,
+            epoch,
+            manifest_hex,
+        } => {
+            guestfs.apply_clone_identity(job_id, None, None);
+            let _ = guestfs.resolve_pending_transactions_for_clone(
+                job_id,
+                epoch,
+                Some(manifest_hex.clone()),
+                Some(manifest_hex),
+            );
+            let _ = guestfs.record_clone();
+        }
+    }
 }
 
 /// Default idle wakeup cap for [`LeaseGuardian::spawn_watchdog`] (the watchdog sleeps on a
@@ -303,6 +392,7 @@ pub struct RunningSandbox {
     lease_guardian: Option<Arc<LeaseGuardian>>,
     lease_watchdog: Option<LeaseWatchdogHandle>,
     lease_breaches: Arc<Mutex<Vec<DeadlineBreachEvent>>>,
+    pending_restore_event: Option<RestoreGuestfsEvent>,
 }
 
 impl RunningSandbox {
@@ -828,6 +918,7 @@ impl RunningSandbox {
             Vec::new(),
             vdso_fast_path,
             None,
+            false,
             (net_config.0, net_config.1, None),
         )
     }
@@ -1058,6 +1149,7 @@ impl RunningSandbox {
         let guest_cpu = active_arch_guest_cpu(sandbox_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         let nic = fs_override.nic;
+        let defer_restore_event = fs_override.defer_restore_event;
         let fs_cfg = SandboxFsConfig {
             root,
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
@@ -1690,6 +1782,7 @@ impl RunningSandbox {
             restored.backings,
             vdso_fast_path,
             Some(restore_event),
+            defer_restore_event,
             (info.effective_job_id, nic, prebuilt_net),
         )?;
 
@@ -1721,6 +1814,7 @@ impl RunningSandbox {
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
         restore_event: Option<RestoreGuestfsEvent>,
+        defer_restore_event: bool,
         (job_id, nic, prebuilt_net): (
             rvisor_protocol::JobId,
             Option<NicSource>,
@@ -1827,35 +1921,16 @@ impl RunningSandbox {
         // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
         // thread), so restored pending transactions resolve with `resumed`/`cloned`
         // and guest-registered `/run/rvisor/signal` signals are queued automatically.
-        if let Some(ev) = restore_event {
-            match ev {
-                RestoreGuestfsEvent::Resume {
-                    job_id,
-                    manifest_hex,
-                } => {
-                    let _ = guestfs.resolve_pending_for_resume(
-                        job_id,
-                        Some(manifest_hex.clone()),
-                        Some(manifest_hex),
-                    );
-                    let _ = guestfs.record_resume();
-                }
-                RestoreGuestfsEvent::Clone {
-                    job_id,
-                    epoch,
-                    manifest_hex,
-                } => {
-                    guestfs.apply_clone_identity(job_id, None, None);
-                    let _ = guestfs.resolve_pending_transactions_for_clone(
-                        job_id,
-                        epoch,
-                        Some(manifest_hex.clone()),
-                        Some(manifest_hex),
-                    );
-                    let _ = guestfs.record_clone();
-                }
+        // When `defer_restore_event` is set (e.g. GPU checkpoint resume), hold the event
+        // on `RunningSandbox` until the caller invokes `fire_pending_restore_event`.
+        let pending_restore_event = if defer_restore_event {
+            restore_event
+        } else {
+            if let Some(ev) = restore_event {
+                fire_restore_guestfs_event(&guestfs, ev);
             }
-        }
+            None
+        };
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
         let commit_gate = Arc::new(RwLock::new(()));
@@ -2137,11 +2212,21 @@ impl RunningSandbox {
             lease_guardian: None,
             lease_watchdog: None,
             lease_breaches: Arc::new(Mutex::new(Vec::new())),
+            pending_restore_event,
         };
         if let Some(guardian) = initial_guardian {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Fire any deferred guestfs `record_resume` / `record_clone` event held when
+    /// restored with [`SandboxFsConfig::defer_restore_event`] set. No-op if none is
+    /// pending.
+    pub fn fire_pending_restore_event(&mut self) {
+        if let Some(ev) = self.pending_restore_event.take() {
+            fire_restore_guestfs_event(&self.guestfs, ev);
+        }
     }
 
     /// Execute a separate guest process in this sandbox and collect both output streams.

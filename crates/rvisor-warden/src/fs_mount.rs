@@ -43,7 +43,7 @@ use rvisor_warden_data::{
     WorkerRelayDataFile,
 };
 use rvisor_warden_gpu::chardev::DeviceRegistry;
-use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxDevices, SandboxGpus};
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::{
     CustomNodeSpec, GuestFs, GuestFsConfig, GuestFsOpenFd, GuestFsSnapshotState,
 };
@@ -323,6 +323,11 @@ pub struct SandboxFsConfig {
     pub volume_pager: Option<Arc<WardenPagerBlobStore>>,
     /// Placement epoch passed to `SharedVolumeMount` when mounting `volume_mounts`.
     pub volume_placement_epoch: PlacementEpoch,
+    /// When `true` on restore, hold the guestfs `record_resume` / `record_clone` event
+    /// on [`crate::runtime::RunningSandbox`] until the caller invokes
+    /// [`crate::runtime::RunningSandbox::fire_pending_restore_event`] (used for GPU
+    /// checkpoint resume so a failed resume never fires a restore hook).
+    pub defer_restore_event: bool,
 }
 
 impl Default for SandboxFsConfig {
@@ -347,6 +352,7 @@ impl Default for SandboxFsConfig {
             volume_mounts: Vec::new(),
             volume_pager: None,
             volume_placement_epoch: PlacementEpoch(1),
+            defer_restore_event: false,
         }
     }
 }
@@ -424,9 +430,7 @@ pub struct SandboxFs {
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
     tty: Option<TtyConsole>,
-    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
-    gpu_file_kind: Option<FileKind>,
     data_file: Option<WardenDataFile>,
     installed_gpus: Option<Arc<InstalledSandboxGpus>>,
     cgroup_controller: Option<Arc<CgroupController>>,
@@ -506,9 +510,7 @@ impl SandboxFs {
             processes,
             guestfs,
             tty: None,
-            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
-            gpu_file_kind: None,
             data_file: None,
             installed_gpus: None,
             cgroup_controller: None,
@@ -751,9 +753,7 @@ impl SandboxFs {
         );
         pre_restore_ops(&vfs);
 
-        let mut devfs_mount = Handle::INVALID;
         let mut guestfs_mount = Handle::INVALID;
-        let mut gpu_file_kind = None;
         let mut mount_err: Option<WardenError> = None;
         let mut vol_mount_err: Option<WardenError> = None;
         let mut installed_gpus_out: Option<Arc<InstalledSandboxGpus>> = None;
@@ -803,14 +803,9 @@ impl SandboxFs {
                                 move |region| resolve_backing_region(&resolver_registry, region),
                             ));
                         }
-                        gpu_file_kind = Some(match gpus.devices {
-                            SandboxDevices::Nvidia { .. } => FileKind::GPU_NVIDIA,
-                            SandboxDevices::Dxg { .. } => FileKind::GPU_DXG,
-                        });
                         installed_gpus_out = Some(Arc::new(installed));
                     }
-                    devfs_mount = vfs
-                        .mount_at(thread, root_ctx, b"/dev", dev, MountFlags::RDONLY)
+                    vfs.mount_at(thread, root_ctx, b"/dev", dev, MountFlags::RDONLY)
                         .map_err(fs_err("mount /dev"))?;
                     let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
                         .map_err(fs_err("create devpts"))?;
@@ -980,9 +975,7 @@ impl SandboxFs {
             processes,
             guestfs,
             tty: None,
-            devfs_mount,
             guestfs_mount,
-            gpu_file_kind,
             data_file: None,
             installed_gpus: installed_gpus_out,
             cgroup_controller: cgroup_controller_out,
@@ -1171,14 +1164,9 @@ impl SandboxFs {
                         resolve_backing_region(&resolver_registry, region)
                     }));
             }
-            self.gpu_file_kind = Some(match gpus.devices {
-                SandboxDevices::Nvidia { .. } => FileKind::GPU_NVIDIA,
-                SandboxDevices::Dxg { .. } => FileKind::GPU_DXG,
-            });
             self.installed_gpus = Some(Arc::new(installed));
         }
-        self.devfs_mount = vfs
-            .mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
+        vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
             .map_err(fs_err("create devpts"))?;
@@ -1704,10 +1692,8 @@ impl SandboxFs {
             kernel: Weak::new(),
             fds: Arc::downgrade(&self.fd_table),
             base_fds,
-            devfs_mount: self.devfs_mount,
             guestfs_mount: self.guestfs_mount,
             guestfs: Arc::downgrade(&self.guestfs),
-            gpu_file_kind: self.gpu_file_kind,
             tmpfs: self
                 .tmpfs
                 .iter()
@@ -2453,10 +2439,8 @@ pub struct FsSnapshotGuard {
     pub(crate) kernel: Weak<rvisor_kernel_sys::Kernel>,
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
-    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
     guestfs: Weak<GuestFs>,
-    gpu_file_kind: Option<FileKind>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
     scaffold: &'static [&'static [u8]],
 }
@@ -2533,8 +2517,8 @@ impl FsSnapshotGuard {
     }
 
     /// Under STW with recalls paused, refuse if any live task holds a lock, mapping, open FD,
-    /// cwd, root, or local symlink on a volume mount; otherwise publish dirty state, release all
-    /// idle leases, verify clean mount state, and return the manifest's volume-mounts entries.
+    /// cwd, or root on a volume mount; otherwise publish dirty state, release all idle leases,
+    /// verify clean mount state, and return the manifest's volume-mounts entries.
     pub(crate) fn check_and_quiesce_volumes(
         &self,
         fs_contexts: &[(u32, Handle<FsContext>)],
@@ -2665,7 +2649,7 @@ impl FsSnapshotGuard {
             }
         }
 
-        // 5. Reject local symlinks, publish everything, release all idle leases, and verify clean state.
+        // 5. Publish everything, release all idle leases, and verify clean state.
         vols.publish_and_release_clean()
             .map_err(SnapshotError::InvalidArgument)
     }
@@ -2673,7 +2657,7 @@ impl FsSnapshotGuard {
     /// Call with the guest stopped, checking memory-only snapshot invariants
     /// (no uncaptured open FD, `FsContext`, `TmpFs`, or advisory lock changes).
     pub fn check(&self) -> Result<(), SnapshotError> {
-        match self.uncaptured_state(false, false, false) {
+        match self.uncaptured_state(false, false) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
@@ -2695,10 +2679,7 @@ impl FsSnapshotGuard {
     ///   `parts` holds.
     pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        // After `rvisor-gpu-checkpoint quiesce`, a checkpointed CUDA process holds no
-        // `/dev/nvidia*` FDs; any that remain must refuse the snapshot.
-        let allow_gpu_dev_fds = false;
-        match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds, false) {
+        match self.uncaptured_state(allow_fs_capture, false) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}"
@@ -2712,7 +2693,7 @@ impl FsSnapshotGuard {
         parts: SnapshotParts,
     ) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        match self.uncaptured_state(allow_fs_capture, false, true) {
+        match self.uncaptured_state(allow_fs_capture, true) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}"
@@ -2734,14 +2715,13 @@ impl FsSnapshotGuard {
 
     /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v2`, and `proc_meta_v2` while
     /// the guest is stopped under STW (with `quiesce_tty_for_snapshot` already held).
-    /// Fails closed if any open FD is of an unsupported kind (sockets, non-exempted
-    /// GPU device FDs, etc.).
+    /// Fails closed if any open FD is of an unsupported kind (sockets, GPU device FDs,
+    /// etc.).
     pub(crate) fn capture_vfs_and_proc_state(
         &self,
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
         live_tgids: &[(u32, Handle<AddressSpace>)],
-        allow_gpu_dev_fds: bool,
     ) -> Result<Option<CapturedVfsBlobs>, SnapshotError> {
         let Some(vfs) = self.vfs.upgrade() else {
             return Ok(None);
@@ -2772,12 +2752,6 @@ impl FsSnapshotGuard {
         let mut console_desc_ids: HashMap<Handle<FileDescription>, u32> = HashMap::new();
         let mut next_console_desc_id: u32 = 1;
         let guestfs_mount = self.guestfs_mount;
-        let devfs_mount = self.devfs_mount;
-        let gpu_kind = if allow_gpu_dev_fds && devfs_mount.is_valid() {
-            self.gpu_file_kind.map(FileKind::raw)
-        } else {
-            None
-        };
 
         // Caller holds `quiesce_tty_for_snapshot` across both task and VFS capture.
         let mut external_master_ptys = Vec::new();
@@ -2812,10 +2786,6 @@ impl FsSnapshotGuard {
                 };
                 if guestfs_mount.is_valid() && meta.mount == guestfs_mount {
                     // Handled by `capture_guestfs_state` into `manifest.guestfs_state`.
-                    return true;
-                }
-                if gpu_kind.is_some_and(|kind| meta.mount == devfs_mount && meta.kind == kind) {
-                    // Handled by GPU snapshot capture when `SnapshotParts::GPU` is requested.
                     return true;
                 }
                 if meta.kind == CONSOLE_KIND.0 {
@@ -3030,7 +3000,6 @@ impl FsSnapshotGuard {
     fn uncaptured_state(
         &self,
         allow_fs_capture: bool,
-        allow_gpu_dev_fds: bool,
         allow_quiesced_volumes: bool,
     ) -> Option<&'static str> {
         if self.tty && !allow_fs_capture {
@@ -3067,27 +3036,14 @@ impl FsSnapshotGuard {
                     // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
                     // registrations, active `/run/rvisor/hold` records, and pending transaction
                     // state, and restored at their exact original FD numbers on resume/clone (#659).
-                    //
-                    // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
-                    // specific registered GPU device nodes installed in `/dev` for this sandbox.
-                    let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
-                        self.gpu_file_kind.map(FileKind::raw)
-                    } else {
-                        None
-                    };
-                    let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
+                    let allowed = self.guestfs_mount.is_valid() && {
                         let pin = thread.pin();
                         let filtered: Vec<_> = cur_fds
                             .into_iter()
                             .filter(|&(_, file, _)| {
-                                vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
-                                    let is_guestfs = self.guestfs_mount.is_valid()
-                                        && m.mount == self.guestfs_mount;
-                                    let is_gpu_dev = gpu_kind.is_some_and(|kind| {
-                                        m.mount == self.devfs_mount && m.kind == kind
-                                    });
-                                    !(is_guestfs || is_gpu_dev)
-                                })
+                                vfs.file_table()
+                                    .meta_lockfree(&pin, file)
+                                    .is_none_or(|m| m.mount != self.guestfs_mount)
                             })
                             .collect();
                         filtered == self.base_fds
@@ -3132,10 +3088,8 @@ impl FsSnapshotGuard {
             kernel: Weak::new(),
             fds: Weak::new(),
             base_fds: Vec::new(),
-            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
             guestfs: Weak::new(),
-            gpu_file_kind: None,
             tmpfs: Vec::new(),
             scaffold: &MOUNTPOINTS,
         }
@@ -3163,10 +3117,8 @@ impl FsSnapshotGuard {
             kernel: Weak::new(),
             fds: Arc::downgrade(fds),
             base_fds: Vec::new(),
-            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
             guestfs: Weak::new(),
-            gpu_file_kind: None,
             tmpfs: Vec::new(),
             scaffold: &MOUNTPOINTS,
         }
@@ -3867,7 +3819,7 @@ mod tests {
         let guard_tty = fs_tty.snapshot_guard();
         let tty_io = guard_tty.quiesce_tty_for_snapshot(&thread);
         let blobs_tty = guard_tty
-            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)], false)
+            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)])
             .expect("capture tty VFS")
             .expect("captured blobs");
         drop(tty_io);
@@ -3923,7 +3875,7 @@ mod tests {
             .expect("open guest /dev/pts/0");
         let guard_plain = fs_plain.snapshot_guard();
         let blobs_plain = guard_plain
-            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)], false)
+            .capture_vfs_and_proc_state(&[], &[], &[(1, Handle::INVALID)])
             .expect("capture plain VFS")
             .expect("captured plain blobs");
         let guest_pty_vfs =
