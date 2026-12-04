@@ -6518,3 +6518,203 @@ fn poll_recalls_is_idempotent_until_lease_released_downgraded_or_revoked() {
     clock.advance_ms(cfg.recall_silence_ms + 1);
     assert!(poll_rpc(sess_a, job(1)).is_empty());
 }
+
+#[test]
+fn contended_lock_attempts_do_not_append_to_volume_log() {
+    let dir = TempDir::new("contended-lock-no-log");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (store, _log, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+
+    let vol = 790;
+    svc.create_volume(vol, VolumeConfig::default()).unwrap();
+    let (sess_a, _, _) = svc
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let ino = match call(
+        &svc,
+        sess_a,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "lockfile.db".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let ep = match call(
+        &svc,
+        sess_a,
+        2,
+        VolumeRequest::AcquireLease {
+            inode: ino,
+            mode: LeaseMode::Exclusive,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let (blob_id, _) = store.put_data(&[0x42; 4096]).unwrap();
+    call(
+        &svc,
+        sess_a,
+        3,
+        VolumeRequest::Publish {
+            inode: ino,
+            lease_epoch: ep,
+            deltas: vec![ExtentDelta {
+                file_offset: 0,
+                len: 4096,
+                backing: ExtentBacking::Blob(BlobSlice {
+                    blob_id,
+                    offset: 0,
+                    len: 4096,
+                }),
+            }],
+            mtime_unix_ms: 10,
+            expected_base_versions: None,
+        },
+    )
+    .unwrap();
+    call(
+        &svc,
+        sess_a,
+        4,
+        VolumeRequest::ReleaseLease {
+            inode: ino,
+            epoch: ep,
+        },
+    )
+    .unwrap();
+
+    // Job A acquires Exclusive lock on [0, 100).
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a,
+            5,
+            VolumeRequest::Lock {
+                inode: ino,
+                owner: 10,
+                kind: LockKind::Exclusive,
+                start: 0,
+                len: 100,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Lock {
+            result: LockResult::Acquired,
+            ..
+        }
+    ));
+
+    let log_idx_before = svc.last_applied_index();
+
+    // Repeated contended Lock calls from Job B and from a second owner in Job A must NOT append
+    // any entries to the WAL/Raft log, while still returning accurate revalidated metadata.
+    for i in 0..25u64 {
+        let resp = call(
+            &svc,
+            sess_b,
+            1 + i,
+            VolumeRequest::Lock {
+                inode: ino,
+                owner: 1,
+                kind: if i % 2 == 0 {
+                    LockKind::Exclusive
+                } else {
+                    LockKind::Shared
+                },
+                start: 50,
+                len: 20,
+            },
+        )
+        .unwrap();
+        match resp {
+            VolumeResponse::Lock {
+                result,
+                revalidated_size,
+                extent_versions,
+            } => {
+                assert_eq!(result, LockResult::Contended);
+                assert_eq!(revalidated_size, 4096);
+                assert_eq!(extent_versions, vec![(0, 1)]);
+            }
+            other => panic!("expected Contended Lock, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a,
+            6,
+            VolumeRequest::Lock {
+                inode: ino,
+                owner: 11,
+                kind: LockKind::Shared,
+                start: 0,
+                len: 10,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Lock {
+            result: LockResult::Contended,
+            ..
+        }
+    ));
+    assert_eq!(
+        svc.last_applied_index(),
+        log_idx_before,
+        "contended Lock attempts must not append any volume log entries"
+    );
+
+    // Job A unlocks [0, 100); retrying Job B's previously contended seq (1) now succeeds and logs.
+    call(
+        &svc,
+        sess_a,
+        7,
+        VolumeRequest::Lock {
+            inode: ino,
+            owner: 10,
+            kind: LockKind::Unlock,
+            start: 0,
+            len: 100,
+        },
+    )
+    .unwrap();
+    let idx_after_unlock = svc.last_applied_index();
+    assert_eq!(idx_after_unlock, log_idx_before + 1);
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::Lock {
+                inode: ino,
+                owner: 1,
+                kind: LockKind::Exclusive,
+                start: 50,
+                len: 20,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Lock {
+            result: LockResult::Acquired,
+            ..
+        }
+    ));
+    assert_eq!(svc.last_applied_index(), idx_after_unlock + 1);
+}

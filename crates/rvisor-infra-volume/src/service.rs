@@ -3129,15 +3129,21 @@ impl VolumeService {
                     })));
                 }
             }
-            VolumeRequest::Lock { inode, kind, .. } if *kind != LockKind::Unlock => {
+            VolumeRequest::Lock {
+                inode,
+                owner,
+                kind,
+                start,
+                len,
+            } if *kind != LockKind::Unlock => {
                 // Another job holding an Exclusive lease may have local locks not yet handed over;
                 // recall it first so it calls HandoverLocks + Publish + ReleaseLease (`B:F14.5`).
-                let holder = {
+                let (holder, contended_reply) = {
                     let vol = state
                         .volumes
                         .get(&volume_id)
                         .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-                    vol.file_leases.get(inode).and_then(|leases| {
+                    let holder = vol.file_leases.get(inode).and_then(|leases| {
                         leases.iter().find_map(|(&other_job, l)| {
                             if other_job != job_id && l.mode == LeaseMode::Exclusive {
                                 Some(other_job)
@@ -3145,7 +3151,31 @@ impl VolumeService {
                                 None
                             }
                         })
-                    })
+                    });
+                    let contended = if holder.is_none()
+                        && let Some(node) = vol.inodes.get(inode)
+                        && node.attr.kind == FileKind::Regular
+                        && let Some(inode_locks) = vol.locks.get(inode)
+                    {
+                        let (lo, hi) = lock_range_inclusive(*start, *len);
+                        if has_lock_conflict(inode_locks, (job_id, *owner), *kind, lo, hi) {
+                            let extent_versions: Vec<(u64, u64)> = node
+                                .extents
+                                .values()
+                                .map(|e| (e.file_offset, e.version))
+                                .collect();
+                            Some(VolumeResponse::Lock {
+                                result: LockResult::Contended,
+                                revalidated_size: node.attr.size,
+                                extent_versions,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (holder, contended)
                 };
                 if let Some(holder_job_id) = holder {
                     self.issue_file_recall_locked(
@@ -3160,6 +3190,11 @@ impl VolumeService {
                         inode: *inode,
                         holder_job_id,
                     })));
+                }
+                // Contended lock attempts mutate no state; reply without appending a WAL/Raft
+                // entry or cloning VolumeState (`#1465` item 3).
+                if let Some(reply) = contended_reply {
+                    return Ok(Some(Ok(reply)));
                 }
             }
             _ => {}
