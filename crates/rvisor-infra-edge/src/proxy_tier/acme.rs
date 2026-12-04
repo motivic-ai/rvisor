@@ -1,12 +1,38 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::domains::DomainError;
+
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+const ACME_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Pluggable lookup for ACME HTTP-01 challenge tokens (`/.well-known/acme-challenge/<token>`).
 pub trait AcmeChallengeLookup: Send + Sync {
@@ -70,6 +96,7 @@ pub fn is_valid_acme_token(token: &str) -> bool {
 pub struct AcmeHttp01Server {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    worker_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -91,6 +118,10 @@ impl AcmeHttp01Server {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let active_bg = Arc::clone(&active_connections);
+        let worker_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let workers_bg = Arc::clone(&worker_threads);
 
         let accept_thread = thread::Builder::new()
             .name("rvisor-acme-http01".into())
@@ -98,15 +129,35 @@ impl AcmeHttp01Server {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&active_bg, DEFAULT_MAX_CONNECTIONS)
+                            else {
+                                drop(stream);
+                                continue;
+                            };
+                            let _ = stream.set_nonblocking(false);
                             let lkp = Arc::clone(&lookup);
-                            let _ = thread::Builder::new()
+                            if let Ok(handle) = thread::Builder::new()
                                 .name("rvisor-acme-conn".into())
-                                .spawn(move || handle_acme_http01_conn(stream, lkp.as_ref()));
+                                .spawn(move || {
+                                    let _permit = permit;
+                                    handle_acme_http01_conn(stream, lkp.as_ref());
+                                })
+                            {
+                                let mut list = workers_bg.lock().unwrap();
+                                list.retain(|h| !h.is_finished());
+                                list.push(handle);
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
                     }
                 }
             })?;
@@ -114,6 +165,7 @@ impl AcmeHttp01Server {
         Ok(Self {
             listen_addr: actual_addr,
             stop,
+            worker_threads,
             accept_thread: Some(accept_thread),
         })
     }
@@ -125,6 +177,13 @@ impl AcmeHttp01Server {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut list = self.worker_threads.lock().unwrap();
+            std::mem::take(&mut *list)
+        };
+        for h in handles {
             let _ = h.join();
         }
     }
@@ -152,11 +211,16 @@ fn strip_host_header_port(raw_host: &str) -> &str {
 }
 
 fn handle_acme_http01_conn(mut stream: TcpStream, lookup: &dyn AcmeChallengeLookup) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let deadline = Instant::now() + ACME_TOTAL_DEADLINE;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 4096];
     let mut filled = 0usize;
     while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
         match stream.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => {
@@ -165,6 +229,7 @@ fn handle_acme_http01_conn(mut stream: TcpStream, lookup: &dyn AcmeChallengeLook
                     break;
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
     }

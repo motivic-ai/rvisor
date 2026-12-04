@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,6 +18,31 @@ use super::domains::{
 };
 use super::pool::RequestContext;
 use super::scale_from_zero::{ScaleFromZeroCoordinator, ScaleFromZeroError};
+
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ===========================================================================
 // 4. Production Shared-Address Port-443 Proxy Tier Server (with Replica & Node Drain)
@@ -122,6 +147,8 @@ impl ProxyTierServer {
         let shared_bg = Arc::clone(&shared);
         let dir_bg = Arc::clone(&directory);
         let s0_bg = Arc::clone(&scale_from_zero);
+        let active_permits = Arc::new(AtomicUsize::new(0));
+        let permits_bg = Arc::clone(&active_permits);
 
         let accept_thread = thread::Builder::new()
             .name("rvisor-proxy-tier-accept".into())
@@ -136,6 +163,12 @@ impl ProxyTierServer {
                                 let _ = stream.shutdown(Shutdown::Both);
                                 break;
                             }
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&permits_bg, DEFAULT_MAX_CONNECTIONS)
+                            else {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            };
                             let conn_id = shared_bg.next_conn_id.fetch_add(1, Ordering::Relaxed);
                             shared_bg.metrics.lock().unwrap().connections_accepted += 1;
                             if let Ok(client_clone) = stream.try_clone() {
@@ -156,6 +189,7 @@ impl ProxyTierServer {
                             let _ = thread::Builder::new()
                                 .name(format!("rvisor-proxy-tier-{conn_id}"))
                                 .spawn(move || {
+                                    let _permit = permit;
                                     handle_tier_connection(
                                         conn_id,
                                         stream,

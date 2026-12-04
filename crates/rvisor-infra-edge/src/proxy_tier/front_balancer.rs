@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,6 +10,31 @@ use crate::crypto::sha256;
 
 use super::pool::ip_key_bytes;
 use super::server::splice_streams;
+
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ===========================================================================
 // 5. Departing Proxy Node Drain: Sticky Front-End Balancer (Hazard B:F4.1)
@@ -224,8 +249,10 @@ impl StickyTcpFrontBalancer {
 
         let balancer = Arc::new(Mutex::new(StickyFrontBalancer::new(nodes, 64)));
         let stop = Arc::new(AtomicBool::new(false));
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let bal_bg = Arc::clone(&balancer);
         let stop_bg = Arc::clone(&stop);
+        let active_bg = Arc::clone(&active_connections);
 
         let accept_thread = thread::Builder::new()
             .name("rvisor-sticky-front".into())
@@ -233,6 +260,13 @@ impl StickyTcpFrontBalancer {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((client, client_addr)) => {
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&active_bg, DEFAULT_MAX_CONNECTIONS)
+                            else {
+                                drop(client);
+                                continue;
+                            };
+                            let _ = client.set_nonblocking(false);
                             let flow = FlowTuple {
                                 client_addr,
                                 dst_addr: actual_addr,
@@ -249,6 +283,7 @@ impl StickyTcpFrontBalancer {
                             let _ = thread::Builder::new()
                                 .name("rvisor-sticky-flow".into())
                                 .spawn(move || {
+                                    let _permit = permit;
                                     if let Ok(backend) = TcpStream::connect_timeout(
                                         &node.addr,
                                         Duration::from_secs(2),
@@ -265,7 +300,12 @@ impl StickyTcpFrontBalancer {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
             })?;
