@@ -63,9 +63,10 @@ impl GpuSlotKey {
 
     /// Deterministic filename-safe key used by [`FileCleanMarkStore`].
     pub fn stable_filename(&self) -> String {
+        use std::fmt::Write as _;
         let mut hex = String::with_capacity(32);
         for b in self.uuid.as_bytes() {
-            hex.push_str(&format!("{b:02x}"));
+            let _ = write!(&mut hex, "{b:02x}");
         }
         match (self.mig_gi_id, self.mig_ci_id) {
             (Some(gi), Some(ci)) => format!("gpu-{}-{hex}-gi{gi}-ci{ci}.clean", self.host_minor),

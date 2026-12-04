@@ -13,17 +13,17 @@ rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rvisor-warden-gpuio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rvisor-kernel-platform = { workspace = true }
+rvisor-kernel-platform = { workspace = true, features = ["test-device"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
-rvisor-kernel-platform = { workspace = true, features = ["test-device"] }
 rvisor-kernel-sys = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 

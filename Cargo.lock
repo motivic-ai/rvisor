@@ -1540,6 +1540,7 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-gpuio",
+ "sha2 0.11.2",
 ]
 
 [[package]]
