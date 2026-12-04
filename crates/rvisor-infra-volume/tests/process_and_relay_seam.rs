@@ -526,6 +526,235 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
     pager.shutdown();
 }
 
+#[test]
+fn warden_volume_rename_edge_cases_through_pager_relay_to_real_volume_process() {
+    let tmp = TempDir::new("e2e-rename-edges");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+
+    let volume_id = 44u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig {
+                    tenant_id: 5,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job1 = JobId::new(1, 211);
+    let job2 = JobId::new(1, 212);
+    for job in [job1, job2] {
+        pager
+            .register_sandbox(
+                SandboxRegistration::new(job, 5, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![volume_id]),
+            )
+            .unwrap();
+    }
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let make_mount = |job: JobId| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job, &pager_sock).unwrap(),
+        ));
+        let c_tx = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+            let mut c = c_tx.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        assert_eq!(
+            transport.handshake().unwrap(),
+            rvisor_warden_volume::VOLUME_PROTO_VERSION
+        );
+        let blobs = Arc::new(PagerBlobBridge { client });
+        SharedVolumeMount::mount(
+            MountConfig::new(volume_id, job, PlacementEpoch(1)),
+            transport,
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .unwrap()
+    };
+
+    let mount1 = make_mount(job1);
+    let mount2 = make_mount(job2);
+
+    // Edge case 1: Renaming a directory onto a non-empty directory returns NotEmpty and leaves both intact.
+    let src_dir = mount1.mkdir(ROOT_INODE, "src_dir", 0o755, 0, 0).unwrap();
+    let non_empty_dst = mount1
+        .mkdir(ROOT_INODE, "non_empty_dst", 0o755, 0, 0)
+        .unwrap();
+    let keep = mount1
+        .create(non_empty_dst.inode, "keep.txt", 0o644, 0, 0)
+        .unwrap();
+    let err = mount1.rename(ROOT_INODE, "src_dir", ROOT_INODE, "non_empty_dst");
+    assert!(
+        matches!(err, Err(VolumeClientError::NotEmpty(_))),
+        "expected NotEmpty, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "src_dir").unwrap().inode,
+        src_dir.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "non_empty_dst").unwrap().inode,
+        non_empty_dst.inode
+    );
+    assert_eq!(
+        mount2
+            .lookup(non_empty_dst.inode, "keep.txt")
+            .unwrap()
+            .inode,
+        keep.inode
+    );
+
+    // Edge case 2: Renaming a directory into its own subtree returns LoopDetected and leaves tree intact.
+    let ancestor = mount1.mkdir(ROOT_INODE, "ancestor", 0o755, 0, 0).unwrap();
+    let child = mount1.mkdir(ancestor.inode, "child", 0o755, 0, 0).unwrap();
+    let err = mount1.rename(ROOT_INODE, "ancestor", child.inode, "into_self");
+    assert!(
+        matches!(err, Err(VolumeClientError::LoopDetected { .. })),
+        "expected LoopDetected, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "ancestor").unwrap().inode,
+        ancestor.inode
+    );
+    assert_eq!(
+        mount2.lookup(ancestor.inode, "child").unwrap().inode,
+        child.inode
+    );
+    assert!(matches!(
+        mount2.lookup(child.inode, "into_self"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Edge case 3: Renaming a file onto a directory returns IsDir.
+    let plain_file = mount1
+        .create(ROOT_INODE, "plain_file.txt", 0o644, 0, 0)
+        .unwrap();
+    let target_dir = mount1.mkdir(ROOT_INODE, "target_dir", 0o755, 0, 0).unwrap();
+    let err = mount1.rename(ROOT_INODE, "plain_file.txt", ROOT_INODE, "target_dir");
+    assert!(
+        matches!(err, Err(VolumeClientError::IsDir(_))),
+        "expected IsDir, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "plain_file.txt").unwrap().inode,
+        plain_file.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "target_dir").unwrap().inode,
+        target_dir.inode
+    );
+
+    // Edge case 4: Renaming a directory onto a file returns NotDir.
+    let err = mount1.rename(ROOT_INODE, "target_dir", ROOT_INODE, "plain_file.txt");
+    assert!(
+        matches!(err, Err(VolumeClientError::NotDir(_))),
+        "expected NotDir, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "target_dir").unwrap().inode,
+        target_dir.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "plain_file.txt").unwrap().inode,
+        plain_file.inode
+    );
+
+    // Edge case 5: Rename of a file created under an active directory lease and NOT yet flushed
+    // succeeds and its written contents are visible at the destination (and absent at source) from mount2.
+    let leased_src = mount1.mkdir(ROOT_INODE, "leased_src", 0o755, 0, 0).unwrap();
+    let dst_dir = mount1.mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0).unwrap();
+    let dir_ep = mount1.acquire_dir_lease(leased_src.inode).unwrap();
+
+    let unflushed = mount1
+        .create(leased_src.inode, "unflushed.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount1.open(unflushed.inode, OpenFlags::READ_WRITE).unwrap();
+    let payload = b"unflushed-dir-lease-payload";
+    mount1.write(h, 0, payload).unwrap();
+    mount1.close(h).unwrap();
+
+    // Rename without manually flushing `leased_src` first: `rename` flushes the leased dir batch
+    // and then performs the atomic service rename.
+    let moved = mount1
+        .rename(
+            leased_src.inode,
+            "unflushed.txt",
+            dst_dir.inode,
+            "published_after_rename.txt",
+        )
+        .unwrap();
+    assert_eq!(moved.inode, unflushed.inode);
+    assert_eq!(moved.parent, dst_dir.inode);
+
+    let m2_dst = mount2
+        .lookup(dst_dir.inode, "published_after_rename.txt")
+        .unwrap();
+    assert_eq!(m2_dst.inode, unflushed.inode);
+    let h2 = mount2.open(m2_dst.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount2.read(h2, 0, payload.len()).unwrap(), payload);
+    mount2.close(h2).unwrap();
+
+    // Release `leased_src`'s dir lease so `mount2` can verify absence at the source path directly.
+    mount1.handle_dir_recall(leased_src.inode, dir_ep).unwrap();
+    assert!(matches!(
+        mount2.lookup(leased_src.inode, "unflushed.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    pager.shutdown();
+}
+
 /// Minimal production-like `VolumeLog` adapter proving `advance_term_for_test` is NOT required
 /// (seam with `rvisor-infra-log::raft::ReplicatedLog`) and `VolumeError::NotLeader` surfaces cleanly.
 struct FollowerOrLeaderLog {
