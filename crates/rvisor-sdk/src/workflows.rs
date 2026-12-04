@@ -236,30 +236,7 @@ fn validate_optional_tenant_id(tenant_id: Option<u64>) -> Result<()> {
 // Enums & Wire Helpers
 // ============================================================================
 
-/// Convert [`JobRuntime`] to its wire string (`"rvisor"`, `"bare"` or `"vivid"`).
-pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
-    match runtime {
-        JobRuntime::Rvisor => "rvisor",
-        JobRuntime::Bare => "bare",
-        JobRuntime::Vivid => "vivid",
-    }
-}
-
-/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`; `"vivid"` is sandboxes-only
-/// and refused by name).
-pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
-        "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err(Error::InvalidInput(
-            "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`"
-                .to_owned(),
-        )),
-        other => Err(Error::InvalidInput(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
-        ))),
-    }
-}
+pub use crate::types::{job_runtime_str, parse_job_runtime};
 
 /// Lifecycle state of a workflow run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -13,6 +13,7 @@ use super::run;
 use super::sandbox::parse_create_args;
 use super::snapshot::{parse_cli_snapshot_mode, parse_snapshot_delete_args};
 use super::system::{format_version_human, format_version_json};
+use super::tunnels::normalize_forward_args;
 
 fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| (*s).to_owned()).collect()
@@ -213,4 +214,38 @@ fn snapshot_delete_args_validates_digest() {
         .unwrap();
     assert_eq!(digest, hex);
     assert_eq!(tid, Some(7));
+}
+
+#[test]
+fn forward_args_skips_global_option_values_when_normalizing_port() {
+    let out = normalize_forward_args(&args(&[
+        "--url",
+        "http://127.0.0.1:8080",
+        "--api-key",
+        "secret",
+        "0:42",
+        "9000:8080",
+    ]));
+    assert_eq!(
+        out,
+        args(&[
+            "--url",
+            "http://127.0.0.1:8080",
+            "--api-key",
+            "secret",
+            "0:42",
+            "8080",
+        ])
+    );
+}
+
+#[test]
+fn create_args_rejects_conflicting_disk_flags() {
+    for bad in [
+        &["--disk", "10Gi", "--disk-mib", "1024"][..],
+        &["--disk-gib", "10", "--disk", "10Gi"][..],
+    ] {
+        let mut g = GlobalOpts::default();
+        assert!(parse_create_args(&mut g, &args(bad)).is_err(), "{bad:?}");
+    }
 }

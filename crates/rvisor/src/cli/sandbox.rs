@@ -119,6 +119,7 @@ pub(crate) fn parse_create_args(
     let mut cpu_set_by_vcpus = false;
     let mut mem_set_by_uniform = false;
     let mut mem_set_by_ram = false;
+    let mut disk_set_by_uniform = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -192,8 +193,14 @@ pub(crate) fn parse_create_args(
                 cf.any_set = true;
             }
             "--disk" => {
+                if cf.disk_set_by_mib || cf.disk_set_by_gib {
+                    return Err(CliExit::usage(
+                        "cannot specify `--disk` together with `--disk-mib` or `--disk-gib`",
+                    ));
+                }
                 let raw = next_value(args, &mut i, "--disk")?;
                 cf.disk_mib = Some(u64::from(parse_size_mib(&raw, "--disk")?));
+                disk_set_by_uniform = true;
                 cf.any_set = true;
             }
             "--shape-class" => {
@@ -288,9 +295,9 @@ pub(crate) fn parse_create_args(
                 cf.any_set = true;
             }
             "--disk-mib" => {
-                if cf.disk_set_by_gib {
+                if disk_set_by_uniform || cf.disk_set_by_gib {
                     return Err(CliExit::usage(
-                        "cannot specify both `--disk-mib` and `--disk-gib`",
+                        "cannot combine `--disk`, `--disk-mib`, and `--disk-gib`",
                     ));
                 }
                 let raw = next_value(args, &mut i, "--disk-mib")?;
@@ -299,9 +306,9 @@ pub(crate) fn parse_create_args(
                 cf.any_set = true;
             }
             "--disk-gib" => {
-                if cf.disk_set_by_mib {
+                if disk_set_by_uniform || cf.disk_set_by_mib {
                     return Err(CliExit::usage(
-                        "cannot specify both `--disk-mib` and `--disk-gib`",
+                        "cannot combine `--disk`, `--disk-mib`, and `--disk-gib`",
                     ));
                 }
                 let raw = next_value(args, &mut i, "--disk-gib")?;

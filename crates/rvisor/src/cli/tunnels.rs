@@ -23,17 +23,23 @@ pub(crate) fn cmd_tunnel_noun(global: &mut GlobalOpts, args: &[String]) -> Resul
     }
 }
 
-pub(crate) fn cmd_forward(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        print_subcommand_help("forward");
-        return Ok(EXIT_OK);
-    }
+pub(crate) fn normalize_forward_args(args: &[String]) -> Vec<String> {
     // Support `rvisor forward <job_id> <port>` or `<job_id> <local:remote>` (uses remote port).
     let mut normalized = Vec::with_capacity(args.len());
     let mut pos = 0usize;
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
+        if matches!(a.as_str(), "--url" | "--api-key" | "--request-timeout") {
+            normalized.push(a.clone());
+            if let Some(val) = args.get(i + 1) {
+                normalized.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if !a.starts_with('-') {
             pos += 1;
             if pos == 2
@@ -47,6 +53,15 @@ pub(crate) fn cmd_forward(global: &mut GlobalOpts, args: &[String]) -> Result<i3
         normalized.push(a.clone());
         i += 1;
     }
+    normalized
+}
+
+pub(crate) fn cmd_forward(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print_subcommand_help("forward");
+        return Ok(EXIT_OK);
+    }
+    let normalized = normalize_forward_args(args);
     cmd_tunnel(global, &normalized)
 }
 
