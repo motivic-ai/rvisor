@@ -41,7 +41,7 @@ use rvisor_warden_gpu::passthrough::{
     BrokerFdId, BrokerTransport, PassthroughError, TransientMapId, TransientMapping,
 };
 #[cfg(unix)]
-use rvisor_warden_snapshot::{CrashInjector, HandoverPhase, LeaseFence};
+use rvisor_warden_snapshot::{CrashInjector, HandoverPhase, PlacementEpochFence};
 
 #[cfg(unix)]
 struct HostVfs {
@@ -157,7 +157,7 @@ fn no_gpu_sandbox_passthrough_commits_cleanly() {
     let blue_handle = thread::spawn(move || {
         let mut blue_state: BlueGpuHandoverState<NoopTransport> =
             BlueGpuHandoverState::new(None, None);
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let res = handover_gpu_blue(
             &mut blue_state,
             &mut blue_tx,
@@ -178,7 +178,7 @@ fn no_gpu_sandbox_passthrough_commits_cleanly() {
     });
 
     let green_vfs = host_vfs();
-    let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+    let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
     let green_res = handover_gpu_green(
         &mut green_rx,
         &mut green_fence,
@@ -262,7 +262,7 @@ mod linux_live_broker {
         BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor, IoctlExecutor, WardenRole,
     };
     use rvisor_warden_snapshot::{
-        CrashInjector, CrashPoint, HandoverError, HandoverPhase, LeaseFence,
+        CrashInjector, CrashPoint, HandoverError, HandoverPhase, PlacementEpochFence,
     };
 
     use super::{HostVfs, host_vfs};
@@ -618,7 +618,7 @@ mod linux_live_broker {
         let blue_handle = thread::spawn(move || {
             let mut blue_state =
                 BlueGpuHandoverState::new(Some(blue_dev_for_thread), Some(blue_reg_for_thread));
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
             let res = handover_gpu_blue(
                 &mut blue_state,
                 &mut blue_tx,
@@ -642,7 +642,7 @@ mod linux_live_broker {
         let green_reg = Arc::new(BackingRegistry::new());
         let green_reg_for_cfg = Arc::clone(&green_reg);
         let expected_fds_for_hook = expected_open_lease_fds.clone();
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let green_vfs_for_hook = Arc::clone(&green_vfs.vfs);
         let green_fs_ctx = green_vfs.fs_ctx;
         let green_fds_for_hook = Arc::clone(&green_vfs.fds);
@@ -958,7 +958,7 @@ mod linux_live_broker {
         let blue_handle = thread::spawn(move || {
             let mut blue_state =
                 BlueGpuHandoverState::new(Some(blue_dev_for_thread), Some(blue_reg_for_thread));
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
             let res = handover_gpu_blue(
                 &mut blue_state,
                 &mut blue_tx,
@@ -980,7 +980,7 @@ mod linux_live_broker {
 
         let green_vfs = host_vfs();
         let green_reg = Arc::new(BackingRegistry::new());
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let injector = if crash_after_ready {
             CrashInjector::at(CrashPoint::GreenAfterReadyBeforeCommit)
         } else {
@@ -1136,7 +1136,7 @@ mod linux_live_broker {
         let blue_handle = thread::spawn(move || {
             let mut blue_state =
                 BlueGpuHandoverState::new(Some(blue_dev_for_thread), Some(blue_reg_for_thread));
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
             let res = handover_gpu_blue(
                 &mut blue_state,
                 &mut blue_tx,
@@ -1159,7 +1159,7 @@ mod linux_live_broker {
         let green_vfs = host_vfs();
         let green_reg = Arc::new(BackingRegistry::new());
         let green_reg_for_cb = Arc::clone(&green_reg);
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let bad_version = PROTOCOL_VERSION + 1;
 
         let green_res = handover_gpu_green::<GpuioBrokerTransport>(
@@ -1482,7 +1482,7 @@ mod linux_live_broker {
             let blue_handle = thread::spawn(move || {
                 let mut blue_state =
                     BlueGpuHandoverState::new(Some(blue_dev_bg), Some(blue_reg_bg));
-                let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+                let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
                 let res = handover_gpu_blue(
                     &mut blue_state,
                     &mut blue_tx,
@@ -1504,7 +1504,7 @@ mod linux_live_broker {
 
             let green_vfs = host_vfs();
             let green_reg = Arc::new(BackingRegistry::new());
-            let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+            let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
             let green_res = handover_gpu_green(
                 &mut green_rx,
                 &mut green_fence,
@@ -2089,7 +2089,7 @@ mod linux_live_broker {
 
             let green_handle = thread::spawn(move || {
                 let green_vfs = host_vfs();
-                let mut green_fence = LeaseFence::new(PlacementEpoch(20));
+                let mut green_fence = PlacementEpochFence::new(PlacementEpoch(20));
                 let res = handover_live_sandbox_green_with_gpu(
                     &green_store,
                     &mut green_rx,
@@ -2139,7 +2139,7 @@ mod linux_live_broker {
             let socket_bytes = broker.socket_path.as_os_str().as_bytes().to_vec();
             let mut blue_gpu_state =
                 BlueGpuHandoverState::new(Some(blue_dev), Some(Arc::clone(&blue_reg)));
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(20));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(20));
             let blue_res = handover_live_sandbox_blue_with_gpu(
                 &snapshotter,
                 &store,
@@ -2365,7 +2365,7 @@ mod linux_live_broker {
 
             let green_handle = thread::spawn(move || {
                 let green_vfs = host_vfs();
-                let mut green_fence = LeaseFence::new(PlacementEpoch(21));
+                let mut green_fence = PlacementEpochFence::new(PlacementEpoch(21));
                 let res = handover_live_sandbox_green_with_gpu(
                     &green_store,
                     &mut green_rx,
@@ -2408,7 +2408,7 @@ mod linux_live_broker {
             let socket_bytes = broker.socket_path.as_os_str().as_bytes().to_vec();
             let mut blue_gpu_state =
                 BlueGpuHandoverState::new(Some(Arc::clone(&blue_dev)), Some(Arc::clone(&blue_reg)));
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(21));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(21));
             let blue_res = handover_live_sandbox_blue_with_gpu(
                 &snapshotter,
                 &store,
@@ -2523,7 +2523,7 @@ mod linux_live_broker {
                 UnixSocketHandoverTransport::pair().expect("UnixSocketHandoverTransport::pair");
             let green_store = Arc::clone(&store);
             let green_handle = thread::spawn(move || {
-                let mut green_fence = LeaseFence::new(PlacementEpoch(22));
+                let mut green_fence = PlacementEpochFence::new(PlacementEpoch(22));
                 handover_live_sandbox_green_with_gpu::<NoopTransport>(
                     &green_store,
                     &mut green_rx,
@@ -2546,7 +2546,7 @@ mod linux_live_broker {
             });
 
             let snapshotter = blue_sb.live_snapshotter();
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(22));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(22));
             let blue_res = handover_live_sandbox_blue_with_gpu::<NoopTransport>(
                 &snapshotter,
                 &store,

@@ -21,6 +21,24 @@ pub mod error_codes {
     pub const TOO_MANY_CLIENTS: i32 = -6;
     /// The runtime command queue is full. The client may retry later.
     pub const COMMAND_QUEUE_FULL: i32 = -7;
+    /// Failed to open the blob store or load/verify a required blob.
+    pub const BLOB_LOAD_FAILED: i32 = -10;
+    /// Failed to resolve an executable ELF from a `ColdBootSpec` or `RVIM` image index.
+    pub const IMAGE_RESOLVE_FAILED: i32 = -11;
+    /// No native guest execution platform backend exists for this host OS/architecture.
+    pub const UNSUPPORTED_PLATFORM: i32 = -12;
+    /// Failed to parse or map the guest static ELF64 binary into the guest address space.
+    pub const ELF_LOAD_FAILED: i32 = -13;
+    /// Failed to initialize kernel tables, address space, vCPU, or host resources.
+    pub const RUNTIME_INIT_FAILED: i32 = -14;
+    /// Internal runtime or thread-spawning failure.
+    pub const INTERNAL_ERROR: i32 = -15;
+    /// Live snapshot capture or restore failure (`rvisor-warden-snapshot`).
+    pub const SNAPSHOT_FAILED: i32 = -16;
+    /// The GPUs given to a start from a manifest do not match the snapshot's.
+    pub const GPU_HARDWARE_MISMATCH: i32 = -17;
+    /// Operation not supported (`-EOPNOTSUPP`).
+    pub const EOPNOTSUPP: i32 = -95;
 }
 
 /// Errors produced when reading a framed [`rvisor_protocol::WardenControlMessage`] from a stream.

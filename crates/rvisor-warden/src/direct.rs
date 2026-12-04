@@ -8,15 +8,13 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rvisor_blob::{BlobStore, LocalDirStore, hex_encode};
-use rvisor_kernel_abi::signal::{SIGINT, SIGKILL, SIGTERM};
+use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_kernel_abi::signal::{SIGINT, SIGTERM};
 use rvisor_kernel_sys::TaskExit;
-use rvisor_protocol::{HostArch, JobId};
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::{BlobSource, DirectImageArgs, DirectRunArgs};
@@ -25,28 +23,17 @@ use crate::fs_mount::{RootSource, SandboxFsConfig};
 use crate::image::{
     ResolvedColdBoot, resolve_direct_elf, resolve_image_boot_with_cwd, resolve_rootfs_elf,
 };
-use crate::runtime::{
-    RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion, set_console_sink,
-};
+use crate::runtime::{RunningSandbox, SandboxCompletion};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::HostTerminal;
 use crate::volume::connect_volume_pager;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
-const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Execute `<elf-path>` directly on the host's native platform backend and return
 /// the process exit code (`0..=255`, or `128 + signo` on fatal signal).
-///
-/// When `--snapshot-roundtrip <blob-dir>` is set, launches the guest, waits for it to
-/// emit `ready` on stdout, captures a live full snapshot into `<blob-dir>`, tears down
-/// the original sandbox, lazily restores from the committed manifest, tears down the
-/// restored sandbox, and prints one machine-parseable summary line on stdout.
 pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
-    if let Some(ref blob_dir) = args.snapshot_roundtrip_dir {
-        return run_direct_snapshot_roundtrip(args, blob_dir);
-    }
     let root = match &args.rootfs {
         Some(dir) => RootSource::HostDir(dir.clone()),
         None => RootSource::Empty,
@@ -70,233 +57,6 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     run_direct_inner(args, host_tty.as_ref(), |boot| {
         RunningSandbox::launch_with_fs(args.platform, boot, fs.clone())
     })
-}
-
-fn native_host_arch() -> Result<HostArch, WardenError> {
-    if cfg!(target_arch = "aarch64") {
-        Ok(HostArch::Arm64)
-    } else if cfg!(target_arch = "x86_64") {
-        Ok(HostArch::X86_64)
-    } else {
-        Err(WardenError::UnsupportedPlatform {
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-            detail: "snapshot roundtrip requires aarch64 or x86_64 Linux",
-        })
-    }
-}
-
-const CONSOLE_TAIL_CAP: usize = 4096;
-const READY_LINE_SCAN_CAP: usize = 256;
-
-#[derive(Default)]
-struct ReadyScan {
-    ready: bool,
-    line: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-impl ReadyScan {
-    fn push(&mut self, bytes: &[u8]) {
-        if self.ready {
-            return;
-        }
-        self.tail.extend_from_slice(bytes);
-        if self.tail.len() > 2 * CONSOLE_TAIL_CAP {
-            self.tail.drain(..self.tail.len() - CONSOLE_TAIL_CAP);
-        }
-        for &b in bytes {
-            if b == b'\n' {
-                self.ready |= Self::is_ready_line(&self.line);
-                self.line.clear();
-            } else if self.line.len() < READY_LINE_SCAN_CAP {
-                self.line.push(b);
-            }
-        }
-        self.ready |= Self::is_ready_line(&self.line);
-    }
-
-    fn is_ready_line(line: &[u8]) -> bool {
-        let trimmed = line.trim_ascii_start();
-        trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"ready")
-    }
-
-    fn tail_text(&self) -> String {
-        let start = self.tail.len().saturating_sub(CONSOLE_TAIL_CAP);
-        String::from_utf8_lossy(&self.tail[start..]).into_owned()
-    }
-}
-
-struct ReadyConsoleGuard {
-    scan: Arc<Mutex<ReadyScan>>,
-    cv: Arc<Condvar>,
-}
-
-impl ReadyConsoleGuard {
-    fn install() -> Self {
-        let scan = Arc::new(Mutex::new(ReadyScan::default()));
-        let cv = Arc::new(Condvar::new());
-        let sink_scan = Arc::clone(&scan);
-        let sink_cv = Arc::clone(&cv);
-        set_console_sink(Some(Arc::new(move |bytes| {
-            let mut g = sink_scan.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.ready {
-                g.push(bytes);
-                sink_cv.notify_all();
-            }
-        })));
-        Self { scan, cv }
-    }
-
-    fn wait_ready_step(&self, slice: Duration) -> bool {
-        let g = self.scan.lock().unwrap_or_else(|e| e.into_inner());
-        if g.ready {
-            return true;
-        }
-        let (next, _) = self
-            .cv
-            .wait_timeout(g, slice)
-            .unwrap_or_else(|e| e.into_inner());
-        next.ready
-    }
-
-    fn tail_text(&self) -> String {
-        self.scan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tail_text()
-    }
-}
-
-impl Drop for ReadyConsoleGuard {
-    fn drop(&mut self) {
-        set_console_sink(None);
-    }
-}
-
-/// Owns a roundtrip sandbox so every exit path kills it and waits at most
-/// `SNAPSHOT_TEARDOWN_TIMEOUT`; a runner that overruns is detached, never joined.
-struct BoundedSandbox(Option<RunningSandbox>);
-
-impl BoundedSandbox {
-    fn get(&self) -> &RunningSandbox {
-        self.0.as_ref().expect("sandbox present")
-    }
-
-    fn kill_and_wait(&mut self, what: &str) -> Result<SandboxCompletion, WardenError> {
-        let mut sandbox = self.0.take().expect("sandbox present");
-        sandbox.discard_console_output();
-        let _ = sandbox.send_sigkill();
-        match sandbox.recv_completion_timeout(SNAPSHOT_TEARDOWN_TIMEOUT) {
-            Some(comp) => Ok(comp),
-            None => {
-                std::mem::forget(sandbox);
-                Err(WardenError::Internal(format!(
-                    "{what} sandbox did not tear down within {SNAPSHOT_TEARDOWN_TIMEOUT:?}"
-                )))
-            }
-        }
-    }
-}
-
-impl Drop for BoundedSandbox {
-    fn drop(&mut self) {
-        if self.0.is_some() {
-            let _ = self.kill_and_wait("roundtrip");
-        }
-    }
-}
-
-fn check_teardown(what: &str, comp: &SandboxCompletion) -> Result<(), WardenError> {
-    let clean = matches!(
-        comp.result,
-        Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0))
-            | Ok(TaskExit::Signaled { signo: SIGKILL, .. })
-    );
-    if !clean || comp.live_frames_after_teardown != 0 {
-        return Err(WardenError::Internal(format!(
-            "{what} sandbox did not end cleanly: result={:?} live_frames_after_teardown={}",
-            comp.result, comp.live_frames_after_teardown
-        )));
-    }
-    Ok(())
-}
-
-fn run_direct_snapshot_roundtrip(
-    args: &DirectRunArgs,
-    blob_dir: &Path,
-) -> Result<i32, WardenError> {
-    let arch = native_host_arch()?;
-    let boot = resolve_direct_elf(&args.elf_path, &args.guest_args)?;
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
-
-    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
-    let tty = host_tty.as_ref().and_then(HostTerminal::size).or(args.tty);
-    let fs = SandboxFsConfig {
-        stderr_passthrough: true,
-        tty,
-        ..SandboxFsConfig::default()
-    };
-
-    let console = ReadyConsoleGuard::install();
-    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_with_fs(
-        args.platform,
-        boot,
-        fs,
-    )?));
-
-    let deadline = Instant::now() + SNAPSHOT_READY_TIMEOUT;
-    while !console.wait_ready_step(Duration::from_millis(5)) {
-        if let Some(comp) = sandbox
-            .0
-            .as_mut()
-            .and_then(|sb| sb.recv_completion_timeout(Duration::from_millis(1)))
-        {
-            drop(sandbox.0.take());
-            return Err(WardenError::Internal(format!(
-                "guest exited before printing `ready` ({:?}); console tail: {:?}",
-                comp.result,
-                console.tail_text()
-            )));
-        }
-        if Instant::now() >= deadline {
-            sandbox.kill_and_wait("original")?;
-            return Err(WardenError::Internal(format!(
-                "timed out waiting for guest to print `ready` before snapshot; console tail: {:?}",
-                console.tail_text()
-            )));
-        }
-    }
-
-    let t_snap = Instant::now();
-    let snap = sandbox
-        .get()
-        .snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch))?;
-    let snapshot_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
-    let stw_ms = snap.stats.stw_pause_ns as f64 / 1_000_000.0;
-    let data_bytes = snap.stats.memory_data_bytes_written;
-
-    check_teardown("original", &sandbox.kill_and_wait("original")?)?;
-
-    let t_restore = Instant::now();
-    let (restored, _info) = RunningSandbox::restore_on_backend(
-        args.platform,
-        &store,
-        &snap.manifest_id,
-        RestoreOptions::resume(1),
-    )?;
-    let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
-    let mut restored = BoundedSandbox(Some(restored));
-    check_teardown("restored", &restored.kill_and_wait("restored")?)?;
-    drop(host_tty);
-    drop(console);
-
-    let manifest_hex = hex_encode(&snap.manifest_id.digest);
-    println!(
-        "snapshot_ms={snapshot_ms:.3} stw_ms={stw_ms:.3} restore_ms={restore_ms:.3} data_bytes={data_bytes} manifest={manifest_hex}"
-    );
-    let _ = io::stdout().flush();
-    Ok(0)
 }
 
 /// Execute `<elf-path>` with an injectable sandbox launcher (supports portable

@@ -162,22 +162,24 @@ impl SnapshotParts {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum SnapshotMode {
+    /// Self-contained rewrite of all live data into fresh blobs starting a new
+    /// family arena with zero dependency on earlier families.
+    Full = 0,
     /// Incremental write (only dirty extents packed into new data blobs and
     /// changed CoW tree paths rewritten), still read as a whole without walking
     /// parent manifests.
     #[default]
-    Delta = 0,
-    /// Self-contained rewrite of all live data into fresh blobs starting a new
-    /// family arena with zero dependency on earlier families.
-    Full = 1,
+    Delta = 1,
 }
 
 impl SnapshotMode {
-    pub const fn from_u8(v: u8) -> Result<Self, SnapshotError> {
+    pub fn from_u8(v: u8) -> Result<Self, SnapshotError> {
         match v {
-            0 => Ok(Self::Delta),
-            1 => Ok(Self::Full),
-            _ => Err(SnapshotError::InvalidManifest(String::new())),
+            0 => Ok(Self::Full),
+            1 => Ok(Self::Delta),
+            other => Err(SnapshotError::InvalidManifest(format!(
+                "unknown SnapshotMode discriminant {other}"
+            ))),
         }
     }
 }
@@ -724,15 +726,7 @@ impl SnapshotManifest {
                 )));
             }
         };
-        let mode = match r.read_u8()? {
-            0 => SnapshotMode::Delta,
-            1 => SnapshotMode::Full,
-            other => {
-                return Err(SnapshotError::InvalidManifest(format!(
-                    "unknown SnapshotMode discriminant {other}"
-                )));
-            }
-        };
+        let mode = SnapshotMode::from_u8(r.read_u8()?)?;
         let durable = read_bool(&mut r, "durable")?;
         let reserved = r.read_u8()?;
         if reserved != 0 {

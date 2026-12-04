@@ -46,8 +46,9 @@ use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CaptureOptions, CommittedSnapshot, CrashInjector,
     CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, ExternalFdKind,
     GreenHandoverCallbacks, GreenHandoverOutcome, HandoverEnvelope, HandoverError,
-    HandoverMetadata, HandoverTransport, LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS,
-    RestoreOptions, SnapshotManifest, TableImageDescriptor, run_blue_handover, run_green_handover,
+    HandoverMetadata, HandoverTransport, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS,
+    PlacementEpochFence, RestoreOptions, SnapshotManifest, TableImageDescriptor, run_blue_handover,
+    run_green_handover,
 };
 
 #[cfg(unix)]
@@ -463,7 +464,7 @@ pub fn handover_live_sandbox_blue(
     snapshotter: &LiveSnapshotter,
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueLiveHandoverConfig,
 ) -> Result<BlueLiveHandoverResult, WardenError> {
@@ -486,7 +487,7 @@ pub fn handover_live_sandbox_blue_with_data(
     snapshotter: &LiveSnapshotter,
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueLiveHandoverConfig,
     data_snapshot: Option<&DataSessionSnapshot>,
@@ -751,7 +752,7 @@ pub struct GreenDataHandoverResult {
 pub fn handover_live_sandbox_green(
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenLiveHandoverConfig,
 ) -> GreenLiveHandoverResult {
@@ -782,7 +783,7 @@ pub fn handover_live_sandbox_green(
 pub fn handover_live_sandbox_green_with_data(
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenLiveHandoverConfig,
     data_config: GreenDataHandoverConfig,
@@ -1012,7 +1013,7 @@ pub fn handover_live_sandbox_blue_with_gpu<B: BrokerTransport + 'static>(
     snapshotter: &LiveSnapshotter,
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueGpuLiveHandoverConfig,
     mut gpu_state: Option<&mut BlueGpuHandoverState<B>>,
@@ -1292,7 +1293,7 @@ pub struct GreenGpuLiveHandoverResult<B: BrokerTransport + 'static> {
 pub fn handover_live_sandbox_green_with_gpu<B: GpuHandoverTransport>(
     store: &Arc<dyn BlobStore>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenGpuLiveHandoverConfig<'_, B>,
 ) -> GreenGpuLiveHandoverResult<B> {
@@ -1755,7 +1756,7 @@ mod tests {
                 let injector = CrashInjector::at(point);
                 let green_inj = injector.clone();
                 let green_handle = std::thread::spawn(move || {
-                    let mut fence = LeaseFence::new(PlacementEpoch(100));
+                    let mut fence = PlacementEpochFence::new(PlacementEpoch(100));
                     let mut cb = NoopGreen {
                         resumed: false,
                         aborted: false,
@@ -1764,7 +1765,7 @@ mod tests {
                     (out, cb.resumed, cb.aborted)
                 });
 
-                let mut blue_fence = LeaseFence::new(PlacementEpoch(100));
+                let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(100));
                 let mut blue_cb = NoopBlue {
                     handover_id: 50_000 + iter * 4 + point as u64,
                     epoch: 100,

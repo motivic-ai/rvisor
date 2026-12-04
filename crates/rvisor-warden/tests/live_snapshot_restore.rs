@@ -1400,68 +1400,202 @@ impl Drop for ChildGuard {
 
 #[test]
 fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
 
-    let dir = TempDirGuard::new("rvisor-cli-snap-roundtrip");
-    let elf_path = dir.path().join("guest_snap");
-    let blob_dir = dir.path().join("blobs");
-    let out_path = dir.path().join("stdout");
-    let err_path = dir.path().join("stderr");
-    fs::write(&elf_path, build_single_phase_guest_elf(32, 300)).expect("write guest ELF");
-    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&elf_path, perms).unwrap();
+    use rvisor_blob::ColdBootSpec;
+    use rvisor_protocol::{
+        Attempt, BlobId, ExitReason, FrameHeader, SnapshotMode as ProtoSnapshotMode,
+        SnapshotParts as ProtoSnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+        WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    };
 
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
-            .arg("--run")
-            .arg(&elf_path)
-            .arg("--snapshot-roundtrip")
-            .arg(&blob_dir)
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(&out_path).expect("create stdout file"))
-            .stderr(fs::File::create(&err_path).expect("create stderr file"))
-            .spawn()
-            .expect("spawn rvisor-warden --snapshot-roundtrip"),
+    const WAIT: Duration = Duration::from_secs(60);
+
+    fn spawn_control(
+        dir: &Path,
+        name: &str,
+        blob_dir: &Path,
+    ) -> (ChildGuard, UnixStream, PathBuf, PathBuf) {
+        let sock = dir.join(format!("{name}.sock"));
+        let stdout = dir.join(format!("{name}.out"));
+        let stderr = dir.join(format!("{name}.err"));
+        let child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+                .arg("--control-socket")
+                .arg(&sock)
+                .arg("--blob-dir")
+                .arg(blob_dir)
+                .arg("--exit-journal")
+                .arg(dir.join(format!("{name}.exit")))
+                .stdin(Stdio::null())
+                .stdout(fs::File::create(&stdout).expect("create stdout file"))
+                .stderr(fs::File::create(&stderr).expect("create stderr file"))
+                .spawn()
+                .expect("spawn rvisor-warden --control-socket"),
+        );
+        let deadline = Instant::now() + WAIT;
+        let conn = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!(
+                    "warden {name} never bound control socket: {e}; stderr={}",
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                ),
+            }
+        };
+        conn.set_read_timeout(Some(WAIT)).expect("set read timeout");
+        (child, conn, stdout, stderr)
+    }
+
+    fn send_msg(conn: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+        let frame = msg.encode_frame(corr).expect("encode warden frame");
+        conn.write_all(&frame).expect("write warden frame");
+    }
+
+    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, WardenControlMessage) {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        conn.read_exact(&mut hdr).unwrap_or_else(|e| {
+            panic!(
+                "read warden header: {e}; stderr={}",
+                fs::read_to_string(stderr).unwrap_or_default()
+            )
+        });
+        let h = FrameHeader::decode(&hdr).expect("decode header");
+        let mut frame = hdr.to_vec();
+        frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+        conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
+            .expect("read frame payload");
+        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode frame");
+        (h.correlation_id, msg)
+    }
+
+    fn wait_exit(child: &mut ChildGuard, stderr: &Path) {
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("try_wait rvisor-warden") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "rvisor-warden exceeded 60 s");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            status.success(),
+            "rvisor-warden failed: status={status} stderr={}",
+            fs::read_to_string(stderr).unwrap_or_default()
+        );
+    }
+
+    let dir = TempDirGuard::new("rvisor-cli-snap-roundtrip");
+    let blob_dir = dir.path().join("blobs");
+    let store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
+    let (image, _) = store
+        .put_data(&build_single_phase_guest_elf(32, 2_000))
+        .expect("store guest ELF");
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv: vec!["guest_snap".into()],
+            env: vec![],
+            tty: false,
+            options: Default::default(),
+        })
+        .expect("store cold boot spec");
+
+    let job_id = JobId::new(1, 42);
+    let (mut w1, mut conn1, out1, err1) = spawn_control(dir.path(), "orig", &blob_dir);
+    send_msg(
+        &mut conn1,
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        }),
+        1,
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().expect("try_wait rvisor-warden") {
-            break status;
+    assert_eq!(
+        recv_msg(&mut conn1, &err1),
+        (1, WardenControlMessage::Ready)
+    );
+
+    let ready_deadline = Instant::now() + WAIT;
+    loop {
+        if fs::read_to_string(&out1)
+            .unwrap_or_default()
+            .contains("READY\n")
+        {
+            break;
         }
         assert!(
-            Instant::now() < deadline,
-            "rvisor-warden --snapshot-roundtrip exceeded 60 s"
+            Instant::now() < ready_deadline,
+            "timed out waiting for READY; stderr={}",
+            fs::read_to_string(&err1).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = fs::read_to_string(&out_path).expect("read stdout");
-    let stderr = fs::read_to_string(&err_path).expect("read stderr");
-    assert!(
-        status.success(),
-        "rvisor-warden --snapshot-roundtrip failed: status={status} stderr={stderr}"
-    );
-    let value = |key: &str| -> f64 {
-        let v = stdout
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix(key))
-            .unwrap_or_else(|| panic!("missing {key} in stdout={stdout:?}"));
-        v.parse::<f64>()
-            .unwrap_or_else(|_| panic!("{key}{v} is not a number"))
-    };
-    for key in ["snapshot_ms=", "stw_ms=", "restore_ms="] {
-        let v = value(key);
-        assert!(v.is_finite() && v >= 0.0, "{key}{v}");
     }
-    assert!(value("data_bytes=") > 0.0, "stdout={stdout:?}");
-    let manifest = stdout
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("manifest="))
-        .expect("manifest=");
+
+    send_msg(
+        &mut conn1,
+        &WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: ProtoSnapshotMode::Fork,
+            parts: ProtoSnapshotParts::FS_AND_MEMORY,
+        }),
+        2,
+    );
+    let manifest = match recv_msg(&mut conn1, &err1) {
+        (2, WardenControlMessage::SnapshotCommitted(done)) => {
+            assert_eq!(done.captured_parts, ProtoSnapshotParts::FS_AND_MEMORY);
+            assert!(!done.manifest.is_zero(), "manifest must be non-zero");
+            done.manifest
+        }
+        other => panic!("expected SnapshotCommitted, got {other:?}"),
+    };
+    send_msg(
+        &mut conn1,
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        99,
+    );
+    wait_exit(&mut w1, &err1);
+
+    let (mut w2, mut conn2, out2, err2) = spawn_control(dir.path(), "restored", &blob_dir);
+    send_msg(
+        &mut conn2,
+        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(2),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: 60_000,
+        }),
+        1,
+    );
+    assert_eq!(
+        recv_msg(&mut conn2, &err2),
+        (1, WardenControlMessage::Ready)
+    );
+
+    let rec = loop {
+        if let (_, WardenControlMessage::Exited(rec)) = recv_msg(&mut conn2, &err2) {
+            break rec;
+        }
+    };
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
+    wait_exit(&mut w2, &err2);
+    let stdout2 = fs::read_to_string(&out2).expect("read restored stdout");
     assert!(
-        manifest.len() == 64 && manifest.bytes().all(|b| b.is_ascii_hexdigit()),
-        "manifest={manifest}"
+        stdout2.contains("VERIFIED_OK\n"),
+        "restored guest did not print VERIFIED_OK: stdout={stdout2:?}"
     );
 }
 

@@ -21,8 +21,8 @@ use rvisor_warden_snapshot::{
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, HANDOVER_MAGIC,
     HANDOVER_PROTOCOL_VERSION, HandoverEnvelope, HandoverError, HandoverMessage, HandoverMetadata,
     HandoverPhase, HandoverStateMachine, HandoverTransport, InMemoryFd, InMemoryHandoverTransport,
-    LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, SchemaRegistry,
-    SnapshotTableTarget, TableImageDescriptor, TableTarget, load_handover_tables,
+    MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, PlacementEpochFence,
+    SchemaRegistry, SnapshotTableTarget, TableImageDescriptor, TableTarget, load_handover_tables,
     run_blue_handover, run_green_handover, table_schema_digest,
 };
 
@@ -319,7 +319,7 @@ fn u1_envelope_roundtrip_and_strict_bounds_validation() {
 }
 
 // ===========================================================================
-// U2: Strict Single-Commit State Machine & Monotonic LeaseFence
+// U2: Strict Single-Commit State Machine & Monotonic PlacementEpochFence
 // ===========================================================================
 
 #[test]
@@ -371,8 +371,8 @@ fn u2_state_machine_transitions_and_lease_fence() {
     assert!(!sm.can_blue_thaw());
     assert!(!sm.can_green_resume());
 
-    // LeaseFence monotonic placement_epoch check.
-    let mut fence = LeaseFence::new(PlacementEpoch(5));
+    // PlacementEpochFence monotonic placement_epoch check.
+    let mut fence = PlacementEpochFence::new(PlacementEpoch(5));
     assert!(matches!(
         fence.verify(PlacementEpoch(4)),
         Err(HandoverError::StalePlacementEpoch {
@@ -391,7 +391,7 @@ fn u2_state_machine_transitions_and_lease_fence() {
     fence.revoke();
     assert!(matches!(
         fence.verify(PlacementEpoch(100)),
-        Err(HandoverError::LeaseFenceRevoked)
+        Err(HandoverError::PlacementEpochFenceRevoked)
     ));
 }
 
@@ -461,7 +461,7 @@ fn u3_happy_path_and_all_11_crash_points_zero_split_brain() {
         let g_resumed = Arc::clone(&resumed);
         let g_aborted = Arc::clone(&aborted);
         let green_handle = thread::spawn(move || {
-            let mut fence = LeaseFence::new(PlacementEpoch(10));
+            let mut fence = PlacementEpochFence::new(PlacementEpoch(10));
             let inj = CrashInjector::none();
             let mut cb = SimpleGreen {
                 staged: g_staged,
@@ -471,7 +471,7 @@ fn u3_happy_path_and_all_11_crash_points_zero_split_brain() {
             run_green_handover(&mut green_tx, 11, &mut fence, &inj, &mut cb)
         });
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(10));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(10));
         let blue_inj = CrashInjector::none();
         let mut blue_cb = SimpleBlue {
             handover_id: 1000,
@@ -514,7 +514,7 @@ fn u3_happy_path_and_all_11_crash_points_zero_split_brain() {
         let g_aborted = Arc::clone(&aborted);
 
         let green_handle = thread::spawn(move || {
-            let mut fence = LeaseFence::new(PlacementEpoch(20));
+            let mut fence = PlacementEpochFence::new(PlacementEpoch(20));
             let mut cb = SimpleGreen {
                 staged: g_staged,
                 resumed: g_resumed,
@@ -525,7 +525,7 @@ fn u3_happy_path_and_all_11_crash_points_zero_split_brain() {
             out
         });
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(20));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(20));
         let mut blue_cb = SimpleBlue {
             handover_id: 2000 + idx as u64,
             epoch: 20,
@@ -633,7 +633,7 @@ fn u3_green_after_ready_before_commit_stress_zero_orphan_zero_split_brain() {
                 if iter % 3 == 0 {
                     thread::yield_now();
                 }
-                let mut fence = LeaseFence::new(PlacementEpoch(30));
+                let mut fence = PlacementEpochFence::new(PlacementEpoch(30));
                 let mut cb = SimpleGreen {
                     staged: g_staged,
                     resumed: g_resumed,
@@ -652,7 +652,7 @@ fn u3_green_after_ready_before_commit_stress_zero_orphan_zero_split_brain() {
             if iter % 3 == 1 {
                 thread::yield_now();
             }
-            let mut blue_fence = LeaseFence::new(PlacementEpoch(30));
+            let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(30));
             let mut blue_cb = SimpleBlue {
                 handover_id: 30_000 + iter * 4 + point as u64,
                 epoch: 30,
@@ -736,7 +736,7 @@ fn u3_green_commit_received_send_failure_aborts_green_and_rolls_back_blue() {
     let g_resumed = Arc::clone(&resumed);
     let g_aborted = Arc::clone(&aborted);
     let green_handle = thread::spawn(move || {
-        let mut fence = LeaseFence::new(PlacementEpoch(40));
+        let mut fence = PlacementEpochFence::new(PlacementEpoch(40));
         let inj = CrashInjector::none();
         let mut cb = SimpleGreen {
             staged: g_staged,
@@ -747,7 +747,7 @@ fn u3_green_commit_received_send_failure_aborts_green_and_rolls_back_blue() {
         (out, fence.min_placement_epoch())
     });
 
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(40));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(40));
     let mut blue_cb = SimpleBlue {
         handover_id: 40_001,
         epoch: 40,
@@ -1255,7 +1255,7 @@ fn u4_multi_version_v1_to_v2_to_v3_handover_corpus_and_rejections() {
                     loaded_count: 0,
                     resumed: false,
                 };
-                let mut fence = LeaseFence::new(PlacementEpoch(50));
+                let mut fence = PlacementEpochFence::new(PlacementEpoch(50));
                 let inj = CrashInjector::none();
                 let out = run_green_handover(&mut green_tx, 3, &mut fence, &inj, &mut cb);
                 assert_eq!(cb.loaded_count, 5);
@@ -1350,7 +1350,7 @@ fn u4_multi_version_v1_to_v2_to_v3_handover_corpus_and_rejections() {
             thawed: false,
             exited: false,
         };
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(50));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(50));
         let blue_out = run_blue_handover(
             &mut blue_tx,
             &mut blue_fence,
@@ -1466,7 +1466,7 @@ fn u4_multi_version_v1_to_v2_to_v3_handover_corpus_and_rejections() {
                 reg: &empty_reg,
                 target: TableTarget::new("Task", &mut t_task),
             };
-            let mut fence = LeaseFence::new(PlacementEpoch(60));
+            let mut fence = PlacementEpochFence::new(PlacementEpoch(60));
             run_green_handover(
                 &mut green_tx,
                 green_build,
@@ -1518,7 +1518,7 @@ fn u4_multi_version_v1_to_v2_to_v3_handover_corpus_and_rejections() {
             min_compat,
             thawed: false,
         };
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(60));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(60));
         let blue_out = run_blue_handover(
             &mut blue_tx,
             &mut blue_fence,

@@ -15,7 +15,7 @@
 //!    TLS 1.3 encrypted records with the peer with zero dropped/replayed NIC frames
 //!    and strictly monotonically advancing TLS 1.3 record numbers.
 //! 2. **Every pre-commit `CrashPoint` & failure rollback** (all 9 pre-commit crash
-//!    points, revoked `LeaseFence`, incompatible build, schema downgrade, and
+//!    points, revoked `PlacementEpochFence`, incompatible build, schema downgrade, and
 //!    corrupt schema digest): Green aborts cleanly without touching ring indices
 //!    or TLS sequence numbers; Blue thaws with untouched source table and continues
 //!    exchanging TCP + TLS 1.3 records with the peer.
@@ -62,7 +62,7 @@ use rvisor_warden::net_handover::{
 };
 use rvisor_warden::runtime::ensure_host_initialized;
 use rvisor_warden_snapshot::{
-    CrashInjector, CrashPoint, HandoverError, HandoverPhase, LeaseFence, SchemaRegistry,
+    CrashInjector, CrashPoint, HandoverError, HandoverPhase, PlacementEpochFence, SchemaRegistry,
     TableImageDescriptor,
 };
 use rvisor_worker_switch::{
@@ -647,8 +647,8 @@ fn happy_path_blue_to_green_live_commit() {
     let blue_cfg = fx.make_blue_config(100);
     let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-    let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+    let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
     let blue_inj = CrashInjector::none();
     let green_inj = CrashInjector::none();
 
@@ -811,8 +811,8 @@ fn pre_commit_crash_points_rollback_cleanly() {
         let blue_cfg = fx.make_blue_config(100);
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
         let injector = CrashInjector::at(crash_point);
         let green_inj = injector.clone();
 
@@ -889,7 +889,7 @@ fn pre_commit_crash_points_rollback_cleanly() {
 
 #[test]
 fn revoked_lease_fence_and_rejection_rollback_cleanly() {
-    // 1. Revoked LeaseFence on Blue -> clean Blue rollback, Green aborts.
+    // 1. Revoked PlacementEpochFence on Blue -> clean Blue rollback, Green aborts.
     {
         let mut fx = LiveNetFixture::new(400);
         let (mut blue_tx, mut green_tx) =
@@ -897,9 +897,9 @@ fn revoked_lease_fence_and_rejection_rollback_cleanly() {
         let blue_cfg = fx.make_blue_config(100);
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
         blue_fence.revoke();
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
 
         let green_handle = thread::spawn(move || {
             handover_net_green(
@@ -920,7 +920,7 @@ fn revoked_lease_fence_and_rejection_rollback_cleanly() {
 
         assert!(matches!(
             blue_res.outcome.error,
-            Some(HandoverError::LeaseFenceRevoked)
+            Some(HandoverError::PlacementEpochFenceRevoked)
         ));
         assert!(blue_res.outcome.guest_owned_by_blue && !blue_res.outcome.commit_sent);
         assert!(!green_res.outcome.resumed && green_res.committed.is_none());
@@ -936,8 +936,8 @@ fn revoked_lease_fence_and_rejection_rollback_cleanly() {
         let blue_cfg = fx.make_blue_config(300);
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
 
         let green_handle = thread::spawn(move || {
             handover_net_green(
@@ -982,8 +982,8 @@ fn revoked_lease_fence_and_rejection_rollback_cleanly() {
         blue_cfg.tcp_table_image.as_mut().unwrap().0.schema_digest ^= 0xDEAD_BEEF;
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
 
         let green_handle = thread::spawn(move || {
             handover_net_green(
@@ -1029,8 +1029,8 @@ fn revoked_lease_fence_and_rejection_rollback_cleanly() {
         blue_cfg.tcp_table_image = Some((v3_desc, v3_bytes));
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V1);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
 
         let green_handle = thread::spawn(move || {
             handover_net_green(
@@ -1076,8 +1076,8 @@ fn post_commit_crash_points_single_commit_boundary() {
         let blue_cfg = fx.make_blue_config(100);
         let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
         let injector = CrashInjector::at(crash_point);
         let green_inj = injector.clone();
 
@@ -1212,8 +1212,8 @@ fn standby_guards_reject_traffic_and_preserve_ring_indices() {
         let (mut blue_tx, mut green_tx) =
             UnixSocketHandoverTransport::pair().expect("transport pair");
         let blue_cfg = fx.make_blue_config(100);
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
-        let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
         let injector = if should_commit {
             CrashInjector::none()
         } else {
@@ -1336,7 +1336,7 @@ fn lock_discipline_rejects_held_kernel_lock_before_handover_io() {
 
     let (mut blue_tx, _green_tx) = UnixSocketHandoverTransport::pair().expect("transport pair");
     let blue_cfg = fx.make_blue_config(100);
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(7));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(7));
     let rejected = handover_net_blue(
         &mut fx.blue_state,
         &mut blue_tx,
@@ -1363,8 +1363,8 @@ fn lock_discipline_rejects_held_kernel_lock_before_handover_io() {
         UnixSocketHandoverTransport::pair().expect("transport pair");
     let blue_cfg2 = fx.make_blue_config(100);
     let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
-    let mut blue_fence2 = LeaseFence::new(PlacementEpoch(7));
-    let mut green_fence = LeaseFence::new(PlacementEpoch(7));
+    let mut blue_fence2 = PlacementEpochFence::new(PlacementEpoch(7));
+    let mut green_fence = PlacementEpochFence::new(PlacementEpoch(7));
     let green_handle = thread::spawn(move || {
         handover_net_green(
             &mut green_tx2,
@@ -1443,8 +1443,8 @@ fn rollback_restores_and_pokes_blue_tx_and_timer_wakers() {
     let (mut blue_tx, mut green_tx) = UnixSocketHandoverTransport::pair().expect("transport pair");
     let blue_cfg = fx.make_blue_config(100);
     let green_cfg = fx.make_green_v3_config(200, NetSchemaVersion::V3);
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(9));
-    let mut green_fence = LeaseFence::new(PlacementEpoch(9));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(9));
+    let mut green_fence = PlacementEpochFence::new(PlacementEpoch(9));
 
     let green_handle = thread::spawn(move || {
         handover_net_green(

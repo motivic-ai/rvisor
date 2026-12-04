@@ -52,14 +52,7 @@ pub type ForkTxHandler = Arc<dyn Fn(TxSubmission) -> Result<TxOutcome, Errno> + 
 
 /// Encode a 33-byte [`BlobId`] (`[tag, digest[0..32]]`) as 66 lowercase hex characters.
 pub fn format_blob_id_hex(id: &BlobId) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = id.to_bytes();
-    let mut out = String::with_capacity(BlobId::WIRE_LEN * 2);
-    for &b in &bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    rvisor_blob::hex_encode(&id.to_bytes())
 }
 
 /// Decode a 66-character hex string produced by [`format_blob_id_hex`] back into a [`BlobId`].
@@ -513,5 +506,10 @@ mod tests {
         assert_eq!(hex.len(), BlobId::WIRE_LEN * 2);
         assert_eq!(parse_blob_id_hex(&hex), Some(id));
         assert_eq!(parse_blob_id_hex("deadbeef"), None);
+        // Leading '+' in any 2-byte chunk (accepted by u8::from_str_radix) must be rejected.
+        let plus_prefix = format!("+0{}", &hex[2..]);
+        assert_eq!(parse_blob_id_hex(&plus_prefix), None);
+        let plus_mid = format!("{}+a{}", &hex[..4], &hex[6..]);
+        assert_eq!(parse_blob_id_hex(&plus_mid), None);
     }
 }

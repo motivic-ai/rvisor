@@ -795,36 +795,245 @@ fn warden_fails_boot_when_nic_peer_never_sends() {
 
 #[test]
 fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+    use rvisor_protocol::{
+        Attempt, BlobId, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
+        WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    };
+    use rvisor_warden_control::error_codes;
+
+    fn spawn_control(
+        dir: &Path,
+        name: &str,
+        blob_dir: &Path,
+    ) -> (ChildGuard, UnixStream, PathBuf, PathBuf) {
+        let sock = dir.join(format!("{name}.sock"));
+        let stdout = dir.join(format!("{name}.out"));
+        let stderr = dir.join(format!("{name}.err"));
+        let child = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+                .arg("--platform")
+                .arg("systrap")
+                .arg("--control-socket")
+                .arg(&sock)
+                .arg("--blob-dir")
+                .arg(blob_dir)
+                .arg("--exit-journal")
+                .arg(dir.join(format!("{name}.exit")))
+                .stdin(Stdio::null())
+                .stdout(fs::File::create(&stdout).expect("create stdout"))
+                .stderr(fs::File::create(&stderr).expect("create stderr"))
+                .spawn()
+                .expect("spawn rvisor-warden --control-socket"),
+        ));
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        let conn = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!(
+                    "warden {name} never bound control socket: {e}; stderr={}",
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                ),
+            }
+        };
+        conn.set_read_timeout(Some(GUEST_TIMEOUT))
+            .expect("set read timeout");
+        (child, conn, stdout, stderr)
+    }
+
+    fn send_msg(conn: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+        let frame = msg.encode_frame(corr).expect("encode warden frame");
+        conn.write_all(&frame).expect("write warden frame");
+    }
+
+    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, WardenControlMessage) {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        conn.read_exact(&mut hdr).unwrap_or_else(|e| {
+            panic!(
+                "read warden frame header: {e}; stderr={}",
+                fs::read_to_string(stderr).unwrap_or_default()
+            )
+        });
+        let h = FrameHeader::decode(&hdr).expect("decode header");
+        let mut frame = hdr.to_vec();
+        frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
+        conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
+            .expect("read frame payload");
+        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode frame");
+        (h.correlation_id, msg)
+    }
+
+    fn wait_stdout(stdout: &Path, stderr: &Path, needle: &str) {
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        loop {
+            let text = fs::read_to_string(stdout).unwrap_or_default();
+            if text.contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?}; stdout={text:?} stderr={:?}",
+                fs::read_to_string(stderr).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn put_hold_spec(blob_dir: &Path, what: &str) -> BlobId {
+        let store = LocalDirStore::open(blob_dir).expect("open blob dir");
+        let (image, _) = store.put_data(guest_elf()).expect("store guest ELF");
+        let (spec, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["net-guest".into(), "hold".into(), what.into()],
+                env: vec![],
+                tty: false,
+                options: Default::default(),
+            })
+            .expect("store cold boot spec");
+        spec
+    }
+
     let tmp = TempDir::new("rvisor-warden-net-snap");
-    let elf = write_guest(&tmp.0);
+
     // Open sockets are still uncaptured and must be refused fail-closed.
     {
         let blobs = tmp.0.join("blobs-socket");
-        let mut warden = spawn_warden(
-            "systrap",
-            &elf,
-            &[format!("--snapshot-roundtrip={}", blobs.display())],
-            &["hold".into(), "socket".into()],
+        let spec = put_hold_spec(&blobs, "socket");
+        let (mut warden, mut conn, stdout, stderr) = spawn_control(&tmp.0, "sock", &blobs);
+        send_msg(
+            &mut conn,
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id: JobId::new(1, 10),
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob: spec,
+                lease_deadline_ms: 60_000,
+            }),
+            1,
         );
-        let out = warden.wait_output(GUEST_TIMEOUT);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(125), "[socket] stderr={stderr:?}");
-        assert!(
-            stderr.contains("snapshot refused"),
-            "[socket] stderr={stderr:?}"
+        assert_eq!(
+            recv_msg(&mut conn, &stderr),
+            (1, WardenControlMessage::Ready)
         );
+        wait_stdout(&stdout, &stderr, "ready\n");
+
+        send_msg(
+            &mut conn,
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Fork,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+            2,
+        );
+        match recv_msg(&mut conn, &stderr) {
+            (2, WardenControlMessage::Error { code, message }) => {
+                assert_eq!(code, error_codes::SNAPSHOT_FAILED, "[socket] msg={message}");
+                assert!(
+                    message.contains("snapshot refused"),
+                    "[socket] unexpected error message: {message}"
+                );
+            }
+            other => panic!("[socket] expected Snapshot Error, got {other:?}"),
+        }
+        send_msg(
+            &mut conn,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            99,
+        );
+        let _ = warden.wait_output(GUEST_TIMEOUT);
     }
+
     // Step 4C wires RVFS0001 into live snapshots, so an open regular TmpFs file now round-trips.
     {
         let blobs = tmp.0.join("blobs-file");
-        let mut warden = spawn_warden(
-            "systrap",
-            &elf,
-            &[format!("--snapshot-roundtrip={}", blobs.display())],
-            &["hold".into(), "file".into()],
+        let spec = put_hold_spec(&blobs, "file");
+        let job_id = JobId::new(1, 11);
+        let (mut w1, mut conn1, stdout1, stderr1) = spawn_control(&tmp.0, "file-orig", &blobs);
+        send_msg(
+            &mut conn1,
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob: spec,
+                lease_deadline_ms: 60_000,
+            }),
+            1,
         );
-        let out = warden.wait_output(GUEST_TIMEOUT);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "[file] stderr={stderr:?}");
+        assert_eq!(
+            recv_msg(&mut conn1, &stderr1),
+            (1, WardenControlMessage::Ready)
+        );
+        wait_stdout(&stdout1, &stderr1, "ready\n");
+
+        send_msg(
+            &mut conn1,
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Fork,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+            2,
+        );
+        let manifest = match recv_msg(&mut conn1, &stderr1) {
+            (2, WardenControlMessage::SnapshotCommitted(done)) => {
+                assert_eq!(done.captured_parts, SnapshotParts::FS_AND_MEMORY);
+                assert!(!done.manifest.is_zero());
+                done.manifest
+            }
+            other => panic!("[file] expected SnapshotCommitted, got {other:?}"),
+        };
+        send_msg(
+            &mut conn1,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            99,
+        );
+        let out1 = w1.wait_output(GUEST_TIMEOUT);
+        assert!(
+            out1.status.success(),
+            "[file] orig warden failed: status={} stderr={}",
+            out1.status,
+            fs::read_to_string(&stderr1).unwrap_or_default()
+        );
+
+        let (mut w2, mut conn2, _stdout2, stderr2) = spawn_control(&tmp.0, "file-restored", &blobs);
+        send_msg(
+            &mut conn2,
+            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(2),
+                manifest,
+                spec_blob: BlobId::ZERO,
+                mode: SpawnMode::Resume,
+                lease_deadline_ms: 60_000,
+            }),
+            1,
+        );
+        assert_eq!(
+            recv_msg(&mut conn2, &stderr2),
+            (1, WardenControlMessage::Ready)
+        );
+        send_msg(
+            &mut conn2,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            99,
+        );
+        let out2 = w2.wait_output(GUEST_TIMEOUT);
+        assert!(
+            out2.status.success(),
+            "[file] restored warden failed: status={} stderr={}",
+            out2.status,
+            fs::read_to_string(&stderr2).unwrap_or_default()
+        );
     }
 }

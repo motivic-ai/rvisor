@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! In-container `/run/rvisor` guest interface pseudo-filesystem (Package S8).
+//! In-sandbox `/run/rvisor` guest interface pseudo-filesystem (Package S8).
 //!
 //! Built directly on `rvisor-kernel-fs`'s [`AttrTree`] / [`AttrOps`] / [`AttrNotifier`]
 //! framework, exposing a wire-compatible interface for guest processes and `rvisor-guest`:
@@ -65,7 +65,7 @@ pub use transaction::{
     SnapshotTxRequest, TxKind, TxOutcome, TxRequest, TxResponse, TxRole, TxSubmission,
 };
 
-/// Default in-container mountpoint for the warden-served guest interface.
+/// Default in-sandbox mountpoint for the warden-served guest interface.
 pub const DEFAULT_MOUNT_PATH: &[u8] = b"/run/rvisor";
 
 /// Initial configuration for constructing a [`GuestFs`] instance.

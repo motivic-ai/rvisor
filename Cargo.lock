@@ -1520,7 +1520,6 @@ name = "rvisor-warden-control"
 version = "0.1.0"
 dependencies = [
  "rustix",
- "rvisor-kernel-core",
  "rvisor-protocol",
 ]
 

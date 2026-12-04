@@ -45,14 +45,15 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CrashInjector, ExtentPayloadDescriptor,
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, GreenHandoverOutcome,
-    HandoverEnvelope, HandoverError, HandoverMetadata, LeaseFence, run_blue_handover,
+    HandoverEnvelope, HandoverError, HandoverMetadata, PlacementEpochFence, run_blue_handover,
     run_green_handover,
 };
 
 use crate::handover_transport::{UnixSocketHandoverTransport, create_payload_fd, read_payload_fd};
 
-/// Binary magic header for the live stub handover inline metadata payload (`"RVSE"`).
-pub const LIVE_STUB_HANDOVER_INLINE_MAGIC: [u8; 4] = rvisor_protocol::magic::LIVE_STUB_EXPORT_MAGIC;
+/// Binary magic header for the live stub handover inline metadata payload (`"RVLH"`).
+pub const LIVE_STUB_HANDOVER_INLINE_MAGIC: [u8; 4] =
+    rvisor_protocol::magic::LIVE_STUB_HANDOVER_INLINE_MAGIC;
 
 /// Current wire version for the live stub handover inline metadata payload.
 pub const LIVE_STUB_HANDOVER_INLINE_VERSION: u16 = 1;
@@ -108,7 +109,7 @@ fn unregister_imported_devices(registry: Option<&Arc<BackingRegistry>>, ids: &[u
 }
 
 // ============================================================================
-// Inline Live Stub Metadata Codec (`"RVLS"` v1)
+// Inline Live Stub Metadata Codec (`"RVLH"` v1)
 // ============================================================================
 
 /// Wire metadata for one fd-backed [`LinuxHost`] region exported alongside a
@@ -126,10 +127,10 @@ pub struct LiveStubRegionMeta {
 }
 
 /// Inline metadata carried in [`HandoverEnvelope::inline_payload`] for live
-/// stub descriptor handover (`"RVLS"` v1).
+/// stub descriptor handover (`"RVLH"` v1).
 ///
 /// Wire layout (little-endian):
-/// - `[0..4]`   magic = `b"RVLS"`
+/// - `[0..4]`   magic = `b"RVLH"`
 /// - `[4..6]`   version = `1u16`
 /// - `[6..8]`   reserved (`0u16`)
 /// - `[8..12]`  `stub_fd_count` (`u32`)
@@ -155,7 +156,7 @@ impl LiveStubHandoverInlineMeta {
     const HEADER_LEN: usize = 4 + 2 + 2 + 4 + 4 + 4;
     const REGION_RECORD_LEN: usize = 8 + 1 + 1 + 2 + 4 + 8 + 8 + 8;
 
-    /// Encode this metadata into a versioned `"RVLS"` v1 wire frame.
+    /// Encode this metadata into a versioned `"RVLH"` v1 wire frame.
     pub fn encode(&self) -> Result<Vec<u8>, HandoverError> {
         if self.regions.len() > MAX_LIVE_STUB_REGIONS {
             return Err(HandoverError::InvalidEnvelope(format!(
@@ -203,7 +204,7 @@ impl LiveStubHandoverInlineMeta {
         Ok(out)
     }
 
-    /// Strictly decode and validate an `"RVLS"` v1 wire frame.
+    /// Strictly decode and validate an `"RVLH"` v1 wire frame.
     pub fn decode(bytes: &[u8]) -> Result<Self, HandoverError> {
         if bytes.len() < Self::HEADER_LEN {
             return Err(HandoverError::InvalidEnvelope(format!(
@@ -393,7 +394,7 @@ pub struct BlueLiveStubHandoverResult {
 pub fn handover_live_stub_blue(
     state: &mut BlueLiveStubHandoverState,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueLiveStubHandoverConfig,
 ) -> BlueLiveStubHandoverResult {
@@ -692,7 +693,7 @@ struct StagedGreenLiveStub {
 /// over [`UnixSocketHandoverTransport`].
 pub fn handover_live_stub_green(
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenLiveStubHandoverConfig<'_>,
 ) -> GreenLiveStubHandoverResult {

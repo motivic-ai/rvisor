@@ -19,7 +19,7 @@ use rvisor_protocol::{
     WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenStartFromManifest,
 };
 use rvisor_warden_control::{
-    DEFAULT_MAX_FRAME_PAYLOAD_LEN, WardenControlServer, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_PAYLOAD_LEN, WardenControlServer, error_codes, read_frame, write_frame,
 };
 use rvisor_warden_gpu::nvidia::GateState;
 use rvisor_warden_gpu::passthrough::PassthroughError;
@@ -32,7 +32,6 @@ use super::{
     take_snapshot_with_store,
 };
 use crate::cli::ControlSocketArgs;
-use crate::error::warden_error_codes;
 use crate::fs_mount::SandboxFsConfig;
 use crate::gpu_snapshot::GPU_RESUME_STALL_TIMEOUT_MS;
 use crate::image::resolve_cold_boot_from_store;
@@ -409,7 +408,7 @@ fn gpu_take_snapshot_fences_proxy_on_live_resume_failure() {
         "1\nfailed: live resume error\n",
     );
     let (code, msg) = reply.expect_err("expected snapshot error");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("resume") && msg.contains("failed: live resume error"),
         "{msg}"
@@ -426,7 +425,7 @@ fn gpu_take_snapshot_fences_proxy_on_rollback_resume_failure() {
         "1\nfailed: rollback resume error\n",
     );
     let (code, msg) = reply.expect_err("expected snapshot+rollback error");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("refused") || msg.contains("unsupported"),
         "missing snapshot error: {msg}"
@@ -447,7 +446,7 @@ fn gpu_take_snapshot_fences_proxy_on_quiesce_exit1_rollback_failure() {
         "1\nfailed: resume after partial quiesce\n",
     );
     let (code, msg) = reply.expect_err("expected quiesce+rollback error");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("quiesce") && msg.contains("failed: partial quiesce"),
         "missing quiesce error: {msg}"
@@ -504,7 +503,7 @@ fn gpu_take_snapshot_fork_with_mounted_volumes_refuses_before_quiesce() {
     let (code, msg) = reply_slot
         .expect("take_snapshot must reply")
         .expect_err("Fork snapshot with mounted volumes must be refused");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("mounted shared volumes"),
         "expected mounted shared volumes refusal, got: {msg}"
@@ -992,7 +991,7 @@ fn gpu_fork_snapshot_phase2_error_after_gpu_resumed_keeps_sandbox_healthy_withou
     let (code, msg) = reply_slot
         .expect("take_snapshot must reply")
         .expect_err("Phase 2 store error must return snapshot error");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("injected phase2 disk full"),
         "expected Phase 2 store error, got: {msg}"
@@ -1145,7 +1144,7 @@ fn gpu_fork_snapshot_resume_failure_fences_while_phase2_blocked_and_discards_sna
     snap_thread.join().expect("snapshot thread panicked");
 
     let (code, msg) = reply.expect_err("failed GPU resume must return error");
-    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert_eq!(code, error_codes::SNAPSHOT_FAILED);
     assert!(
         msg.contains("resume") && msg.contains("failed: overlap resume error"),
         "expected resume error, got: {msg}"

@@ -54,8 +54,8 @@ use rvisor_warden_data::{
 };
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, CrashInjector, ExtentPayloadDescriptor, GreenHandoverCallbacks,
-    HandoverEnvelope, HandoverError, HandoverMetadata, LeaseFence as SnapshotLeaseFence,
-    run_blue_handover, run_green_handover,
+    HandoverEnvelope, HandoverError, HandoverMetadata, PlacementEpochFence, run_blue_handover,
+    run_green_handover,
 };
 use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
 
@@ -1089,7 +1089,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
         let green_guardian_bg = Arc::clone(&green_guardian);
 
         let green_handle = thread::spawn(move || {
-            let mut fence = SnapshotLeaseFence::new(PlacementEpoch(1));
+            let mut fence = PlacementEpochFence::new(PlacementEpoch(1));
             let injector = CrashInjector::none();
             let mut cb = DataHandoverGreen {
                 guardian: green_guardian_bg,
@@ -1101,7 +1101,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
             (outcome, cb)
         });
 
-        let mut blue_fence = SnapshotLeaseFence::new(PlacementEpoch(1));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let injector = CrashInjector::none();
         let mut blue_cb = DataHandoverBlue {
             snapshot: snap,
@@ -1166,7 +1166,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
 
         // Green's wall clock is inside the safety margin (base + 4_500 + 1_000 >= base + 5_000).
         let green_handle = thread::spawn(move || {
-            let mut fence = SnapshotLeaseFence::new(PlacementEpoch(1));
+            let mut fence = PlacementEpochFence::new(PlacementEpoch(1));
             let injector = CrashInjector::none();
             let mut cb = DataHandoverGreen {
                 guardian: green_guardian_bg,
@@ -1178,7 +1178,7 @@ fn m8_blue_green_handover_preserves_viable_leases_and_fails_closed_on_expired() 
             (outcome, cb)
         });
 
-        let mut blue_fence = SnapshotLeaseFence::new(PlacementEpoch(1));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let injector = CrashInjector::none();
         let mut blue_cb = DataHandoverBlue {
             snapshot: snap,

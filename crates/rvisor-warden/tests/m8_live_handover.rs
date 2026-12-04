@@ -43,7 +43,7 @@ use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden_snapshot::{
     CaptureOptions, CrashInjector, CrashPoint, ExternalFdDescriptor, ExternalFdKind,
-    HandoverEnvelope, HandoverMessage, HandoverMetadata, HandoverTransport, LeaseFence,
+    HandoverEnvelope, HandoverMessage, HandoverMetadata, HandoverTransport, PlacementEpochFence,
     RestoreOptions, TableImageDescriptor,
 };
 
@@ -593,7 +593,7 @@ fn m8_live_blue_green_handover_commits_and_resumes_on_green() {
     // 3. Spawn Green receiver thread.
     let green_store = Arc::clone(&store);
     let green_handle = thread::spawn(move || {
-        let mut green_fence = LeaseFence::new(PlacementEpoch(10));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(10));
         let injector = CrashInjector::none();
         handover_live_sandbox_green(
             &green_store,
@@ -610,7 +610,7 @@ fn m8_live_blue_green_handover_commits_and_resumes_on_green() {
 
     // 4. Drive live Blue handover while Blue's guest is sleeping mid-nanosleep!
     let snapshotter = blue_sb.live_snapshotter();
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(10));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(10));
     let blue_res = handover_live_sandbox_blue(
         &snapshotter,
         &store,
@@ -733,7 +733,7 @@ fn m8_live_handover_pre_commit_green_crash_rolls_back_and_completes_on_blue() {
     let green_inj_check = green_injector.clone();
     let green_store = Arc::clone(&store);
     let green_handle = thread::spawn(move || {
-        let mut green_fence = LeaseFence::new(PlacementEpoch(15));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(15));
         let res = handover_live_sandbox_green(
             &green_store,
             &mut green_tx,
@@ -751,7 +751,7 @@ fn m8_live_handover_pre_commit_green_crash_rolls_back_and_completes_on_blue() {
 
     // 3. Attempt live handover from Blue -> Green crashes before Ready -> Blue MUST roll back!
     let snapshotter = blue_sb.live_snapshotter();
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(15));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(15));
     let blue_res = handover_live_sandbox_blue(
         &snapshotter,
         &store,
