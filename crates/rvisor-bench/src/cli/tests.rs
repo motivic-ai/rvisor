@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rvisor_bench::gpu_parity::RestoreFault;
-use rvisor_bench::{ChatterBody, GpuParityConfig, GpuSnapshotConfig, GpuWorkload};
+use rvisor_bench::{
+    ChatterBody, GpuParityConfig, GpuSnapshotConfig, GpuWorkload, run_gpu_snapshot_scoreboard,
+};
 
 use super::commands::{ChatterCliAction, parse_chatter_args};
 use super::gpu::{

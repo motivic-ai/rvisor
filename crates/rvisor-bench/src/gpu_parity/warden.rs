@@ -627,13 +627,13 @@ pub(super) fn restore_warden(
 }
 
 pub(super) struct RestoreReady<'a> {
-    floor_seq: u64,
-    source_line: usize,
-    request: u64,
-    ready_ms: f64,
-    message_to_ready_ms: f64,
-    helper_ms: f64,
-    backing: &'a str,
+    pub(super) floor_seq: u64,
+    pub(super) source_line: usize,
+    pub(super) request: u64,
+    pub(super) ready_ms: f64,
+    pub(super) message_to_ready_ms: f64,
+    pub(super) helper_ms: f64,
+    pub(super) backing: &'a str,
 }
 
 pub(super) fn verify_restore(
