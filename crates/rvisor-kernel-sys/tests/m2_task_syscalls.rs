@@ -2309,34 +2309,15 @@ fn process_group_and_session_queries_and_updates() {
 // ============================================================================
 
 #[test]
-fn fixed_root_identity() {
+fn task_credentials_and_groups() {
     for arch in ARCHES {
         let mut env = new_env(arch);
         let buf = map_rw(&env, PAGE_U64);
         let keep = u64::from(u32::MAX);
-        for name in ["setuid", "setgid"] {
-            assert_eq!(call(&mut env, name, a(&[0])), SyscallOutcome::Return(0));
-            assert_eq!(
-                call(&mut env, name, a(&[1000])),
-                err(Errno::EPERM),
-                "{name}"
-            );
-            assert_eq!(
-                call(&mut env, name, a(&[keep])),
-                err(Errno::EINVAL),
-                "{name}"
-            );
-        }
-        for name in ["setresuid", "setresgid"] {
-            assert_eq!(
-                call(&mut env, name, a(&[keep, 0, keep])),
-                SyscallOutcome::Return(0)
-            );
-            assert_eq!(
-                call(&mut env, name, a(&[0, 1, 0])),
-                err(Errno::EPERM),
-                "{name}"
-            );
+
+        // Initial task starts as root with empty supplementary groups.
+        for name in ["getuid", "geteuid", "getgid", "getegid"] {
+            assert_eq!(call(&mut env, name, a(&[])), SyscallOutcome::Return(0));
         }
         for name in ["getresuid", "getresgid"] {
             write(&env, buf, &[0xFF; 16]);
@@ -2353,6 +2334,18 @@ fn fixed_root_identity() {
                 err(Errno::EFAULT)
             );
         }
+
+        // Invalid u32::MAX to setuid/setgid returns EINVAL.
+        for name in ["setuid", "setgid"] {
+            assert_eq!(call(&mut env, name, a(&[0])), SyscallOutcome::Return(0));
+            assert_eq!(
+                call(&mut env, name, a(&[keep])),
+                err(Errno::EINVAL),
+                "{name}"
+            );
+        }
+
+        // Privileged setgroups / getgroups round-trip.
         assert_eq!(
             call(&mut env, "getgroups", a(&[0, 0])),
             SyscallOutcome::Return(0)
@@ -2365,18 +2358,6 @@ fn fixed_root_identity() {
             call(&mut env, "setgroups", a(&[0, 0])),
             SyscallOutcome::Return(0)
         );
-        write(&env, buf, &[0u8; 8]);
-        assert_eq!(
-            call(&mut env, "setgroups", a(&[2, buf])),
-            SyscallOutcome::Return(0),
-            "[0, 0]"
-        );
-        write(&env, buf + 4, &5u32.to_le_bytes());
-        assert_eq!(
-            call(&mut env, "setgroups", a(&[2, buf])),
-            err(Errno::EPERM),
-            "[0, 5]"
-        );
         assert_eq!(
             call(&mut env, "setgroups", a(&[1, 0x10])),
             err(Errno::EFAULT)
@@ -2385,6 +2366,100 @@ fn fixed_root_identity() {
             call(&mut env, "setgroups", a(&[70_000, buf])),
             err(Errno::EINVAL)
         );
+        write(
+            &env,
+            buf,
+            &[10u32.to_le_bytes(), 20u32.to_le_bytes()].concat(),
+        );
+        assert_eq!(
+            call(&mut env, "setgroups", a(&[2, buf])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "getgroups", a(&[0, 0])),
+            SyscallOutcome::Return(2)
+        );
+        assert_eq!(
+            call(&mut env, "getgroups", a(&[1, buf + 32])),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            call(&mut env, "getgroups", a(&[4, buf + 32])),
+            SyscallOutcome::Return(2)
+        );
+        assert_eq!(
+            read(&env, buf + 32, 8),
+            [10u32.to_le_bytes(), 20u32.to_le_bytes()].concat()
+        );
+
+        // Privileged setresgid / setresuid drop privileges.
+        assert_eq!(
+            call(&mut env, "setresgid", a(&[2000, 2001, 2002])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "getgid", a(&[])),
+            SyscallOutcome::Return(2000)
+        );
+        assert_eq!(
+            call(&mut env, "getegid", a(&[])),
+            SyscallOutcome::Return(2001)
+        );
+        assert_eq!(
+            call(&mut env, "setgid", a(&[3000])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "getgid", a(&[])),
+            SyscallOutcome::Return(3000)
+        );
+        assert_eq!(
+            call(&mut env, "getegid", a(&[])),
+            SyscallOutcome::Return(3000)
+        );
+
+        // Drop UID to 1000 via setuid; afterwards regaining root or setting arbitrary IDs is EPERM.
+        assert_eq!(
+            call(&mut env, "setuid", a(&[1000])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "getuid", a(&[])),
+            SyscallOutcome::Return(1000)
+        );
+        assert_eq!(
+            call(&mut env, "geteuid", a(&[])),
+            SyscallOutcome::Return(1000)
+        );
+        assert_eq!(call(&mut env, "setuid", a(&[0])), err(Errno::EPERM));
+        assert_eq!(call(&mut env, "setgid", a(&[0])), err(Errno::EPERM));
+        assert_eq!(
+            call(&mut env, "setresuid", a(&[0, keep, keep])),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut env, "setresgid", a(&[keep, 0, keep])),
+            err(Errno::EPERM)
+        );
+        assert_eq!(call(&mut env, "setgroups", a(&[0, 0])), err(Errno::EPERM));
+        // Unprivileged task may still keep its own IDs via setuid/setgid/setresuid/setresgid.
+        assert_eq!(
+            call(&mut env, "setuid", a(&[1000])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "setgid", a(&[3000])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "setresuid", a(&[keep, 1000, keep])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "setresgid", a(&[keep, 3000, keep])),
+            SyscallOutcome::Return(0)
+        );
+
         assert_eq!(
             call(&mut env, "rseq", a(&[buf, 32, 0, 0])),
             err(Errno::ENOSYS)

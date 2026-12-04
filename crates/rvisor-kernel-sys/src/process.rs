@@ -2054,6 +2054,11 @@ fn execve_inner(
     let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
+    let creds = ctx.tasks.task_credentials(ctx.owner);
+    spec.uid = u64::from(creds.ruid);
+    spec.euid = u64::from(creds.euid);
+    spec.gid = u64::from(creds.rgid);
+    spec.egid = u64::from(creds.egid);
     kernel.apply_exec_stack_limit(ctx.thread_group, &mut spec);
     spec.execfn = Some(&path);
     spec.exe_origin = exe.origin(vfs, ctx.thread);

@@ -16,8 +16,8 @@ use rvisor_kernel_task::{
     MINSIGSTKSZ_ARM64, PlainSigAction, QueuedSigInfo, RESTART_FLAG_ACTIVE,
     RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED, RLIMIT_NOFILE, RLimit,
     ROBUST_LIST_HEAD_SIZE, RestartKind, RestartRecord, SignalHandlersSnapshot,
-    TASK_TREE_SNAPSHOT_MAGIC, TaskFpState, TaskGeneralRegs, TaskHandleSet, TaskResourceIds,
-    TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError, ThreadCloneOptions,
+    TASK_TREE_SNAPSHOT_MAGIC, TaskCredentials, TaskFpState, TaskGeneralRegs, TaskHandleSet,
+    TaskResourceIds, TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError, ThreadCloneOptions,
     ThreadGroupLifecycleSnapshot, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WCONTINUED, WNOHANG,
     wexitstatus, wifexited,
 };
@@ -1575,7 +1575,7 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
     assert_eq!(tables.fp_ext_entry_count(), 2);
     assert_eq!(tables.fp_ext_state(&cloned.owner), None);
 
-    // Capture RVPT0004 snapshot, encode/decode, and restore into fresh TaskTables.
+    // Capture RVPT0005 snapshot, encode/decode, and restore into fresh TaskTables.
     let owners = [
         (init.task, &init.owner),
         (forked.task, &forked.owner),
@@ -1585,7 +1585,7 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
         .capture_task_tree_snapshot(&thread, &owners, |_, h| TaskResourceIds::from_handle_set(h))
         .unwrap();
     let bytes = snap.encode();
-    assert_eq!(&bytes[..8], b"RVPT0004");
+    assert_eq!(&bytes[..8], b"RVPT0005");
 
     let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
     assert_eq!(decoded, snap);
@@ -1612,8 +1612,8 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
         None
     );
 
-    // Reject legacy RVPT0003 and RVPT0002 magics.
-    for old_magic in [b"RVPT0003", b"RVPT0002"] {
+    // Reject legacy RVPT0004, RVPT0003, and RVPT0002 magics.
+    for old_magic in [b"RVPT0004", b"RVPT0003", b"RVPT0002"] {
         let mut legacy = bytes.clone();
         legacy[..8].copy_from_slice(old_magic);
         assert_eq!(
@@ -1792,4 +1792,97 @@ fn rvpt_snapshot_preserves_and_validates_ptrace_resume_sig() {
 
     let _ = tables.exit_task(child.owner, 0, &thread);
     let _ = tables.exit_task(init.owner, 0, &thread);
+}
+
+#[test]
+fn task_credentials_and_groups_inherit_cleanup_and_rvpt0005_round_trip() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::with_config(Arc::clone(&domain), TableConfig::small()).unwrap();
+
+    let mut init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    assert_eq!(tables.task_credentials(&init.owner), TaskCredentials::ROOT);
+    assert!(tables.task_groups(init.task).is_empty());
+    assert_eq!(tables.task_groups_entry_count(), 0);
+
+    let creds = TaskCredentials {
+        ruid: 1000,
+        euid: 1001,
+        suid: 1002,
+        fsuid: 1001,
+        rgid: 2000,
+        egid: 2001,
+        sgid: 2002,
+        fsgid: 2001,
+    };
+    tables.set_task_credentials(&mut init.owner, creds);
+    tables.set_task_groups(&mut init.owner, vec![10, 27, 100]);
+    assert_eq!(tables.task_credentials(&init.owner), creds);
+    assert_eq!(
+        tables.task_credentials_by_handle(&thread, init.task),
+        Some(creds)
+    );
+    assert_eq!(tables.task_groups(init.task), vec![10, 27, 100]);
+    assert_eq!(tables.task_groups_entry_count(), 1);
+
+    // Single-task legacy capture refuses non-root credentials / supplementary groups.
+    assert!(
+        tables
+            .capture_process_snapshot_state(&thread, init.task)
+            .is_err()
+    );
+
+    // Both fork and clone inherit credentials and supplementary groups.
+    let forked = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tables.task_credentials(&forked.owner), creds);
+    assert_eq!(tables.task_groups(forked.task), vec![10, 27, 100]);
+
+    let cloned = tables
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tables.task_credentials(&cloned.owner), creds);
+    assert_eq!(tables.task_groups(cloned.task), vec![10, 27, 100]);
+    assert_eq!(tables.task_groups_entry_count(), 3);
+
+    // Capture RVPT0005 snapshot, encode/decode, and restore.
+    let owners = [
+        (init.task, &init.owner),
+        (forked.task, &forked.owner),
+        (cloned.task, &cloned.owner),
+    ];
+    let snap = tables
+        .capture_task_tree_snapshot(&thread, &owners, |_, h| TaskResourceIds::from_handle_set(h))
+        .unwrap();
+    let bytes = snap.encode();
+    assert_eq!(&bytes[..8], b"RVPT0005");
+    let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
+    assert_eq!(decoded, snap);
+
+    let restored = TaskTables::restore_task_tree_snapshot(
+        Arc::clone(&domain),
+        TableConfig::small(),
+        &thread,
+        &decoded,
+        |_, _| TaskHandleSet::default(),
+    )
+    .unwrap();
+    for tid in [init.tid, forked.tid, cloned.tid] {
+        let (handle, owner) = &restored.tasks[&tid];
+        assert_eq!(restored.tables.task_credentials(owner), creds);
+        assert_eq!(restored.tables.task_groups(*handle), vec![10, 27, 100]);
+    }
+    assert_eq!(restored.tables.task_groups_entry_count(), 3);
+
+    // Exiting tasks cleans up task_groups without leaks.
+    let _ = tables.exit_task(cloned.owner, 0, &thread);
+    assert_eq!(tables.task_groups_entry_count(), 2);
+    let _ = tables.exit_task(forked.owner, 0, &thread);
+    assert_eq!(tables.task_groups_entry_count(), 1);
+    let _ = tables.exit_task(init.owner, 0, &thread);
+    assert_eq!(tables.task_groups_entry_count(), 0);
 }

@@ -1666,9 +1666,25 @@ impl ProcContext {
         let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
         let fd_size = self.list_open_fds(thread, pid).len().max(64);
         let vm_size_kb = self.vm_size_bytes(thread, pid, &info) / 1024;
-        let caps = task
-            .or_else(|| self.leader(thread, pid))
-            .map(|t| self.tasks.caps(t))
+        let target_task = task.or_else(|| self.leader(thread, pid));
+        let caps = target_task.map(|t| self.tasks.caps(t)).unwrap_or_default();
+        let live_creds = target_task.and_then(|t| self.tasks.task_credentials_by_handle(thread, t));
+        let uids = if info.uid != [0; 4] {
+            info.uid
+        } else if let Some(c) = live_creds {
+            [c.ruid, c.euid, c.suid, c.fsuid]
+        } else {
+            info.uid
+        };
+        let gids = if info.gid != [0; 4] {
+            info.gid
+        } else if let Some(c) = live_creds {
+            [c.rgid, c.egid, c.sgid, c.fsgid]
+        } else {
+            info.gid
+        };
+        let groups = target_task
+            .map(|t| self.tasks.task_groups(t))
             .unwrap_or_default();
         let vm_rss_kb = info.vm_rss_bytes / 1024;
 
@@ -1683,13 +1699,21 @@ impl ProcContext {
         let _ = writeln!(
             out,
             "Uid:\t{}\t{}\t{}\t{}",
-            info.uid[0], info.uid[1], info.uid[2], info.uid[3]
+            uids[0], uids[1], uids[2], uids[3]
         );
         let _ = writeln!(
             out,
             "Gid:\t{}\t{}\t{}\t{}",
-            info.gid[0], info.gid[1], info.gid[2], info.gid[3]
+            gids[0], gids[1], gids[2], gids[3]
         );
+        let _ = write!(out, "Groups:\t");
+        for (idx, g) in groups.iter().enumerate() {
+            if idx > 0 {
+                let _ = write!(out, " ");
+            }
+            let _ = write!(out, "{g}");
+        }
+        let _ = writeln!(out);
         let _ = writeln!(out, "FDSize:\t{fd_size}");
         let _ = writeln!(out, "VmSize:\t{vm_size_kb:>8} kB");
         let _ = writeln!(out, "VmRSS:\t{vm_rss_kb:>8} kB");

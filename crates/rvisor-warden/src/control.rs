@@ -922,6 +922,7 @@ where
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         export_root_at_exit: options.export_root,
         cwd: options.cwd,
+        user: options.user,
         volume_mounts,
         volume_pager,
         volume_placement_epoch: req.epoch,

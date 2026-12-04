@@ -108,14 +108,15 @@ pub(crate) fn require_net<'a>(
     }
 }
 
-/// Derive Linux [`PeerCredentials`] for the calling task (`pid = tgid, uid = 0, gid = 0`).
+/// Derive Linux [`PeerCredentials`] for the calling task (`pid = tgid`, `uid = euid`, `gid = egid`).
 #[inline]
 pub(crate) fn caller_creds(ctx: &SyscallCtx<'_>) -> PeerCredentials {
     let pid = ctx
         .tasks
         .task_meta(ctx.thread, ctx.owner.handle())
         .map_or(0, |m| m.tgid as i32);
-    PeerCredentials::new(pid, 0, 0)
+    let creds = ctx.tasks.task_credentials(ctx.owner);
+    PeerCredentials::new(pid, creds.euid, creds.egid)
 }
 
 /// Check whether `fd` is currently installed in `fd_table`.

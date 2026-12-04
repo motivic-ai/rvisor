@@ -29,8 +29,8 @@ use rvisor_kernel_table::{
     DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableConfig,
 };
 use rvisor_kernel_task::{
-    SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskResourceIds, TaskTables,
-    TaskTreeSnapshot, ThreadGroupLifecycleSnapshot,
+    SpawnedTask, StopTheWorldCoordinator, TaskCredentials, TaskHandleSet, TaskResourceIds,
+    TaskTables, TaskTreeSnapshot, ThreadGroupLifecycleSnapshot,
 };
 use rvisor_protocol::{HostArch, JobId, JobTier};
 use rvisor_warden_control::LeaseFence;
@@ -54,7 +54,7 @@ use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
     format_blob_id_hex,
 };
-use crate::image::ResolvedColdBoot;
+use crate::image::{ResolvedColdBoot, resolve_guest_user};
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
 use crate::services::{NetServices, NicSource};
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
@@ -758,6 +758,7 @@ impl RunningSandbox {
             fs_config.root = RootSource::Rvim(Arc::clone(image));
         }
         let fs_cwd = fs_config.cwd.take();
+        let fs_user = fs_config.user.take();
         if let Some(ref dir) = fs_cwd
             && !dir.starts_with('/')
         {
@@ -794,6 +795,16 @@ impl RunningSandbox {
         {
             fs.chdir(&setup_thread, dir.as_bytes())?;
         }
+        let effective_user = fs_user.or_else(|| {
+            image
+                .as_ref()
+                .map(|i| i.reader().config().user.clone())
+                .filter(|u| !u.is_empty())
+        });
+        let resolved_user = effective_user
+            .as_deref()
+            .map(|spec| resolve_guest_user(fs.vfs(), &setup_thread, fs.fs_ctx(), spec))
+            .transpose()?;
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
 
@@ -835,6 +846,12 @@ impl RunningSandbox {
             let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
             let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
             let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
+            if let Some(ref resolved) = resolved_user {
+                elf_spec.uid = u64::from(resolved.uid);
+                elf_spec.euid = u64::from(resolved.uid);
+                elf_spec.gid = u64::from(resolved.gid);
+                elf_spec.egid = u64::from(resolved.gid);
+            }
             elf_spec.execfn = Some(&boot.execfn);
             if exe.is_none() {
                 elf_spec.exe_origin = vfs
@@ -889,6 +906,15 @@ impl RunningSandbox {
         };
 
         loaded.install_into_task(&tasks, &mut owner);
+        if let Some(resolved_user) = resolved_user {
+            tasks.set_task_credentials(
+                &mut owner,
+                TaskCredentials::from_uid_gid(resolved_user.uid, resolved_user.gid),
+            );
+            if !resolved_user.groups.is_empty() {
+                tasks.set_task_groups(&mut owner, resolved_user.groups);
+            }
+        }
         tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
         fs.register_init_process(tgid, Some(&boot), loaded.auxv_bytes());
 

@@ -2,7 +2,7 @@
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_SYMLINKAT as SYS_SYMLINKAT_X86_64;
 
-use crate::sys::_fs::{ARM64_SYS_SYMLINKAT, read_path, tri, with_at};
+use crate::sys::_fs::{ARM64_SYS_SYMLINKAT, caller_cred, read_path, tri, with_at};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "symlinkat";
@@ -18,8 +18,9 @@ pub(crate) fn symlinkat_impl(
 ) -> SyscallOutcome {
     let target = tri!(read_path(ctx, target_ptr));
     let link = tri!(read_path(ctx, link_ptr));
+    let cred = caller_cred(ctx);
     with_at(ctx, dirfd, &link, |vfs, c| {
-        vfs.symlink(ctx.thread, c, &target, &link)
+        vfs.symlink_with_cred(ctx.thread, c, &target, &link, cred)
     })
     .map(|()| 0)
     .into()

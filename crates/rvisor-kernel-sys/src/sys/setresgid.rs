@@ -1,10 +1,5 @@
-//! `setresgid(2)` — fixed root identity.
-//!
-//! The sandbox has a fixed root identity: only `0` (or `-1`, unchanged) is accepted;
-//! any other ID is `EPERM` so code that drops privileges fails loudly instead of
-//! silently staying root.
+//! `setresgid(2)` — set real, effective, and saved-set GIDs per Linux rules.
 use rvisor_kernel_abi::errno::Errno;
-use crate::sys::_task::is_root_or_unchanged;
 use rvisor_kernel_arch::arm64::syscall::SYS_SETRESGID as SYS_SETRESGID_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SETRESGID as SYS_SETRESGID_X86_64;
 
@@ -14,10 +9,30 @@ pub const SYSCALL_NAME: &str = "setresgid";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SETRESGID_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SETRESGID_X86_64 as usize);
 
-pub fn handle(_ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
-    if args.args[..3].iter().all(|&id| is_root_or_unchanged(id as u32)) {
-        SyscallOutcome::Return(0)
-    } else {
-        Errno::EPERM.into()
+pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
+    let rgid = args.args[0] as u32;
+    let egid = args.args[1] as u32;
+    let sgid = args.args[2] as u32;
+
+    let mut creds = ctx.tasks.task_credentials(ctx.owner);
+    if creds.euid != 0 {
+        let allowed = [creds.rgid, creds.egid, creds.sgid];
+        for id in [rgid, egid, sgid] {
+            if id != u32::MAX && !allowed.contains(&id) {
+                return Errno::EPERM.into();
+            }
+        }
     }
+    if rgid != u32::MAX {
+        creds.rgid = rgid;
+    }
+    if egid != u32::MAX {
+        creds.egid = egid;
+    }
+    if sgid != u32::MAX {
+        creds.sgid = sgid;
+    }
+    creds.fsgid = creds.egid;
+    ctx.tasks.set_task_credentials(ctx.owner, creds);
+    SyscallOutcome::Return(0)
 }

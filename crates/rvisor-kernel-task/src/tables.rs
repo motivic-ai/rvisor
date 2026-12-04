@@ -30,6 +30,7 @@ use rvisor_kernel_table::{
 use crate::caps::{CapSets, TaskCaps};
 use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks};
 use crate::cputime::{GroupCpuTime, TaskCpuTime};
+use crate::creds::{TaskCredentials, TaskCredsRow};
 use crate::futex::FutexTable;
 use crate::itimer::GroupItimers;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
@@ -336,6 +337,7 @@ pub struct TaskTables {
     pub(crate) task_stop_pending: ContainerGuardedColumn<ThreadGroup, Task, u8>,
     pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
     pub(crate) task_caps: AtomicColumn<Task, TaskCaps>,
+    pub(crate) task_creds: AtomicColumn<Task, TaskCredsRow>,
     pub(crate) task_cpu: AtomicColumn<Task, TaskCpuTime>,
 
     // ThreadGroup table and columns
@@ -381,6 +383,9 @@ pub struct TaskTables {
     /// (0 bytes on arm64 and FXSAVE-only hosts). Leaf lock: never held across any
     /// other kernel lock or platform call.
     pub(crate) task_fp_ext: RwLock<HashMap<Handle<Task>, FpExtState>>,
+    /// Per-task supplementary group IDs (absent when empty so tasks with no
+    /// supplementary groups keep zero overhead). Leaf lock.
+    pub(crate) task_groups: RwLock<HashMap<Handle<Task>, Vec<u32>>>,
     stw_active_fast: AtomicBool,
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
@@ -448,6 +453,7 @@ impl TaskTables {
             tasks.add_container_guarded_column::<ThreadGroup, u8>(&tg_signal_lock)?;
         let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
         let task_caps = tasks.add_atomic_column::<TaskCaps>()?;
+        let task_creds = tasks.add_atomic_column::<TaskCredsRow>()?;
         let task_cpu = tasks.add_atomic_column::<TaskCpuTime>()?;
 
         // Shareable SignalHandlers table (`LockLevel::SignalHandlers` nested inside `ThreadGroupSignal`)
@@ -496,6 +502,7 @@ impl TaskTables {
             task_stop_pending,
             task_identity,
             task_caps,
+            task_creds,
             task_cpu,
             thread_groups,
             tg_signal_lock,
@@ -527,6 +534,7 @@ impl TaskTables {
             pid_index: RwLock::new(PidIndex::default()),
             ptrace: RwLock::new(HashMap::new()),
             task_fp_ext: RwLock::new(HashMap::new()),
+            task_groups: RwLock::new(HashMap::new()),
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
@@ -1270,6 +1278,9 @@ impl TaskTables {
                 .store(CapSets::ROOT.inheritable, Ordering::Relaxed);
             c.bounding.store(CapSets::ROOT.bounding, Ordering::Relaxed);
             c.ambient.store(CapSets::ROOT.ambient, Ordering::Relaxed);
+        });
+        self.task_creds.init(draft, |c| {
+            c.store(TaskCredentials::ROOT, Ordering::Relaxed);
         });
         self.task_cpu.init(draft, |c| {
             c.total.store(0, Ordering::Relaxed);

@@ -869,7 +869,9 @@ impl Vfs {
                 let pmeta = fs.read_inode_meta(rp.parent.inode)?;
                 cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
             }
-            let spec = CreateInodeSpec::directory(mode_perms & !umask);
+            let mut spec = CreateInodeSpec::directory(mode_perms & !umask);
+            spec.uid = cred.fsuid;
+            spec.gid = cred.fsgid;
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
         })();
@@ -998,6 +1000,18 @@ impl Vfs {
         mode: u32,
         rdev: u64,
     ) -> Result<(), Errno> {
+        self.mknod_with_cred(thread, fs_ctx, path, mode, rdev, DacCred::ROOT)
+    }
+
+    pub fn mknod_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        mode: u32,
+        rdev: u64,
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let file_type = match mode & S_IFMT {
             0 => S_IFREG,
             t @ (S_IFREG | S_IFIFO | S_IFSOCK | S_IFCHR | S_IFBLK) => t,
@@ -1032,7 +1046,9 @@ impl Vfs {
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             let parent = rp.parent.dentry;
             if file_type == S_IFREG {
-                if let Some((spec, fc)) = fs.prepare_regular_file(thread, perms)? {
+                if let Some((mut spec, fc)) = fs.prepare_regular_file(thread, perms)? {
+                    spec.uid = cred.fsuid;
+                    spec.gid = cred.fsgid;
                     if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
                         fs.abort_regular_file(thread, &spec, fc);
                         return Err(e);
@@ -1040,7 +1056,9 @@ impl Vfs {
                     return Ok(());
                 }
                 let backend_id = self.mem_store.alloc_buffer();
-                let spec = CreateInodeSpec::regular(perms, backend_id);
+                let mut spec = CreateInodeSpec::regular(perms, backend_id);
+                spec.uid = cred.fsuid;
+                spec.gid = cred.fsgid;
                 match fs.create_entry(thread, parent, &rp.name, &spec, true) {
                     Ok((child_dentry, child_inode)) => {
                         if fs.has_backing_mutations()
@@ -1064,7 +1082,9 @@ impl Vfs {
             } else {
                 0
             };
-            let spec = CreateInodeSpec::special(file_type | perms, rdev);
+            let mut spec = CreateInodeSpec::special(file_type | perms, rdev);
+            spec.uid = cred.fsuid;
+            spec.gid = cred.fsgid;
             fs.create_entry(thread, parent, &rp.name, &spec, false)
                 .map(|_| ())
         })();
@@ -1078,6 +1098,17 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         target: &[u8],
         linkpath: &[u8],
+    ) -> Result<(), Errno> {
+        self.symlink_with_cred(thread, fs_ctx, target, linkpath, DacCred::ROOT)
+    }
+
+    pub fn symlink_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: &[u8],
+        linkpath: &[u8],
+        cred: DacCred,
     ) -> Result<(), Errno> {
         if target.is_empty() {
             return Err(Errno::ENOENT);
@@ -1106,7 +1137,9 @@ impl Vfs {
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
-            let spec = CreateInodeSpec::symlink(target.to_vec());
+            let mut spec = CreateInodeSpec::symlink(target.to_vec());
+            spec.uid = cred.fsuid;
+            spec.gid = cred.fsgid;
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
         })();
@@ -2109,9 +2142,11 @@ impl Vfs {
                     let pmeta = fs.read_inode_meta(rp.parent.inode)?;
                     cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
                 }
-                let (child_dentry, child_inode) = if let Some((spec, fc)) =
+                let (child_dentry, child_inode) = if let Some((mut spec, fc)) =
                     fs.prepare_regular_file(thread, mode_perms & !umask)?
                 {
+                    spec.uid = cred.fsuid;
+                    spec.gid = cred.fsgid;
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
                         Ok(pair) => pair,
                         Err(e) => {
@@ -2121,7 +2156,9 @@ impl Vfs {
                     }
                 } else {
                     let backend_id = self.mem_store.alloc_buffer();
-                    let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
+                    let mut spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
+                    spec.uid = cred.fsuid;
+                    spec.gid = cred.fsgid;
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
                         Ok((child_dentry, child_inode)) => {
                             if fs.has_backing_mutations()

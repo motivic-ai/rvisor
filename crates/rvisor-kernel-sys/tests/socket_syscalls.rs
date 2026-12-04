@@ -4365,3 +4365,55 @@ fn proc_fd_socket_symlink_matches_fstat_and_proc_net() {
     }
     let _ = tasks.exit_task(init.owner, 0, &thread);
 }
+
+#[test]
+fn unix_so_peercred_reports_non_root_euid_egid() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 1378);
+    expect_ok(
+        env.syscall(x86_sys::SYS_SETGID as usize, [2050, 0, 0, 0, 0, 0]),
+        "setgid(2050)",
+    );
+    expect_ok(
+        env.syscall(x86_sys::SYS_SETUID as usize, [1050, 0, 0, 0, 0, 0]),
+        "setuid(1050)",
+    );
+
+    let sv_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, sv_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let ux_a = env.mm.read_i32(sv_va) as u64;
+    let ux_b = env.mm.read_i32(sv_va + 4) as u64;
+
+    let opt_va = GUEST_MEM_BASE + 0x140;
+    let optlen_va = GUEST_MEM_BASE + 0x160;
+    env.mm
+        .write_u32(optlen_va, PeerCredentials::WIRE_LEN as u32);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_GETSOCKOPT as usize,
+            [
+                ux_b,
+                SOL_SOCKET as u64,
+                SO_PEERCRED as u64,
+                opt_va,
+                optlen_va,
+                0,
+            ],
+        ),
+        "SO_PEERCRED",
+    );
+    let peer_creds =
+        PeerCredentials::from_le_bytes(&env.mm.read_bytes(opt_va, PeerCredentials::WIRE_LEN))
+            .unwrap();
+    assert_eq!(peer_creds.pid, 1);
+    assert_eq!(peer_creds.uid, 1050);
+    assert_eq!(peer_creds.gid, 2050);
+
+    let _ = env.syscall(x86_sys::SYS_CLOSE as usize, [ux_a, 0, 0, 0, 0, 0]);
+    let _ = env.syscall(x86_sys::SYS_CLOSE as usize, [ux_b, 0, 0, 0, 0, 0]);
+}

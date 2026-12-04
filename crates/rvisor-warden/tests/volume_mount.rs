@@ -2372,7 +2372,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
     let (code, msg) = send_expect_error(&mut w, user_net_spec, 8);
     assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
     assert!(
-        msg.contains("user, net_policy"),
-        "expected user, net_policy refusal, got {msg:?}"
+        msg.ends_with("cannot apply: net_policy"),
+        "expected only net_policy refusal (user is accepted), got {msg:?}"
     );
 }

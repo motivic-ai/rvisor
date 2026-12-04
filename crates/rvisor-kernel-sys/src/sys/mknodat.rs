@@ -2,7 +2,7 @@
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_MKNODAT as SYS_MKNODAT_X86_64;
 
-use crate::sys::_fs::{ARM64_SYS_MKNODAT, read_path, tri, with_at};
+use crate::sys::_fs::{ARM64_SYS_MKNODAT, caller_cred, read_path, tri, with_at};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mknodat";
@@ -19,8 +19,9 @@ pub(crate) fn mknodat_impl(
     dev: u32,
 ) -> SyscallOutcome {
     let path = tri!(read_path(ctx, path_ptr));
+    let cred = caller_cred(ctx);
     with_at(ctx, dirfd, &path, |vfs, c| {
-        vfs.mknod(ctx.thread, c, &path, mode, u64::from(dev))
+        vfs.mknod_with_cred(ctx.thread, c, &path, mode, u64::from(dev), cred)
     })
     .map(|()| 0)
     .into()
