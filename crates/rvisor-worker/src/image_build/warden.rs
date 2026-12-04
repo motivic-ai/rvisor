@@ -222,6 +222,12 @@ impl StepSandbox for WardenStepSandbox {
                 request.cwd
             )));
         }
+        if !request.mounts.is_empty() {
+            return Err(StepSandboxError::Failed(format!(
+                "WardenStepSandbox does not support {} RUN --mount entries yet",
+                request.mounts.len()
+            )));
+        }
 
         let call_dir = ScratchCallDir::create(&self.scratch_dir)?;
         let export_file = call_dir.path().join("exported-root.id");

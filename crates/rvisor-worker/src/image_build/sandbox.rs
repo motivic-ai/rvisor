@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-use rvisor_blob::BlobId;
+use rvisor_blob::{BlobId, BlobStore};
 use rvisor_image::{
-    CommandForm, ImageError, RejectRunStepRunner, RunStepContext, RunStepOutput, StepRunner,
+    BuildCacheStore, CommandForm, ImageError, IngestOptions, RejectRunStepRunner, RunStepContext,
+    RunStepOutput, StepRunner,
 };
+use rvisor_protocol::TenantId;
 
+use super::mounts::{StepMount, StepMountSession};
 use super::{ABORT_CANCELLED, ABORT_NONE, ABORT_TIMED_OUT};
 
 /// Most entries in a step's `argv`, and most in its environment.
@@ -126,6 +130,8 @@ pub struct StepSandboxRequest<'a> {
     pub cwd: &'a str,
     /// Network mode for the step.
     pub network: StepNetwork,
+    /// Resolved `RUN --mount=...` descriptors provisioned for this step.
+    pub mounts: Vec<StepMount>,
     /// The run must stop soon after this is set.
     pub cancel: &'a AtomicBool,
     pub deadline: Option<Instant>,
@@ -173,6 +179,13 @@ pub trait StepSandbox: Send + Sync {
 
 pub(super) struct SandboxStepRunner {
     pub(super) sandbox: Arc<dyn StepSandbox>,
+    pub(super) shared_store: Arc<dyn BlobStore>,
+    pub(super) cache_store: Option<Arc<BuildCacheStore>>,
+    pub(super) tenant_id: TenantId,
+    pub(super) target_platform: String,
+    pub(super) context_blob: BlobId,
+    pub(super) stage_base_blobs: BTreeMap<String, BlobId>,
+    pub(super) ingest_options: IngestOptions,
     pub(super) export_blob_dir: Option<PathBuf>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) deadline: Option<Instant>,
@@ -199,12 +212,6 @@ pub(super) fn format_detail(detail: &str) -> String {
 
 impl StepRunner for SandboxStepRunner {
     fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
-        if !ctx.mounts.is_empty() {
-            return Err(ImageError::BuildPlan(format!(
-                "stage {} step {} `RUN --mount` is not supported yet",
-                ctx.stage_index, ctx.step_index
-            )));
-        }
         let network = match ctx.network {
             None | Some("default") => StepNetwork::Default,
             Some("none") => StepNetwork::None,
@@ -312,6 +319,15 @@ impl StepRunner for SandboxStepRunner {
             )));
         }
         let argv: Vec<String> = head.iter().chain(script).cloned().collect();
+        let mount_session = StepMountSession::prepare_with_context(
+            ctx,
+            self.cache_store.as_deref(),
+            self.shared_store.as_ref(),
+            self.tenant_id,
+            &self.target_platform,
+            Some(self.context_blob),
+            Some(&self.stage_base_blobs),
+        )?;
         let request = StepSandboxRequest {
             image: ctx.base_image_id,
             export_blob_dir: self.export_blob_dir.as_deref(),
@@ -319,6 +335,7 @@ impl StepRunner for SandboxStepRunner {
             env,
             cwd: ctx.workdir,
             network,
+            mounts: mount_session.mounts().to_vec(),
             cancel: self.cancel.as_ref(),
             deadline: self.deadline,
         };
@@ -328,10 +345,13 @@ impl StepRunner for SandboxStepRunner {
                 status: 0,
                 image: Some(image_id),
                 ..
-            }) => Ok(RunStepOutput::CommittedImage {
-                image_id,
-                snapshot_manifest: None,
-            }),
+            }) => {
+                mount_session.commit(self.shared_store.as_ref(), &self.ingest_options)?;
+                Ok(RunStepOutput::CommittedImage {
+                    image_id,
+                    snapshot_manifest: None,
+                })
+            }
             Ok(StepSandboxExit {
                 status: 0,
                 image: None,

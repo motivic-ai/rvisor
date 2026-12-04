@@ -59,6 +59,7 @@ printf '%s\n' "{exported_hex}" > "$export_file"
         env: vec!["A=1".into(), "B=two=three".into()],
         cwd: "/work/sub",
         network: StepNetwork::Default,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -116,6 +117,7 @@ printf '%s\n' "{exported_hex}" > "$export_file"
         env: vec!["K=V".into()],
         cwd: "/app",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -162,6 +164,7 @@ printf '%s\n' "{exported_hex}" > "$export_file"
         env: vec!["-FLAG=1".into(), "NORMAL=ok".into()],
         cwd: "",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -258,6 +261,7 @@ done
         env: vec![],
         cwd: "/",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -329,6 +333,7 @@ fn warden_step_sandbox_rejects_empty_argv_and_relative_cwd() {
         env: vec![],
         cwd: "/",
         network: StepNetwork::Default,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -359,6 +364,7 @@ fn warden_step_sandbox_rejects_empty_argv_and_relative_cwd() {
             env: vec![],
             cwd: bad_cwd,
             network: StepNetwork::Default,
+            mounts: Vec::new(),
             cancel: &cancel,
             deadline: None,
         };
@@ -425,6 +431,7 @@ done
         env: vec![],
         cwd: "/",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
