@@ -97,6 +97,10 @@ pub(crate) fn dispatch_internal_admin(
         return crate::secrets::dispatch_internal_secrets_resolve(req, state);
     }
 
+    if req.path == "/v1/internal/billing/credits" || req.path == "/v1/internal/billing/debits" {
+        return crate::billing::dispatch_internal_billing(req, state);
+    }
+
     HttpResponse::error(
         true,
         404,

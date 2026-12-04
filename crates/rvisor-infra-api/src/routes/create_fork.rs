@@ -610,6 +610,22 @@ fn execute_create_sandbox(
         ) => parsed.tenant_id,
     };
 
+    if parsed.runtime != JobRuntime::Bare
+        && effective_tenant_id != OPERATOR_TENANT_ID
+        && state
+            .billing
+            .check_credit_admission(effective_tenant_id)
+            .is_err()
+    {
+        return HttpResponse::error(
+            wants_json,
+            402,
+            "Payment Required",
+            "quota_exhausted",
+            "tenant credit balance is exhausted; top up credits to create new sandboxes",
+        );
+    }
+
     // Fail-closed tenant isolation on resume before hitting the shard log (B5).
     let resumed = match (parsed.mode, parsed.job_id) {
         (CreateMode::Resume, Some(id)) => match resume_target(state, auth, id) {
