@@ -341,7 +341,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u32(&mut b, 0, self.h_root.0);
             write_u32(&mut b, 4, self.h_object_parent.0);
@@ -380,7 +380,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u32(&mut b, 0, self.h_root.0);
             write_u32(&mut b, 4, self.h_object_parent.0);
@@ -456,7 +456,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             self.params.write_bytes(&mut b[..Nvos33Parameters::SIZE]);
             write_i32(&mut b, 48, self.fd);
@@ -480,7 +480,7 @@ pub mod structs {
     impl Nvos54Parameters {
         pub const SIZE: usize = 32;
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u32(&mut b, 0, self.h_client.0);
             write_u32(&mut b, 4, self.h_object.0);
@@ -511,7 +511,7 @@ pub mod structs {
     impl Nv0080AllocParameters {
         pub const SIZE: usize = 56;
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u32(&mut b, 0, self.device_id);
             write_u32(&mut b, 4, self.h_client_share.0);
@@ -536,7 +536,7 @@ pub mod structs {
     impl Nv2080AllocParameters {
         pub const SIZE: usize = 4;
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             self.sub_device_id.to_le_bytes().to_vec()
         }
     }
@@ -573,7 +573,7 @@ pub mod structs {
     impl NvMemoryAllocationParams {
         pub const SIZE: usize = 128;
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u32(&mut b, 0, self.owner);
             write_u32(&mut b, 4, self.type_);
@@ -678,7 +678,7 @@ pub mod structs {
     impl NvIoctlRegisterFd {
         pub const SIZE: usize = 4;
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             self.ctl_fd.to_le_bytes().to_vec()
         }
     }
@@ -702,7 +702,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u64(&mut b, 0, self.flags);
             write_u32(&mut b, 8, self.rm_status);
@@ -729,7 +729,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_i32(&mut b, 0, self.uvm_fd);
             write_u32(&mut b, 4, self.rm_status);
@@ -758,7 +758,7 @@ pub mod structs {
             })
         }
 
-        pub fn to_bytes(&self) -> Vec<u8> {
+        pub fn to_bytes(self) -> Vec<u8> {
             let mut b = vec![0u8; Self::SIZE];
             write_u64(&mut b, 0, self.base);
             write_u64(&mut b, 8, self.length);
