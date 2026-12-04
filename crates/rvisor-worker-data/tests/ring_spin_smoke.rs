@@ -8,10 +8,7 @@
 #[path = "../benches/ring_spin.rs"]
 mod ring_spin;
 
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_protocol::JobId;
@@ -24,23 +21,11 @@ use rvisor_worker_data::{
 
 use ring_spin::warden_data::{DEFAULT_WARDEN_SPIN_BUDGET, WardenDataClient};
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        static CTR: AtomicU64 = AtomicU64::new(0);
-        let id = CTR.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Answers after `0`, as an upstream a network away would.
@@ -136,8 +121,8 @@ fn spin_policy_defaults_and_upstream_restore() {
 
     // 3. WardenDataClient::connect_unix applies 20 us budget, and upstream_relay restores policy
     // on both Ok and Err responses.
-    let dir = TempDirGuard::new("ring-spin-defaults");
-    let sock = dir.0.join("relay.sock");
+    let dir = temp_dir("ring-spin-defaults");
+    let sock = dir.path().join("relay.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("create daemon")
         .with_upstream_relay(Arc::new(EchoUpstream));
@@ -169,8 +154,8 @@ fn spin_policy_defaults_and_upstream_restore() {
 /// budget of a second and an upstream a millisecond away, a client that spun would never sleep.
 #[test]
 fn a_forwarded_request_sleeps_for_its_reply_whatever_the_clients_budget() {
-    let dir = TempDirGuard::new("ring-spin-forward-sleeps");
-    let sock = dir.0.join("relay.sock");
+    let dir = temp_dir("ring-spin-forward-sleeps");
+    let sock = dir.path().join("relay.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("create daemon")
         .with_upstream_relay(Arc::new(SlowUpstream(Duration::from_millis(1))));

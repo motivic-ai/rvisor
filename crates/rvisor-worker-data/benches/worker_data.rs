@@ -12,16 +12,13 @@
 #[path = "../../rvisor-warden-data/src/lib.rs"]
 mod warden_data;
 
-use std::fs;
 use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,30 +32,11 @@ use rvisor_worker_data::{
 
 use warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind, WardenDataClient};
 
-struct BenchTempDir {
-    path: PathBuf,
-}
-
-impl BenchTempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-data-bench-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create bench temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BenchTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn bench_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-bench-{label}-"))
+        .tempdir()
+        .expect("create bench temp dir")
 }
 
 struct ChildGuard {
@@ -369,7 +347,7 @@ fn bench_warden_daemon_ring_throughput_and_rtt() {
         .with_spin_iters(4096);
 
     // --- Part 2A: Cross-thread Unix socket + SCM_RIGHTS + RingPair ---
-    let dir = BenchTempDir::new("ring-xthread");
+    let dir = bench_temp_dir("ring-xthread");
     let sock = dir.path().join("daemon.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig {
         ring_config: RingPairConfig::symmetric(ring_cfg),
@@ -511,7 +489,7 @@ fn bench_warden_daemon_ring_throughput_and_rtt() {
     handle.shutdown();
 
     // --- Part 2B: Real Cross-Process (child `rvisor-worker-data` OS process) ---
-    let xdir = BenchTempDir::new("ring-xproc");
+    let xdir = bench_temp_dir("ring-xproc");
     let xsock = xdir.path().join("xproc.sock");
     let bin = env!("CARGO_BIN_EXE_rvisor-worker-data");
     let child = Command::new(bin)
@@ -844,7 +822,7 @@ fn bench_upstream_forward_and_pooled_connection_check() {
         "transport", "forward ns/op", "check alone ns/op", "share"
     );
 
-    let dir = BenchTempDir::new("upstream-forward");
+    let dir = bench_temp_dir("upstream-forward");
     for transport in ["tcp", "unix"] {
         let (endpoint, upstream, check_ns) = if transport == "tcp" {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use python_rootfs::{
-    StagedPythonRootfs, TempDir, find_warden_bin, require_real_warden, run_bounded_status,
+    StagedPythonRootfs, find_warden_bin, require_real_warden, run_bounded_status, temp_dir,
 };
 use rvisor_infra_data::{
     CreateOrOpenReq, DataClient, DataError, DataServer, DataService, ListenEndpoint, LockMode,
@@ -268,8 +268,8 @@ fn ubuntu_python_sdk_primitives_and_ephemeral_cleanup_over_chardev() {
         .write_app_script("guest_e2e.py", GUEST_E2E_SCRIPT)
         .expect("write guest_e2e.py");
 
-    let tmp = TempDir::new("rvisor-py-e2e-sock");
-    let sock = tmp.0.join("data.sock");
+    let tmp = temp_dir("rvisor-py-e2e-sock");
+    let sock = tmp.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -443,9 +443,9 @@ fn ubuntu_python_sdk_namespace_isolation_and_worker_relay() {
         .write_app_script("guest_relay.py", GUEST_RELAY_SCRIPT)
         .expect("write guest_relay.py");
 
-    let tmp = TempDir::new("rvisor-py-ns-sock");
-    let data_sock = tmp.0.join("data.sock");
-    let relay_sock = tmp.0.join("worker-relay.sock");
+    let tmp = temp_dir("rvisor-py-ns-sock");
+    let data_sock = tmp.path().join("data.sock");
+    let relay_sock = tmp.path().join("worker-relay.sock");
 
     let server = DataServer::bind(
         ListenEndpoint::Unix(data_sock.clone()),
@@ -689,9 +689,9 @@ fn ubuntu_python_sdk_worker_relay_hybrid_all_primitives() {
         .write_app_script("guest_relay_hybrid.py", GUEST_RELAY_HYBRID_SCRIPT)
         .expect("write guest_relay_hybrid.py");
 
-    let tmp = TempDir::new("rvisor-py-hybrid-sock");
-    let upstream_sock = tmp.0.join("infra-data.sock");
-    let relay_sock = tmp.0.join("worker-relay.sock");
+    let tmp = temp_dir("rvisor-py-hybrid-sock");
+    let upstream_sock = tmp.path().join("infra-data.sock");
+    let relay_sock = tmp.path().join("worker-relay.sock");
 
     let server = DataServer::bind(
         ListenEndpoint::Unix(upstream_sock.clone()),

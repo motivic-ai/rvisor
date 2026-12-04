@@ -339,7 +339,7 @@ fn a_write_whose_answer_is_lost_is_outcome_unknown_and_one_never_sent_is_not() {
     }
 
     // Nothing listens, so the request was never written.
-    let dir = TempTestDir::new("upstream-absent");
+    let dir = temp_test_dir("upstream-absent");
     let err = relay_to(UpstreamEndpoint::Unix(dir.path.join("absent.sock")))
         .forward(job, 7, &add)
         .expect_err("no upstream");
@@ -607,7 +607,7 @@ fn a_pooled_connection_the_upstream_gave_up_is_not_used_for_the_next_request() {
     let opcode = Opcode::CounterAdd as u16;
 
     for fate in [IdleFate::Closed, IdleFate::DrainNotice] {
-        let dir = TempTestDir::new("pooled-liveness");
+        let dir = temp_test_dir("pooled-liveness");
         let socket = dir.path().join("upstream.sock");
         let listener = UnixListener::bind(&socket).expect("bind upstream");
         let (settled_tx, settled_rx) = std::sync::mpsc::channel();
@@ -714,7 +714,7 @@ fn a_tls_connection_whose_drain_notice_came_with_the_last_answer_is_not_reused()
     let job = JobId::new(0, 1);
     let opcode = Opcode::CounterAdd as u16;
     let ok = move |stream_id| encode_mock_ok_reply(stream_id, opcode, &1i64.to_le_bytes());
-    let dir = TempTestDir::new("tls-buffered-drain");
+    let dir = temp_test_dir("tls-buffered-drain");
     let auth = new_authority(TRUST_DOMAIN);
     let leaf = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
     let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);

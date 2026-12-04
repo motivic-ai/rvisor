@@ -11,9 +11,8 @@
 //! 4. `DataFile::clone_for_new_sandbox` never inherits or aliases the parent's `LeaseGuardian`.
 //! 5. `RLock` reentrant depth tracking and `RWLock` multi-reader tracking.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,25 +36,11 @@ use rvisor_warden_data::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-wdata-guardian-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-wdata-guardian-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ServerGuard {
@@ -252,8 +237,8 @@ fn encode_counter_add(object_id: u64, delta: i64) -> Vec<u8> {
 
 #[test]
 fn guest_lock_acquire_renew_and_release_auto_tracked() {
-    let dir = TempDir::new("lifecycle");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("lifecycle");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     let breach_count = Arc::new(AtomicUsize::new(0));
@@ -370,8 +355,8 @@ fn guest_lock_acquire_renew_and_release_auto_tracked() {
 
 #[test]
 fn expiry_stop_fires_strictly_before_server_ttl_and_fails_closed() {
-    let dir = TempDir::new("expiry-stop");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("expiry-stop");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     let breach_state = Arc::new((
@@ -484,8 +469,8 @@ fn expiry_stop_fires_strictly_before_server_ttl_and_fails_closed() {
 
 #[test]
 fn failed_lock_ops_and_mismatched_stream_ids_never_corrupt_guardian() {
-    let dir = TempDir::new("forged-stream");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("forged-stream");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     let guardian = Arc::new(LeaseGuardian::new());
@@ -590,8 +575,8 @@ fn failed_lock_ops_and_mismatched_stream_ids_never_corrupt_guardian() {
 
 #[test]
 fn clone_for_new_sandbox_never_aliases_parent_guardian() {
-    let dir = TempDir::new("clone-isolation");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("clone-isolation");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     let parent_guardian = Arc::new(LeaseGuardian::new());
@@ -649,8 +634,8 @@ fn clone_for_new_sandbox_never_aliases_parent_guardian() {
 
 #[test]
 fn rlock_reentrant_depth_and_rwlock_multi_reader_tracking() {
-    let dir = TempDir::new("rlock-rwlock");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("rlock-rwlock");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     let guardian = Arc::new(LeaseGuardian::new());
@@ -773,8 +758,8 @@ fn rlock_reentrant_depth_and_rwlock_multi_reader_tracking() {
 
 #[test]
 fn reentrant_rwlock_shared_and_preauthorized_rlock_preserve_tracking_until_depth_zero() {
-    let dir = TempDir::new("reentrant-rw-preauth");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("reentrant-rw-preauth");
+    let sock = dir.path().join("data.sock");
     let _srv = ServerGuard::start(&sock);
 
     // Pre-create an RLock from a host client so the sandbox receives it via pre-authorization

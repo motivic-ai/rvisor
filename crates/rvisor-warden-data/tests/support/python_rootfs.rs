@@ -10,7 +10,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,23 +30,12 @@ const SKIP_STDLIB_DIRS: &[&str] = &[
     "lib2to3",
 ];
 
-/// Unique per-test temporary directory keyed by PID + atomic counter, removed on `Drop`.
-pub struct TempDir(pub PathBuf);
-
-impl TempDir {
-    pub fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// Create a unique per-test temporary directory removed on `Drop`.
+pub fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// RAII child process guard that kills and reaps on `Drop` so panics never leak children.
@@ -238,7 +226,7 @@ pub fn find_warden_bin() -> Option<PathBuf> {
 /// its stdlib, all `ldd`-resolved shared libraries, and the repository's `rvisor` Python SDK
 /// under `/app/rvisor`.
 pub struct StagedPythonRootfs {
-    _temp: TempDir,
+    _temp: tempfile::TempDir,
     root: PathBuf,
     py_version: String,
 }
@@ -280,8 +268,8 @@ impl StagedPythonRootfs {
             ));
         }
 
-        let temp = TempDir::new(prefix);
-        let root = temp.0.clone();
+        let temp = temp_dir(prefix);
+        let root = temp.path().to_path_buf();
 
         // Base directories expected by Python and rvisor.
         for rel in ["usr/bin", "usr/lib", "app", "tmp", "run/rvisor"] {

@@ -8,7 +8,7 @@
 //! Scoping:
 //! - [`DataFile::install`] / [`DataFile::new`] create an unscoped transparent pipe for trusted
 //!   or benchmark setups: frame headers are not parsed on that path.
-//! - [`DataFile::install_scoped`] / [`DataFile::new_scoped`] attach a [`crate::DataScope`] that
+//! - [`DataFile::install_scoped`] / [`DataFile::new_scoped`] attach a [`super::DataScope`] that
 //!   enforces a guest opcode allowlist, pins `CreateOrOpenObject` to one namespace, and isolates
 //!   `object_id` and `session_id` access per sandbox before bytes reach the upstream socket.
 //!

@@ -35,10 +35,10 @@ fn decode_queue_get_deliveries(body: &[u8]) -> Vec<(u64, u64, u32, Vec<u8>)> {
 
 #[test]
 fn relayed_queue_get_honors_ring_budget_and_preserves_oversized_head() {
-    let dir = TempDir::new("oversize-queue");
+    let dir = temp_dir("oversize-queue");
     let cluster = MtlsRaftCluster::start_3node();
     let relay = cluster.relay();
-    let sock = dir.0.join("consumer.sock");
+    let sock = dir.path().join("consumer.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()
         .with_upstream_relay(relay.clone())
@@ -59,7 +59,7 @@ fn relayed_queue_get_honors_ring_budget_and_preserves_oversized_head() {
     let id = decode_create(&body).object_id;
 
     // A producer on a larger ring puts a 600,000-byte item that exceeds the default 512 KiB ring.
-    let producer_sock = dir.0.join("producer.sock");
+    let producer_sock = dir.path().join("producer.sock");
     let config = WorkerDataConfig {
         ring_config: rvisor_ring::RingPairConfig::symmetric(
             rvisor_ring::RingConfig::new(4 << 20, 1 << 20).unwrap(),
@@ -197,8 +197,8 @@ fn oversized_executed_upstream_reply_still_reports_timeout() {
         }
     }
 
-    let dir = TempDir::new("oversize-reply-timeout");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("oversize-reply-timeout");
+    let sock = dir.path().join("daemon.sock");
     let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()
         .with_upstream_relay(Arc::new(OversizedReplyRelay))
@@ -219,8 +219,8 @@ fn oversized_executed_upstream_reply_still_reports_timeout() {
 #[test]
 fn an_unfetchable_ring_entry_is_refused_before_append_and_a_failed_explicit_fetch_preserves_the_cursor()
  {
-    let dir = TempDir::new("atomic-fetch");
-    let sock = dir.0.join("relay.sock");
+    let dir = temp_dir("atomic-fetch");
+    let sock = dir.path().join("relay.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let handle = daemon.start_unix(&sock).unwrap();
     let sbx = RelaySandbox::new(&sock, JobId::new(0, 305), None);
@@ -351,8 +351,8 @@ fn scripted_daemon(
 #[test]
 fn local_append_with_a_lost_answer_is_timeout_and_tears_down_a_live_malformed_peer() {
     use rvisor_worker_data::proto::*;
-    let dir = TempDir::new("append-ack");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("append-ack");
+    let sock = dir.path().join("daemon.sock");
     let ring = Arc::new(rvisor_worker_data::LocalRing::new(64).unwrap());
     let writer = Arc::clone(&ring);
     let (done, server) = scripted_daemon(&sock, move |req, id, out| match req {
@@ -403,8 +403,8 @@ fn local_append_with_a_lost_answer_is_timeout_and_tears_down_a_live_malformed_pe
 #[test]
 fn a_refused_ack_after_a_successful_claim_is_timeout() {
     use rvisor_worker_data::proto::*;
-    let dir = TempDir::new("claim-ack");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("claim-ack");
+    let sock = dir.path().join("daemon.sock");
     let mut acknowledgements = 0;
     let (done, server) = scripted_daemon(&sock, move |req, id, out| match req {
         RequestView::QueueCreateOrOpen { .. } => {
@@ -474,8 +474,8 @@ fn a_refused_ack_after_a_successful_claim_is_timeout() {
 
 #[test]
 fn local_queue_get_caps_a_large_ring_claim_at_the_guest_frame_limit() {
-    let dir = TempDir::new("guest-queue-cap");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("guest-queue-cap");
+    let sock = dir.path().join("daemon.sock");
     let config = WorkerDataConfig {
         ring_config: rvisor_ring::RingPairConfig::symmetric(
             rvisor_ring::RingConfig::new(64 << 20, 32 << 20).unwrap(),
@@ -544,8 +544,8 @@ fn warden_checks_the_unary_header_before_using_an_upstream_status() {
         }
     }
 
-    let dir = TempDir::new("inner-header");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("inner-header");
+    let sock = dir.path().join("daemon.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()
         .with_upstream_relay(Arc::new(BadReply))
@@ -574,8 +574,8 @@ fn warden_checks_the_unary_header_before_using_an_upstream_status() {
 #[test]
 fn a_live_daemons_malformed_rvdr_frame_immediately_releases_the_session() {
     use rvisor_worker_data::proto::*;
-    let dir = TempDir::new("live-bad-frame");
-    let sock = dir.0.join("daemon.sock");
+    let dir = temp_dir("live-bad-frame");
+    let sock = dir.path().join("daemon.sock");
     let (done, server) = scripted_daemon(&sock, |req, id, out| {
         assert!(matches!(req, RequestView::Ping));
         encode_pong_into(out, WORKER_DATA_PROTO_VERSION, id).unwrap();

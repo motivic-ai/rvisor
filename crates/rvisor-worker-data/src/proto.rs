@@ -18,6 +18,7 @@
 
 use std::time::Duration;
 
+use rvisor_common::bin::{BinError, BinReader};
 use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 
@@ -336,106 +337,98 @@ pub enum DataResponse {
     },
 }
 
-/// Bounds-checked binary cursor over a byte slice.
+fn map_bin_err(err: BinError) -> WorkerDataError {
+    match err {
+        BinError::UnexpectedEof { needed, remaining } => WorkerDataError::Protocol(format!(
+            "truncated RVDR frame: need {needed} bytes, only {remaining} remaining"
+        )),
+        BinError::LengthExceeded { len, max } => {
+            WorkerDataError::Protocol(format!("string length {len} exceeds maximum {max}"))
+        }
+        BinError::InvalidUtf8 => WorkerDataError::Protocol("invalid UTF-8 in RVDR string".into()),
+        BinError::TrailingBytes(n) => {
+            WorkerDataError::Protocol(format!("unexpected {n} trailing bytes in RVDR frame"))
+        }
+        BinError::InvalidBool(v) => {
+            WorkerDataError::Protocol(format!("invalid boolean byte {v} in RVDR frame"))
+        }
+    }
+}
+
+/// Bounds-checked binary cursor over a byte slice, backed by [`rvisor_common::bin::BinReader`].
 pub struct WireReader<'a> {
+    inner: BinReader<'a>,
     buf: &'a [u8],
-    pos: usize,
 }
 
 impl<'a> WireReader<'a> {
     #[inline]
     pub const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            inner: BinReader::new(buf),
+            buf,
+        }
     }
 
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.inner.remaining()
     }
 
     #[inline]
     pub fn rest(&self) -> &'a [u8] {
-        &self.buf[self.pos..]
+        &self.buf[self.inner.position()..]
     }
 
     #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WorkerDataError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| WorkerDataError::Protocol("wire offset overflow".into()))?;
-        if end > self.buf.len() {
-            return Err(WorkerDataError::Protocol(format!(
-                "truncated RVDR frame: need {n} bytes, only {} remaining",
-                self.remaining()
-            )));
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+        self.inner.get_slice(n).map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_u8(&mut self) -> Result<u8, WorkerDataError> {
-        Ok(self.take(1)?[0])
+        self.inner.get_u8().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_u16(&mut self) -> Result<u16, WorkerDataError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        self.inner.get_u16().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_u32(&mut self) -> Result<u32, WorkerDataError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.get_u32().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_u64(&mut self) -> Result<u64, WorkerDataError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.inner.get_u64().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_job_id(&mut self) -> Result<JobId, WorkerDataError> {
-        let b = self.take(JobId::WIRE_LEN)?;
-        Ok(JobId::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
-        ]))
+        let raw = self
+            .inner
+            .get_exact::<{ JobId::WIRE_LEN }>()
+            .map_err(map_bin_err)?;
+        Ok(JobId::from_le_bytes(raw))
     }
 
     #[inline]
     pub fn get_str(&mut self, max_len: usize) -> Result<&'a str, WorkerDataError> {
-        let len = self.get_u32()? as usize;
-        if len > max_len {
-            return Err(WorkerDataError::Protocol(format!(
-                "string length {len} exceeds maximum {max_len}"
-            )));
-        }
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw)
-            .map_err(|_| WorkerDataError::Protocol("invalid UTF-8 in RVDR string".into()))
+        self.inner.get_str_u32(max_len).map_err(map_bin_err)
     }
 
     #[inline]
     pub fn get_bytes(&mut self) -> Result<&'a [u8], WorkerDataError> {
-        let len = self.get_u32()? as usize;
-        self.take(len)
+        self.inner
+            .get_len_prefixed_u32(usize::MAX)
+            .map_err(map_bin_err)
     }
 
     #[inline]
     pub fn expect_eof(&self) -> Result<(), WorkerDataError> {
-        if self.pos != self.buf.len() {
-            return Err(WorkerDataError::Protocol(format!(
-                "unexpected {} trailing bytes in RVDR frame",
-                self.remaining()
-            )));
-        }
-        Ok(())
+        self.inner.clone().finish_exact().map_err(map_bin_err)
     }
 }
 

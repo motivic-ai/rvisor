@@ -48,7 +48,7 @@ mod bench {
     use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
 
     use crate::python_rootfs::{
-        ChildGuard, StagedPythonRootfs, TempDir, find_warden_bin, run_bounded, run_bounded_with,
+        ChildGuard, StagedPythonRootfs, find_warden_bin, run_bounded, run_bounded_with, temp_dir,
     };
 
     const DEFAULT_TRIALS: usize = 3;
@@ -326,7 +326,7 @@ print(f"PYTHON_BENCH_OK mode={mode} endpoint={resolved}", flush=True)
             |s| s.trim().to_string(),
         );
 
-        let state_tmp = TempDir::new("rvisor-py-3col-state");
+        let state_tmp = temp_dir("rvisor-py-3col-state");
 
         println!(
             "=== Python SDK data primitives: native Linux | runsc | rvisor | rvisor worker-relay ==="
@@ -417,7 +417,7 @@ print(f"PYTHON_BENCH_OK mode={mode} endpoint={resolved}", flush=True)
                         Ok(_) => {
                             let srv = spawn_helper("__data-server", &sock_in_root);
                             let runsc = runsc_bin();
-                            let state_dir = state_tmp.0.join(format!("runsc-{tag}"));
+                            let state_dir = state_tmp.path().join(format!("runsc-{tag}"));
                             let root_flag = format!("--root={}", state_dir.display());
                             let r = run_bounded_with(
                                 Command::new(&runsc)

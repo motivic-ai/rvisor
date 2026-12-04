@@ -9,12 +9,11 @@
 //! - fragmented / pipelined frames mixing allowed and forbidden opcodes without interleaving;
 //! - corrupt framing poisoning the connection so no smuggled bytes reach the server.
 
-use std::fs;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,25 +32,11 @@ use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, DataScope};
 
 const WAIT: Duration = Duration::from_secs(10);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-wdata-scope-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-wdata-scope-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ScopedEnv {
@@ -195,8 +180,8 @@ fn encode_frame_u16(opcode: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn scoped_file_blocks_forbidden_opcodes_and_foreign_namespaces_without_reaching_server() {
-    let dir = TempDir::new("spy");
-    let sock = dir.0.join("spy.sock");
+    let dir = temp_dir("spy");
+    let sock = dir.path().join("spy.sock");
     let listener = UnixListener::bind(&sock).expect("bind spy socket");
     let bytes_seen = Arc::new(AtomicUsize::new(0));
     let seen_bg = Arc::clone(&bytes_seen);
@@ -292,8 +277,8 @@ fn scoped_file_blocks_forbidden_opcodes_and_foreign_namespaces_without_reaching_
 
 #[test]
 fn scoped_file_isolates_tenants_and_allows_own_namespace_sessions_and_preauthorized_objects() {
-    let dir = TempDir::new("live");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("live");
+    let sock = dir.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -406,8 +391,8 @@ fn scoped_file_isolates_tenants_and_allows_own_namespace_sessions_and_preauthori
 
 #[test]
 fn scoped_file_handles_pipelined_and_byte_fragmented_mixed_frames_without_interleaving() {
-    let dir = TempDir::new("pipe");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("pipe");
+    let sock = dir.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -466,8 +451,8 @@ fn scoped_file_handles_pipelined_and_byte_fragmented_mixed_frames_without_interl
 
 #[test]
 fn scoped_file_poisons_connection_on_corrupt_header_and_forwards_nothing() {
-    let dir = TempDir::new("corrupt");
-    let sock = dir.0.join("spy.sock");
+    let dir = temp_dir("corrupt");
+    let sock = dir.path().join("spy.sock");
     let listener = UnixListener::bind(&sock).expect("bind spy");
     let bytes_seen = Arc::new(AtomicUsize::new(0));
     let seen_bg = Arc::clone(&bytes_seen);
@@ -518,8 +503,8 @@ fn scoped_file_poisons_connection_on_corrupt_header_and_forwards_nothing() {
 /// `VICTIM_ID` as an allowed object or session.
 #[test]
 fn scoped_file_blocks_stream_id_reuse_ping_nonce_forgery() {
-    let dir = TempDir::new("stream-reuse");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("stream-reuse");
+    let sock = dir.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -580,8 +565,8 @@ fn scoped_file_blocks_stream_id_reuse_ping_nonce_forgery() {
 /// without waiting for a second write.
 #[test]
 fn scoped_file_rejects_empty_create_or_open_without_stalling() {
-    let dir = TempDir::new("empty-create");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("empty-create");
+    let sock = dir.path().join("data.sock");
     let _listener = UnixListener::bind(&sock).expect("bind socket");
 
     let env = ScopedEnv::new(&sock, DataScope::new("tenant-a"));
@@ -603,8 +588,8 @@ fn scoped_file_rejects_empty_create_or_open_without_stalling() {
 fn scoped_file_restores_pollout_after_local_reply_backpressure_drains() {
     use rvisor_kernel_fs::PollEvents;
 
-    let dir = TempDir::new("backpressure");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("backpressure");
+    let sock = dir.path().join("data.sock");
     let _listener = UnixListener::bind(&sock).expect("bind socket");
 
     let env = ScopedEnv::new(&sock, DataScope::new("tenant-a"));

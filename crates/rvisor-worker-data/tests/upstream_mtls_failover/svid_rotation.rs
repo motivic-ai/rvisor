@@ -125,7 +125,7 @@ fn connect_unix_with_retry(sock_path: &Path, job_id: JobId, timeout: Duration) -
 
 #[test]
 fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
-    let dir = TempTestDir::new("svid-rotation");
+    let dir = temp_test_dir("svid-rotation");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
@@ -186,7 +186,7 @@ fn svid_rotation_presents_new_leaf_and_evicts_idle_pool() {
 
 #[test]
 fn svid_trust_bundle_rotation_fails_closed() {
-    let dir = TempTestDir::new("bundle-rotation");
+    let dir = temp_test_dir("bundle-rotation");
     let ca_a = new_authority(TRUST_DOMAIN);
     let ca_b = new_authority(TRUST_DOMAIN);
     let bundle_a = ca_a.trust_bundle_store().current();
@@ -261,7 +261,7 @@ fn svid_trust_bundle_rotation_fails_closed() {
 
 #[test]
 fn svid_failed_reload_preserves_active_identity() {
-    let dir = TempTestDir::new("failed-reload");
+    let dir = temp_test_dir("failed-reload");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
@@ -320,7 +320,7 @@ fn svid_failed_reload_preserves_active_identity() {
 
 #[test]
 fn svid_rotation_counter_add_exactly_once() {
-    let dir = TempTestDir::new("counter-exactly-once");
+    let dir = temp_test_dir("counter-exactly-once");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
@@ -397,7 +397,7 @@ fn svid_rotation_counter_add_exactly_once() {
 #[cfg(unix)]
 #[test]
 fn cli_binary_sighup_hot_rotates_client_svid() {
-    let dir = TempTestDir::new("cli-sighup");
+    let dir = temp_test_dir("cli-sighup");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
@@ -468,7 +468,7 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
 
 #[test]
 fn cli_binary_interval_hot_rotates_client_svid() {
-    let dir = TempTestDir::new("cli-interval");
+    let dir = temp_test_dir("cli-interval");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
@@ -534,7 +534,7 @@ fn cli_binary_interval_hot_rotates_client_svid() {
 #[cfg(unix)]
 #[test]
 fn cli_binary_sighup_unchanged_reloads_and_long_interval_exits_promptly() {
-    let dir = TempTestDir::new("cli-sighup-unchanged");
+    let dir = temp_test_dir("cli-sighup-unchanged");
     let auth = new_authority(TRUST_DOMAIN);
     let bundle = auth.trust_bundle_store().current();
     let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);

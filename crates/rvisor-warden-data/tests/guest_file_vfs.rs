@@ -6,8 +6,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,23 +27,11 @@ const ECONNREFUSED: Errno = Errno(111);
 const ECONNRESET: Errno = Errno(104);
 const WAIT: Duration = Duration::from_secs(10);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-datafile-vfs-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-datafile-vfs-")
+        .tempdir()
+        .unwrap()
 }
 
 fn host() {
@@ -209,12 +196,12 @@ fn accept(listener: &UnixListener) -> UnixStream {
 
 #[test]
 fn open_fails_when_server_is_down() {
-    let dir = TempDir::new();
-    let env = Env::new(&dir.0.join("absent.sock"));
+    let dir = temp_dir();
+    let env = Env::new(&dir.path().join("absent.sock"));
     assert_eq!(env.try_open(OpenFlags::RDWR), Err(Errno::ENOENT));
     assert_eq!(env.file.open_count(), 0);
 
-    let path = dir.0.join("closed.sock");
+    let path = dir.path().join("closed.sock");
     drop(UnixListener::bind(&path).unwrap());
     let env = Env::new(&path);
     assert_eq!(env.try_open(OpenFlags::RDWR), Err(ECONNREFUSED));
@@ -223,8 +210,8 @@ fn open_fails_when_server_is_down() {
 
 #[test]
 fn o_path_open_makes_no_connection_and_does_no_io() {
-    let dir = TempDir::new();
-    let env = Env::new(&dir.0.join("absent.sock"));
+    let dir = temp_dir();
+    let env = Env::new(&dir.path().join("absent.sock"));
     let fd = env.try_open(OpenFlags::PATH).unwrap();
     assert_eq!(env.file.open_count(), 0);
     assert_eq!(env.read(fd, &mut [0u8; 4]), Err(Errno::EBADF));
@@ -233,8 +220,8 @@ fn o_path_open_makes_no_connection_and_does_no_io() {
 
 #[test]
 fn server_closing_mid_reply_gives_partial_bytes_then_eof_then_epipe() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let server = thread::spawn(move || {
         let mut s = accept(&listener);
@@ -278,8 +265,8 @@ fn server_closing_mid_reply_gives_partial_bytes_then_eof_then_epipe() {
 
 #[test]
 fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let mut env = Env::new(&path);
     let fd = env.open();
@@ -313,8 +300,8 @@ fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
 
 #[test]
 fn nonblocking_write_is_short_then_eagain_while_the_server_does_not_read() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.try_open(OpenFlags::RDWR | OpenFlags::NONBLOCK).unwrap();
@@ -337,8 +324,8 @@ fn nonblocking_write_is_short_then_eagain_while_the_server_does_not_read() {
 
 #[test]
 fn blocking_write_returns_what_the_socket_took_and_close_loses_none_of_it() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();
@@ -364,8 +351,8 @@ fn rss_bytes() -> usize {
 
 #[test]
 fn host_memory_per_connection_stays_bounded_when_the_server_never_reads() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let data = vec![7u8; 4 << 20];
@@ -386,8 +373,8 @@ fn host_memory_per_connection_stays_bounded_when_the_server_never_reads() {
 /// the reply raised. `POLLIN` must not be left set, and a timed `poll` after a drain must wait.
 #[test]
 fn a_drain_that_beats_the_wake_thread_leaves_no_stale_pollin() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();
@@ -447,8 +434,8 @@ fn a_drain_that_beats_the_wake_thread_leaves_no_stale_pollin() {
 
 #[test]
 fn blocked_epoll_wait_is_woken_by_the_reply() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();
@@ -495,8 +482,8 @@ fn blocked_epoll_wait_is_woken_by_the_reply() {
 
 #[test]
 fn exact_size_read_of_the_last_bytes_clears_pollin_and_a_timed_poll_waits() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();
@@ -527,8 +514,8 @@ fn exact_size_read_of_the_last_bytes_clears_pollin_and_a_timed_poll_waits() {
 
 #[test]
 fn access_mode_is_enforced() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let _listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let ro = env.try_open(OpenFlags::RDONLY).unwrap();
@@ -541,8 +528,8 @@ fn access_mode_is_enforced() {
 
 #[test]
 fn connections_per_file_are_capped() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let _listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fds: Vec<u32> = (0..MAX_CONNS).map(|_| env.open()).collect();
@@ -555,8 +542,8 @@ fn connections_per_file_are_capped() {
 
 #[test]
 fn positional_io_is_espipe_and_the_node_is_a_character_device() {
-    let dir = TempDir::new();
-    let path = dir.0.join("data.sock");
+    let dir = temp_dir();
+    let path = dir.path().join("data.sock");
     let _listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();

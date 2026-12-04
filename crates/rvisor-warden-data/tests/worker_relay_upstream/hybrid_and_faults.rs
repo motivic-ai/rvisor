@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
-    let dir = TempDir::new("hybrid-mtls-raft");
+    let dir = temp_dir("hybrid-mtls-raft");
     let mut cluster = MtlsRaftCluster::start_3node();
     let relay = cluster.relay();
 
-    let relay_sock = dir.0.join("worker-data.sock");
+    let relay_sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("WorkerDataDaemon::new")
         .with_upstream_relay(relay as Arc<dyn UpstreamDataRelay>);
@@ -496,8 +496,8 @@ fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
 
 #[test]
 fn worker_relay_without_upstream_preserves_local_shm_connection() {
-    let dir = TempDir::new("no-upstream-graceful");
-    let relay_sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("no-upstream-graceful");
+    let relay_sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let handle = daemon.start_unix(&relay_sock).expect("start_unix");
 
@@ -582,9 +582,13 @@ fn spawn_upstream_that_drops_the_answer() -> (SocketAddr, thread::JoinHandle<boo
 }
 
 /// One guest `CounterAdd` through a relay daemon whose upstream is `endpoint`.
-fn guest_counter_add_through(dir: &TempDir, tag: &str, endpoint: UpstreamEndpoint) -> StatusCode {
+fn guest_counter_add_through(
+    dir: &tempfile::TempDir,
+    tag: &str,
+    endpoint: UpstreamEndpoint,
+) -> StatusCode {
     let relay = SocketDataUpstreamRelay::new_cluster(vec![endpoint]).expect("relay");
-    let sock = dir.0.join(format!("{tag}.sock"));
+    let sock = dir.path().join(format!("{tag}.sock"));
     let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("daemon")
         .with_upstream_relay(Arc::new(relay) as Arc<dyn UpstreamDataRelay>)
@@ -600,7 +604,7 @@ fn guest_counter_add_through(dir: &TempDir, tag: &str, endpoint: UpstreamEndpoin
 
 #[test]
 fn a_guest_write_whose_answer_is_lost_upstream_is_timeout_and_one_never_sent_is_not() {
-    let dir = TempDir::new("answer-lost");
+    let dir = temp_dir("answer-lost");
 
     let (addr, upstream) = spawn_upstream_that_drops_the_answer();
     let status = guest_counter_add_through(&dir, "lost", UpstreamEndpoint::Tcp(addr.to_string()));
@@ -610,7 +614,7 @@ fn a_guest_write_whose_answer_is_lost_upstream_is_timeout_and_one_never_sent_is_
     );
     assert_eq!(status, StatusCode::Timeout);
 
-    let absent = UpstreamEndpoint::Unix(dir.0.join("no-data-service.sock"));
+    let absent = UpstreamEndpoint::Unix(dir.path().join("no-data-service.sock"));
     let status = guest_counter_add_through(&dir, "unsent", absent);
     assert_eq!(status, StatusCode::InternalError);
 }
@@ -625,8 +629,8 @@ impl UpstreamDataRelay for DiesHoldingTheRequest {
 
 #[test]
 fn a_guest_write_is_timeout_when_the_relay_dies_holding_it() {
-    let dir = TempDir::new("relay-dies");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("relay-dies");
+    let sock = dir.path().join("worker-data.sock");
     let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
         .expect("daemon")
         .with_upstream_relay(Arc::new(DiesHoldingTheRequest))

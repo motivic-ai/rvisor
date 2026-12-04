@@ -3,6 +3,11 @@
 use std::fmt;
 use std::io;
 
+use rvisor_protocol::wire::rvdr::{
+    STATUS_DELIVERY_NOT_FOUND, STATUS_INTERNAL, STATUS_INVALID_REQUEST, STATUS_MESSAGE_TOO_LARGE,
+    STATUS_NOT_FOUND, STATUS_OUTCOME_UNKNOWN, STATUS_PROTOCOL, STATUS_QUEUE_FULL,
+    STATUS_UNAUTHORIZED, STATUS_UNSUPPORTED_VERSION, STATUS_UPSTREAM_UNAVAILABLE,
+};
 use rvisor_ring::RingError;
 
 /// Compact wire status codes carried in `RVDR` error responses.
@@ -13,35 +18,35 @@ use rvisor_ring::RingError;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u16)]
 pub enum StatusCode {
-    InvalidRequest = 1,
-    NotFound = 2,
-    QueueFull = 3,
-    DeliveryNotFound = 4,
-    UnsupportedVersion = 5,
-    Protocol = 6,
-    Unauthorized = 7,
-    UpstreamUnavailable = 8,
-    MessageTooLarge = 9,
-    Internal = 10,
+    InvalidRequest = STATUS_INVALID_REQUEST,
+    NotFound = STATUS_NOT_FOUND,
+    QueueFull = STATUS_QUEUE_FULL,
+    DeliveryNotFound = STATUS_DELIVERY_NOT_FOUND,
+    UnsupportedVersion = STATUS_UNSUPPORTED_VERSION,
+    Protocol = STATUS_PROTOCOL,
+    Unauthorized = STATUS_UNAUTHORIZED,
+    UpstreamUnavailable = STATUS_UPSTREAM_UNAVAILABLE,
+    MessageTooLarge = STATUS_MESSAGE_TOO_LARGE,
+    Internal = STATUS_INTERNAL,
     /// A mutation may have taken effect locally or upstream, and its result cannot be delivered.
-    OutcomeUnknown = 11,
+    OutcomeUnknown = STATUS_OUTCOME_UNKNOWN,
 }
 
 impl StatusCode {
     /// Convert a raw `u16` wire code into a [`StatusCode`].
     pub const fn from_u16(raw: u16) -> Option<Self> {
         match raw {
-            1 => Some(Self::InvalidRequest),
-            2 => Some(Self::NotFound),
-            3 => Some(Self::QueueFull),
-            4 => Some(Self::DeliveryNotFound),
-            5 => Some(Self::UnsupportedVersion),
-            6 => Some(Self::Protocol),
-            7 => Some(Self::Unauthorized),
-            8 => Some(Self::UpstreamUnavailable),
-            9 => Some(Self::MessageTooLarge),
-            10 => Some(Self::Internal),
-            11 => Some(Self::OutcomeUnknown),
+            STATUS_INVALID_REQUEST => Some(Self::InvalidRequest),
+            STATUS_NOT_FOUND => Some(Self::NotFound),
+            STATUS_QUEUE_FULL => Some(Self::QueueFull),
+            STATUS_DELIVERY_NOT_FOUND => Some(Self::DeliveryNotFound),
+            STATUS_UNSUPPORTED_VERSION => Some(Self::UnsupportedVersion),
+            STATUS_PROTOCOL => Some(Self::Protocol),
+            STATUS_UNAUTHORIZED => Some(Self::Unauthorized),
+            STATUS_UPSTREAM_UNAVAILABLE => Some(Self::UpstreamUnavailable),
+            STATUS_MESSAGE_TOO_LARGE => Some(Self::MessageTooLarge),
+            STATUS_INTERNAL => Some(Self::Internal),
+            STATUS_OUTCOME_UNKNOWN => Some(Self::OutcomeUnknown),
             _ => None,
         }
     }

@@ -1,25 +1,26 @@
 #![forbid(unsafe_code)]
 
 //! Generalized distributed lease, lock, reentrant lock (`RLock`), read-write lock (`RWLock`),
-//! fencing-token, and recall state machine shared across rvisor services (`rvisor-infra-data`,
-//! `rvisor-infra-volume`, and `rvisor-warden-data`).
+//! fencing-token, and recall state machine shared across rvisor services (`rvisor-infra-data`
+//! and `rvisor-warden-data`).
 //!
 //! # Architecture
-//! - [`clock`]: Injectable [`Clock`], [`SystemClock`], and deterministic [`ManualClock`].
+//! - [`clock`]: Injectable [`Clock`], [`SystemClock`], and deterministic [`ManualClock`]
+//!   re-exported from [`rvisor_common::clock`].
 //! - [`LeaseEngine`]: Pure deterministic state machine driven solely by explicit `now_ms: u64`
 //!   timestamps and [`LeaseCommand`] values (no internal wall clock), ready to plug directly into
 //!   a WAL / Raft replicated state machine.
 //! - [`codec`]: Versioned, bounded, little-endian binary codec for [`LeaseCommand`] and canonical
 //!   [`LeaseEngine`] snapshots preserving fencing history across restarts and Raft snapshot installs.
-//! - [`volume`]: [`VolumeLeaseAdapter`] showing how `(volume_id, inode)` and [`JobId`] keys map
-//!   cleanly onto [`LeaseEngine`] without duplicating recall/pause/leader-grace logic.
 
-pub mod clock;
+/// Injectable wall-clock abstraction re-exported from [`rvisor_common::clock`].
+pub mod clock {
+    pub use rvisor_common::clock::{Clock, ManualClock, SystemClock};
+}
 pub mod codec;
 mod engine;
 mod hash;
 mod types;
-pub mod volume;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use codec::{
@@ -33,4 +34,3 @@ pub use types::{
     LeaseError, LeaseEvent, LeaseGrant, LeaseMode, MAX_KEY_LEN, RecallNotice, RecallState,
     ReleaseOutcome, RevokeReason, RevokedLease,
 };
-pub use volume::{VolumeLeaseAdapter, VolumeResourceKey};

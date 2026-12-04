@@ -51,8 +51,8 @@ mod bench {
     use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
 
     use crate::guest_harness::{
-        ChildGuard, TempDir, compile_guest, kvm, ptrace, run_bounded, run_bounded_with, run_rvisor,
-        run_rvisor_worker_relay, systrap,
+        ChildGuard, compile_guest, kvm, ptrace, run_bounded, run_bounded_with, run_rvisor,
+        run_rvisor_worker_relay, systrap, temp_dir,
     };
 
     /// One trial per column, so every column runs first once per invocation.
@@ -295,8 +295,8 @@ mod bench {
     }
 
     pub fn run() {
-        let tmp = TempDir::new("rvisor-wdata-3col");
-        let guest = compile_guest(&tmp.0).expect("build data guest");
+        let tmp = temp_dir("rvisor-wdata-3col");
+        let guest = compile_guest(tmp.path()).expect("build data guest");
         let elf = std::fs::read(&guest).expect("read guest");
         let runsc_version = run_bounded(
             Command::new(runsc_bin()).arg("--version"),
@@ -369,7 +369,7 @@ mod bench {
                     continue;
                 }
                 let tag = format!("t{trial}-c{i}");
-                let sock = tmp.0.join(format!("{tag}.sock"));
+                let sock = tmp.path().join(format!("{tag}.sock"));
                 let sock_str = sock.to_str().expect("utf8 socket path").to_string();
                 let (server, res) = if i == 3 {
                     let srv = spawn_worker_relay_server(&sock);
@@ -391,7 +391,7 @@ mod bench {
                         .and_then(|o| parse(&o)),
                         1 => match &runsc_version {
                             Ok(_) => runsc_run(
-                                &tmp.0.join(format!("runsc-{tag}")),
+                                &tmp.path().join(format!("runsc-{tag}")),
                                 &guest,
                                 guest_args("unix", &sock_str, &tag),
                             ),

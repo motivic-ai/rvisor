@@ -7,6 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use rvisor_common::bin::{BinError, BinReader as CommonBinReader, BinWriter as CommonBinWriter};
 use rvisor_protocol::{LeaderTerm, WireError};
 
 use crate::engine::{
@@ -37,47 +38,47 @@ pub const fn is_supported_codec_version(version: u16) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded little-endian BinWriter / BinReader
+// Bounded little-endian BinWriter / BinReader backed by `rvisor_common::bin`
 // ---------------------------------------------------------------------------
 
 struct BinWriter {
-    buf: Vec<u8>,
+    inner: CommonBinWriter,
 }
 
 impl BinWriter {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(cap),
+            inner: CommonBinWriter::with_capacity(cap),
         }
     }
 
     fn into_vec(self) -> Vec<u8> {
-        self.buf
+        self.inner.into_vec()
     }
 
     #[inline]
     fn put_bytes(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        self.inner.put_bytes(bytes);
     }
 
     #[inline]
     fn put_u8(&mut self, v: u8) {
-        self.buf.push(v);
+        self.inner.put_u8(v);
     }
 
     #[inline]
     fn put_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.inner.put_u16(v);
     }
 
     #[inline]
     fn put_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.inner.put_u32(v);
     }
 
     #[inline]
     fn put_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.inner.put_u64(v);
     }
 
     #[inline]
@@ -95,9 +96,9 @@ impl BinWriter {
         if s.len() > MAX_KEY_LEN {
             return Err(WireError::InvalidField(field));
         }
-        self.put_u32(s.len() as u32);
-        self.buf.extend_from_slice(s.as_bytes());
-        Ok(())
+        self.inner
+            .put_str_u32(s)
+            .map_err(|_| WireError::InvalidField(field))
     }
 
     fn put_len(&mut self, field: &'static str, len: usize) -> Result<(), WireError> {
@@ -111,46 +112,42 @@ impl BinWriter {
 }
 
 struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    inner: CommonBinReader<'a>,
 }
 
 impl<'a> BinReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            inner: CommonBinReader::new(buf),
+        }
     }
 
     #[inline]
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+    fn map_err(&self, field: &'static str, err: BinError) -> WireError {
+        match err {
+            BinError::UnexpectedEof { needed, remaining } => WireError::BufferTooShort {
+                expected: self.inner.position().saturating_add(needed),
+                actual: self.inner.position().saturating_add(remaining),
+            },
+            BinError::TrailingBytes(n) => WireError::TrailingBytes(n),
+            BinError::LengthExceeded { .. } | BinError::InvalidBool(_) | BinError::InvalidUtf8 => {
+                WireError::InvalidField(field)
+            }
+        }
     }
 
-    fn finish(&self) -> Result<(), WireError> {
-        if self.pos != self.buf.len() {
-            return Err(WireError::TrailingBytes(self.buf.len() - self.pos));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(WireError::InvalidField("wire cursor overflow"))?;
-        if end > self.buf.len() {
-            return Err(WireError::BufferTooShort {
-                expected: end,
-                actual: self.buf.len(),
-            });
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+    fn finish(self) -> Result<(), WireError> {
+        self.inner.finish_exact().map_err(|err| match err {
+            BinError::TrailingBytes(n) => WireError::TrailingBytes(n),
+            _ => WireError::InvalidField("trailing bytes"),
+        })
     }
 
     fn get_magic(&mut self, expected: [u8; 4]) -> Result<(), WireError> {
-        let raw: [u8; 4] = self.take(4)?.try_into().expect("4 bytes");
+        let raw = self
+            .inner
+            .get_exact::<4>()
+            .map_err(|e| self.map_err("magic", e))?;
         if raw != expected {
             return Err(WireError::InvalidMagic(raw));
         }
@@ -159,28 +156,22 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     fn get_u8(&mut self) -> Result<u8, WireError> {
-        Ok(self.take(1)?[0])
+        self.inner.get_u8().map_err(|e| self.map_err("u8", e))
     }
 
     #[inline]
     fn get_u16(&mut self) -> Result<u16, WireError> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("2 bytes"),
-        ))
+        self.inner.get_u16().map_err(|e| self.map_err("u16", e))
     }
 
     #[inline]
     fn get_u32(&mut self) -> Result<u32, WireError> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
-        ))
+        self.inner.get_u32().map_err(|e| self.map_err("u32", e))
     }
 
     #[inline]
     fn get_u64(&mut self) -> Result<u64, WireError> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
-        ))
+        self.inner.get_u64().map_err(|e| self.map_err("u64", e))
     }
 
     fn get_opt_u64(&mut self, field: &'static str) -> Result<Option<u64>, WireError> {
@@ -195,14 +186,10 @@ impl<'a> BinReader<'a> {
     }
 
     fn get_string(&mut self, field: &'static str) -> Result<String, WireError> {
-        let len = self.get_u32()? as usize;
-        if len > MAX_KEY_LEN {
-            return Err(WireError::InvalidField(field));
-        }
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw)
+        self.inner
+            .get_str_u32(MAX_KEY_LEN)
             .map(str::to_owned)
-            .map_err(|_| WireError::InvalidField(field))
+            .map_err(|e| self.map_err(field, e))
     }
 
     fn get_len(&mut self, field: &'static str, min_item_bytes: usize) -> Result<usize, WireError> {
@@ -213,10 +200,10 @@ impl<'a> BinReader<'a> {
         let min_bytes = len
             .checked_mul(min_item_bytes)
             .ok_or(WireError::InvalidField(field))?;
-        if min_bytes > self.remaining() {
+        if min_bytes > self.inner.remaining() {
             return Err(WireError::BufferTooShort {
-                expected: self.pos.saturating_add(min_bytes),
-                actual: self.buf.len(),
+                expected: self.inner.position().saturating_add(min_bytes),
+                actual: self.inner.position().saturating_add(self.inner.remaining()),
             });
         }
         Ok(len)

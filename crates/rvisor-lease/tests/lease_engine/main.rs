@@ -6,11 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rvisor_lease::{
-    AcquireOutcome, CODEC_VERSION, COMMAND_MAGIC, Clock, FencingToken, JobId, LeaderTerm,
-    LeaseCheckError, LeaseCheckOk, LeaseCommand, LeaseConfig, LeaseEngine, LeaseError, LeaseEvent,
-    LeaseGrant, LeaseMode, MAX_KEY_LEN, ManualClock, RevokeReason, SNAPSHOT_MAGIC, SystemClock,
-    VolumeLeaseAdapter, VolumeResourceKey, WireError, decode_command, decode_snapshot,
-    encode_command, encode_snapshot, is_supported_codec_version,
+    AcquireOutcome, CODEC_VERSION, COMMAND_MAGIC, Clock, FencingToken, LeaderTerm, LeaseCheckError,
+    LeaseCheckOk, LeaseCommand, LeaseConfig, LeaseEngine, LeaseError, LeaseEvent, LeaseGrant,
+    LeaseMode, MAX_KEY_LEN, ManualClock, RevokeReason, SNAPSHOT_MAGIC, SystemClock, WireError,
+    decode_command, decode_snapshot, encode_command, encode_snapshot, is_supported_codec_version,
 };
 
 fn cfg_default() -> LeaseConfig {

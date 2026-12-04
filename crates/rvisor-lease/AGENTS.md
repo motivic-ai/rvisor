@@ -5,27 +5,27 @@ Owned by the `data` swath.
 ## Purpose
 
 Generalized, deterministic distributed lease, lock (`Lock`), reentrant lock (`RLock`), read-write
-lock (`RWLock`), monotonic fencing-token, and recall state machine shared across `rvisor-infra-data`,
-`rvisor-infra-volume`, and `rvisor-warden-data`.
+lock (`RWLock`), monotonic fencing-token, and recall state machine shared across `rvisor-infra-data`
+and `rvisor-warden-data`.
 
 ## Module Layout
 
-- `src/engine.rs` — `LeaseEngine`: pure state machine driven exclusively by explicit `now_ms: u64`
+- `src/engine/` — `LeaseEngine`: pure state machine driven exclusively by explicit `now_ms: u64`
   timestamps and `LeaseCommand` values (no internal wall clock or I/O), safe to embed directly in
   WAL / Raft replicated state machines.
 - `src/types.rs` — core domain types (`FencingToken`, `LeaseMode`, `LeaseConfig`, `LeaseGrant`,
   `LeaseCommand`, `AcquireOutcome`, `ReleaseOutcome`, `RecallNotice`, `RecallState`, `LeaseError`).
 - `src/codec.rs` — versioned, bounded, little-endian binary codec for `LeaseCommand`
-  (`COMMAND_MAGIC`) and canonical `LeaseEngine` snapshots (`SNAPSHOT_MAGIC`).
-- `src/clock.rs` — injectable `Clock` trait, `SystemClock`, and deterministic `ManualClock`.
-- `src/volume.rs` — `VolumeLeaseAdapter` mapping `(volume_id, inode)` and `JobId` keys onto
-  `LeaseEngine` without duplicating recall, pause, or leader-grace logic.
-- `src/hash.rs` — fast non-cryptographic hasher for internal maps.
+  (`COMMAND_MAGIC`) and canonical `LeaseEngine` snapshots (`SNAPSHOT_MAGIC`), backed by
+  `rvisor_common::bin::{BinWriter, BinReader}`.
+- `src/lib.rs` (`pub mod clock`) — re-exports `Clock`, `SystemClock`, and deterministic
+  `ManualClock` from `rvisor-common::clock`.
+- `src/hash.rs` + `src/hash_test.rs` — fast non-cryptographic hasher for internal maps.
 
 ## Core Invariants
 
-- `#![forbid(unsafe_code)]` enforced at the crate root; minimal dependency footprint (only
-  `rvisor-protocol`).
+- `#![forbid(unsafe_code)]` enforced at the crate root; minimal dependency footprint
+  (`rvisor-common` and `rvisor-protocol`).
 - **Determinism:** `LeaseEngine` never reads wall-clock time; every transition takes explicit
   `now_ms: u64` so WAL and Raft replicas converge identically.
 - **Monotonic fencing:** `FencingToken` is strictly monotonic per key and preserved across restarts
