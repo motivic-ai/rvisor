@@ -65,10 +65,34 @@ impl Drop for Reaped {
     }
 }
 
+fn test_hooks_target_dir() -> PathBuf {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            // Test executable lives at `<target_dir>/<profile>/deps/<bin>` (or
+            // `<target_dir>/<triple>/<profile>/deps/<bin>`). Stepping above
+            // `<profile>/deps` keeps the isolated build inside the active target tree.
+            let exe = std::env::current_exe().ok()?;
+            let deps = exe.parent()?;
+            if deps.file_name() == Some(std::ffi::OsStr::new("deps")) {
+                deps.parent()?.parent().map(Path::to_path_buf)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    base.join("gpu-checkpoint-test-hooks")
+}
+
 fn callee_binary() -> &'static Path {
     CALLEE_BIN
         .get_or_init(|| {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            // Build the `test-hooks` binary into a dedicated target directory so
+            // multi-package / workspace `cargo test` runs never overwrite the
+            // production `target/<profile>/rvisor-gpu-checkpoint` binary.
+            let target_dir = test_hooks_target_dir();
             let mut build = Command::new(cargo);
             build
                 .args([
@@ -82,6 +106,8 @@ fn callee_binary() -> &'static Path {
                     "rvisor-gpu-checkpoint",
                     "--message-format=json",
                 ])
+                .arg("--target-dir")
+                .arg(&target_dir)
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
