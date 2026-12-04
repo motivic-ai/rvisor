@@ -6,6 +6,9 @@
 //! Zero `#[ignore]` attributes, zero proc-macros, zero `rcgen` (pure-Rust X.509 v3 DER certs
 //! signed via `ring`), ephemeral `127.0.0.1:0` sockets only, and strict bounded timeouts.
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -1898,16 +1901,8 @@ fn service_router_e2e_remote_tls13_signer_zero_local_private_key() {
 
 #[test]
 fn service_router_cli_subcommand_smoke() {
-    let tmp = std::env::temp_dir().join(format!(
-        "rvisor-edge-sr-smoke-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp).expect("create temp dir");
-    let tok_file = tmp.join("bearer.token");
+    let tmp = temp_dir::TempDir::new();
+    let tok_file = tmp.0.join("bearer.token");
     std::fs::write(&tok_file, "smoke-tok").expect("write bearer token");
     let tok_path = tok_file.to_string_lossy().into_owned();
     let args: Vec<String> = vec![
@@ -1931,9 +1926,7 @@ fn service_router_cli_subcommand_smoke() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let res = rvisor_infra_edge::run_cli(&args);
-    let _ = std::fs::remove_dir_all(&tmp);
-    res.expect("service-router CLI smoke must succeed");
+    rvisor_infra_edge::run_cli(&args).expect("service-router CLI smoke must succeed");
 }
 
 // ===========================================================================

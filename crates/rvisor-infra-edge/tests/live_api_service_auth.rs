@@ -9,15 +9,20 @@
 //! Shared-machine isolation: `127.0.0.1:0` only, a unique temp dir per run, and the spawned
 //! API process is killed and reaped by an RAII guard.
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use temp_dir::TempDir;
 
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -40,27 +45,6 @@ const WEB_HOST: &str = "web.apps.rvisor.local";
 const SHOP_HOST: &str = "shop.tenant-ten.example";
 const MAX_AGE: Duration = Duration::from_millis(5_000);
 const POLL: Duration = Duration::from_millis(500);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-edge-svc-auth-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Option<Child>);
 
