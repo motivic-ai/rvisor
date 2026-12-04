@@ -2,12 +2,9 @@
 
 //! `runtime: bare` on the create route: admin key only, fail closed for everyone else.
 
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hash_index};
@@ -869,25 +866,11 @@ fn vivid_aliases_and_ingress_refused_for_tenant_and_admin() {
     }
 }
 
-struct TestTempDir(PathBuf);
-
-impl TestTempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-api-vivid-img-{label}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn test_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-vivid-img-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
@@ -908,8 +891,8 @@ fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
     );
     assert_eq!(status, 201, "{body}");
 
-    let tmp = TestTempDir::new("admission");
-    let store = Arc::new(LocalDirStore::open(&tmp.0).expect("open blob store"));
+    let tmp = test_temp_dir("admission");
+    let store = Arc::new(LocalDirStore::open(tmp.path()).expect("open blob store"));
     let img_a_bytes = b"vivid-image-a";
     let img_b_bytes = b"vivid-image-b";
     let img_a = hash_index(img_a_bytes);

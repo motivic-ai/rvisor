@@ -6,10 +6,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,22 +23,11 @@ use rvisor_infra_api::{
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{JobId, LeaderTerm};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -182,7 +170,7 @@ struct Stack {
     log: SharedShardLog,
     store: Arc<LocalDirStore>,
     image: BlobId,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Stack {
@@ -200,8 +188,8 @@ impl Stack {
         tenants: Option<TenantRegistry>,
         spec_backend: Option<Arc<dyn BlobStore>>,
     ) -> Self {
-        let dir = TempDir::new("rvisor-api-inline-spec");
-        let store = Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open blob dir"));
+        let dir = temp_dir("rvisor-api-inline-spec");
+        let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open blob dir"));
         let (image, _) = store.put_data(b"\x7fELF not really").expect("put image");
         let (missing, _) = rvisor_blob::MemoryStore::new()
             .put_data(b"never stored here")
@@ -844,8 +832,8 @@ impl BlobStore for ReadOnlyStore {
 #[test]
 fn a_store_failure_is_a_503_and_releases_the_quota() {
     let (tenants, key) = tenant_registry(TierQuota::new(1, 100, 1 << 20));
-    let dir = TempDir::new("rvisor-api-inline-ro");
-    let real = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+    let dir = temp_dir("rvisor-api-inline-ro");
+    let real = Arc::new(LocalDirStore::open(dir.path()).unwrap());
     let stack = Stack::build(
         true,
         Some("admin-key"),
@@ -917,14 +905,14 @@ fn wait_for_addr_file(path: &Path) -> SocketAddr {
 
 #[test]
 fn cli_blob_dir_and_image_alias() {
-    let dir = TempDir::new("rvisor-api-inline-cli");
-    let blobs = dir.0.join("blobs");
+    let dir = temp_dir("rvisor-api-inline-cli");
+    let blobs = dir.path().join("blobs");
     let store = LocalDirStore::open(&blobs).unwrap();
     let (image, _) = store.put_data(b"image bytes").unwrap();
-    let addr_file = dir.0.join("api.addr");
+    let addr_file = dir.path().join("api.addr");
     let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
         .args(["--listen", "127.0.0.1:0", "--state-dir"])
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .arg("--addr-file")
         .arg(&addr_file)
         .arg("--blob-dir")
@@ -952,7 +940,7 @@ fn cli_blob_dir_and_image_alias() {
 
     let refused = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
         .args(["--listen", "127.0.0.1:0", "--state-dir"])
-        .arg(dir.0.join("state2"))
+        .arg(dir.path().join("state2"))
         .arg("--image-alias")
         .arg(format!("ubuntu={}", hex(&image.to_bytes())))
         .stdin(Stdio::null())

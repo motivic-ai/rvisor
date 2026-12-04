@@ -9,28 +9,16 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -101,9 +89,9 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16,
 
 #[test]
 fn n2_create_idempotent_retry_and_terminate_routing() {
-    let tmp = TempDir::new("rvisor-n2");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("rvisor-n2");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("api.addr");
     fs::create_dir_all(&state_dir).unwrap();
 
     // Ephemeral placeholder scheduler endpoint for API startup.

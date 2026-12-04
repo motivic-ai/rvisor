@@ -8,7 +8,7 @@
 //! ```
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -27,9 +27,8 @@ use rvisor_infra_api::{
 };
 use rvisor_infra_log::{LogMtlsConnector, ShardLog, SharedShardLog};
 use rvisor_infra_membership::MembershipMtlsConnector;
-use rvisor_infra_svid::{
-    PemSvidReloader, SvidId, SvidPemPaths, SvidRoleKind, load_svid_from_pem_files,
-};
+use rvisor_infra_svid::service::ServicePemBootstrap;
+use rvisor_infra_svid::{PemSvidReloader, SvidId, SvidPemPaths, SvidRoleKind};
 use rvisor_protocol::{BINARY_VERSION_TAG, LeaderTerm, ShardId};
 
 const SCHEDULER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -571,19 +570,20 @@ fn load_and_build_mtls(tls: &TlsCliArgs) -> Result<ApiMtlsRuntime, String> {
         &tls.trust_bundle_path,
         &tls.trust_domain,
     );
-    let loaded = load_svid_from_pem_files(&paths)
+    let pem = ServicePemBootstrap::load_from_paths(paths, &tls.trust_domain, &tls.region)
         .map_err(|e| format!("failed to load mTLS SVID PEM files: {e}"))?;
-    validate_api_svid_identity(&loaded.svid_id, &tls.region)?;
+    validate_api_svid_identity(&pem.local_svid, &tls.region)?;
 
     let expected_region = tls.region.clone();
-    let reloader = PemSvidReloader::from_loaded(paths, &loaded)
+    let reloader = pem
+        .reloader()
         .with_expected_role(SvidRoleKind::Api)
         .with_validator(move |leaf, _bundle| {
             validate_api_svid_identity(&leaf.svid_id, &expected_region)
         });
 
-    let resolver = Arc::clone(reloader.resolver());
-    let trust_bundle = reloader.trust_bundle().clone();
+    let resolver = pem.resolver;
+    let trust_bundle = pem.trust_bundle;
 
     let log_connector = Arc::new(
         LogMtlsConnector::from_rotating_stores(
@@ -775,24 +775,7 @@ fn write_addr_file_atomic(path: &Path, addr: SocketAddr) -> io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("api.addr");
-    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
-
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        writeln!(f, "{addr}")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    rvisor_common::fs::write_addr_file(path, addr)
 }
 
 fn main() {

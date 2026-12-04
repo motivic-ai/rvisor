@@ -39,7 +39,6 @@ use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -103,29 +102,11 @@ const BENCH_SIGNER_TOKEN: &str = "bench-ingress-signer-token-v1-a9f3c7e1";
 // RAII Isolation Guards & Statistics Helpers
 // ============================================================================
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-api-bench-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create benchmark temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-bench-{label}-"))
+        .tempdir()
+        .expect("create benchmark temp dir")
 }
 
 /// RAII harness owning an `ApiServer`, its backing `LogServer` shards, and temp WAL dir.
@@ -136,34 +117,22 @@ struct BenchIngestCluster {
     api: ApiServer,
     shard_servers: Vec<LogServer>,
     shard_logs: Vec<SharedShardLog>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: tempfile::TempDir,
     raw_key: String,
     bearer_header: String,
 }
 
 impl BenchIngestCluster {
     fn start(label: &str, shard_count: u16, batch_window: Duration) -> Self {
-        Self::start_inner(
-            TempDirGuard::new(label),
-            shard_count,
-            batch_window,
-            false,
-            None,
-        )
+        Self::start_inner(temp_dir(label), shard_count, batch_window, false, None)
     }
 
     fn start_with_rpc(label: &str, shard_count: u16, batch_window: Duration) -> Self {
-        Self::start_inner(
-            TempDirGuard::new(label),
-            shard_count,
-            batch_window,
-            true,
-            None,
-        )
+        Self::start_inner(temp_dir(label), shard_count, batch_window, true, None)
     }
 
     fn start_inner(
-        temp_dir: TempDirGuard,
+        temp_dir: tempfile::TempDir,
         shard_count: u16,
         batch_window: Duration,
         enable_rpc: bool,
@@ -1780,7 +1749,7 @@ fn run_arm7_inline_spec() {
     const WARMUP: usize = 200;
     const CREATES: usize = 2_000;
     println!("\n## Arm 7: inline image/argv/env/tty vs spec_digest (1 shard, c=1, keep-alive)");
-    let temp_dir = TempDirGuard::new("inline-spec");
+    let temp_dir = temp_dir("inline-spec");
     let store = Arc::new(LocalDirStore::open(temp_dir.path().join("blobs")).expect("blob dir"));
     let (image, _) = store.put_data(b"bench image").expect("put image");
     let specs = SpecStore::new(store)

@@ -5,10 +5,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,22 +29,11 @@ use rvisor_protocol::{JobId, LeaderTerm, TenantId};
 const ADMIN: &str = "Bearer svc-admin";
 const SIGNER: &str = "Bearer svc-signer";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -383,11 +371,11 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
 
 #[test]
 fn standalone_binary_signs_out_of_the_box() {
-    let dir = TempDir::new("rvisor-api-svc-sign");
-    let addr_file = dir.0.join("addr");
+    let dir = temp_dir("rvisor-api-svc-sign");
+    let addr_file = dir.path().join("addr");
     let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
         .args(["--listen", "127.0.0.1:0", "--state-dir"])
-        .arg(&dir.0)
+        .arg(dir.path())
         .arg("--addr-file")
         .arg(&addr_file)
         .args([

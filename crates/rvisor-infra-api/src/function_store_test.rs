@@ -398,26 +398,11 @@ fn seam_exhausted_cas_retries_returns_conflict() {
     assert!(matches!(err, FunctionPoolError::Conflict(_)));
 }
 
-struct TempDirGuard(std::path::PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-fn-store-test-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-fn-store-test-{label}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn start_test_data_server(
@@ -453,9 +438,9 @@ fn start_test_data_server(
 
 #[test]
 fn data_backing_persists_shares_and_survives_store_restart() {
-    let dir = TempDirGuard::new("data-share");
+    let dir = temp_dir("data-share");
     let (handle, addr) = start_test_data_server(
-        &dir.0,
+        dir.path(),
         rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
     );
 
@@ -499,8 +484,8 @@ fn data_backing_persists_shares_and_survives_store_restart() {
 #[cfg(unix)]
 #[test]
 fn data_backing_starts_degraded_when_down_and_recovers() {
-    let dir = TempDirGuard::new("data-down");
-    let sock_path = dir.0.join("data.sock");
+    let dir = temp_dir("data-down");
+    let sock_path = dir.path().join("data.sock");
     let addr_spec = format!("unix://{}", sock_path.display());
 
     // Start store before the data service exists.
@@ -515,8 +500,10 @@ fn data_backing_starts_degraded_when_down_and_recovers() {
     ));
 
     // Bring data service up on the socket; poll recovers and mutations succeed.
-    let (handle, _) =
-        start_test_data_server(&dir.0, rvisor_infra_data::ListenEndpoint::Unix(sock_path));
+    let (handle, _) = start_test_data_server(
+        dir.path(),
+        rvisor_infra_data::ListenEndpoint::Unix(sock_path),
+    );
     assert!(store.poll_now());
     assert!(store.stale_cache_age_ms().is_none());
     let created = store.create(rec).unwrap();
@@ -527,9 +514,9 @@ fn data_backing_starts_degraded_when_down_and_recovers() {
 
 #[test]
 fn load_all_handles_over_twenty_max_size_entries_through_real_data_server() {
-    let dir = TempDirGuard::new("max-batch");
+    let dir = temp_dir("max-batch");
     let (handle, addr) = start_test_data_server(
-        &dir.0,
+        dir.path(),
         rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
     );
     let backing = DataFunctionBacking::new(vec![addr]);
@@ -621,9 +608,9 @@ fn load_all_handles_over_twenty_max_size_entries_through_real_data_server() {
 
 #[test]
 fn api_start_fails_on_version_1_entry_in_data_store() {
-    let dir = TempDirGuard::new("start-v1");
+    let dir = temp_dir("start-v1");
     let (handle, addr) = start_test_data_server(
-        &dir.0,
+        dir.path(),
         rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
     );
     let backing = DataFunctionBacking::new(vec![addr.clone()]);

@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,22 +48,11 @@ use rvisor_protocol::{
     TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -2353,8 +2342,8 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
 
 #[test]
 fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
-    let tmp = TempDir::new("rvisor-m5-cli-shards");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("rvisor-m5-cli-shards");
+    let addr_file = tmp.path().join("api.addr");
     let (_logs, servers, _cfg) = start_three_shards(None);
 
     let _child = ChildGuard::spawn(
@@ -4572,9 +4561,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     );
 
     // 4. Standalone CLI `--ingress-signer-token` flag smoke verification.
-    let tmp = TempDir::new("api-cli-signer-tok");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("api-cli-signer-tok");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("api.addr");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"));
     cmd.args([
         "--listen",

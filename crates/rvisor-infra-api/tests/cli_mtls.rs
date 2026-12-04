@@ -36,26 +36,11 @@ use rvisor_protocol::{
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-east-1";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -426,7 +411,7 @@ fn start_mtls_log(
 #[cfg(unix)]
 #[test]
 fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
-    let dir = TempDir::new("rvisor-api-cli-mtls-e2e");
+    let dir = temp_dir("rvisor-api-cli-mtls-e2e");
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
 
@@ -684,7 +669,7 @@ fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
 
 #[test]
 fn cli_mtls_fail_closed_negative_cases() {
-    let dir = TempDir::new("rvisor-api-cli-mtls-neg");
+    let dir = temp_dir("rvisor-api-cli-mtls-neg");
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
 
@@ -800,7 +785,7 @@ fn cli_mtls_fail_closed_negative_cases() {
 #[cfg(unix)]
 #[test]
 fn cli_rpc_tls_is_independent_from_svid_mtls() {
-    let dir = TempDir::new("rvisor-api-rpc-tls-indep");
+    let dir = temp_dir("rvisor-api-rpc-tls-indep");
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
     let edge_leaf = issue_leaf(&auth, &SvidRole::api(REGION, "rpc-edge"), now);

@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
@@ -25,6 +26,7 @@ signal-hook = { workspace = true }
 [dev-dependencies]
 flate2 = { workspace = true }
 rvisor-infra-scheduler = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "api_perf"

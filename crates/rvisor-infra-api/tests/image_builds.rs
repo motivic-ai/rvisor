@@ -30,25 +30,11 @@ use rvisor_protocol::{
     PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-api-imgbuild-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-imgbuild-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[derive(Debug)]
@@ -331,7 +317,7 @@ fn gzip_stored(raw: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 struct TestStack {
-    _blobs_dir: TempDir,
+    _blobs_dir: tempfile::TempDir,
     store: Arc<LocalDirStore>,
     log: SharedShardLog,
     server: ApiServer,
@@ -341,8 +327,8 @@ struct TestStack {
 
 impl TestStack {
     fn new(configure: impl FnOnce(ApiConfig, Arc<LocalDirStore>, BlobId) -> ApiConfig) -> Self {
-        let blobs_dir = TempDir::new("blobs");
-        let store = Arc::new(LocalDirStore::open(&blobs_dir.0).expect("open LocalDirStore"));
+        let blobs_dir = temp_dir("blobs");
+        let store = Arc::new(LocalDirStore::open(blobs_dir.path()).expect("open LocalDirStore"));
         let (base_image, _) = store.put_data(b"base image payload").expect("put base");
         let missing_alias_image = hash_data(b"never stored alias target");
 
@@ -2384,15 +2370,15 @@ mod real_e2e {
     fn end_to_end_real_scheduler_and_worker_builds_and_caches() {
         let (sched_bin, worker_bin) = ensure_sibling_bins();
 
-        let tmp = TempDir::new("e2e-real");
-        let sched_dir = tmp.0.join("sched");
-        let blob_dir = tmp.0.join("blobs");
-        let journal_dir = tmp.0.join("journal");
+        let tmp = temp_dir("e2e-real");
+        let sched_dir = tmp.path().join("sched");
+        let blob_dir = tmp.path().join("blobs");
+        let journal_dir = tmp.path().join("journal");
         fs::create_dir_all(&sched_dir).expect("mkdir sched");
         fs::create_dir_all(&blob_dir).expect("mkdir blobs");
         fs::create_dir_all(&journal_dir).expect("mkdir journal");
 
-        let sched_addr_file = tmp.0.join("sched.addr");
+        let sched_addr_file = tmp.path().join("sched.addr");
         let _scheduler = ChildGuard::spawn(
             Command::new(&sched_bin)
                 .args(["--listen", "127.0.0.1:0", "--lease-duration-ms", "60000"])
@@ -2412,7 +2398,7 @@ mod real_e2e {
                 .arg("--journal-dir")
                 .arg(&journal_dir)
                 .arg("--warden-bin")
-                .arg(tmp.0.join("no-warden")),
+                .arg(tmp.path().join("no-warden")),
         );
 
         let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open blob store"));

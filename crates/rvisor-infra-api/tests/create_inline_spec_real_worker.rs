@@ -12,7 +12,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,25 +23,11 @@ const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
     "x86_64-linux-musl"
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-api-inline-real-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-inline-real-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// SIGTERM the exact PID (the worker reaps its wardens on it), SIGKILL after a bounded wait.
@@ -165,8 +150,8 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
     let Some((bin_dir, spinloop)) = real_parts() else {
         return;
     };
-    let dir = TempDir::new("e2e");
-    let blobs = dir.0.join("blobs");
+    let dir = temp_dir("e2e");
+    let blobs = dir.path().join("blobs");
     let (image, _) = LocalDirStore::open(&blobs)
         .unwrap()
         .put_data(&spinloop)
@@ -177,18 +162,18 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
         .map(|b| format!("{b:02x}"))
         .collect();
 
-    let sched_addr_file = dir.0.join("sched.addr");
+    let sched_addr_file = dir.path().join("sched.addr");
     let _sched = spawn(
         Command::new(bin_dir.join("rvisor-infra-scheduler"))
             .args(["--listen", "127.0.0.1:0", "--state-dir"])
-            .arg(dir.0.join("sched"))
+            .arg(dir.path().join("sched"))
             .arg("--addr-file")
             .arg(&sched_addr_file)
             .args(["--lease-duration-ms", "300000"]),
     );
     let sched = wait_for_addr_file(&sched_addr_file).to_string();
 
-    let api_addr_file = dir.0.join("api.addr");
+    let api_addr_file = dir.path().join("api.addr");
     let _api = spawn(
         Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
             .args([
@@ -198,7 +183,7 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
                 &sched,
                 "--state-dir",
             ])
-            .arg(dir.0.join("api"))
+            .arg(dir.path().join("api"))
             .arg("--addr-file")
             .arg(&api_addr_file)
             .arg("--blob-dir")
@@ -219,7 +204,7 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
             ])
             .arg(&blobs)
             .arg("--journal-dir")
-            .arg(dir.0.join("journal"))
+            .arg(dir.path().join("journal"))
             .arg("--warden-bin")
             .arg(bin_dir.join("rvisor-warden")),
     );

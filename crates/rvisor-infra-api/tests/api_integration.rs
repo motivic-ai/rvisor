@@ -13,9 +13,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,22 +29,11 @@ use rvisor_protocol::{
     TerminateStatus, WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -265,8 +254,8 @@ impl Drop for MockWorker {
 
 #[test]
 fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
-    let tmp = TempDir::new("rvisor-api-remote-create");
-    let shard = ShardLog::open(&tmp.0, 0, LeaderTerm(3)).expect("open shard log");
+    let tmp = temp_dir("rvisor-api-remote-create");
+    let shard = ShardLog::open(tmp.path(), 0, LeaderTerm(3)).expect("open shard log");
     let shared_log = SharedShardLog::new(shard);
     let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log server");
 
@@ -583,8 +572,8 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
 
 #[test]
 fn direct_terminate_routing_exit_status_and_list_endpoints() {
-    let tmp = TempDir::new("rvisor-api-terminate");
-    let shard = ShardLog::open(&tmp.0, 0, LeaderTerm(5)).expect("open shard log");
+    let tmp = temp_dir("rvisor-api-terminate");
+    let shard = ShardLog::open(tmp.path(), 0, LeaderTerm(5)).expect("open shard log");
     let shared_log = SharedShardLog::new(shard);
     let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log server");
 
@@ -1077,8 +1066,8 @@ fn bearer_auth_and_cli_env_and_explicit_log_503() {
     assert_eq!(ok.status, 201, "body={}", ok.body);
 
     // 2. CLI binary honors RVISOR_API_KEY and --log (returns 503 when remote log is unreachable)
-    let tmp = TempDir::new("rvisor-api-cli-env");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("rvisor-api-cli-env");
+    let addr_file = tmp.path().join("api.addr");
     // Bind and immediately drop a TCP listener to obtain an unused ephemeral port.
     let dead_log_addr = {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1249,10 +1238,10 @@ fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
 
 #[test]
 fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_ready() {
-    let tmp = TempDir::new("rvisor-api-sched-probe");
-    let log_dir = tmp.0.join("log-state");
-    let api_dir = tmp.0.join("api-state");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("rvisor-api-sched-probe");
+    let log_dir = tmp.path().join("log-state");
+    let api_dir = tmp.path().join("api-state");
+    let addr_file = tmp.path().join("api.addr");
     fs::create_dir_all(&log_dir).unwrap();
     fs::create_dir_all(&api_dir).unwrap();
 
@@ -1621,9 +1610,9 @@ fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
     );
 
     // 5. CLI `--api-key ""` falls back to `RVISOR_API_KEY` env var
-    let tmp = TempDir::new("rvisor-api-empty-key-fallback");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("api.addr");
+    let tmp = temp_dir("rvisor-api-empty-key-fallback");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("api.addr");
     fs::create_dir_all(&state_dir).unwrap();
 
     let _child = ChildGuard::spawn(
@@ -1685,21 +1674,21 @@ fn expect_startup_refusal(cmd: &mut Command, needle: &str) {
 
 #[test]
 fn cli_refuses_non_loopback_listen_without_a_key() {
-    let tmp = TempDir::new("rvisor-api-open-refused");
+    let tmp = temp_dir("rvisor-api-open-refused");
     expect_startup_refusal(
         Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
             .args(["--listen", "0.0.0.0:0", "--state-dir"])
-            .arg(&tmp.0),
+            .arg(tmp.path()),
         "without an API key",
     );
 }
 
 #[test]
 fn cli_api_key_file_guards_a_non_loopback_listener() {
-    let tmp = TempDir::new("rvisor-api-key-file");
-    let key_file = tmp.0.join("api.key");
-    let addr_file = tmp.0.join("api.addr");
-    let state_dir = tmp.0.join("state");
+    let tmp = temp_dir("rvisor-api-key-file");
+    let key_file = tmp.path().join("api.key");
+    let addr_file = tmp.path().join("api.addr");
+    let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
     fs::write(&key_file, "file-key-123\n").unwrap();
     let _child = ChildGuard::spawn(
@@ -1739,11 +1728,11 @@ fn cli_api_key_file_guards_a_non_loopback_listener() {
 
 #[test]
 fn cli_guard_covers_rpc_listen_and_bad_key_files() {
-    let tmp = TempDir::new("rvisor-api-guard-cases");
+    let tmp = temp_dir("rvisor-api-guard-cases");
     let api = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"));
         cmd.args(["--listen", "127.0.0.1:0", "--state-dir"])
-            .arg(&tmp.0);
+            .arg(tmp.path());
         cmd
     };
     expect_startup_refusal(
@@ -1751,15 +1740,15 @@ fn cli_guard_covers_rpc_listen_and_bad_key_files() {
         "without an API key",
     );
 
-    let empty = tmp.0.join("empty.key");
+    let empty = tmp.path().join("empty.key");
     fs::write(&empty, "\n").unwrap();
     expect_startup_refusal(api().arg("--api-key-file").arg(&empty), "one key");
 
-    let two = tmp.0.join("two.key");
+    let two = tmp.path().join("two.key");
     fs::write(&two, "a b\n").unwrap();
     expect_startup_refusal(api().arg("--api-key-file").arg(&two), "one key");
 
-    let good = tmp.0.join("good.key");
+    let good = tmp.path().join("good.key");
     fs::write(&good, "good-key\n").unwrap();
     expect_startup_refusal(
         api().args(["--api-key", "k", "--api-key-file"]).arg(&good),

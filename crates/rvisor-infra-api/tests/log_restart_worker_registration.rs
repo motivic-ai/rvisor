@@ -7,11 +7,9 @@
 //! one telemetry interval (with margin for TCP reconnect), and a terminate issued through
 //! `ApiServer` reaches the running job on its worker.
 
-use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,22 +23,11 @@ use rvisor_protocol::{
     TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn send_worker_frame(
@@ -335,8 +322,8 @@ fn extract_json_str(body: &str, key: &str) -> Option<String> {
 fn wal_log_restart_under_live_scheduler_restores_idle_and_busy_workers_and_api_terminate() {
     const TELEMETRY_INTERVAL_MS: u32 = 250;
 
-    let tmp = TempDir::new("rvisor-2270-log-restart");
-    let wal_dir = tmp.0.join("wal");
+    let tmp = temp_dir("rvisor-2270-log-restart");
+    let wal_dir = tmp.path().join("wal");
 
     // 1. Start a WAL-backed LogServer on an ephemeral port.
     let log_1 = SharedShardLog::new(
