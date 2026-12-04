@@ -142,10 +142,12 @@ fn decode_stored_account(
 
 impl DictObject {
     /// Validate that every item in `items` is well-formed and that every existing live key
-    /// referenced by `items` holds a valid 16-byte [`QuotaAccountValue`], without mutating state.
+    /// referenced by `items` (not expired at `now_ms`) holds a valid 16-byte
+    /// [`QuotaAccountValue`], without mutating state.
     pub fn validate_debit_batch(
         &self,
         items: &[DictDebitItem],
+        now_ms: u64,
         spiller: &BlobSpiller,
     ) -> Result<(), DataError> {
         for item in items {
@@ -155,9 +157,11 @@ impl DictObject {
             return Ok(());
         }
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
         let entries = g.store.map();
         for item in items {
             if let Some(entry) = entries.get(&item.account_key)
+                && entry.is_live_at(eval_now)
                 && let Some(ref val) = entry.value
             {
                 let _ = decode_stored_account(val, spiller)?;
@@ -203,10 +207,12 @@ impl DictObject {
             });
         }
 
-        // Pre-validate every referenced existing value BEFORE mutating anything so the batch is
-        // atomic on invalid non-16-byte dict entries.
+        // Pre-validate every referenced existing live value BEFORE mutating anything so the batch
+        // is atomic on invalid non-16-byte dict entries. Ignore entries already expired at now_ms.
+        let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
         for item in items {
             if let Some(entry) = g.store.map().get(&item.account_key)
+                && entry.is_live_at(eval_now)
                 && let Some(ref val) = entry.value
             {
                 let _ = decode_stored_account(val, spiller)?;
@@ -215,6 +221,15 @@ impl DictObject {
 
         let mut outcomes = Vec::with_capacity(items.len());
         let mut batch_ver_hlc: Option<(u64, (u64, u32))> = None;
+
+        // Sweep expired entries deterministically before applying debits, bumping version lazily
+        // only when at least one entry is actually expired.
+        if g.retention.has_expiring_entries() && g.retention.count_expired_at(now_ms) > 0 {
+            let ver = g.bump_version();
+            let hlc = g.next_hlc(now_ms);
+            g.sweep_expired(now_ms, ver, hlc);
+            batch_ver_hlc = Some((ver, hlc));
+        }
 
         for item in items {
             // 1. Exact-once idempotency lookup for non-zero debit_id.
@@ -375,7 +390,7 @@ impl DictObject {
                 });
                 let encoded = QuotaAccountValue::new(new_balance, new_total).encode();
                 let sv = spiller.store_slice(&encoded)?;
-                g.put_internal(item.account_key.clone(), sv, ver, hlc);
+                g.put_internal(item.account_key.clone(), sv, ver, hlc, now_ms);
             }
 
             if item.debit_id != 0 && status == DictDebitStatus::Applied {
@@ -386,6 +401,10 @@ impl DictObject {
             }
 
             outcomes.push(outcome);
+        }
+
+        if batch_ver_hlc.is_some() {
+            self.finish_mutation(&g);
         }
 
         Ok(DictDebitResp {

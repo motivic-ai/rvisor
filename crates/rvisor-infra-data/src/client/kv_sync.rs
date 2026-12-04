@@ -1,9 +1,9 @@
 use crate::error::DataError;
 use crate::proto::{
-    BinReader, CounterCasResp, CounterDeltaSlot, DictCasResp, DictDeltaEntry, DictGetItem,
-    DictKeysResp, DictScanEntry, DictScanResp, DictTxWrite, FLAG_DURABLE, FLAG_STALE_OK,
-    FutureAwaitResp, FutureSubscribeResp, LockAcquireResp, LockCheckResp, LockMode, LockRenewResp,
-    Opcode,
+    BinReader, CounterCasResp, CounterDeltaSlot, DictCasResp, DictChangeEntry, DictChangesResp,
+    DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry, DictScanResp, DictTxWrite,
+    FLAG_DURABLE, FLAG_STALE_OK, FutureAwaitResp, FutureSubscribeResp, LockAcquireResp,
+    LockCheckResp, LockMode, LockRenewResp, Opcode,
 };
 
 use super::DataClient;
@@ -185,6 +185,52 @@ impl DataClient {
             done,
             dict_version,
             live_len,
+            entries,
+        })
+    }
+
+    pub fn dict_changes(
+        &mut self,
+        object_id: u64,
+        after_version: u64,
+        after_key: &[u8],
+        limit: u32,
+        wait_ms: u32,
+        stale_ok: bool,
+    ) -> Result<DictChangesResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u64(after_version);
+        self.req_buf.write_bytes(after_key);
+        self.req_buf.write_u32(limit);
+        self.req_buf.write_u32(wait_ms);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictChanges, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let epoch = r.read_u64()?;
+        let current_version = r.read_u64()?;
+        let reset_required = r.read_bool_u8("reset_required")?;
+        let done = r.read_bool_u8("done")?;
+        let count = r.read_checked_count(14)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = r.read_bytes_vec()?;
+            let version = r.read_u64()?;
+            let deleted = r.read_bool_u8("deleted")?;
+            let value = r.read_opt_bytes()?;
+            entries.push(DictChangeEntry {
+                key,
+                version,
+                deleted,
+                value,
+            });
+        }
+        r.finish()?;
+        Ok(DictChangesResp {
+            epoch,
+            current_version,
+            reset_required,
+            done,
             entries,
         })
     }

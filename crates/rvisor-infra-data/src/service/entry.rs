@@ -3,7 +3,7 @@ use super::*;
 pub(super) enum PrimitiveBody {
     Ring(RingObject),
     Queue(Box<QueueObject>),
-    Dict(DictObject),
+    Dict(Box<DictObject>),
     Counter(CounterObject),
     Lock(LockObject),
     Future(FutureObject),
@@ -192,7 +192,11 @@ impl ObjectEntry {
     pub(super) fn needs_local_tick(&self) -> bool {
         match &self.body {
             PrimitiveBody::Ring(r) => r.has_async_waiters_locked(),
-            PrimitiveBody::Dict(d) => d.has_scan_index_locked(),
+            PrimitiveBody::Dict(d) => {
+                d.has_scan_index_locked()
+                    || d.has_change_log_locked()
+                    || d.has_expiring_entries_locked()
+            }
             PrimitiveBody::Queue(_)
             | PrimitiveBody::Lock(_)
             | PrimitiveBody::Future(_)
@@ -220,7 +224,8 @@ impl ObjectEntry {
             }
             PrimitiveBody::Lock(l) => l.close_and_wake(),
             PrimitiveBody::Future(f) => f.close_and_wake(),
-            PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_) => {}
+            PrimitiveBody::Dict(d) => d.close_and_wake(),
+            PrimitiveBody::Counter(_) => {}
         }
     }
 
@@ -233,7 +238,8 @@ impl ObjectEntry {
             }
             PrimitiveBody::Lock(l) => l.wake_waiters(),
             PrimitiveBody::Future(f) => f.wake_waiters(),
-            PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_) => {}
+            PrimitiveBody::Dict(d) => d.wake_waiters(),
+            PrimitiveBody::Counter(_) => {}
         }
     }
 
@@ -331,9 +337,14 @@ pub(super) fn build_primitive_body(
                 req.capacity,
             ))))
         }
-        ObjectKind::Dict => Ok(PrimitiveBody::Dict(DictObject::new(
-            req.consistency,
-            region_id,
+        ObjectKind::Dict => Ok(PrimitiveBody::Dict(Box::new(
+            DictObject::new_with_retention(
+                req.consistency,
+                region_id,
+                (read_token as u64) | 1,
+                req.capacity,
+                req.ttl_ms,
+            ),
         ))),
         ObjectKind::Counter => Ok(PrimitiveBody::Counter(CounterObject::new(
             req.consistency,

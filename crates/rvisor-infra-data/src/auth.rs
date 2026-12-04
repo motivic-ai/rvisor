@@ -223,6 +223,7 @@ pub const fn grant_rule(opcode: Opcode) -> GrantRule {
         | Opcode::DictGet
         | Opcode::DictKeys
         | Opcode::DictScan
+        | Opcode::DictChanges
         | Opcode::DictLen
         | Opcode::CounterGet
         | Opcode::LockCheck
@@ -403,6 +404,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::DictGet
         | Opcode::DictKeys
         | Opcode::DictScan
+        | Opcode::DictChanges
         | Opcode::DictLen
         | Opcode::CounterGet
         | Opcode::LockCheck

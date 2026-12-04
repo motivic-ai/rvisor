@@ -468,7 +468,9 @@ impl DataService {
             (None, None)
         };
 
-        // Generate capability tokens for Futures (distinct non-zero 128-bit values).
+        // Generate capability tokens for Futures (distinct non-zero 128-bit values), and a
+        // replicated random epoch seed (`read_token`) for Dicts so leader and followers derive the
+        // exact same deterministic non-zero `epoch` via `WAL_CMD_CREATE_OBJECT`.
         let (read_token, write_token) = if let Some(toks) = remote_tokens {
             toks
         } else if req.kind == ObjectKind::Future {
@@ -478,6 +480,8 @@ impl DataService {
                 wt = generate_capability_token();
             }
             (rt, wt)
+        } else if req.kind == ObjectKind::Dict {
+            (u128::from((generate_capability_token() as u64) | 1), 0)
         } else {
             (0, 0)
         };
@@ -681,13 +685,18 @@ impl DataService {
         if is_remote_global {
             confirm_observation(ctx, true)?;
         }
+        let (resp_read_token, resp_write_token) = if entry.meta.kind == ObjectKind::Future {
+            (read_token, write_token)
+        } else {
+            (0, 0)
+        };
         let resp = CreateOrOpenResp {
             object_id: entry.meta.object_id,
             created,
             kind: entry.meta.kind,
             consistency: entry.meta.consistency,
-            read_token,
-            write_token,
+            read_token: resp_read_token,
+            write_token: resp_write_token,
         };
         Ok((entry, resp))
         })
@@ -1191,7 +1200,11 @@ impl DataService {
         for entry in &selected {
             self.wait_replicated_read_applies(entry, stale_ok)?;
             let count = match &entry.body {
-                PrimitiveBody::Dict(d) => d.len(),
+                PrimitiveBody::Dict(d) => {
+                    let eval_clock = (!follower_read)
+                        .then(|| *now_ms.get_or_insert_with(|| self.clock.now_unix_ms()));
+                    d.len_at(eval_clock)
+                }
                 PrimitiveBody::Queue(q) => {
                     let eval_clock = (!follower_read)
                         .then(|| *now_ms.get_or_insert_with(|| self.clock.now_unix_ms()));

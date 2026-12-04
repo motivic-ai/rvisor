@@ -277,7 +277,17 @@ fn ordinary_named_sync_keeps_the_create_and_merge_payloads() {
                 let mut req = named(kind, name);
                 req.home_region = DataServiceConfig::default().region_name;
                 let mut create = BinWriter::new();
-                encode_wal_create_object(&mut create, id, &req, 0, 0, None);
+                let expected_read_token = if kind == ObjectKind::Dict {
+                    let epoch = c
+                        .dict_changes(id, 0, b"", 0, 0, false)
+                        .expect("read dict epoch")
+                        .epoch;
+                    assert_ne!(epoch, 0);
+                    u128::from(epoch)
+                } else {
+                    0
+                };
+                encode_wal_create_object(&mut create, id, &req, expected_read_token, 0, None);
                 expected.push(create.into_vec());
             }
             let (_, cmd, rows) = delta(kind, value);

@@ -590,9 +590,15 @@ impl DataService {
                 self.handle_queue_peek(ctx, caller, flags, follower_read, &req_payload, out)
             }
 
-            Opcode::DictGet => {
-                self.handle_dict_get(ctx, caller, flags, stale_ok, &req_payload, out)
-            }
+            Opcode::DictGet => self.handle_dict_get(
+                ctx,
+                caller,
+                flags,
+                stale_ok,
+                follower_read,
+                &req_payload,
+                out,
+            ),
             Opcode::DictPut => {
                 self.handle_dict_put(ctx, caller, flags, durable_flag, &req_payload, out)
             }
@@ -602,18 +608,47 @@ impl DataService {
             Opcode::DictCas => {
                 self.handle_dict_cas(ctx, caller, flags, durable_flag, &req_payload, out)
             }
-            Opcode::DictKeys => {
-                self.handle_dict_keys(ctx, caller, flags, stale_ok, &req_payload, out)
-            }
-            Opcode::DictScan => {
-                self.handle_dict_scan(ctx, caller, flags, stale_ok, &req_payload, out)
-            }
+            Opcode::DictKeys => self.handle_dict_keys(
+                ctx,
+                caller,
+                flags,
+                stale_ok,
+                follower_read,
+                &req_payload,
+                out,
+            ),
+            Opcode::DictScan => self.handle_dict_scan(
+                ctx,
+                caller,
+                flags,
+                stale_ok,
+                follower_read,
+                &req_payload,
+                out,
+            ),
+            Opcode::DictChanges => self.handle_dict_changes(
+                ctx,
+                conn_id,
+                caller,
+                flags,
+                stale_ok,
+                follower_read,
+                stream_id,
+                &req_payload,
+                out,
+            ),
             Opcode::DictTx => {
                 self.handle_dict_tx(ctx, caller, flags, durable_flag, &req_payload, out)
             }
-            Opcode::DictLen => {
-                self.handle_dict_len(ctx, caller, flags, stale_ok, &req_payload, out)
-            }
+            Opcode::DictLen => self.handle_dict_len(
+                ctx,
+                caller,
+                flags,
+                stale_ok,
+                follower_read,
+                &req_payload,
+                out,
+            ),
             Opcode::DictClear => {
                 self.handle_dict_clear(ctx, caller, flags, durable_flag, &req_payload, out)
             }
@@ -835,6 +870,7 @@ pub(super) const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::DictGet
             | Opcode::DictKeys
             | Opcode::DictScan
+            | Opcode::DictChanges
             | Opcode::DictLen
             | Opcode::CounterGet
             | Opcode::LockCheck

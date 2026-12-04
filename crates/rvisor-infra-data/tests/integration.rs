@@ -4511,11 +4511,11 @@ fn queue_max_wait_rejects_v1_hello_old_snapshot_and_retired_wal_cmd() {
     );
     drop(raw_c);
 
-    // 2. Old-layout snapshots (v1..=v4) are refused with a clear error.
+    // 2. Old-layout and future-version snapshots (v1..=v5, v7) are refused with a clear error.
     let valid_snap = svc
         .encode_snapshot(1, rvisor_protocol::LeaderTerm(1))
-        .expect("encode v5");
-    for old_ver in [1u16, 2u16, 3u16, 4u16] {
+        .expect("encode v6");
+    for old_ver in [1u16, 2u16, 3u16, 4u16, 5u16, 7u16] {
         let mut tampered = valid_snap.clone();
         tampered[4..6].copy_from_slice(&old_ver.to_le_bytes());
         let body_len = tampered.len() - 4;

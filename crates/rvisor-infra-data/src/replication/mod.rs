@@ -74,6 +74,7 @@ pub const fn is_retryable_opcode(opcode: Opcode) -> bool {
             | Opcode::DictGet
             | Opcode::DictKeys
             | Opcode::DictScan
+            | Opcode::DictChanges
             | Opcode::DictLen
             | Opcode::CounterGet
             | Opcode::LockCheck
@@ -117,6 +118,13 @@ pub fn extract_wait_ms(opcode: Opcode, payload: &[u8]) -> u32 {
             let _object_id = r.read_u64()?;
             let _read_token = r.read_u128()?;
             let _subscriber_id = r.read_str_slice()?;
+            r.read_u32()
+        })(),
+        Opcode::DictChanges => (|| {
+            let _object_id = r.read_u64()?;
+            let _after_version = r.read_u64()?;
+            let _after_key = r.read_bytes_slice()?;
+            let _limit = r.read_u32()?;
             r.read_u32()
         })(),
         _ => Ok(0),

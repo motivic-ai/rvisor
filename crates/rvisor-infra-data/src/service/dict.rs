@@ -37,12 +37,14 @@ impl DataService {
         unseal(&ring, &aad, ciphertext)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_dict_get(
         &self,
         ctx: &mut RequestCtx,
         caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -88,9 +90,10 @@ impl DataService {
         }
 
         self.wait_replicated_read_applies(&entry, stale_ok)?;
+        let eval_now_ms = (!follower_read).then(|| self.clock.now_unix_ms());
         if entry.meta.encrypted {
             let max_frame = MAX_DATA_FRAME_LEN as usize;
-            let raw = dict.get_batch_raw(&keys);
+            let raw = dict.get_batch_raw(&keys, eval_now_ms);
             let start_len = out.len();
             out.write_u32(raw.len() as u32);
             for (k, item) in keys.iter().zip(raw) {
@@ -123,7 +126,7 @@ impl DataService {
             }
             return Ok(());
         }
-        dict.get_batch_into_writer(&keys, &self.spiller, out)
+        dict.get_batch_into_writer(&keys, eval_now_ms, &self.spiller, out)
     }
 
     pub(super) fn handle_dict_put(
@@ -232,6 +235,9 @@ impl DataService {
             ctx.observed = is_empty;
             res
         };
+        if dict.has_expiring_entries() {
+            self.reaper.register_local(&entry);
+        }
         out.write_u64(version);
         out.write_u32(written);
         Ok(())
@@ -364,7 +370,7 @@ impl DataService {
             if durable {
                 let mut gate = self.durable_gate(ctx, &entry)?;
                 entry.pending_applies.wait_empty(self)?;
-                let (cur_pt, cur_ver) = match dict.get_raw(&key) {
+                let (cur_pt, cur_ver) = match dict.get_raw(&key, Some(now_ms)) {
                     Some((ver, sv)) => {
                         let ct = self.spiller.resolve_to_vec(&sv)?;
                         (Some(self.unseal_dict_value(&entry, &key, &ct)?), ver)
@@ -453,7 +459,7 @@ impl DataService {
             if durable {
                 let mut gate = self.durable_gate(ctx, &entry)?;
                 entry.pending_applies.wait_empty(self)?;
-                match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
+                match dict.preview_cas(&key, expected.as_deref(), now_ms, &self.spiller)? {
                     DictCasPreview::Mismatch { version, current } => {
                         ctx.observed = true;
                         crate::proto::DictCasResp {
@@ -518,18 +524,23 @@ impl DataService {
             }
         };
 
+        if dict.has_expiring_entries() {
+            self.reaper.register_local(&entry);
+        }
         out.write_u8(u8::from(resp.swapped));
         out.write_u64(resp.version);
         out.write_opt_bytes(resp.current.as_deref());
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_dict_keys(
         &self,
         ctx: &mut RequestCtx,
         caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -551,7 +562,8 @@ impl DataService {
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
-        let resp = dict.keys(prefix, cursor, limit);
+        let eval_now_ms = (!follower_read).then(|| self.clock.now_unix_ms());
+        let resp = dict.keys(prefix, cursor, limit, eval_now_ms);
         out.write_u64(resp.next_cursor);
         out.write_u8(u8::from(resp.done));
         out.write_u64(resp.total_len);
@@ -562,12 +574,14 @@ impl DataService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_dict_scan(
         &self,
         ctx: &mut RequestCtx,
         caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -597,12 +611,14 @@ impl DataService {
         } else {
             preview_bytes
         };
+        let eval_now_ms = (!follower_read).then_some(now_ms);
         let res = dict.scan_into_writer(
             prefix,
             after_key,
             limit,
             effective_preview_bytes,
             now_ms,
+            eval_now_ms,
             &self.spiller,
             out,
         );
@@ -610,6 +626,92 @@ impl DataService {
             self.reaper.register_local(&entry);
         }
         res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_dict_changes(
+        &self,
+        ctx: &mut RequestCtx,
+        conn_id: u64,
+        caller: Caller<'_>,
+        flags: u16,
+        stale_ok: bool,
+        follower_read: bool,
+        stream_id: u64,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let after_version = r.read_u64()?;
+        let after_key = r.read_bytes_slice()?;
+        let limit = r.read_u32()?;
+        let wait_ms = r.read_u32()?;
+        r.finish()?;
+
+        let entry = self.lookup_object_kind(
+            ctx,
+            caller,
+            object_id,
+            ObjectKind::Dict,
+            Opcode::DictChanges,
+        )?;
+        if entry.is_remote_global(&self.cfg.region_name) && (entry.meta.encrypted || !stale_ok) {
+            let resp = self.forward_object_op(ctx, &entry, Opcode::DictChanges, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        self.wait_replicated_read_applies(&entry, stale_ok)?;
+        let PrimitiveBody::Dict(ref dict) = entry.body else {
+            unreachable!();
+        };
+        let guard = if wait_ms > 0 {
+            self.register_stream_cancel(conn_id, stream_id)
+        } else {
+            None
+        };
+        let cancel_ref = guard.as_ref().map(|g| g.flag.as_ref());
+        let now_ms = self.clock.now_unix_ms();
+        let eval_now_ms = (!follower_read).then_some(now_ms);
+        let res = if entry.meta.encrypted {
+            dict.changes_into_writer_with_unseal(
+                after_version,
+                after_key,
+                limit,
+                wait_ms,
+                now_ms,
+                eval_now_ms,
+                &self.spiller,
+                &self.shutdown,
+                cancel_ref,
+                |k, ct| self.unseal_dict_value(&entry, k, ct),
+                out,
+            )
+        } else {
+            dict.changes_into_writer(
+                after_version,
+                after_key,
+                limit,
+                wait_ms,
+                now_ms,
+                eval_now_ms,
+                &self.spiller,
+                &self.shutdown,
+                cancel_ref,
+                out,
+            )
+        };
+        if dict.has_change_log() {
+            self.reaper.register_local(&entry);
+        }
+        res?;
+        if wait_ms > 0
+            && let Err(err) = self.recheck_grant(caller)
+        {
+            out.clear();
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn handle_dict_tx(
@@ -735,7 +837,7 @@ impl DataService {
         let new_version = if durable {
             let mut gate = self.durable_gate(ctx, &entry)?;
             entry.pending_applies.wait_empty(self)?;
-            dict.validate_tx(&read_checks)?;
+            dict.validate_tx(&read_checks, now_ms)?;
             self.ensure_object_logged(ctx, &entry)?;
             let mut w = BinWriter::with_capacity(64 + prepared.len() * 32);
             w.write_u8(WAL_CMD_DICT_TX);
@@ -766,17 +868,22 @@ impl DataService {
             dict.tx_prepared_checked(self.mutation_check(caller), &read_checks, prepared, now_ms)?
         };
 
+        if dict.has_expiring_entries() {
+            self.reaper.register_local(&entry);
+        }
         out.write_u8(1);
         out.write_u64(new_version);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_dict_len(
         &self,
         ctx: &mut RequestCtx,
         caller: Caller<'_>,
         flags: u16,
         stale_ok: bool,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -795,7 +902,8 @@ impl DataService {
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
-        out.write_u64(dict.len());
+        let eval_now_ms = (!follower_read).then(|| self.clock.now_unix_ms());
+        out.write_u64(dict.len_at(eval_now_ms));
         Ok(())
     }
 

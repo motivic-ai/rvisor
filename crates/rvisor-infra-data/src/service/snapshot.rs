@@ -457,6 +457,7 @@ impl DataService {
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
         let mut by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher::new());
+        let mut new_local_reaper: ReaperMap = HashMap::with_hasher(FastBuildHasher::new());
         let mut new_leader_reaper: ReaperMap = HashMap::with_hasher(FastBuildHasher::new());
         let mut new_standalone_reaper = BTreeSet::new();
         let mut any_durable_default = false;
@@ -554,6 +555,12 @@ impl DataService {
             if let Some(exp) = entry.meta.standalone_expires_at_ms {
                 new_standalone_reaper.insert((exp, object_id, entry.reaper_key));
             }
+            if entry.needs_local_tick() {
+                entry
+                    .reaper_state
+                    .store(REAPER_REGISTERED, Ordering::Release);
+                new_local_reaper.insert(entry.reaper_key, Arc::downgrade(&entry));
+            }
             if entry.needs_leader_tick() {
                 entry
                     .reaper_state
@@ -632,8 +639,12 @@ impl DataService {
             for cell in cells.values() {
                 cell.moved();
             }
-            self.reaper
-                .replace_all(&old, new_leader_reaper, new_standalone_reaper);
+            self.reaper.replace_all(
+                &old,
+                new_local_reaper,
+                new_leader_reaper,
+                new_standalone_reaper,
+            );
             old
         };
         drop(orders);
@@ -679,6 +690,7 @@ impl DataService {
             }
             self.reaper.replace_all(
                 &old,
+                HashMap::with_hasher(FastBuildHasher::new()),
                 HashMap::with_hasher(FastBuildHasher::new()),
                 BTreeSet::new(),
             );

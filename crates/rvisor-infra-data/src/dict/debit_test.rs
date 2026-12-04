@@ -25,7 +25,7 @@ fn item(key: &[u8], amount: i64, floor: i64, debit_id: u128, flags: u8) -> DictD
 
 fn read_account(dict: &DictObject, key: &[u8], spiller: &BlobSpiller) -> Option<QuotaAccountValue> {
     let mut out = BinWriter::new();
-    dict.get_batch_into_writer(&[key], spiller, &mut out)
+    dict.get_batch_into_writer(&[key], None, spiller, &mut out)
         .expect("get_batch_into_writer");
     let mut r = BinReader::new(out.as_slice());
     assert_eq!(r.read_u32().unwrap(), 1);
@@ -371,8 +371,17 @@ fn dict_scan_interop_and_snapshot_roundtrip_exact_size() {
 
     // DictScan sees exact 16-byte QuotaAccountValue previews.
     let mut scan_out = BinWriter::new();
-    dict.scan_into_writer(b"quota/", None, 10, 16, 1001, &spiller, &mut scan_out)
-        .unwrap();
+    dict.scan_into_writer(
+        b"quota/",
+        None,
+        10,
+        16,
+        1001,
+        Some(1001),
+        &spiller,
+        &mut scan_out,
+    )
+    .unwrap();
     let mut sr = BinReader::new(scan_out.as_slice());
     assert!(sr.read_bool_u8("done").unwrap());
     let _ver = sr.read_u64().unwrap();

@@ -5,13 +5,24 @@ use crate::proto::{BinWriter, DictCasResp, DictTxWrite, MAX_DATA_FRAME_LEN};
 use crate::service::MutationCheck;
 
 impl DictObject {
-    /// Snapshot raw `(version, StoredValue)` handles for a batch of keys under a single read lock.
-    pub(crate) fn get_batch_raw(&self, keys: &[&[u8]]) -> Vec<Option<(u64, StoredValue)>> {
+    /// Snapshot raw `(version, StoredValue)` handles for a batch of keys under a single read lock,
+    /// filtering out entries expired at `eval_now_ms` when `Some`.
+    pub(crate) fn get_batch_raw(
+        &self,
+        keys: &[&[u8]],
+        eval_now_ms: Option<u64>,
+    ) -> Vec<Option<(u64, StoredValue)>> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let eval_now = if g.retention.has_expiring_entries() {
+            eval_now_ms
+        } else {
+            None
+        };
         let entries = g.store.map();
         let mut out = Vec::with_capacity(keys.len());
         for &k in keys {
             if let Some(entry) = entries.get(k)
+                && entry.is_live_at(eval_now)
                 && let Some(ref val) = entry.value
             {
                 out.push(Some((entry.version, val.clone())));
@@ -22,12 +33,23 @@ impl DictObject {
         out
     }
 
-    /// Snapshot the raw `(version, StoredValue)` handle for a single key under a read lock.
-    pub(crate) fn get_raw(&self, key: &[u8]) -> Option<(u64, StoredValue)> {
+    /// Snapshot the raw `(version, StoredValue)` handle for a single key under a read lock,
+    /// filtering out an entry expired at `eval_now_ms` when `Some`.
+    pub(crate) fn get_raw(
+        &self,
+        key: &[u8],
+        eval_now_ms: Option<u64>,
+    ) -> Option<(u64, StoredValue)> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let eval_now = if g.retention.has_expiring_entries() {
+            eval_now_ms
+        } else {
+            None
+        };
         g.store
             .map()
             .get(key)
+            .filter(|e| e.is_live_at(eval_now))
             .and_then(|e| e.value.as_ref().map(|v| (e.version, v.clone())))
     }
 
@@ -37,6 +59,7 @@ impl DictObject {
     pub fn get_batch_into_writer(
         &self,
         keys: &[&[u8]],
+        eval_now_ms: Option<u64>,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -44,11 +67,17 @@ impl DictObject {
         let deferred: Option<Vec<Option<(u64, StoredValue)>>>;
         {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let eval_now = if g.retention.has_expiring_entries() {
+                eval_now_ms
+            } else {
+                None
+            };
             let entries = g.store.map();
             let mut any_spilled = false;
             let mut wire_bytes = 4usize; // count: u32
             for &k in keys {
                 let entry_wire = if let Some(entry) = entries.get(k)
+                    && entry.is_live_at(eval_now)
                     && let Some(ref val) = entry.value
                 {
                     if val.is_spilled() {
@@ -70,6 +99,7 @@ impl DictObject {
                 out.write_u32(keys.len() as u32);
                 for &k in keys {
                     if let Some(entry) = entries.get(k)
+                        && entry.is_live_at(eval_now)
                         && let Some(ref val) = entry.value
                     {
                         out.write_u8(1);
@@ -87,6 +117,7 @@ impl DictObject {
             let mut snap = Vec::with_capacity(keys.len());
             for &k in keys {
                 if let Some(entry) = entries.get(k)
+                    && entry.is_live_at(eval_now)
                     && let Some(ref val) = entry.value
                 {
                     snap.push(Some((entry.version, val.clone())));
@@ -147,14 +178,16 @@ impl DictObject {
         }
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         let written = pairs.len() as u32;
         for (k, v) in pairs {
-            g.put_internal(k, v, ver, hlc);
+            g.put_internal(k, v, ver, hlc, now_ms);
             #[cfg(test)]
             if crate::service::parked_export::PANIC_AFTER_KEY.replace(false) {
                 panic!("injected fault after first dict key");
             }
         }
+        self.finish_mutation(&g);
         Ok((ver, written))
     }
 
@@ -176,12 +209,14 @@ impl DictObject {
         }
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         let mut deleted = 0u32;
         for k in keys {
             if g.delete_internal(k, ver, hlc) {
                 deleted += 1;
             }
         }
+        self.finish_mutation(&g);
         Ok((deleted, ver))
     }
 
@@ -191,13 +226,16 @@ impl DictObject {
         &self,
         key: &[u8],
         expected: Option<&[u8]>,
+        now_ms: u64,
         spiller: &BlobSpiller,
     ) -> Result<DictCasPreview, DataError> {
         let snap = {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
             g.store
                 .map()
                 .get(key)
+                .filter(|e| e.is_live_at(eval_now))
                 .and_then(|e| e.value.as_ref().map(|v| (e.version, v.clone())))
         };
         let (cur_bytes, cur_ver) = match snap {
@@ -229,12 +267,14 @@ impl DictObject {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         match stored_new {
-            Some(v) => g.put_internal(key, v, ver, hlc),
+            Some(v) => g.put_internal(key, v, ver, hlc, now_ms),
             None => {
                 g.delete_internal(&key, ver, hlc);
             }
         }
+        self.finish_mutation(&g);
         ver
     }
 
@@ -288,8 +328,9 @@ impl DictObject {
     ) -> Result<DictCasResp, DataError> {
         let (mut g, cur_bytes, cur_ver) = check.locked(|| {
             let g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
             let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
-                Some(entry) if entry.value.is_some() => {
+                Some(entry) if entry.is_live_at(eval_now) => {
                     let bytes = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
                     (Some(bytes), entry.version)
                 }
@@ -314,12 +355,14 @@ impl DictObject {
 
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         match stored_new {
-            Some(v) => g.put_internal(key, v, ver, hlc),
+            Some(v) => g.put_internal(key, v, ver, hlc, now_ms),
             None => {
                 g.delete_internal(&key, ver, hlc);
             }
         }
+        self.finish_mutation(&g);
         Ok(DictCasResp {
             swapped: true,
             version: ver,
@@ -345,8 +388,9 @@ impl DictObject {
         F: FnOnce(&[u8]) -> Result<Vec<u8>, DataError>,
     {
         let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
+        let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
         let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
-            Some(entry) if entry.value.is_some() => {
+            Some(entry) if entry.is_live_at(eval_now) => {
                 let raw = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
                 let plaintext = unseal(&raw)?;
                 (Some(plaintext), entry.version)
@@ -370,12 +414,14 @@ impl DictObject {
 
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         match stored_new {
-            Some(v) => g.put_internal(key, v, ver, hlc),
+            Some(v) => g.put_internal(key, v, ver, hlc, now_ms),
             None => {
                 g.delete_internal(&key, ver, hlc);
             }
         }
+        self.finish_mutation(&g);
         Ok(DictCasResp {
             swapped: true,
             version: ver,
@@ -384,13 +430,18 @@ impl DictObject {
     }
 
     /// Validate OCC `DictTx` read checks WITHOUT mutating the dictionary.
-    pub fn validate_tx(&self, read_checks: &[(Vec<u8>, u64)]) -> Result<(), DataError> {
+    pub fn validate_tx(
+        &self,
+        read_checks: &[(Vec<u8>, u64)],
+        now_ms: u64,
+    ) -> Result<(), DataError> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
         let entries = g.store.map();
         for (key, expected_ver) in read_checks {
             let actual_ver = entries
                 .get(key)
-                .filter(|e| e.value.is_some())
+                .filter(|e| e.is_live_at(eval_now))
                 .map_or(0, |e| e.version);
             if actual_ver != *expected_ver {
                 return Err(DataError::TxConflict(format!(
@@ -408,14 +459,16 @@ impl DictObject {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         for w in writes {
             match w {
-                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc),
+                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc, now_ms),
                 PreparedDictTxWrite::Delete(k) => {
                     g.delete_internal(&k, ver, hlc);
                 }
             }
         }
+        self.finish_mutation(&g);
         ver
     }
 
@@ -438,12 +491,13 @@ impl DictObject {
         now_ms: u64,
     ) -> Result<u64, DataError> {
         let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
+        let eval_now = g.retention.has_expiring_entries().then_some(now_ms);
         for (key, expected_ver) in read_checks {
             let actual_ver = g
                 .store
                 .map()
                 .get(key)
-                .filter(|e| e.value.is_some())
+                .filter(|e| e.is_live_at(eval_now))
                 .map_or(0, |e| e.version);
             if actual_ver != *expected_ver {
                 return Err(DataError::TxConflict(format!(
@@ -455,14 +509,16 @@ impl DictObject {
 
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
+        g.sweep_expired(now_ms, ver, hlc);
         for w in prepared {
             match w {
-                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc),
+                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc, now_ms),
                 PreparedDictTxWrite::Delete(k) => {
                     g.delete_internal(&k, ver, hlc);
                 }
             }
         }
+        self.finish_mutation(&g);
         Ok(ver)
     }
 

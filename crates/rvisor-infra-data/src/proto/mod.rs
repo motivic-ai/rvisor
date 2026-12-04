@@ -21,11 +21,11 @@ pub use frame::{
 };
 pub use messages::{
     CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp, DictCasResp,
-    DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry, DictScanResp, DictTxWrite,
-    FutureAwaitResp, FutureSubscribeResp, HelloReq, HelloResp, LockAcquireResp, LockCheckResp,
-    LockRenewResp, ObjectScanEntry, ObjectScanResp, ObjectSummary, QueueDelivery, QueuePeekEntry,
-    QueuePeekResp, QueuePeekState, QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem,
-    RingFetchResp, RingSeekResp, RingStatsResp,
+    DictChangeEntry, DictChangesResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry,
+    DictScanResp, DictTxWrite, FutureAwaitResp, FutureSubscribeResp, HelloReq, HelloResp,
+    LockAcquireResp, LockCheckResp, LockRenewResp, ObjectScanEntry, ObjectScanResp, ObjectSummary,
+    QueueDelivery, QueuePeekEntry, QueuePeekResp, QueuePeekState, QueuePutResp, QueueStatsResp,
+    RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
 };
 
 pub use rvisor_protocol::wire::rvdt::{
@@ -51,6 +51,13 @@ pub const MAX_DICT_SCAN_LIMIT: u32 = 200;
 
 /// Maximum value preview bytes returned per entry by `DictScan` (larger values are clamped to it).
 pub const MAX_DICT_SCAN_PREVIEW_BYTES: u32 = 4096;
+
+/// Default maximum distinct keys retained in a watched dictionary's lazy `DictChanges` log.
+pub const DEFAULT_MAX_DICT_CHANGE_LOG: usize = 4096;
+
+/// Maximum entries returned by a single `DictChanges` response (`limit == 0` uses this value;
+/// larger values are clamped to it).
+pub const MAX_DICT_CHANGES_LIMIT: u32 = 200;
 
 /// Maximum number of objects returned by one `ObjectScan` page (`limit == 0` uses this value;
 /// larger limits are clamped to it).
@@ -219,6 +226,7 @@ pub enum Opcode {
     DictLen = 0x0307,
     DictClear = 0x0308,
     DictScan = 0x0309,
+    DictChanges = 0x030A,
     DictDebit = 0x030B,
 
     // Counter (0x04xx)
@@ -283,6 +291,7 @@ impl Opcode {
             0x0307 => Some(Self::DictLen),
             0x0308 => Some(Self::DictClear),
             0x0309 => Some(Self::DictScan),
+            0x030A => Some(Self::DictChanges),
             0x030B => Some(Self::DictDebit),
 
             0x0401 => Some(Self::CounterAdd),
