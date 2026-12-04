@@ -23,6 +23,7 @@ from .data import (
     Ring,
 )
 from .data_client import DataClient
+from .desktop import DesktopSandbox
 from .errors import (
     ApiError,
     DataError,
