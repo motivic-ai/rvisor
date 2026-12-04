@@ -4,6 +4,7 @@
 //! GPU slot scrub & broker cleanup, snapshot commit notifications, and
 //! composable per-job lifecycle hooks.
 
+pub mod egress_secret;
 mod gpu_cleanup;
 mod gpu_scrub_adapter;
 mod gpu_scrub_cmd;
@@ -19,6 +20,12 @@ mod gpu_scrub_cmd_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod gpu_scrub_tests;
 
+pub use egress_secret::{
+    CaStageDir, DEFAULT_GUEST_CA_BUNDLE_PATH, DEFAULT_NO_PROXY, EgressSecretBinding,
+    EgressSecretHookError, EgressSecretMode, EgressSecretProxyHook, PreparedSandboxEgress,
+    PreparedSandboxSecrets, build_guest_proxy_env, prepare_sandbox_secrets, remove_sandbox_ca,
+    stage_sandbox_ca, validate_env_name,
+};
 pub use gpu_cleanup::{
     DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport,
     GpuScrubAdapter, GpuSlotState,
