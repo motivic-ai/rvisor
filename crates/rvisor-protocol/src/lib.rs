@@ -11,7 +11,9 @@ pub mod constraints;
 pub mod data_grant;
 pub mod exec;
 mod gpu;
-pub use gpu::{GpuKind, gpu_model_matches};
+pub use gpu::{
+    GpuAffinitySpec, GpuInterconnectTier, GpuKind, GpuTopologySummary, gpu_model_matches,
+};
 pub mod ids;
 pub mod magic;
 pub mod peer_auth;
