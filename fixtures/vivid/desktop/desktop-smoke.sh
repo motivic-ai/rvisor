@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end smoke check for the Vivid DesktopSandbox stack (#2895):
-# verifies noVNC (6080), Chromium CDP (9222), xdotool input, and scrot PNG capture.
+# verifies noVNC (6080), Chromium CDP (9222), raw VNC (5900) non-exposure,
+# xdotool input, and scrot PNG capture.
 set -euo pipefail
 
 DISPLAY="${DISPLAY:-:99}"
 NOVNC_PORT="${NOVNC_PORT:-6080}"
+VNC_PORT="${VNC_PORT:-5900}"
 CDP_PORT="${CDP_PORT:-9222}"
-SHOT="/tmp/vivid-desktop-smoke-$$.png"
+SHOT="$(mktemp /tmp/vivid-desktop-smoke-XXXXXX.png)"
 trap 'rm -f "$SHOT"' EXIT
 
-echo "arch=$(uname -m) display=${DISPLAY} novnc=${NOVNC_PORT} cdp=${CDP_PORT}"
+echo "arch=$(uname -m) display=${DISPLAY} novnc=${NOVNC_PORT} vnc=${VNC_PORT} cdp=${CDP_PORT}"
 
 # 1. Wait for noVNC HTTP endpoint on port 6080.
 for _ in $(seq 1 60); do
@@ -43,6 +45,7 @@ echo "PASS: Chromium CDP ready on port ${CDP_PORT} (${BROWSER})"
 # 2b. Verify both noVNC (6080) and CDP (9222) listen on 0.0.0.0 (tunnel-reachable on eth0)
 #     and raw VNC (5900) is NOT exposed on 0.0.0.0 or [::].
 NOVNC_HEX="$(printf '%04X' "$NOVNC_PORT")"
+VNC_HEX="$(printf '%04X' "$VNC_PORT")"
 CDP_HEX="$(printf '%04X' "$CDP_PORT")"
 if ! awk -v p="00000000:${NOVNC_HEX}" '$2 == p && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp; then
     echo "FAIL: noVNC port ${NOVNC_PORT} is not bound on 0.0.0.0" >&2
@@ -52,7 +55,15 @@ if ! awk -v p="00000000:${CDP_HEX}" '$2 == p && $4 == "0A" { found=1 } END { exi
     echo "FAIL: CDP port ${CDP_PORT} is not bound on 0.0.0.0" >&2
     exit 1
 fi
-echo "PASS: noVNC (${NOVNC_PORT}) and CDP (${CDP_PORT}) both listening on 0.0.0.0"
+if awk -v p="00000000:${VNC_HEX}" '$2 == p && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp; then
+    echo "FAIL: raw VNC port ${VNC_PORT} is exposed on 0.0.0.0" >&2
+    exit 1
+fi
+if [[ -r /proc/net/tcp6 ]] && awk -v p="00000000000000000000000000000000:${VNC_HEX}" '$2 == p && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp6; then
+    echo "FAIL: raw VNC port ${VNC_PORT} is exposed on [::]" >&2
+    exit 1
+fi
+echo "PASS: noVNC (${NOVNC_PORT}) and CDP (${CDP_PORT}) bound on 0.0.0.0; raw VNC (${VNC_PORT}) localhost-only"
 
 # 3. Exercise xdotool pointer + keyboard input on DISPLAY.
 DISPLAY="$DISPLAY" xdotool mousemove 640 400 click 1

@@ -8,9 +8,32 @@ DESKTOP_RESOLUTION="${DESKTOP_RESOLUTION:-1280x800x24}"
 NOVNC_PORT="${NOVNC_PORT:-6080}"
 VNC_PORT="${VNC_PORT:-5900}"
 CDP_PORT="${CDP_PORT:-9222}"
-CDP_INTERNAL_PORT="${CDP_INTERNAL_PORT:-9223}"
+if [[ -z "${CDP_INTERNAL_PORT:-}" ]]; then
+    if [[ "$CDP_PORT" == "9223" ]]; then
+        CDP_INTERNAL_PORT="9224"
+    else
+        CDP_INTERNAL_PORT="9223"
+    fi
+fi
 DESKTOP_START_URL="${DESKTOP_START_URL:-about:blank}"
 CHROME_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-/tmp/vivid-chrome-profile}"
+
+# Normalize WxH to WxHx24 and validate WxHxD before invoking Xvfb.
+if [[ "$DESKTOP_RESOLUTION" =~ ^[0-9]+x[0-9]+$ ]]; then
+    DESKTOP_RESOLUTION="${DESKTOP_RESOLUTION}x24"
+fi
+if [[ ! "$DESKTOP_RESOLUTION" =~ ^[0-9]+x[0-9]+x[0-9]+$ ]]; then
+    echo "vivid-desktop-entrypoint: invalid DESKTOP_RESOLUTION '${DESKTOP_RESOLUTION}' (expected WxH or WxHxD)" >&2
+    exit 2
+fi
+if [[ "$CDP_PORT" == "$CDP_INTERNAL_PORT" ]]; then
+    echo "vivid-desktop-entrypoint: CDP_PORT (${CDP_PORT}) must differ from CDP_INTERNAL_PORT" >&2
+    exit 2
+fi
+if [[ "$NOVNC_PORT" == "$VNC_PORT" ]]; then
+    echo "vivid-desktop-entrypoint: NOVNC_PORT (${NOVNC_PORT}) must differ from VNC_PORT" >&2
+    exit 2
+fi
 
 WIDTH="${DESKTOP_RESOLUTION%%x*}"
 REST="${DESKTOP_RESOLUTION#*x}"
@@ -19,7 +42,7 @@ HEIGHT="${REST%%x*}"
 PIDS=()
 
 cleanup() {
-    local pid
+    local idx pid
     for (( idx=${#PIDS[@]}-1; idx>=0; idx-- )); do
         pid="${PIDS[$idx]}"
         if kill -0 "$pid" 2>/dev/null; then
@@ -28,10 +51,14 @@ cleanup() {
     done
     wait 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p /tmp/.X11-unix "$CHROME_USER_DATA_DIR"
-chmod 1777 /tmp/.X11-unix
+if [[ "$(id -u)" -eq 0 ]]; then
+    chmod 1777 /tmp/.X11-unix
+fi
 
 # 1. Virtual X11 framebuffer.
 Xvfb "$DISPLAY" -screen 0 "$DESKTOP_RESOLUTION" -ac +extension GLX +render -noreset &
@@ -53,8 +80,10 @@ PIDS+=($!)
 x11vnc \
     -display "$DISPLAY" \
     -rfbport "$VNC_PORT" \
+    -localhost \
     -listen 127.0.0.1 \
     -no6 \
+    -noipv6 \
     -forever \
     -shared \
     -nopw \
