@@ -14,6 +14,13 @@ mod gpu;
 pub use gpu::{
     GpuAffinitySpec, GpuInterconnectTier, GpuKind, GpuTopologySummary, gpu_model_matches,
 };
+pub mod group;
+pub use group::{
+    DEFAULT_GROUP_MASTER_PORT, GROUP_MESH_DNS_SUFFIX, GroupFateSharing, GroupLocality,
+    GroupPlacementMode, JOB_GROUP_SPEC_VERSION, JobGroupSpec, MAX_GROUP_NAME_LEN,
+    MAX_GROUP_WORLD_SIZE, group_master_addr, group_member_alias, group_mesh_id,
+    group_rendezvous_env, is_valid_group_name,
+};
 pub mod ids;
 pub mod magic;
 pub mod peer_auth;

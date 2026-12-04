@@ -413,6 +413,7 @@ impl ShardLog {
             open_move_sequences,
             jobs,
             manifest_owners,
+            groups: super::JobGroupRegistry::new(),
             wal: None,
         })
     }

@@ -573,7 +573,7 @@ impl ShardLog {
     }
 
     #[inline]
-    fn check_leader_term(&self, leader_term: LeaderTerm) -> Result<(), LogError> {
+    pub(super) fn check_leader_term(&self, leader_term: LeaderTerm) -> Result<(), LogError> {
         if leader_term < self.leader_term {
             return Err(LogError::StaleLeaderTerm {
                 current: self.leader_term,
@@ -665,7 +665,7 @@ impl ShardLog {
         }
     }
 
-    fn apply_placement_committed(
+    pub(super) fn apply_placement_committed(
         &mut self,
         log_index: u64,
         record: PlacementRecord,

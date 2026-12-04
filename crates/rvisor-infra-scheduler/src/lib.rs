@@ -23,6 +23,7 @@ pub mod bursting;
 pub mod constraint_hooks;
 mod diagnostics;
 pub mod filter;
+pub mod gang;
 pub mod gpu_class;
 pub mod hook_chain;
 mod log_handle;
@@ -70,6 +71,10 @@ pub use filter::{
     candidate_matches_gpu_requirement, check_host_guardrails, classify_affinity,
     compute_placement_score, deterministic_tie_breaker, filter_candidate, resolve_sticky_target,
     run_builtin_stages, select_worker, select_worker_with_gpu_requirement,
+};
+pub use gang::{
+    GangFateAction, GangMemberAssignment, GangMemberReq, GangPlanOutcome, GangPlanRequest,
+    GangRejectReason, GangSolver, evaluate_member_exit, topology_matches_job, topology_score,
 };
 pub use gpu_class::{
     GpuClassId, GpuClassInterner, GpuClassRequirement, WorkerGpuSlot, gpu_model_matches,

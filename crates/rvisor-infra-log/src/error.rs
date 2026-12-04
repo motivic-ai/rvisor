@@ -157,6 +157,10 @@ pub enum LogError {
         required: u16,
         effective: u16,
     },
+    /// Atomic gang placement batch failed pre-validation; zero jobs were mutated.
+    GangPlacementRejected { group_id: u64, reason: String },
+    /// `JobGroup` registration or lookup conflict (duplicate group, unknown member, etc.).
+    GroupConflict { group_id: u64, reason: String },
     /// Monotonic counter overflow (sequence or placement epoch reached `u64::MAX`).
     CounterOverflow(&'static str),
     /// Fixed-layout record encoding or decoding failed.
@@ -323,6 +327,12 @@ impl fmt::Display for LogError {
                 f,
                 "shard capability unsupported for {feature}: requires sm v{required}, effective sm v{effective}"
             ),
+            Self::GangPlacementRejected { group_id, reason } => {
+                write!(f, "gang placement rejected for group {group_id}: {reason}")
+            }
+            Self::GroupConflict { group_id, reason } => {
+                write!(f, "group conflict for group {group_id}: {reason}")
+            }
             Self::CounterOverflow(name) => write!(f, "counter overflow: {name}"),
             Self::Wire(e) => write!(f, "wire error: {e}"),
             Self::Corruption(msg) => write!(f, "log corruption: {msg}"),

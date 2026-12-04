@@ -418,6 +418,8 @@ pub struct ShardLog {
     jobs: JobTable,
     /// `(tenant, manifest)` for every snapshot manifest committed for one of the tenant's jobs.
     manifest_owners: BTreeSet<(TenantId, Digest)>,
+    /// In-memory `JobGroup` membership and fate-sharing registry (`#2901`).
+    groups: JobGroupRegistry,
     wal: Option<WalStorage>,
 }
 
@@ -434,6 +436,7 @@ impl ShardLog {
             open_move_sequences: Vec::new(),
             jobs: JobTable::new(),
             manifest_owners: BTreeSet::new(),
+            groups: JobGroupRegistry::new(),
             wal: None,
         }
     }
@@ -536,11 +539,13 @@ impl ShardLog {
     }
 }
 
+mod gang;
 mod mutations;
 mod queries;
 mod snapshot;
 mod staged;
 
+pub use gang::{JobGroupMemberStatus, JobGroupRegistry, JobGroupState};
 pub(crate) use staged::StagedBatch;
 
 #[cfg(test)]

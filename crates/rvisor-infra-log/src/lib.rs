@@ -16,8 +16,9 @@ mod wal;
 pub use error::{ExitResultError, LogError};
 pub use log::{
     CURRENT_SHARD_SM_VERSION, CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry,
-    JobState, LiveJobRoot, PlacementOutcome, SHARD_SM_VERSION_V2, ShardCapabilities, ShardLog,
-    ShardLogConfig, ShardStateMachineVersion, route_shard, validate_exit_result_for,
+    JobGroupMemberStatus, JobGroupRegistry, JobGroupState, JobState, LiveJobRoot, PlacementOutcome,
+    SHARD_SM_VERSION_V2, ShardCapabilities, ShardLog, ShardLogConfig, ShardStateMachineVersion,
+    route_shard, validate_exit_result_for,
 };
 pub use mtls::{
     DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_LOG_TLS_SERVER_NAME, LogMtlsConfig, LogMtlsConnector,

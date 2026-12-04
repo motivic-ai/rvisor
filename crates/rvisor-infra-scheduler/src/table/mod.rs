@@ -27,7 +27,7 @@ mod soa;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use rvisor_protocol::{GpuKind, ShapeClassId, WorkerId};
+use rvisor_protocol::{GpuKind, GpuTopologySummary, ShapeClassId, WorkerId};
 
 use crate::gpu_class::{GpuClassInterner, WorkerGpuSlot};
 
@@ -63,6 +63,7 @@ pub struct WorkerTable {
     gpu_classes: GpuClassInterner,
     worker_gpu_slots: Vec<Vec<WorkerGpuSlot>>,
     worker_gpu_count: Vec<u16>,
+    worker_gpu_topology: Vec<GpuTopologySummary>,
     pub(crate) gpu_jobs: HashMap<WorkerId, Vec<(GpuKind, u16)>>,
     // O(1) lookup by worker_id
     id_to_index: HashMap<WorkerId, usize>,
@@ -108,6 +109,7 @@ impl WorkerTable {
             gpu_classes: GpuClassInterner::new(),
             worker_gpu_slots: Vec::with_capacity(cap),
             worker_gpu_count: Vec::with_capacity(cap),
+            worker_gpu_topology: Vec::with_capacity(cap),
             gpu_jobs: HashMap::new(),
             id_to_index: HashMap::with_capacity(cap),
             remembered_locality: HashMap::new(),
@@ -226,6 +228,7 @@ impl WorkerTable {
         self.host_meta.push(meta);
         self.worker_gpu_slots.push(Vec::new());
         self.worker_gpu_count.push(0);
+        self.worker_gpu_topology.push(GpuTopologySummary::default());
         self.id_to_index.insert(row.worker_id, idx);
         self.soa_dirty = true;
         self.eligibility_dirty = true;
@@ -255,6 +258,7 @@ impl WorkerTable {
         self.host_meta.swap_remove(idx);
         self.worker_gpu_slots.swap_remove(idx);
         self.worker_gpu_count.swap_remove(idx);
+        self.worker_gpu_topology.swap_remove(idx);
 
         if idx != last {
             let moved_id = self.worker_id[idx];

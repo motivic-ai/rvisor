@@ -1,4 +1,4 @@
-use rvisor_protocol::{GpuKind, GpuSlotClass, WorkerId};
+use rvisor_protocol::{GpuKind, GpuSlotClass, GpuTopologySummary, WorkerId};
 
 use crate::gpu_class::{GpuClassInterner, GpuClassRequirement, WorkerGpuSlot};
 
@@ -47,6 +47,37 @@ impl WorkerTable {
     pub fn worker_gpu_count(&self, worker_id: WorkerId) -> Option<u16> {
         let idx = self.index_of(worker_id)?;
         Some(self.worker_gpu_count[idx])
+    }
+
+    /// Record the [`GpuTopologySummary`] advertised by `worker_id` (`#2901`).
+    ///
+    /// Returns `false` if `worker_id` is not present in the table.
+    pub fn set_worker_gpu_topology(
+        &mut self,
+        worker_id: WorkerId,
+        topology: GpuTopologySummary,
+    ) -> bool {
+        let Some(idx) = self.index_of(worker_id) else {
+            return false;
+        };
+        self.worker_gpu_topology[idx] = topology;
+        true
+    }
+
+    /// Return the [`GpuTopologySummary`] advertised by `worker_id`, or
+    /// [`GpuTopologySummary::default()`] if unknown or unset.
+    #[inline]
+    pub fn gpu_topology_of(&self, worker_id: WorkerId) -> GpuTopologySummary {
+        self.index_of(worker_id)
+            .map_or_else(GpuTopologySummary::default, |idx| {
+                self.worker_gpu_topology[idx]
+            })
+    }
+
+    /// Fast dense-index lookup of a worker's [`GpuTopologySummary`].
+    #[inline]
+    pub(crate) fn worker_gpu_topology_at(&self, idx: usize) -> GpuTopologySummary {
+        self.worker_gpu_topology[idx]
     }
 
     pub(crate) fn free_gpus(&self, idx: usize, kind: GpuKind, batch: &[(GpuKind, u16)]) -> u16 {

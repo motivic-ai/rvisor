@@ -5,14 +5,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, ShardId, WorkerId,
+    Attempt, BlobId, ExitReason, ExitRecord, GroupFateSharing, JobCreateRequest, JobGroupSpec,
+    JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, ShardId, WorkerId,
 };
 
 use super::SLOW_WAL_WRITE_BOUND;
 use crate::error::LogError;
 use crate::log::{
-    CompactionStats, CreateOutcome, ExitOutcome, PlacementOutcome, ShardLog, StagedBatch,
+    CompactionStats, CreateOutcome, ExitOutcome, JobGroupState, PlacementOutcome, ShardLog,
+    StagedBatch,
 };
 use crate::rpc::WorkerSummary;
 use crate::util::{FastBuildHasher, SlowWriteGate};
@@ -1094,6 +1095,90 @@ impl SharedShardLog {
             WriteOutput::PlacementBatch(res) => res,
             _ => unreachable!("PlacementBatch op always yields PlacementBatch output"),
         }
+    }
+
+    /// Atomically commit all `N` placements for a `JobGroup` gang (`#2901`).
+    ///
+    /// Pre-validates leader term and every member record before touching WAL or in-memory
+    /// state; if any member fails validation or WAL append fails, zero jobs are placed.
+    pub fn append_gang_placement(
+        &self,
+        leader_term: LeaderTerm,
+        group_id: u64,
+        placements: &[PlacementRecord],
+    ) -> Result<Vec<PlacementOutcome>, LogError> {
+        let mut solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
+        let wal_records =
+            self.lock_state()
+                .log
+                .prepare_gang_placement(leader_term, group_id, placements)?;
+
+        if let Some(wal) = wal_guard.as_mut() {
+            solo.set_wal_touched(true);
+            let start = Instant::now();
+            let res = wal.append_batch(&wal_records);
+            let now = Instant::now();
+            solo.record_if_slow(
+                "append_gang_placement",
+                now.saturating_duration_since(start),
+                now,
+            );
+            if let Err(err) = res {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
+        }
+
+        let outcomes = {
+            let mut guard = self.lock_state();
+            let outcomes = guard.log.apply_gang_placement_committed(&wal_records);
+            for outcome in &outcomes {
+                let rec = outcome.record;
+                let stale_readiness = guard
+                    .readiness
+                    .get(&rec.job_id.sequence)
+                    .is_some_and(|r| r.attempt != rec.attempt || r.epoch != rec.epoch);
+                if stale_readiness {
+                    guard.readiness.remove(&rec.job_id.sequence);
+                }
+            }
+            outcomes
+        };
+        solo.set_wal_touched(false);
+        self.inner.ready_cv.notify_all();
+        Ok(outcomes)
+    }
+
+    /// Register a `JobGroup` and its ordered member `JobId`s on this shard.
+    pub fn register_group(
+        &self,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+    ) -> Result<(), LogError> {
+        self.lock_state().log.register_group(spec, member_job_ids)
+    }
+
+    /// Return `(group_id, rank)` if `job_id` belongs to a registered `JobGroup`.
+    pub fn group_of_job(&self, job_id: JobId) -> Option<(u64, u16)> {
+        self.lock_state().log.group_of_job(job_id)
+    }
+
+    /// Return the current materialized state of `group_id` and its members.
+    pub fn group_members(&self, group_id: u64) -> Option<JobGroupState> {
+        self.lock_state().log.group_members(group_id)
+    }
+
+    /// Determine whether `job_id` exiting with `reason` triggers group fate-sharing.
+    pub fn peers_to_act_on_exit(
+        &self,
+        job_id: JobId,
+        reason: ExitReason,
+    ) -> Option<(GroupFateSharing, Vec<JobId>)> {
+        self.lock_state().log.peers_to_act_on_exit(job_id, reason)
     }
 
     /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
