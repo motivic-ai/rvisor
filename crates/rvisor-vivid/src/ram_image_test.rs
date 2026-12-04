@@ -1,35 +1,17 @@
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::{self, File};
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
 
 use super::*;
 
 const PS: u64 = 4096;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-ram-image-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vivid-ram-image-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn make_sparse_file(dir: &TempDir, name: &str, len: u64) -> File {
@@ -46,7 +28,7 @@ fn translate_and_plan_split_across_x86_64_region_boundary() {
     let regions = [(GuestAddress(0), low), (GuestAddress(0x1_0000_0000), high)];
     let total = low + high;
 
-    let tmp = TempDir::new("split");
+    let tmp = temp_dir("split");
     let f = make_sparse_file(&tmp, "img.bin", total);
 
     // Whole-image piece splits into both regions.
@@ -126,7 +108,7 @@ fn translate_and_plan_split_across_x86_64_region_boundary() {
 #[test]
 fn plan_ram_pieces_refuses_every_invalid_case() {
     let regions = [(GuestAddress(0), 8 * PS)];
-    let tmp = TempDir::new("refusals");
+    let tmp = temp_dir("refusals");
     let f = make_sparse_file(&tmp, "small.bin", 4 * PS);
     let dir = File::open(tmp.path()).expect("open dir");
 
@@ -382,7 +364,7 @@ fn ram_image_two_regions_cross_boundary_and_phase_switch() {
     let ps = dirty_page_bytes();
     let ps_usize = ps as usize;
     let region_len = 8 * ps;
-    let tmp = TempDir::new("ram-image-two-regions");
+    let tmp = temp_dir("ram-image-two-regions");
 
     // Backing file with distinct per-page bytes across 6 pages.
     let mut file_bytes = vec![0u8; 6 * ps_usize];
@@ -553,7 +535,7 @@ fn close_waits_for_a_call_in_flight_and_then_everything_is_refused() {
     let ps = dirty_page_bytes();
     let ps_usize = ps as usize;
     let len = 32 * 1024 * 1024u64;
-    let tmp = TempDir::new("ram-image-close");
+    let tmp = temp_dir("ram-image-close");
     let file = make_sparse_file(&tmp, "piece.bin", ps);
 
     let mut in_flight = 0;
@@ -628,7 +610,7 @@ fn the_owner_closes_the_handle_around_its_watches() {
 
     let ps = dirty_page_bytes();
     let page = vec![0x33u8; ps as usize];
-    let tmp = TempDir::new("ram-image-owner");
+    let tmp = temp_dir("ram-image-owner");
     let file = make_sparse_file(&tmp, "piece.bin", ps);
     let new_handle = || {
         let ram = Arc::new(GuestRam::reserve(8 * ps).expect("reserve"));

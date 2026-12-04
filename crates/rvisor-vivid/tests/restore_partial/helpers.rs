@@ -1,5 +1,4 @@
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -12,6 +11,7 @@ use rvisor_vivid::loader::EM_X86_64;
 use rvisor_vivid::x86_64::layout::MIN_RAM_BYTES;
 use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
 use rvisor_vivid::{Error, RamImage};
+use tempfile::TempDir;
 
 pub const UNIT_BYTES: u64 = 256 * 1024;
 pub const SEG_BASE: u64 = 0x10_0000;
@@ -28,30 +28,11 @@ pub const BOOT_DEADLINE: Duration = Duration::from_secs(60);
 
 pub type NoResolver = fn(u64, u64) -> io::Result<()>;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new(tag: &str) -> Self {
-        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-restore-partial-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vivid-restore-partial-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 pub struct StopOnDrop(pub X86_64Machine);

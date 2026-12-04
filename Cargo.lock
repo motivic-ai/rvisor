@@ -1474,6 +1474,7 @@ dependencies = [
  "rvisor-worker-pager",
  "rvisor-worker-switch",
  "sha2 0.11.2",
+ "tempfile",
 ]
 
 [[package]]

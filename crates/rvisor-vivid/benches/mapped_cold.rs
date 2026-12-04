@@ -34,7 +34,7 @@ fn main() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod bench {
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::collections::BTreeSet;
     use std::fs::{self, File, OpenOptions};
     use std::io;
@@ -59,6 +59,7 @@ mod bench {
         ConsoleConfig, ExtraDevices, LazyMapped, MachineConfig, Mapped, MappedMemory,
         X86_64Machine as Machine,
     };
+    use tempfile::TempDir;
 
     /// The fixture's directory under `target/fixtures` and the kernel file in it.
     #[cfg(target_arch = "x86_64")]
@@ -105,26 +106,11 @@ mod bench {
         "uptime",
     ];
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-vivid-mapped-cold-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> TempDir {
+        tempfile::Builder::new()
+            .prefix("rvisor-vivid-mapped-cold-")
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct StopOnDrop(Machine);
@@ -297,10 +283,10 @@ mod bench {
             return;
         };
 
-        let tmp = TempDir::new();
-        let root_path = tmp.0.join("rootfs.ext4");
-        let image_path = tmp.0.join("image.ext4");
-        let disk_path = tmp.0.join("disk.img");
+        let tmp = temp_dir();
+        let root_path = tmp.path().join("rootfs.ext4");
+        let image_path = tmp.path().join("image.ext4");
+        let disk_path = tmp.path().join("disk.img");
         fs::copy(&rootfs_path, &root_path).expect("copy the root image");
         fs::copy(&rootfs_path, &image_path).expect("copy the mapped image");
         let image_len = fs::metadata(&image_path)

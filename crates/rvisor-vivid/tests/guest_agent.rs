@@ -12,7 +12,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::MemoryStore;
@@ -28,6 +27,7 @@ use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
 use rvisor_vivid::x86_64::{
     ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine as Machine,
 };
+use tempfile::TempDir;
 
 #[cfg(target_arch = "aarch64")]
 const FIXTURE: (&str, &str) = ("arm64-vivid", "Image");
@@ -39,25 +39,11 @@ const WAIT: Duration = Duration::from_secs(300); // arm64 EL2 emulation
 #[cfg(target_arch = "x86_64")]
 const WAIT: Duration = Duration::from_secs(20);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-guest-agent-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-vivid-guest-agent-")
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn command(argv: &[&str]) -> WardenExec {
@@ -137,8 +123,8 @@ fn boot(cmdline: &str) -> Option<(TempDir, Machine, UnixStream)> {
         return None;
     }
 
-    let tmp = TempDir::new();
-    let image = tmp.0.join("rootfs.ext4");
+    let tmp = temp_dir();
+    let image = tmp.path().join("rootfs.ext4");
     fs::copy(fixture.join("rootfs.ext4"), &image).unwrap();
     let (machine, socket) = start(&fixture, cmdline, None, block(&image, false), Vec::new());
     Some((tmp, machine, socket))
@@ -431,9 +417,9 @@ fn guest_agent_switches_from_initrd_to_overlay_root() {
         }
     };
     let initrd = fs::read(fixture.join("initrd.cpio")).unwrap();
-    let tmp = TempDir::new();
-    let lower = tmp.0.join("lower.erofs");
-    let upper = tmp.0.join("upper.ext4");
+    let tmp = temp_dir();
+    let lower = tmp.path().join("lower.erofs");
+    let upper = tmp.path().join("upper.ext4");
     assert!(
         busybox.starts_with(b"\x7fELF"),
         "fixture has no BusyBox binary"

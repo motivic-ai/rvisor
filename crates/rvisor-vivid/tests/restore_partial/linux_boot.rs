@@ -138,7 +138,7 @@ fn check_restore_touched_ranges(vcpus: u8, no_kvmclock: bool) {
     let Some((kernel, rootfs)) = locate_fixture() else {
         return;
     };
-    let tmp = TempDir::new("touched-ranges");
+    let tmp = temp_dir("touched-ranges");
     let disk = tmp.path().join("rootfs.ext4");
     fs::copy(rootfs, &disk).unwrap();
     let config = || {
@@ -281,7 +281,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
         return;
     };
 
-    let tmp = TempDir::new("linux-whole-missing");
+    let tmp = temp_dir("linux-whole-missing");
     let disk_path = tmp.path().join("rootfs.ext4");
     fs::copy(&rootfs_path, &disk_path).expect("copy rootfs.ext4");
     let ram_path = tmp.path().join("ram.img");

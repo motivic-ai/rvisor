@@ -29,7 +29,7 @@ fn restore_partial_failing_resolver_ends_machine_without_hanging() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("failing-resolver");
+    let tmp = temp_dir("failing-resolver");
     let img_path = tmp.path().join("ram.img");
     let elf = build_fail_touch_guest_elf(FAIL_ADDR);
     let state = boot_and_save_guest(&elf, &img_path);
@@ -204,7 +204,7 @@ fn device_thread_reaches_a_missing_page(
     refused: &dyn Fn(&mut X86_64Machine, Option<UnixStream>),
 ) {
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new(tag);
+    let tmp = temp_dir(tag);
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest_on(config(), &build_virtio_guest_elf(guest), &img_path);
     let img_file = Arc::new(File::open(&img_path).expect("open ram.img"));
@@ -361,7 +361,7 @@ fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
     if !require_kvm() {
         return;
     }
-    let tmp = TempDir::new("device-thread-block-disk");
+    let tmp = temp_dir("device-thread-block-disk");
     let disk_path = tmp.path().join("disk.img");
     let sector: Vec<u8> = (0..SECTOR).map(|i| (i % 251) as u8 + 1).collect();
     fs::write(&disk_path, [sector.as_slice(), &[0u8; 7 * SECTOR]].concat()).expect("write disk");
@@ -491,7 +491,7 @@ fn restore_partial_handle_kept_past_the_machine_is_closed() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("kept-handle");
+    let tmp = temp_dir("kept-handle");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
     let img = Arc::new(File::open(&img_path).expect("open ram.img"));
@@ -547,7 +547,7 @@ fn restore_partial_clone_on_another_thread_places_nothing_once_restored() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("busy-clone");
+    let tmp = temp_dir("busy-clone");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_pattern_guest_elf(), &img_path);
     let img = Arc::new(File::open(&img_path).expect("open ram.img"));
@@ -678,7 +678,7 @@ fn restore_partial_drop_with_a_blocked_resolver_and_a_busy_clone_returns() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("blocked-resolver");
+    let tmp = temp_dir("blocked-resolver");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
     let img = Arc::new(File::open(&img_path).expect("open ram.img"));

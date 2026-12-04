@@ -1,5 +1,4 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::fs::File;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -305,19 +304,7 @@ fn a_lazy_devices_handle_places_by_phase_and_is_closed_before_its_watch_ends() {
     let refused = Err(PlatformError::InvalidArgument);
     let ram = Arc::new(GuestRam::reserve(10 * page).expect("reserve"));
     // Unlinked at once: the open file is all the test needs.
-    static FILES: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "rvisor-vivid-lazy-device-handle-{}-{}",
-        std::process::id(),
-        FILES.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("create a file");
-    std::fs::remove_file(&path).expect("unlink the file");
+    let file = tempfile::tempfile().expect("create a file");
     file.set_len(10 * page).expect("size the file");
     let piece =
         |memory: &MappedMemory, at: u64, len: u64| memory.map_piece(at, file.as_fd(), at, len);
