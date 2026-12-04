@@ -1384,7 +1384,28 @@ fn lifecycle_hook_commits_on_self_fence() {
         "expected self-fence to trigger on_exit_committed for active job"
     );
 
+    // After self-fence ends all active sandboxes, the worker closes the fenced session
+    // and rejoins (#2228). Accept the rejoin with a fresh lease and close that session
+    // cleanly so the in-process worker thread exits.
     drop(cp);
+    let (mut cp2, _) = cp_listener.accept().unwrap();
+    cp2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (hdr2, msg2) = recv_worker_msg(&mut cp2);
+    assert!(matches!(msg2, WorkerMessage::JoinRequest(_)));
+    send_worker_msg(
+        &mut cp2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            worker_id: 7,
+            lease_term: LeaseTerm(2),
+            lease_duration_ms: 60_000,
+            fence_margin_ms: 5_000,
+            telemetry_interval_ms: 60_000,
+            tunnel_key: [0u8; 32],
+            negotiated_protocol_version: PROTOCOL_VERSION,
+        }),
+        hdr2.correlation_id,
+    );
+    drop(cp2);
     worker.join().unwrap().unwrap();
 }
 

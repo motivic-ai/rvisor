@@ -861,7 +861,9 @@ pub fn spawn_fresh_supervisor(
     let shared_rollback = Arc::clone(&shared);
 
     let name = format!("warden-{}-{}", job_id.shard, job_id.sequence);
+    let supervisor_guard = shared.enter_active_supervisor();
     match thread::Builder::new().name(name).spawn(move || {
+        let _supervisor_guard = supervisor_guard;
         run_fresh_supervisor(shared, spec);
     }) {
         Ok(handle) => Ok(handle),
@@ -924,7 +926,9 @@ pub fn spawn_reattached_supervisor(
     let shared_rollback = Arc::clone(&shared);
     let name = format!("reattach-{}-{}", job_id.shard, job_id.sequence);
     shared.register_reattached_job_series(&reattached.record);
+    let supervisor_guard = shared.enter_active_supervisor();
     match thread::Builder::new().name(name).spawn(move || {
+        let _supervisor_guard = supervisor_guard;
         monitor_warden_until_exit(
             shared,
             reattached.record,
