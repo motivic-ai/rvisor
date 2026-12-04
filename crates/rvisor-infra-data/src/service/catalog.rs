@@ -935,25 +935,42 @@ impl DataService {
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => {
                 let (read_token, write_token) = f.tokens();
-                let may_write = authorize_reserved_write(
-                    caller,
-                    entry.meta.reserved_namespace,
-                    Opcode::OpenObject,
-                )
-                .is_ok()
-                    && match caller {
-                        Caller::Job(grant) => grant
+                let (may_read, grant_may_write) = match caller {
+                    Caller::Job(grant) => {
+                        let now_ms = self.clock.now_ms();
+                        let may_read = grant
+                            .check_object(
+                                Opcode::FutureAwait,
+                                entry.meta.object_id,
+                                entry.meta.kind,
+                                &entry.meta.namespace,
+                                now_ms,
+                            )
+                            .is_ok();
+                        let may_write = grant
                             .check_object(
                                 Opcode::FutureResolve,
                                 entry.meta.object_id,
                                 entry.meta.kind,
                                 &entry.meta.namespace,
-                                self.clock.now_ms(),
+                                now_ms,
                             )
-                            .is_ok(),
-                        _ => true,
-                    };
-                (read_token, if may_write { write_token } else { 0 })
+                            .is_ok();
+                        (may_read, may_write)
+                    }
+                    _ => (true, true),
+                };
+                let may_write = grant_may_write
+                    && authorize_reserved_write(
+                        caller,
+                        entry.meta.reserved_namespace,
+                        Opcode::OpenObject,
+                    )
+                    .is_ok();
+                (
+                    if may_read { read_token } else { 0 },
+                    if may_write { write_token } else { 0 },
+                )
             }
             _ => (0, 0),
         };

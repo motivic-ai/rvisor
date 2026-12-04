@@ -224,6 +224,17 @@ impl DataServer {
                     let _ = fs::remove_file(&path);
                 }
                 let listener = UnixListener::bind(&path)?;
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                        drop(listener);
+                        let _ = fs::remove_file(&path);
+                        return Err(DataError::Io(format!(
+                            "failed to set 0600 permissions on unix socket {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
                 listener.set_nonblocking(true)?;
                 Ok(Self {
                     listener: Listener::Unix(listener, path.clone()),

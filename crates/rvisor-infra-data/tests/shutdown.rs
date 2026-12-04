@@ -14,7 +14,10 @@ mod harness;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,10 +25,13 @@ use harness::{
     Ack, Client, Cluster, Load, Proc, RETRY_FOR, TempDir, Unknown, WRITERS, audit, find_leader, ms,
     named, published_addr, server_bin, wait_for,
 };
+use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, DataError, FRAME_HEADER_LEN, ObjectKind, Opcode, RawFrameHeader,
-    StatusCode,
+    BinReader, BinWriter, CreateOrOpenReq, DataClient, DataError, DataLog, DataLogEntry,
+    DataServer, DataService, DataServiceConfig, FLAG_DURABLE, FRAME_HEADER_LEN, ListenEndpoint,
+    LocalWalDataLog, ObjectKind, Opcode, RawFrameHeader, StatusCode, SystemClock,
 };
+use rvisor_protocol::LeaderTerm;
 
 // --- single node ---
 
@@ -694,4 +700,227 @@ fn raft_sigterm_transfer_with_unreachable_peers_stays_bounded() {
         stderr.contains("Raft node stopped"),
         "expected Raft shutdown log in stderr: {stderr}"
     );
+}
+
+// --- durable burst shutdown & unix socket permissions ---
+
+/// A `DataLog` wrapper around an in-memory WAL that returns non-zero sync tokens and pauses
+/// inside `wait_synced` when armed, allowing deterministic testing of `InDispatch` around
+/// `dispatch_durable_burst`.
+struct BlockingSyncLog {
+    inner: LocalWalDataLog,
+    armed: AtomicBool,
+    state: Mutex<(bool, bool)>, // (entered_wait_synced, released)
+    cv: Condvar,
+}
+
+impl BlockingSyncLog {
+    fn new() -> Self {
+        Self {
+            inner: LocalWalDataLog::in_memory(),
+            armed: AtomicBool::new(false),
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut s = self.state.lock().unwrap();
+        *s = (false, false);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_until_entered(&self, timeout: Duration) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !s.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, _) = self.cv.wait_timeout(s, rem).unwrap();
+            s = guard;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+impl DataLog for BlockingSyncLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        self.inner.append(payload)
+    }
+
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        let idx = self.inner.append(payload)?;
+        Ok((idx, idx))
+    }
+
+    fn wait_synced(&self, _sync_token: u64) -> Result<(), DataError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let mut s = self.state.lock().unwrap();
+            s.0 = true;
+            self.cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !s.1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, _) = self.cv.wait_timeout(s, rem).unwrap();
+                s = guard;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.inner.append_batch(payloads)
+    }
+
+    fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
+        self.inner.replay_from(from_index)
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.inner.leader_term()
+    }
+
+    fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+        self.inner.advance_leader_term(term)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+        self.inner.compact_up_to(up_to_index)
+    }
+
+    fn flush(&self) -> Result<(), DataError> {
+        self.inner.flush()
+    }
+}
+
+/// A pipelined durable burst (`FLAG_DURABLE` on multiple frames sent back-to-back) must hold
+/// `InDispatch` across `dispatch_durable_burst` so `on_writes_stopped` (e.g. Raft shutdown) does
+/// not run mid-burst, and every frame in the burst finishes cleanly before shutdown completes.
+#[test]
+fn durable_burst_holds_in_dispatch_during_shutdown() {
+    let log = Arc::new(BlockingSyncLog::new());
+    let svc = Arc::new(DataService::new(
+        Arc::clone(&log) as Arc<dyn DataLog>,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock),
+        DataServiceConfig::default(),
+    ));
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_ran);
+    let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("bind tcp")
+        .with_reaper(false)
+        .on_writes_stopped(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        })
+        .spawn();
+
+    let mut client = DataClient::connect(handle.bound_addr()).expect("connect");
+    let ctr = client
+        .create_or_open(&named(ObjectKind::Counter, "burst-shutdown"))
+        .expect("create counter");
+
+    // Arm the sync barrier and send 4 pipelined FLAG_DURABLE CounterAdd frames so
+    // `dispatch_durable_burst` triggers on the connection thread.
+    log.arm();
+    let mut payload = BinWriter::with_capacity(16);
+    payload.write_u64(ctr.object_id);
+    payload.write_i64(1);
+    for _ in 0..4 {
+        client
+            .send_pipelined(Opcode::CounterAdd, FLAG_DURABLE, payload.as_slice())
+            .expect("send pipelined CounterAdd");
+    }
+    client.flush().expect("flush durable burst");
+
+    assert!(
+        log.wait_until_entered(Duration::from_secs(5)),
+        "durable burst did not enter wait_synced"
+    );
+
+    // Trigger shutdown while the durable burst is in-flight inside `wait_synced`.
+    let shutdown_thread = thread::spawn(move || {
+        handle.shutdown();
+    });
+
+    // Give the shutdown coordinator time to reach `wait_for_dispatches`; `on_writes_stopped`
+    // must NOT fire while `dispatch_durable_burst` is still running.
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        !hook_ran.load(Ordering::SeqCst),
+        "on_writes_stopped ran while dispatch_durable_burst was still in flight"
+    );
+
+    // Release the sync barrier; all 4 frames in the burst must complete cleanly, and then
+    // `on_writes_stopped` must run and shutdown must finish.
+    log.release();
+    for expected in 1i64..=4 {
+        let (_hdr, resp) = client
+            .recv_raw()
+            .unwrap_or_else(|e| panic!("burst frame {expected} failed: {e:?}"));
+        let mut r = BinReader::new(&resp);
+        let val = r.read_i64().expect("read counter value");
+        r.finish().expect("finish response");
+        assert_eq!(val, expected);
+    }
+
+    // Any subsequent request on the connection after shutdown is active must be cleanly refused
+    // with `Draining`.
+    let err = client
+        .counter_add(ctr.object_id, 1, true)
+        .expect_err("request after shutdown must fail");
+    assert!(
+        matches!(err, DataError::Draining(_)),
+        "expected Draining after shutdown, got {err:?}"
+    );
+    drop(client);
+
+    shutdown_thread.join().expect("shutdown thread panicked");
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "on_writes_stopped must run once the durable burst finishes"
+    );
+}
+
+#[test]
+fn unix_listener_socket_has_0600_permissions() {
+    let dir = TempDir::new("unix-perms");
+    let sock_path = dir.0.join("data.sock");
+    let handle = DataServer::bind(
+        ListenEndpoint::Unix(sock_path.clone()),
+        Arc::new(DataService::in_memory()),
+    )
+    .expect("bind unix socket")
+    .with_reaper(false)
+    .spawn();
+
+    let mode = std::fs::metadata(&sock_path)
+        .expect("stat unix socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode,
+        0o600,
+        "unix socket {} must have mode 0600, got {:o}",
+        sock_path.display(),
+        mode
+    );
+
+    handle.shutdown();
 }

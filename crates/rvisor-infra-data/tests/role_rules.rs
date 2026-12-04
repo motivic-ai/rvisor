@@ -2869,3 +2869,155 @@ fn sync_opcodes_restricted_to_data_node_and_unauthenticated() {
     drop(plain);
     plain_handle.shutdown();
 }
+
+#[test]
+fn session_lifecycle_opcodes_are_gated_by_caller_role() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-session-auth"),
+    );
+    let svc = Arc::new(DataService::in_memory());
+    let handle = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), srv_cfg)
+        .expect("bind_tcp_tls")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let connect = |role: &SvidRole| {
+        DataClient::connect_tcp_tls_default_name(addr, make_client_cfg(&authority, role))
+            .expect("connect mtls")
+    };
+
+    // Establish an active `api` session with an ephemeral object that unauthorized roles must
+    // neither extend nor revoke.
+    let mut api = connect(&SvidRole::api(REGION_US, "api-sess"));
+    let (api_sid, _) = api
+        .open_session(60_000, "api-owner")
+        .expect("api open_session");
+    let eph = api
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Counter,
+            "tenant-a",
+            api_sid,
+        ))
+        .expect("create ephemeral counter");
+    assert_eq!(api.counter_add(eph.object_id, 42, false).unwrap(), 42);
+
+    // Rejected roles: Autoscaler, Edge, Switch, Membership, and non-data Log (shard "0").
+    let rejected_roles: &[(&str, SvidRole)] = &[
+        ("autoscaler", SvidRole::autoscaler(REGION_US, "as-sess")),
+        ("edge", SvidRole::edge(REGION_US, "edge-sess")),
+        ("switch", SvidRole::switch(REGION_US, "sw-sess")),
+        ("membership", SvidRole::membership(REGION_US, "mem-sess")),
+        ("log", SvidRole::log(REGION_US, "0", "log-sess")),
+    ];
+    for (role_label, role) in rejected_roles {
+        let mut cli = connect(role);
+
+        let err = cli
+            .open_session(30_000, "unauth")
+            .expect_err("rejected role open_session must fail");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unauthorized,
+            "{role_label} open_session: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(role_label),
+            "{role_label} open_session error must name role: {err}"
+        );
+
+        let err = cli
+            .session_open_fenced(30_000, JobId::new(0, 99), 1, 1)
+            .expect_err("rejected role session_open_fenced must fail");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unauthorized,
+            "{role_label} session_open_fenced: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(role_label),
+            "{role_label} session_open_fenced error must name role: {err}"
+        );
+
+        let err = cli
+            .heartbeat_session(api_sid, 120_000)
+            .expect_err("rejected role heartbeat_session must fail");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unauthorized,
+            "{role_label} heartbeat_session: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(role_label),
+            "{role_label} heartbeat_session error must name role: {err}"
+        );
+
+        let err = cli
+            .close_session(api_sid)
+            .expect_err("rejected role close_session must fail");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unauthorized,
+            "{role_label} close_session: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(role_label),
+            "{role_label} close_session error must name role: {err}"
+        );
+    }
+
+    // The `api` session and its ephemeral object must remain completely intact.
+    api.heartbeat_session(api_sid, 60_000)
+        .expect("api session still alive");
+    assert_eq!(
+        api.counter_get(eph.object_id, false)
+            .expect("ephemeral counter still exists"),
+        42
+    );
+
+    // Allowed roles: Scheduler, Api, Worker, and peer DataNode (log on DEFAULT_DATA_SVID_SHARD).
+    let allowed_roles: &[(&str, SvidRole, u64)] = &[
+        (
+            "scheduler",
+            SvidRole::scheduler(REGION_US, "sched-sess"),
+            101,
+        ),
+        ("api", SvidRole::api(REGION_US, "api-sess-2"), 102),
+        ("worker", SvidRole::worker(REGION_US, "w-sess"), 103),
+        (
+            "data-node",
+            SvidRole::log(REGION_EU, DEFAULT_DATA_SVID_SHARD, "peer-sess"),
+            104,
+        ),
+    ];
+    for (label, role, job_seq) in allowed_roles {
+        let mut cli = connect(role);
+        let (sid, _) = cli
+            .open_session(30_000, label)
+            .unwrap_or_else(|e| panic!("{label} open_session failed: {e:?}"));
+        cli.heartbeat_session(sid, 30_000)
+            .unwrap_or_else(|e| panic!("{label} heartbeat_session failed: {e:?}"));
+        assert_eq!(
+            cli.close_session(sid)
+                .unwrap_or_else(|e| panic!("{label} close_session failed: {e:?}")),
+            0
+        );
+
+        let (fsid, _) = cli
+            .session_open_fenced(30_000, JobId::new(0, *job_seq), 1, 1)
+            .unwrap_or_else(|e| panic!("{label} session_open_fenced failed: {e:?}"));
+        cli.heartbeat_session(fsid, 30_000)
+            .unwrap_or_else(|e| panic!("{label} fenced heartbeat_session failed: {e:?}"));
+        assert_eq!(
+            cli.close_session(fsid)
+                .unwrap_or_else(|e| panic!("{label} fenced close_session failed: {e:?}")),
+            0
+        );
+    }
+
+    assert_eq!(api.close_session(api_sid).expect("api close_session"), 1);
+    drop(api);
+    handle.shutdown();
+}

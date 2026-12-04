@@ -1758,3 +1758,60 @@ fn a_grant_that_expires_during_open_object_answers_unauthorized_for_both_existin
         assert_eq!(node.svc.grant_refusals().expired, before + 1);
     }
 }
+
+#[test]
+fn a_futures_read_token_is_answered_only_with_bit_0() {
+    let node = Node::start();
+    let mut api = node.api();
+    let fut = named(&mut api, ObjectKind::Future, NS, "f-read-gated");
+    let by_api = api
+        .open_object(NS, "f-read-gated", Some(ObjectKind::Future))
+        .unwrap();
+    assert!(by_api.read_token != 0 && by_api.write_token != 0);
+
+    // A write-only grant must not leak `read_token` via `OpenObject` or `CreateOrOpenObject`,
+    // yet still receives `write_token`, can resolve, and cannot await.
+    let mut writer = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_WRITE)]));
+    let opened = writer
+        .open_object(NS, "f-read-gated", Some(ObjectKind::Future))
+        .unwrap();
+    assert_eq!(opened.read_token, 0);
+    assert_eq!(opened.write_token, by_api.write_token);
+
+    let opened_co = writer
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            NS,
+            "f-read-gated",
+        ))
+        .unwrap();
+    assert_eq!(opened_co.read_token, 0);
+    assert_eq!(opened_co.write_token, by_api.write_token);
+
+    writer
+        .future_resolve(fut, opened.write_token, false, 0, b"resolved-value")
+        .expect("write-only grant can resolve with write_token");
+    let await_err = writer
+        .future_await(fut, by_api.read_token, 0)
+        .expect_err("write-only grant must not be allowed to await");
+    assert!(is_unauthorized(&await_err), "{await_err:?}");
+
+    // A grant with both READ and WRITE receives both non-zero tokens.
+    let mut rw_grant = node.grant(&[(
+        fut,
+        ObjectKind::Future,
+        DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE,
+    )]);
+    rw_grant.job_id = JobId::new(12, 1);
+    let mut rw = node.job(&rw_grant);
+    let opened_rw = rw
+        .open_object(NS, "f-read-gated", Some(ObjectKind::Future))
+        .unwrap();
+    assert_eq!(opened_rw.read_token, by_api.read_token);
+    assert_eq!(opened_rw.write_token, by_api.write_token);
+    let awaited = rw
+        .future_await(fut, opened_rw.read_token, 0)
+        .expect("read+write grant can await with read_token");
+    assert!(awaited.resolved);
+    assert_eq!(awaited.payload, b"resolved-value");
+}
