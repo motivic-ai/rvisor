@@ -1,20 +1,25 @@
-# `rvisor-warden` — Package R8
+# `rvisor-warden`
 
-## Goal
+Per-sandbox userspace Linux kernel binary and runtime library. Keep the crate `#![forbid(unsafe_code)]`.
 
-Implement the per-sandbox `rvisor-warden` binary for Gate G1:
+## Overview
 
-- Bind the listening Unix control socket (`--control-socket <path>`) before booting the guest — the warden **never** connects out; the worker connects to it.
-- Speak `rvisor_protocol::WardenControlMessage` over the control socket (`StartColdBoot`, `Ready`, `GuestReady`, `Terminate`, `QueryStatus`, `Status`, `Exited`, `Error`).
-- Load the cold-boot `Spec` index blob and image ELF blob from `--blob-dir <dir>` using `rvisor-blob` (`B0`).
-- Initialize the process-wide Linux `Host` (`init_host`) and arm64 `ptrace` `Platform` (`R3`), boot the static arm64 ELF binary (`R4`–`R7d`), and reply `WardenControlMessage::Ready` once the sandbox is live.
-- On `Terminate { grace_ms }`, deliver `SIGTERM` to the guest; if the guest does not exit within `grace_ms`, force-terminate it.
-- Atomically persist the final `ExitRecord` to `--exit-journal <path>` (surviving a worker process restart) and emit `WardenControlMessage::Exited` if a client is connected.
-- Tear down all stub processes, extents, and temporary resources cleanly on exit.
+- **Control-socket mode (`--control-socket <path>`):** binds one listening Unix domain socket before booting the guest (the warden **never** connects out; the worker connects to it) and speaks framed `rvisor_protocol::WardenControlMessage` messages (`StartColdBoot`, `StartFromManifest`, `Ready`, `GuestReady`, `Exec`, `Snapshot`, `Terminate`, `QueryStatus`, `Status`, `RenewLease`, `ConsoleResize`, `Exited`, `Error`).
+- **Direct modes (`--run`, `--rootfs`, `--image`):** launches a static ELF, rootfs directory, or `RVIM` image directly for local runs and black-box testing.
+- **Persistence & lifecycle:** loads images/manifests from `--blob-dir <dir>` or `--pager-socket <path>`, atomically persists the terminal `ExitRecord` to `--exit-journal <path>`, supports live snapshots, manifest restore/clone, blue-green handover, GPU passthrough/snapshot, shared volumes, and clean teardown of all stub processes and memory regions.
 
-Keep the crate `#![forbid(unsafe_code)]`.
+## Module Layout (`src/`)
 
-## CLI Contract (Used by Black-Box Tests)
+- `lib.rs`, `main.rs`, `error.rs` — crate entry point, `RLIMIT_NOFILE` setup, and `WardenError`.
+- `cli.rs` — CLI argument parsing (`--control-socket`, `--run`, `--rootfs`, `--image`, `--job-dir`, `--volume`, `--export-root`, GPU/network flags).
+- `control.rs`, `direct.rs` — control-socket lifecycle loop and direct-mode launchers.
+- `runtime.rs`, `tasks.rs`, `exec.rs`, `tty.rs`, `vdso.rs`, `cgroup.rs`, `services.rs` — sandbox runtime, task loop, guest exec, console/PTY, vDSO, cgroup bridge, and NIC/service wiring.
+- `fs_mount.rs`, `image.rs`, `rootfs.rs`, `guestfs_bridge.rs`, `volume.rs`, `pager_session.rs` — rootfs/image mounting, GuestFS bridge, shared volumes, and pager blob store sessions.
+- `snapshot.rs`, `cpu_snapshot.rs`, `pass_driver.rs` — live snapshot capture, manifest restore/clone, CPU state capture, and periodic pass scheduling.
+- `gpu_snapshot/` — GPU snapshot/restore bridge (`mod.rs`, `codec.rs`, `sink.rs`, `bridge.rs`, `helper.rs`, `tests.rs`), `gpu_handover.rs`, `gpu_migration.rs`.
+- `handover_transport.rs`, `live_stub_handover.rs`, `net_handover.rs` — blue-green handover transport, stub handover, and network handover.
+
+## CLI Contract
 
 ```sh
 rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--export-root <file> [--export-blob-dir <dir>]]
@@ -47,26 +52,6 @@ In both:
 | CLI usage error | `2` |
 | Warden failure (launch, I/O, or export error after exit `0`) | `125` |
 
-## Needs Merged First
-
-- `R3`, `R4`, `R5`, `R6`, `R7a`, `R7b`, `R7c`, `R7d`, `B0`.
-
-## Acceptance Command
-
-```sh
-cargo xtask linux-test rvisor-warden acceptance_r8
-```
-
-`tests/acceptance_r8.rs` is a black-box test against the `rvisor-warden` binary using both the `spinloop` and `spinloop-raw-sigaction` fixtures. Do not weaken it; remove `#[ignore]` once passing and run `cargo xtask check`.
-
-## Known Hazards
-
-- **Warden never connects out:** Binding the listening Unix socket before jailing/running lets the worker restart and re-attach cleanly.
-- **Test BOTH fixtures:** The standard musl `spinloop` sets `SA_RESTORER` and masks a broken trampoline page; `spinloop-raw-sigaction` verifies the Rule H2 trampoline page end to end.
-- **Atomic exit journal:** Write the `ExitRecord` via temp-file + rename so a restarting worker never reads a truncated journal file or loses an exit that happened while the worker was down.
-- **No leaked stub processes or resources:** Ensure every exit path (normal exit, signal exit, control error, or `Terminate`) reaps stub processes and releases host memory regions cleanly.
-- **One `Host` per test binary:** The first `init_host` wins for the whole process, so every unit test installs the host with `runtime::ensure_host_initialized()`. A fixture that installs another `Host` makes a native sandbox launch in the same binary fail with `Mm(Platform(InvalidArgument))`, depending on which test ran first.
-
 ## Shared Volumes (`--volume`)
 
 - Direct `--image` mode and control-socket mode accept repeatable `--volume <volume-id>,<guest-path>[,ro]` when `--pager-socket <path>` is configured (plus `--job-id` and optional `--volume-epoch <n>`, default `1`, in direct `--image` mode; control mode uses the start message's job id and placement epoch).
@@ -82,3 +67,27 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 - A client whose first frame comes later while the sandbox is `Running` receives `GuestReady` once, after the answer the server writes to that frame (`HelloAck`, `Status`, `RenewLeaseAck`, an error). A result delivered later (`ExecResult`, `SnapshotCommitted`, `Exited`) may follow `GuestReady` on any connection; a client tells them apart by correlation id.
 - Ordering: `GuestReady` never precedes `Ready`, is suppressed once termination/ending is requested, and is never sent after `Exited` (a client connecting after exit gets `Exited` only).
 
+## Test Commands
+
+```sh
+cargo xtask check
+cargo xtask linux-test rvisor-warden
+cargo xtask linux-test rvisor-warden <filter>
+```
+
+Examples of targeted suites:
+
+```sh
+cargo xtask linux-test rvisor-warden acceptance_r8
+cargo xtask linux-test rvisor-warden warden_cli_and_control
+cargo xtask linux-test rvisor-warden live_snapshot_restore
+cargo xtask linux-test rvisor-warden gpu_snapshot
+```
+
+## Known Hazards
+
+- **Warden never connects out:** Binding the listening Unix socket before jailing/running lets the worker restart and re-attach cleanly.
+- **Test BOTH signal fixtures:** The standard musl `spinloop` sets `SA_RESTORER` and masks a broken trampoline page; `spinloop-raw-sigaction` verifies the Rule H2 trampoline page end to end.
+- **Atomic exit journal:** Write the `ExitRecord` via temp-file + rename so a restarting worker never reads a truncated journal file or loses an exit that happened while the worker was down.
+- **No leaked stub processes or resources:** Ensure every exit path (normal exit, signal exit, control error, or `Terminate`) reaps stub processes and releases host memory regions cleanly.
+- **One `Host` per test binary:** The first `init_host` wins for the whole process, so every unit test installs the host with `runtime::ensure_host_initialized()`. A fixture that installs another `Host` makes a native sandbox launch in the same binary fail with `Mm(Platform(InvalidArgument))`, depending on which test ran first.
