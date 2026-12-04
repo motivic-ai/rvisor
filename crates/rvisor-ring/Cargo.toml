@@ -10,5 +10,9 @@ readme.workspace = true
 [dependencies]
 libc = { workspace = true }
 
+[[bench]]
+name = "ring_bench"
+harness = false
+
 [lints]
 workspace = true
