@@ -1,18 +1,19 @@
 //! `sendto(2)` — send payload bytes on a socket with optional destination `sockaddr`.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_SENDTO as SYS_SENDTO_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SENDTO as SYS_SENDTO_X86_64;
 use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::MsgFlags;
 
 use crate::sys::_sock::{
-    ARM64_SYS_SENDTO, MAX_SOCK_IO, caller_creds, fd_from_arg, queue_sigpipe, require_net,
-    retry_fd_blocking, socklen_from_arg,
+    MAX_SOCK_IO, caller_creds, fd_from_arg, queue_sigpipe, require_net, retry_fd_blocking,
+    socklen_from_arg,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "sendto";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_SENDTO);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SENDTO_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SENDTO_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

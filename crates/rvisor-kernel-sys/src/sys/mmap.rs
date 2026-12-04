@@ -14,6 +14,7 @@ use rvisor_kernel_abi::mm::{
 };
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::arm64::syscall::SYS_MMAP;
+use rvisor_kernel_arch::x86_64::syscall::SYS_MMAP as SYS_MMAP_X86_64;
 use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind, MmapRequest};
 
 use crate::sys::_fs::{file_info, tri};
@@ -23,7 +24,7 @@ use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mmap";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_MMAP as usize);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(9);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_MMAP_X86_64 as usize);
 
 const MAP_SHARED_VALIDATE: u32 = 0x03;
 const MAP_TYPE: u32 = 0x0f;
@@ -113,7 +114,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
     let low = flags & MAP_32BIT != 0 && ctx.mm.arch() == ArchKind::X86_64;
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
-    let hint = if low && !fixed && addr == 0 { LOW_2G / 2 } else { addr };
+    let hint = if low && !fixed && addr == 0 {
+        LOW_2G / 2
+    } else {
+        addr
+    };
     let flags = flags & !(MAP_32BIT | MAP_GROWSDOWN);
     let va = tri!(
         ctx.mm

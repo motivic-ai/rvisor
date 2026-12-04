@@ -1,14 +1,16 @@
 //! `signalfd4(2)` — create or update a file descriptor for accepting signals.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_SIGNALFD4 as SYS_SIGNALFD4_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_SIGNALFD4 as SYS_SIGNALFD4_X86_64;
 
 use crate::sys::_fs::tri;
 use crate::sys::_sock::require_vfs;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "signalfd4";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(74);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(289);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SIGNALFD4_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SIGNALFD4_X86_64 as usize);
 
 pub(crate) fn signalfd4_impl(
     ctx: &mut SyscallCtx<'_>,

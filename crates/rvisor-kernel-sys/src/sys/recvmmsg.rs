@@ -1,10 +1,11 @@
 //! `recvmmsg(2)` — receive multiple messages on a socket in one syscall.
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::HostError;
+use rvisor_kernel_arch::arm64::syscall::SYS_RECVMMSG as SYS_RECVMMSG_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_RECVMMSG as SYS_RECVMMSG_X86_64;
 use rvisor_kernel_core::kind::{FileDescription, WaitEntry, WaitQueue};
 use rvisor_kernel_fs::{FileKind, PinnedFile, PollEvents, Vfs};
-use rvisor_kernel_net::abi::{MsgFlags};
+use rvisor_kernel_net::abi::MsgFlags;
 use rvisor_kernel_net::sockabi::LinuxMsgHdr;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{
@@ -19,8 +20,8 @@ use crate::sys::_sock::{
 use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "recvmmsg";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(243);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(299);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_RECVMMSG_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_RECVMMSG_X86_64 as usize);
 
 /// Size of 64-bit Linux `struct mmsghdr` (`struct msghdr` (56 B) + `u32 msg_len` + 4 B pad).
 const MMSGHDR_WIRE_LEN: usize = 64;
@@ -34,18 +35,6 @@ fn is_socket_kind(kind: FileKind) -> bool {
         kind,
         FileKind::UNIX_SOCKET | FileKind::INET_SOCKET | FileKind::NETLINK_SOCKET
     )
-}
-
-#[inline]
-fn host_err_to_errno(err: HostError) -> Errno {
-    match err {
-        HostError::OutOfMemory => Errno::ENOMEM,
-        HostError::InvalidArgument => Errno::EINVAL,
-        HostError::NotFound => Errno::ENOENT,
-        HostError::Unsupported => Errno::ENOSYS,
-        HostError::Io(raw) if raw > 0 => Errno(raw),
-        HostError::Io(_) => Errno::EIO,
-    }
 }
 
 /// Panic-safe RAII unpin guard for a pinned [`FileDescription`] across blocking waits.
@@ -195,7 +184,7 @@ fn recv_one_with_deadline(
             Err(err) => {
                 entries_guard.detach_all(ctx.thread);
                 pinned_guard.unpin(ctx.thread);
-                return host_err_to_errno(err).into();
+                return err.to_errno().into();
             }
         }
     }

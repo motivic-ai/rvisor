@@ -1,17 +1,16 @@
 //! `recvfrom(2)` — receive payload bytes from a socket with optional source `sockaddr`.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_RECVFROM as SYS_RECVFROM_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_RECVFROM as SYS_RECVFROM_X86_64;
 use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::MsgFlags;
 
-use crate::sys::_sock::{
-    ARM64_SYS_RECVFROM, MAX_SOCK_IO, MSG_ERRQUEUE, fd_from_arg, require_net, retry_fd_blocking,
-};
+use crate::sys::_sock::{MAX_SOCK_IO, MSG_ERRQUEUE, fd_from_arg, require_net, retry_fd_blocking};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "recvfrom";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_RECVFROM);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_RECVFROM_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_RECVFROM_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

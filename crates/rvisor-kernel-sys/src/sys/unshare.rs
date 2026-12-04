@@ -1,6 +1,8 @@
 //! `unshare(2)` — disassociate parts of the execution context and grant user-namespace caps.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_UNSHARE as SYS_UNSHARE_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_UNSHARE as SYS_UNSHARE_X86_64;
 use rvisor_kernel_task::CapSets;
 
 use crate::process::{
@@ -10,8 +12,8 @@ use crate::process::{
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "unshare";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(97);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(272);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_UNSHARE_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_UNSHARE_X86_64 as usize);
 
 /// Linux `CLONE_NEWTIME` (`include/uapi/linux/sched.h`).
 const CLONE_NEWTIME: u64 = 0x0000_0080;

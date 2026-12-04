@@ -4,13 +4,14 @@
 //! requests return the unchanged current program break rather than `-ENOMEM`.
 
 use rvisor_kernel_arch::arm64::syscall::SYS_BRK;
+use rvisor_kernel_arch::x86_64::syscall::SYS_BRK as SYS_BRK_X86_64;
 
 use crate::sys::_task::{over_as_limit, over_data_limit};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "brk";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_BRK as usize);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(12);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_BRK_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let new_brk = args.args[0];

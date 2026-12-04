@@ -2,9 +2,10 @@
 //! and ancillary `cmsghdr` (`SCM_RIGHTS`, `SCM_CREDENTIALS`).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_RECVMSG as SYS_RECVMSG_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_RECVMSG as SYS_RECVMSG_X86_64;
 use rvisor_kernel_fs::{FdTable, PollEvents, Vfs};
-use rvisor_kernel_net::abi::{MsgFlags};
+use rvisor_kernel_net::abi::MsgFlags;
 use rvisor_kernel_net::sockabi::{
     LinuxCmsg, LinuxIovec, LinuxMsgHdr, decode_cmsgs, encode_cmsgs, encode_sockaddr,
     max_rights_for_cmsg_buf,
@@ -12,13 +13,13 @@ use rvisor_kernel_net::sockabi::{
 use rvisor_kernel_table::RegisteredThread;
 
 use crate::sys::_sock::{
-    ARM64_SYS_RECVMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, MSG_ERRQUEUE, UIO_MAXIOV,
-    fd_from_arg, require_net, retry_fd_blocking,
+    MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, MSG_ERRQUEUE, UIO_MAXIOV, fd_from_arg, require_net,
+    retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "recvmsg";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_RECVMSG);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_RECVMSG_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_RECVMSG_X86_64 as usize);
 
 fn close_installed_fds(vfs: &Vfs, thread: &RegisteredThread, fd_table: &FdTable, fds: &[i32]) {
@@ -161,12 +162,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 })
                 .sum();
             if emitted_rights < out.rights_fds.len() {
-                close_installed_fds(
-                    vfs,
-                    ctx.thread,
-                    fd_table,
-                    &out.rights_fds[emitted_rights..],
-                );
+                close_installed_fds(vfs, ctx.thread, fd_table, &out.rights_fds[emitted_rights..]);
                 kept_rights_count = emitted_rights;
             }
         }

@@ -1,13 +1,14 @@
 //! `shutdown(2)` — shut down read, write, or both halves of a socket.
 
+use rvisor_kernel_arch::arm64::syscall::SYS_SHUTDOWN as SYS_SHUTDOWN_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SHUTDOWN as SYS_SHUTDOWN_X86_64;
 use rvisor_kernel_net::abi::ShutdownHow;
 
-use crate::sys::_sock::{ARM64_SYS_SHUTDOWN, fd_from_arg, require_net};
+use crate::sys::_sock::{fd_from_arg, require_net};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "shutdown";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_SHUTDOWN);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SHUTDOWN_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SHUTDOWN_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

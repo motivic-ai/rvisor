@@ -11,6 +11,7 @@
 
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::syscall::SYS_NANOSLEEP;
+use rvisor_kernel_arch::x86_64::syscall::SYS_NANOSLEEP as SYS_NANOSLEEP_X86_64;
 use rvisor_kernel_task::{ClockId, SleepResult, timespec_to_nanos};
 
 use crate::signal::restart_record_matches;
@@ -18,7 +19,7 @@ use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "nanosleep";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_NANOSLEEP as usize);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(35);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_NANOSLEEP_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let req_ptr = args.args[0];

@@ -1,14 +1,15 @@
 //! `renameat2(2)` — rename with `RENAME_NOREPLACE` / `RENAME_EXCHANGE`.
 
-use rvisor_kernel_arch::x86_64::syscall::SYS_RENAMEAT2 as SYS_RENAMEAT2_X86_64;
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_RENAMEAT2 as SYS_RENAMEAT2_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_RENAMEAT2 as SYS_RENAMEAT2_X86_64;
 use rvisor_kernel_fs::{PinnedPath, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
-use crate::sys::_fs::{ARM64_SYS_RENAMEAT2, at_start, caller_cred, read_path, require_fs, tri};
+use crate::sys::_fs::{at_start, caller_cred, read_path, require_fs, tri};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "renameat2";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_RENAMEAT2);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_RENAMEAT2_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_RENAMEAT2_X86_64 as usize);
 
 const RENAME_WHITEOUT: u32 = 1 << 2;

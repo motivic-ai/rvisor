@@ -19,32 +19,6 @@ use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
 use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
-// Linux arm64 (`include/uapi/asm-generic/unistd.h`) numbers missing from `rvisor-kernel-arch`.
-pub(crate) const ARM64_SYS_MKNODAT: usize = 33;
-pub(crate) const ARM64_SYS_SYMLINKAT: usize = 36;
-pub(crate) const ARM64_SYS_LINKAT: usize = 37;
-pub(crate) const ARM64_SYS_STATFS: usize = 43;
-pub(crate) const ARM64_SYS_FSTATFS: usize = 44;
-pub(crate) const ARM64_SYS_TRUNCATE: usize = 45;
-pub(crate) const ARM64_SYS_FTRUNCATE: usize = 46;
-pub(crate) const ARM64_SYS_FCHDIR: usize = 50;
-pub(crate) const ARM64_SYS_FCHMOD: usize = 52;
-pub(crate) const ARM64_SYS_FCHMODAT: usize = 53;
-pub(crate) const ARM64_SYS_FCHOWNAT: usize = 54;
-pub(crate) const ARM64_SYS_FCHOWN: usize = 55;
-pub(crate) const ARM64_SYS_PREAD64: usize = 67;
-pub(crate) const ARM64_SYS_PWRITE64: usize = 68;
-pub(crate) const ARM64_SYS_PREADV: usize = 69;
-pub(crate) const ARM64_SYS_PWRITEV: usize = 70;
-pub(crate) const ARM64_SYS_SENDFILE: usize = 71;
-pub(crate) const ARM64_SYS_FSYNC: usize = 82;
-pub(crate) const ARM64_SYS_FDATASYNC: usize = 83;
-pub(crate) const ARM64_SYS_UTIMENSAT: usize = 88;
-pub(crate) const ARM64_SYS_UMASK: usize = 166;
-pub(crate) const ARM64_SYS_RENAMEAT2: usize = 276;
-pub(crate) const ARM64_SYS_STATX: usize = 291;
-pub(crate) const ARM64_SYS_FACCESSAT2: usize = 439;
-
 pub(crate) const AT_SYMLINK_NOFOLLOW: u32 = rvisor_kernel_abi::fcntl::AT_SYMLINK_NOFOLLOW;
 pub(crate) const AT_EMPTY_PATH: u32 = rvisor_kernel_abi::fcntl::AT_EMPTY_PATH;
 pub(crate) const AT_NO_AUTOMOUNT: u32 = 0x800;

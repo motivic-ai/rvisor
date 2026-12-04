@@ -2,12 +2,13 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_SET_TID_ADDRESS;
+use rvisor_kernel_arch::x86_64::syscall::SYS_SET_TID_ADDRESS as SYS_SET_TID_ADDRESS_X86_64;
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "set_tid_address";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SET_TID_ADDRESS as usize);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(218);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SET_TID_ADDRESS_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let tidptr = args.args[0];

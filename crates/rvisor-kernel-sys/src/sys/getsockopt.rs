@@ -1,13 +1,14 @@
 //! `getsockopt(2)` — query a socket option via `rvisor-kernel-net`.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_GETSOCKOPT as SYS_GETSOCKOPT_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_GETSOCKOPT as SYS_GETSOCKOPT_X86_64;
 
-use crate::sys::_sock::{ARM64_SYS_GETSOCKOPT, MAX_SOCKOPT_LEN, fd_from_arg, require_net};
+use crate::sys::_sock::{MAX_SOCKOPT_LEN, fd_from_arg, require_net};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "getsockopt";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_GETSOCKOPT);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_GETSOCKOPT_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_GETSOCKOPT_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
