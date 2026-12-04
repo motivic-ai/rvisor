@@ -146,6 +146,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: false,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -156,6 +157,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: false,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -166,6 +168,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: false,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -176,6 +179,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: true,
             vivid: false,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -186,6 +190,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: true,
             vivid: false,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -196,6 +201,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: true,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -206,6 +212,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: true,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -216,6 +223,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: true,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: None,
         }
     );
@@ -234,6 +242,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: true,
             vivid: true,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: Some(PathBuf::from("/tmp/agent")),
         }
     );
@@ -244,6 +253,7 @@ fn parse_fixture_args_handles_flags() {
             ubuntu: false,
             vivid: true,
             vivid_initrd: false,
+            vivid_desktop: false,
             vivid_agent: Some(PathBuf::from("/tmp/agent2")),
         }
     );

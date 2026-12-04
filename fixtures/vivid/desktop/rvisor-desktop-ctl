@@ -1,0 +1,49 @@
+#!/bin/sh
+# Thin guest control CLI for Vivid DesktopSandbox input and screenshot actions.
+set -eu
+
+export DISPLAY="${RVISOR_DESKTOP_DISPLAY:-:99}"
+
+usage() {
+    printf 'usage: %s <geometry | screenshot [path|-] | click <x> <y> [button] | type <text...> | press <key>>\n' "$0" >&2
+    exit 2
+}
+
+[ "$#" -ge 1 ] || usage
+cmd="$1"
+shift
+
+case "$cmd" in
+    geometry)
+        exec xdotool getdisplaygeometry
+        ;;
+    screenshot)
+        target="${1:--}"
+        if [ "$target" = "-" ]; then
+            tmp=$(mktemp /tmp/rvisor-shot-XXXXXX.png)
+            trap 'rm -f "$tmp"' EXIT INT TERM
+            scrot --overwrite "$tmp"
+            cat "$tmp"
+        else
+            exec scrot --overwrite "$target"
+        fi
+        ;;
+    click)
+        [ "$#" -ge 2 ] || usage
+        x="$1"
+        y="$2"
+        button="${3:-1}"
+        exec xdotool mousemove "$x" "$y" click "$button"
+        ;;
+    type)
+        [ "$#" -ge 1 ] || usage
+        exec xdotool type --delay 12 -- "$*"
+        ;;
+    press)
+        [ "$#" -eq 1 ] || usage
+        exec xdotool key -- "$1"
+        ;;
+    *)
+        usage
+        ;;
+esac

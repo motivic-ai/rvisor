@@ -11,6 +11,7 @@ use crate::util::{
     DEV_DOCKERFILE, DEV_IMAGE_TAG, ensure_dev_image, installed_rust_targets, run_checked,
     sha256_file, unique_tmp_path,
 };
+use crate::vivid_desktop;
 use crate::vivid_fixture;
 
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
@@ -105,6 +106,7 @@ pub(crate) struct FixtureArgs {
     pub(crate) vivid: bool,
     pub(crate) vivid_agent: Option<PathBuf>,
     pub(crate) vivid_initrd: bool,
+    pub(crate) vivid_desktop: bool,
 }
 
 /// Discover every top-level `fixtures/*.rs` source file applicable to `arch`, returning sorted
@@ -145,6 +147,7 @@ pub(crate) fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String>
     let mut ubuntu = false;
     let mut vivid = false;
     let mut vivid_initrd = false;
+    let mut vivid_desktop = false;
     let mut vivid_agent: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -177,6 +180,7 @@ pub(crate) fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String>
             "--ubuntu" => ubuntu = true,
             "--vivid" => vivid = true,
             "--vivid-initrd" => vivid_initrd = true,
+            "--vivid-desktop" => vivid_desktop = true,
             "--vivid-agent" => {
                 i += 1;
                 let Some(val) = args.get(i).map(String::as_str) else {
@@ -191,7 +195,7 @@ pub(crate) fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String>
             }
             other => {
                 return Err(format!(
-                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd])"
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd] [--vivid-desktop])"
                 ));
             }
         }
@@ -200,8 +204,8 @@ pub(crate) fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String>
     if vivid_initrd && !vivid {
         return Err("`--vivid-initrd` requires `--vivid`".into());
     }
-    if vivid_agent.is_some() && !vivid {
-        return Err("`--vivid-agent` requires `--vivid`".into());
+    if vivid_agent.is_some() && !vivid && !vivid_desktop {
+        return Err("`--vivid-agent` requires `--vivid` or `--vivid-desktop`".into());
     }
     if arch == FixtureArch::All
         && vivid_agent
@@ -219,6 +223,7 @@ pub(crate) fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String>
         vivid,
         vivid_agent,
         vivid_initrd,
+        vivid_desktop,
     })
 }
 
@@ -275,7 +280,7 @@ fn build_vivid_agent(root: &Path, arch: vivid_fixture::VividArch) -> Result<Path
 
 pub(crate) fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
     let parsed = parse_fixture_args(args)?;
-    let vivid_arches = if parsed.vivid {
+    let vivid_arches = if parsed.vivid || parsed.vivid_desktop {
         vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::OS, env::consts::ARCH)?
     } else {
         &[]
@@ -350,10 +355,11 @@ pub(crate) fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
             vivid_fixture::VividArch::Arm64 => arm64_dir.as_deref(),
             vivid_fixture::VividArch::X86_64 => x86_64_dir.as_deref(),
         };
-        let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
         let disk_agent = parsed.vivid_agent.as_deref();
         let build_agent = disk_agent == Some(Path::new("built"));
-        let built = (parsed.vivid_initrd || build_agent)
+        let need_built_agent =
+            parsed.vivid_initrd || build_agent || (parsed.vivid_desktop && disk_agent.is_none());
+        let built = need_built_agent
             .then(|| build_vivid_agent(root, vivid_arch))
             .transpose()?;
         let agent = if build_agent {
@@ -361,27 +367,51 @@ pub(crate) fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
         } else {
             disk_agent
         };
-        let init = built.as_deref().filter(|_| parsed.vivid_initrd);
-        let outcome = vivid_fixture::build_vivid(vivid_arch, root, &busybox_path, agent, init)?;
-        if outcome.reused {
-            println!(
-                "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
-                vivid_arch.name(),
-                outcome.out_dir.display()
-            );
-        } else {
-            println!(
-                "==> Built {} Vivid fixture (Linux {}, {}) in {}",
-                vivid_arch.name(),
-                vivid_fixture::VIVID_KERNEL_VERSION,
-                vivid_arch.artifact_names().join(", ")
-                    + if parsed.vivid_initrd {
-                        ", initrd.cpio"
-                    } else {
-                        ""
-                    },
-                outcome.out_dir.display()
-            );
+        if parsed.vivid {
+            let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
+            let init = built.as_deref().filter(|_| parsed.vivid_initrd);
+            let outcome = vivid_fixture::build_vivid(vivid_arch, root, &busybox_path, agent, init)?;
+            if outcome.reused {
+                println!(
+                    "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
+                    vivid_arch.name(),
+                    outcome.out_dir.display()
+                );
+            } else {
+                println!(
+                    "==> Built {} Vivid fixture (Linux {}, {}) in {}",
+                    vivid_arch.name(),
+                    vivid_fixture::VIVID_KERNEL_VERSION,
+                    vivid_arch.artifact_names().join(", ")
+                        + if parsed.vivid_initrd {
+                            ", initrd.cpio"
+                        } else {
+                            ""
+                        },
+                    outcome.out_dir.display()
+                );
+            }
+        }
+        if parsed.vivid_desktop {
+            let desktop_agent = agent
+                .or(built.as_deref())
+                .expect("rvisor-vivid-agent built when --vivid-agent not given");
+            let desktop_outcome =
+                vivid_desktop::build_vivid_desktop(vivid_arch, root, desktop_agent)?;
+            if desktop_outcome.reused {
+                println!(
+                    "==> Reusing cached {} Vivid desktop fixture in {} (stamp and artifact digests verified)",
+                    vivid_arch.name(),
+                    desktop_outcome.out_dir.display()
+                );
+            } else {
+                println!(
+                    "==> Built {} Vivid desktop fixture ({}) in {}",
+                    vivid_arch.name(),
+                    vivid_desktop::DESKTOP_ROOTFS_IMAGE,
+                    desktop_outcome.out_dir.display()
+                );
+            }
         }
     }
     Ok(())

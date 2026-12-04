@@ -1,0 +1,71 @@
+#!/bin/sh
+# Vivid desktop guest PID 1 init: mounts virtual filesystems, brings up loopback,
+# prints VIVID-DESKTOP-READY to /dev/console, honors vivid.exit=reboot, and
+# execs /sbin/rvisor-vivid-agent when rvisor.agent=<device> is present on /proc/cmdline.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+is_mounted() {
+    while read -r _ mp _; do
+        if [ "$mp" = "$1" ]; then
+            return 0
+        fi
+    done < /proc/mounts
+    return 1
+}
+
+if [ ! -e /proc/mounts ]; then
+    mount -t proc proc /proc
+fi
+if ! is_mounted /sys; then
+    mount -t sysfs sysfs /sys
+fi
+if ! is_mounted /dev; then
+    mount -t devtmpfs devtmpfs /dev
+fi
+mkdir -p /dev/pts /dev/shm /run /tmp
+if ! is_mounted /dev/pts; then
+    mount -t devpts devpts /dev/pts
+fi
+if ! is_mounted /dev/shm; then
+    mount -t tmpfs tmpfs /dev/shm
+fi
+if ! is_mounted /run; then
+    mount -t tmpfs tmpfs /run
+fi
+if ! is_mounted /tmp; then
+    mount -t tmpfs tmpfs /tmp
+fi
+chmod 1777 /tmp
+
+ip link set lo up 2>/dev/null || true
+
+if [ -c /dev/console ]; then
+    echo "VIVID-DESKTOP-READY" > /dev/console
+fi
+
+cmdline=""
+if [ -r /proc/cmdline ]; then
+    read -r cmdline < /proc/cmdline
+fi
+
+agent=""
+for tok in $cmdline; do
+    case "$tok" in
+        vivid.exit=reboot)
+            sync
+            exec reboot -f
+            ;;
+        rvisor.agent=*)
+            agent="${tok#rvisor.agent=}"
+            ;;
+    esac
+done
+
+if [ -n "$agent" ]; then
+    exec /sbin/rvisor-vivid-agent --channel "$agent" 2>/dev/console
+fi
+
+if [ -c /dev/console ]; then
+    exec /bin/sh </dev/console >/dev/console 2>&1
+fi
+exec /bin/sh

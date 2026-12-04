@@ -1,0 +1,186 @@
+#!/bin/sh
+# Launches (or stops with --stop) the Vivid desktop stack inside a guest VM:
+#   Xvfb -> openbox -> x11vnc (loopback) -> noVNC/websockify -> Chromium (CDP).
+set -eu
+
+DISPLAY_NUM="${RVISOR_DESKTOP_DISPLAY:-:99}"
+RESOLUTION="${RVISOR_DESKTOP_RESOLUTION:-1280x720x24}"
+VNC_PORT="${RVISOR_VNC_PORT:-6080}"
+RFB_PORT="${RVISOR_VNC_RFB_PORT:-5900}"
+CDP_PORT="${RVISOR_CDP_PORT:-9222}"
+VNC_PASSWORD="${RVISOR_VNC_PASSWORD:-}"
+START_URL="${RVISOR_DESKTOP_URL:-about:blank}"
+RUN_DIR="/run/rvisor-desktop"
+
+is_mounted() {
+    [ -r /proc/mounts ] || return 1
+    while read -r _ mp _; do
+        if [ "$mp" = "$1" ]; then
+            return 0
+        fi
+    done < /proc/mounts
+    return 1
+}
+
+is_running() {
+    pid_file="$RUN_DIR/$1.pid"
+    [ -f "$pid_file" ] || return 1
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+stop_service() {
+    name="$1"
+    pid_file="$RUN_DIR/$name.pid"
+    [ -f "$pid_file" ] || return 0
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$pid_file"
+}
+
+stop_all() {
+    for svc in chromium websockify x11vnc openbox xvfb; do
+        stop_service "$svc"
+    done
+    rm -f "$RUN_DIR/vnc.passwd"
+}
+
+start_bg() {
+    name="$1"
+    shift
+    if is_running "$name"; then
+        return 0
+    fi
+    "$@" </dev/null >"$RUN_DIR/$name.log" 2>&1 &
+    printf '%s\n' "$!" >"$RUN_DIR/$name.pid"
+}
+
+case "${1:-}" in
+    --stop)
+        stop_all
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        printf 'usage: %s [--stop]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+# Prepare runtime directories, pseudo-filesystems, and loopback networking.
+mkdir -p /dev/shm /dev/pts /tmp "$RUN_DIR"
+chmod 1777 /tmp
+if ! is_mounted /dev/shm; then
+    mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+fi
+if ! is_mounted /dev/pts; then
+    mount -t devpts devpts /dev/pts 2>/dev/null || true
+fi
+ip link set lo up 2>/dev/null || true
+
+export HOME="${HOME:-/root}"
+export XDG_RUNTIME_DIR="$RUN_DIR/xdg"
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$RUN_DIR/chromium-profile"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+# Derive X11 display number (e.g. ":99" or ":99.0" -> "99") and window size ("W,H").
+display_id="${DISPLAY_NUM#:}"
+display_id="${display_id%%.*}"
+x11_socket="/tmp/.X11-unix/X${display_id}"
+
+res_w="${RESOLUTION%%x*}"
+res_rest="${RESOLUTION#*x}"
+res_h="${res_rest%%x*}"
+window_size="${res_w},${res_h}"
+
+# 1. Xvfb
+start_bg xvfb Xvfb "$DISPLAY_NUM" -screen 0 "$RESOLUTION" -ac +extension RANDR -nolisten tcp
+
+i=0
+while [ ! -S "$x11_socket" ]; do
+    if ! is_running xvfb; then
+        printf 'rvisor-desktop-start: Xvfb exited early:\n' >&2
+        cat "$RUN_DIR/xvfb.log" >&2 || true
+        exit 1
+    fi
+    if [ "$i" -ge 100 ]; then
+        printf 'rvisor-desktop-start: timed out waiting for %s\n' "$x11_socket" >&2
+        exit 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+export DISPLAY="$DISPLAY_NUM"
+
+# 2. Window manager
+start_bg openbox openbox
+
+# 3. x11vnc on loopback
+if [ -n "$VNC_PASSWORD" ]; then
+    (
+        umask 077
+        printf '%s\n' "$VNC_PASSWORD" >"$RUN_DIR/vnc.passwd"
+    )
+    chmod 0600 "$RUN_DIR/vnc.passwd"
+    start_bg x11vnc x11vnc \
+        -display "$DISPLAY_NUM" \
+        -rfbport "$RFB_PORT" \
+        -listen 127.0.0.1 \
+        -forever \
+        -shared \
+        -noxdamage \
+        -passwdfile "$RUN_DIR/vnc.passwd"
+else
+    rm -f "$RUN_DIR/vnc.passwd"
+    start_bg x11vnc x11vnc \
+        -display "$DISPLAY_NUM" \
+        -rfbport "$RFB_PORT" \
+        -listen 127.0.0.1 \
+        -forever \
+        -shared \
+        -noxdamage \
+        -nopw
+fi
+
+# 4. noVNC / websockify proxy
+start_bg websockify websockify \
+    --web=/usr/share/novnc \
+    "0.0.0.0:${VNC_PORT}" \
+    "127.0.0.1:${RFB_PORT}"
+
+# 5. Chromium with CDP enabled
+chromium_bin=""
+if command -v chromium >/dev/null 2>&1; then
+    chromium_bin=$(command -v chromium)
+elif command -v chromium-browser >/dev/null 2>&1; then
+    chromium_bin=$(command -v chromium-browser)
+else
+    printf 'rvisor-desktop-start: neither chromium nor chromium-browser found in PATH\n' >&2
+    exit 1
+fi
+
+start_bg chromium "$chromium_bin" \
+    --no-sandbox \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    --no-first-run \
+    --no-default-browser-check \
+    --disable-background-networking \
+    --remote-debugging-address=0.0.0.0 \
+    --remote-debugging-port="$CDP_PORT" \
+    "--remote-allow-origins=*" \
+    --window-size="$window_size" \
+    --user-data-dir="$RUN_DIR/chromium-profile" \
+    "$START_URL"
