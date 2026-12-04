@@ -40,6 +40,7 @@ impl WorkerMessage {
     pub fn peer_auth(&self) -> Option<PeerAuth> {
         match self {
             Self::ExecRequest(m) => Some(m.auth),
+            Self::ExecHandleRequest(m) => Some(m.auth),
             Self::ConsoleAttachRequest(m) => Some(m.auth),
             Self::ConsoleReadRequest(m) => Some(m.auth),
             Self::AuthenticatedTerminateRequest(m) => Some(m.auth),
@@ -52,6 +53,7 @@ impl WorkerMessage {
     pub fn set_peer_auth(&mut self, auth: PeerAuth) -> bool {
         match self {
             Self::ExecRequest(m) => m.auth = auth,
+            Self::ExecHandleRequest(m) => m.auth = auth,
             Self::ConsoleAttachRequest(m) => m.auth = auth,
             Self::ConsoleReadRequest(m) => m.auth = auth,
             Self::AuthenticatedTerminateRequest(m) => m.auth = auth,

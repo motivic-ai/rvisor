@@ -88,6 +88,14 @@ fn contains_application_json(header_val: &str) -> bool {
     header_val.to_ascii_lowercase().contains("application/json")
 }
 
+/// Handed back from [`serve_connection`] when a route takes over the TCP stream
+/// (either a `101` console upgrade or a `200` chunked NDJSON exec event stream).
+#[derive(Debug)]
+pub(crate) enum ConnectionHandoff {
+    Console(Box<ConsoleUpgrade>),
+    ExecStream(Box<crate::exec_handle::ExecStreamRelay>),
+}
+
 /// Outbound HTTP/1.1 response.
 #[derive(Debug)]
 pub(crate) struct HttpResponse {
@@ -96,9 +104,10 @@ pub(crate) struct HttpResponse {
     pub(crate) content_type: &'static str,
     pub(crate) extra_headers: Vec<(&'static str, Cow<'static, str>)>,
     pub(crate) body: Vec<u8>,
-    /// Set on a `101`: after the head the connection leaves HTTP and is handed back to
-    /// the caller of [`serve_connection`] with this.
-    pub(crate) upgrade: Option<Box<ConsoleUpgrade>>,
+    /// Set on a `101` console upgrade or a `200` chunked NDJSON stream: after the
+    /// response head is written, the connection is handed back to the caller of
+    /// [`serve_connection`] with this.
+    pub(crate) handoff: Option<ConnectionHandoff>,
 }
 
 impl HttpResponse {
@@ -111,7 +120,7 @@ impl HttpResponse {
             content_type: "application/json",
             extra_headers: Vec::new(),
             body: s.into_bytes(),
-            upgrade: None,
+            handoff: None,
         }
     }
 
@@ -136,17 +145,28 @@ impl HttpResponse {
             content_type,
             extra_headers: Vec::new(),
             body,
-            upgrade: None,
+            handoff: None,
         }
     }
 
     pub(crate) fn switching_protocols(protocol: &'static str, upgrade: ConsoleUpgrade) -> Self {
         Self {
-            upgrade: Some(Box::new(upgrade)),
+            handoff: Some(ConnectionHandoff::Console(Box::new(upgrade))),
             ..Self::bytes(101, "Switching Protocols", "", Vec::new())
         }
         .with_header("Connection", "Upgrade")
         .with_header("Upgrade", protocol)
+    }
+
+    pub(crate) fn ndjson_stream(relay: crate::exec_handle::ExecStreamRelay) -> Self {
+        Self {
+            handoff: Some(ConnectionHandoff::ExecStream(Box::new(relay))),
+            ..Self::bytes(200, "OK", "application/x-ndjson", Vec::new())
+        }
+        .with_header("Content-Type", "application/x-ndjson")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("Transfer-Encoding", "chunked")
+        .with_header("Connection", "close")
     }
 
     pub(crate) fn with_header(
@@ -617,7 +637,7 @@ pub(crate) fn serve_connection<F, P, S>(
     mut handler: F,
     should_stream: P,
     mut stream_handler: S,
-) -> Option<(Box<ConsoleUpgrade>, TcpStream, Vec<u8>)>
+) -> Option<(ConnectionHandoff, TcpStream, Vec<u8>)>
 where
     F: FnMut(&HttpRequest) -> HttpResponse,
     P: Fn(&HttpRequest) -> bool,
@@ -678,14 +698,14 @@ where
                 let is_head = req.method == "HEAD";
                 let keep_alive = req.keep_alive && !stop.load(Ordering::Acquire);
                 let mut resp = handler(&req);
-                if let Some(upgrade) = resp.upgrade.take() {
+                if let Some(handoff) = resp.handoff.take() {
                     if write_upgrade_head(reader.get_mut(), &resp).is_err() {
-                        // The relay owns kill_on_close and the slot even if the client
-                        // disconnected while we were preparing the 101 response.
+                        // The relay owns cleanup (such as kill_on_close and slots) even
+                        // if the client disconnected while preparing the response head.
                         let _ = reader.get_mut().shutdown(Shutdown::Both);
                     }
                     let buffered = reader.buffer().to_vec();
-                    return Some((upgrade, reader.into_inner(), buffered));
+                    return Some((handoff, reader.into_inner(), buffered));
                 }
                 if write_response(reader.get_mut(), &resp, keep_alive, is_head).is_err() {
                     return None;

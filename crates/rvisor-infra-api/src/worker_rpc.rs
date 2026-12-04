@@ -18,7 +18,8 @@ use rvisor_protocol::{
     AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, ConsoleAttachRequest,
     ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader, JobId,
     MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SnapshotRequest, SnapshotResponse, TerminateRequest,
-    TerminateResponse, WorkerMessage,
+    TerminateResponse, WardenExecStreamEvent, WorkerExecHandleRequest, WorkerExecHandleResult,
+    WorkerMessage,
 };
 
 use crate::mtls::{ApiMtlsConnector, ApiMtlsError};
@@ -275,6 +276,100 @@ pub(crate) fn exec_on_worker(
     match response {
         WorkerMessage::ExecResponse(r) if r.job_id == job_id => Ok(r.result),
         _ => Err(WorkerRpcError::Protocol("unexpected exec response".into())),
+    }
+}
+
+/// Deliver a unary [`WorkerExecHandleRequest`] (`Start`, `Poll`, `Output`, `Kill`) to a worker.
+pub(crate) fn exec_handle_on_worker(
+    addr: &str,
+    req: WorkerExecHandleRequest,
+    timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: &AtomicBool,
+) -> Result<WorkerExecHandleResult, WorkerRpcError> {
+    let job_id = req.job_id;
+    let (_, response) = call_with_read_timeout(
+        addr,
+        WorkerMessage::ExecHandleRequest(req),
+        timeout,
+        timeout.saturating_add(Duration::from_secs(10)),
+        key,
+        worker_mtls,
+        Some(stop),
+    )?;
+    match response {
+        WorkerMessage::ExecHandleResponse(r) if r.job_id == job_id => Ok(r.result),
+        _ => Err(WorkerRpcError::Protocol(
+            "unexpected exec handle response".into(),
+        )),
+    }
+}
+
+/// Deliver a [`WorkerExecHandleRequest`] with `Subscribe` and return both the initial
+/// response and the live [`WorkerStream`] carrying subsequent `ExecStreamEvent` frames.
+pub(crate) fn open_exec_stream_on_worker(
+    addr: &str,
+    req: WorkerExecHandleRequest,
+    timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: &AtomicBool,
+) -> Result<(WorkerExecHandleResult, WorkerStream), WorkerRpcError> {
+    let job_id = req.job_id;
+    let (stream, response) = call_with_read_timeout(
+        addr,
+        WorkerMessage::ExecHandleRequest(req),
+        timeout,
+        timeout.saturating_add(Duration::from_secs(10)),
+        key,
+        worker_mtls,
+        Some(stop),
+    )?;
+    match response {
+        WorkerMessage::ExecHandleResponse(r) if r.job_id == job_id => Ok((r.result, stream)),
+        _ => Err(WorkerRpcError::Protocol(
+            "unexpected exec handle stream response".into(),
+        )),
+    }
+}
+
+/// Read the next [`WardenExecStreamEvent`] from an open exec stream connection.
+/// Returns `Ok(None)` on clean EOF or server shutdown.
+pub(crate) fn read_exec_stream_event(
+    stream: &mut WorkerStream,
+    stop: &AtomicBool,
+) -> Result<Option<WardenExecStreamEvent>, WorkerRpcError> {
+    stream
+        .tcp_ref()
+        .set_read_timeout(Some(SHUTDOWN_POLL_INTERVAL))?;
+    let mut first = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match stream.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e)
+                if e.kind() == ErrorKind::UnexpectedEof
+                    && matches!(stream, WorkerStream::Mtls(_)) =>
+            {
+                return Ok(None);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+            Err(e) if is_reset(&e) => return Ok(None),
+            Err(e) => return Err(WorkerRpcError::Io(e)),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (_, msg) = read_worker_frame(stream, first[0], deadline, Some(stop))?;
+    match msg {
+        WorkerMessage::ExecStreamEvent(ev) => Ok(Some(ev)),
+        other => Err(WorkerRpcError::Protocol(format!(
+            "unexpected exec stream frame: {other:?}"
+        ))),
     }
 }
 

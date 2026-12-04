@@ -455,6 +455,12 @@ fn inbound_peer_authorized_enforces_mtls_spiffe_role_matrix() {
         },
         auth: [0u8; 32],
     });
+    let exec_handle = WorkerMessage::ExecHandleRequest(rvisor_protocol::WorkerExecHandleRequest {
+        job_id: JobId::new(0, 1),
+        epoch: PlacementEpoch(1),
+        op: rvisor_protocol::WorkerExecHandleOp::Poll { exec_id: 1 },
+        auth: [0u8; 32],
+    });
     let console_attach = WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
@@ -473,7 +479,7 @@ fn inbound_peer_authorized_enforces_mtls_spiffe_role_matrix() {
         auth: [0u8; 32],
     });
 
-    let control_msgs = [&term, &auth_term, &snap, &auth_snap, &exec];
+    let control_msgs = [&term, &auth_term, &snap, &auth_snap, &exec, &exec_handle];
     let console_msgs = [&console_attach, &console_read];
 
     for role in [SvidRoleKind::Api, SvidRoleKind::Scheduler] {

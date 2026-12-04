@@ -137,3 +137,268 @@ fn maintenance_notice_rejects_malformed_frames() {
         Err(WireError::TrailingBytes(1))
     );
 }
+
+#[test]
+fn exec_handle_messages_roundtrip_and_peer_auth() {
+    use crate::exec::WardenExec;
+    use crate::warden_exec_handle::{WardenExecState, WardenExecStreamKind};
+
+    let job_id = JobId::new(2, 99);
+    let epoch = PlacementEpoch(7);
+    let auth = [0xAB; PEER_AUTH_LEN];
+
+    let requests = [
+        WorkerExecHandleRequest {
+            job_id,
+            epoch,
+            op: WorkerExecHandleOp::Start(WardenExecStart {
+                exec: WardenExec {
+                    argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                    env: vec![("K".into(), "V".into())],
+                    workdir: Some("/tmp".into()),
+                    timeout_ms: 5_000,
+                },
+                detached: true,
+                stream: true,
+                max_output_buffer_bytes: 65_536,
+            }),
+            auth,
+        },
+        WorkerExecHandleRequest {
+            job_id,
+            epoch,
+            op: WorkerExecHandleOp::Poll { exec_id: 42 },
+            auth,
+        },
+        WorkerExecHandleRequest {
+            job_id,
+            epoch,
+            op: WorkerExecHandleOp::Output {
+                exec_id: 42,
+                stdout_offset: 10,
+                stderr_offset: 20,
+                max_bytes: 4096,
+            },
+            auth,
+        },
+        WorkerExecHandleRequest {
+            job_id,
+            epoch,
+            op: WorkerExecHandleOp::Kill {
+                exec_id: 42,
+                signo: 15,
+            },
+            auth,
+        },
+        WorkerExecHandleRequest {
+            job_id,
+            epoch,
+            op: WorkerExecHandleOp::Subscribe {
+                exec_id: 42,
+                stdout_offset: 0,
+                stderr_offset: 5,
+            },
+            auth,
+        },
+    ];
+
+    for (idx, req) in requests.into_iter().enumerate() {
+        let msg = WorkerMessage::ExecHandleRequest(req);
+        assert_eq!(msg.peer_auth(), Some(auth));
+        assert!(msg.peer_auth_input().is_some());
+        let corr = (idx as u64) + 1;
+        let frame = msg.encode_frame(corr).expect("encode exec handle req");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode exec handle req");
+        assert_eq!(hdr.msg_type, WorkerMessage::MSG_EXEC_HANDLE_REQ);
+        assert_eq!(hdr.msg_type, 35);
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(decoded, msg);
+    }
+
+    let responses = [
+        WorkerExecHandleResult::Started {
+            exec_id: 42,
+            pid: 1234,
+        },
+        WorkerExecHandleResult::Status(WardenExecStatus {
+            exec_id: 42,
+            state: WardenExecState::Exited {
+                exit_code: 0,
+                signal: Some(15),
+            },
+            stdout_bytes: 100,
+            stderr_bytes: 20,
+            stdout_dropped_bytes: 4,
+            stderr_dropped_bytes: 0,
+        }),
+        WorkerExecHandleResult::Output(WardenExecOutputSlice {
+            exec_id: 42,
+            stdout: b"hello".to_vec(),
+            stdout_offset: 0,
+            stdout_next_offset: 5,
+            stderr: b"err".to_vec(),
+            stderr_offset: 1,
+            stderr_next_offset: 4,
+            done: true,
+        }),
+        WorkerExecHandleResult::KillAck,
+        WorkerExecHandleResult::Subscribed,
+        WorkerExecHandleResult::Error {
+            code: -2,
+            message: "exec not found".into(),
+        },
+    ];
+
+    for (idx, result) in responses.into_iter().enumerate() {
+        let msg = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse { job_id, result });
+        let corr = 100 + idx as u64;
+        let frame = msg.encode_frame(corr).expect("encode exec handle resp");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode exec handle resp");
+        assert_eq!(hdr.msg_type, WorkerMessage::MSG_EXEC_HANDLE_RESP);
+        assert_eq!(hdr.msg_type, 36);
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(decoded, msg);
+    }
+
+    let events = [
+        WardenExecStreamEvent::Chunk {
+            exec_id: 42,
+            stream: WardenExecStreamKind::Stdout,
+            offset: 0,
+            data: b"chunk-1".to_vec(),
+        },
+        WardenExecStreamEvent::Truncated {
+            exec_id: 42,
+            stream: WardenExecStreamKind::Stderr,
+            dropped_until: 512,
+        },
+        WardenExecStreamEvent::Done {
+            exec_id: 42,
+            state: WardenExecState::Failed {
+                code: -13,
+                message: "permission denied".into(),
+            },
+        },
+    ];
+
+    for (idx, ev) in events.into_iter().enumerate() {
+        let msg = WorkerMessage::ExecStreamEvent(ev);
+        let corr = 200 + idx as u64;
+        let frame = msg.encode_frame(corr).expect("encode exec stream event");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode exec stream event");
+        assert_eq!(hdr.msg_type, WorkerMessage::MSG_EXEC_STREAM_EVENT);
+        assert_eq!(hdr.msg_type, 37);
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn exec_handle_rejects_malformed_frames() {
+    let job_id = JobId::new(1, 1);
+    let epoch = PlacementEpoch(1);
+
+    // Invalid signal rejected on encode.
+    let bad_sig = WorkerMessage::ExecHandleRequest(WorkerExecHandleRequest {
+        job_id,
+        epoch,
+        op: WorkerExecHandleOp::Kill {
+            exec_id: 1,
+            signo: 0,
+        },
+        auth: [0; PEER_AUTH_LEN],
+    });
+    assert_eq!(
+        bad_sig.encode_frame(1),
+        Err(WireError::InvalidField("worker_exec_handle.signo"))
+    );
+
+    // Excessive max_bytes rejected on encode.
+    let bad_max = WorkerMessage::ExecHandleRequest(WorkerExecHandleRequest {
+        job_id,
+        epoch,
+        op: WorkerExecHandleOp::Output {
+            exec_id: 1,
+            stdout_offset: 0,
+            stderr_offset: 0,
+            max_bytes: (MAX_EXEC_OUTPUT_BYTES as u32) + 1,
+        },
+        auth: [0; PEER_AUTH_LEN],
+    });
+    assert_eq!(
+        bad_max.encode_frame(1),
+        Err(WireError::InvalidField("worker_exec_handle.max_bytes"))
+    );
+
+    // Overlong error message rejected on encode.
+    let bad_err = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
+        job_id,
+        result: WorkerExecHandleResult::Error {
+            code: -5,
+            message: "x".repeat(MAX_EXEC_ERROR_LEN + 1),
+        },
+    });
+    assert_eq!(
+        bad_err.encode_frame(1),
+        Err(WireError::InvalidField("worker_exec_handle_result.message"))
+    );
+
+    // Unknown op discriminant rejected on decode.
+    let valid_req = WorkerMessage::ExecHandleRequest(WorkerExecHandleRequest {
+        job_id,
+        epoch,
+        op: WorkerExecHandleOp::Poll { exec_id: 1 },
+        auth: [0; PEER_AUTH_LEN],
+    });
+    let mut bad_op_payload = valid_req.encode_frame(1).unwrap()[FrameHeader::WIRE_LEN..].to_vec();
+    bad_op_payload[18] = 99;
+    assert_eq!(
+        WorkerMessage::decode_payload(
+            PROTOCOL_VERSION,
+            WorkerMessage::MSG_EXEC_HANDLE_REQ,
+            &bad_op_payload
+        ),
+        Err(WireError::InvalidDiscriminant {
+            field: "worker_exec_handle.op",
+            value: 99,
+        })
+    );
+
+    // Unknown result discriminant rejected on decode.
+    let valid_resp = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
+        job_id,
+        result: WorkerExecHandleResult::KillAck,
+    });
+    let mut bad_res_payload = valid_resp.encode_frame(1).unwrap()[FrameHeader::WIRE_LEN..].to_vec();
+    bad_res_payload[10] = 77;
+    assert_eq!(
+        WorkerMessage::decode_payload(
+            PROTOCOL_VERSION,
+            WorkerMessage::MSG_EXEC_HANDLE_RESP,
+            &bad_res_payload
+        ),
+        Err(WireError::InvalidDiscriminant {
+            field: "worker_exec_handle_result",
+            value: 77,
+        })
+    );
+
+    // Truncated frame rejected on decode.
+    let frame = valid_req.encode_frame(1).unwrap();
+    assert!(matches!(
+        WorkerMessage::decode_frame(&frame[..frame.len() - 4]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+
+    // Trailing bytes rejected on decode.
+    let mut trailing = frame[FrameHeader::WIRE_LEN..].to_vec();
+    trailing.push(0x01);
+    assert_eq!(
+        WorkerMessage::decode_payload(
+            PROTOCOL_VERSION,
+            WorkerMessage::MSG_EXEC_HANDLE_REQ,
+            &trailing
+        ),
+        Err(WireError::TrailingBytes(1))
+    );
+}

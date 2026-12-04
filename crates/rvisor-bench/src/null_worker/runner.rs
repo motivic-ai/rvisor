@@ -33,6 +33,7 @@ fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
         msg,
         WorkerMessage::TerminateResponse(_)
             | WorkerMessage::ExecResponse(_)
+            | WorkerMessage::ExecHandleResponse(_)
             | WorkerMessage::CancelResponse(_)
             | WorkerMessage::DrainResponse(_)
             | WorkerMessage::SpawnAdmitReply(_)
