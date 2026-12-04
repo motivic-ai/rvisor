@@ -1359,7 +1359,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     self.assertEqual(fn.name, "py-infer")
                     self.assertIsNotNone(fn.id)
                     assert fn.id is not None
-                    self.assertTrue(fn.id.startswith("fn-"))
+                    self.assertTrue(fn.id.startswith("func-"))
                     self.assertEqual(fn.revision, 1)
                     self.assertEqual(fn.max_concurrency, 6)
                     self.assertEqual(fn.queue_age_target_ms, 300)
