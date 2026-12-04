@@ -5,35 +5,20 @@
 
 use rvisor::json::{JsonObject, JsonValue, parse_json};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-cli-fn-cron-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-cli-fn-cron-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn rvisor_bin() -> &'static str {
@@ -1102,7 +1087,7 @@ fn cli_function_and_cron_crud_against_mock() {
 struct LiveApi {
     child: Child,
     http_url: String,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LiveApi {
@@ -1131,11 +1116,11 @@ fn cli_function_and_cron_against_live_api_if_built() {
         return;
     };
     let admin_key = "cli-live-fn-cron-admin";
-    let dir = TempDir::new("live");
+    let dir = tempdir("live");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

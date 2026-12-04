@@ -1,13 +1,14 @@
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_sdk::{Client, ClientConfig};
+
+pub(super) use crate::util::{connect_addr_for_bind as client_addr_for_bind, write_file_atomic};
 
 use super::process::ChildGuard;
 
@@ -307,50 +308,4 @@ pub(super) fn find_workspace_root() -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub(super) fn client_addr_for_bind(addr: SocketAddr) -> SocketAddr {
-    if addr.ip().is_unspecified() {
-        match addr.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
-        }
-    } else {
-        addr
-    }
-}
-
-pub(super) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
-    }
-    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rvisor");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let failed = |e| format!("failed to write `{}`: {e}", tmp_path.display());
-    let mut file = std::os::unix::fs::OpenOptionsExt::mode(
-        fs::OpenOptions::new().write(true).create_new(true),
-        0o600,
-    )
-    .open(&tmp_path)
-    .map_err(failed)?;
-    if let Err(e) = file.write_all(content.as_bytes()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(failed(e));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to atomically move `{}`: {e}",
-            path.display()
-        ));
-    }
-    Ok(())
 }

@@ -1,11 +1,12 @@
-use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use crate::util::{connect_addr_for_bind, install_termination_flag, write_file_atomic};
 
 use super::assets::handle_static;
 use super::config::{DashboardConfig, ParsedApiUrl};
@@ -213,64 +214,6 @@ pub fn run_foreground(
     }
 
     server.shutdown();
-    Ok(())
-}
-
-fn install_termination_flag() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    {
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
-    }
-    flag
-}
-
-fn connect_addr_for_bind(addr: SocketAddr) -> SocketAddr {
-    if addr.ip().is_unspecified() {
-        match addr.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
-        }
-    } else {
-        addr
-    }
-}
-
-fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
-    }
-    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rvisor-dashboard");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let failed = |e| format!("failed to write `{}`: {e}", tmp_path.display());
-
-    let mut open_opts = fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open_opts, 0o600);
-    }
-    let mut file = open_opts.open(&tmp_path).map_err(failed)?;
-    if let Err(e) = file.write_all(content.as_bytes()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(failed(e));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to atomically move `{}`: {e}",
-            path.display()
-        ));
-    }
     Ok(())
 }
 
@@ -582,27 +525,15 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn percent_decode_once(input: &str) -> Result<String, ()> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(());
-            }
-            let hi = hex_val(bytes[i + 1]).ok_or(())?;
-            let lo = hex_val(bytes[i + 2]).ok_or(())?;
-            let decoded = (hi << 4) | lo;
+            let hex_slice = bytes.get(i + 1..i + 3).ok_or(())?;
+            let hex_str = std::str::from_utf8(hex_slice).map_err(|_| ())?;
+            let [decoded] = rvisor_common::hex::decode_array::<1>(hex_str).map_err(|_| ())?;
             if decoded == 0 {
                 return Err(());
             }

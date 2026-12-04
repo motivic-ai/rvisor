@@ -9,39 +9,19 @@
 
 #[cfg(unix)]
 mod unix_tests {
-    use std::env;
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::net::{SocketAddr, TcpStream};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!(
-                "rvisor-sigterm-{label}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn tempdir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-sigterm-{label}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct ProcessGuard {
@@ -214,7 +194,7 @@ while True:
     }
 
     fn run_signal_cleanup_case(signal_flag: &str) {
-        let tmp = TempDir::new(signal_flag.trim_start_matches('-'));
+        let tmp = tempdir(signal_flag.trim_start_matches('-'));
         let bin_dir = tmp.path().join("bin");
         let pid_dir = tmp.path().join("pids");
         let addr_file = tmp.path().join("stack.addr");
@@ -379,7 +359,7 @@ while True:
             return;
         }
 
-        let tmp = TempDir::new("real-cp-sigterm");
+        let tmp = tempdir("real-cp-sigterm");
         let addr_file = tmp.path().join("real.addr");
         let child = Command::new(&rvisor_exe)
             .args([

@@ -10,12 +10,11 @@ mod common;
 use common::parse_json;
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -157,32 +156,11 @@ impl Drop for MockServer {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-phase2-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct LiveApi {
     child: Child,
     http: String,
     rpc: Option<String>,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LiveApi {
@@ -209,11 +187,11 @@ fn start_live_api(with_rpc: bool) -> Option<LiveApi> {
         eprintln!("skipping live test: build `rvisor-infra-api` first");
         return None;
     };
-    let dir = TempDir::new("api");
+    let dir = common::tempdir("rvisor-sdk-phase2-api-");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

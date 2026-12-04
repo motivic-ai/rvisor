@@ -925,30 +925,16 @@ fn cmd_check_version(global_json: bool, args: &[String]) -> Result<i32, Machines
 }
 
 fn format_hex_32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    rvisor_common::hex::encode_lower(bytes)
 }
 
 fn parse_hex_32(raw: &str, field: &str) -> Result<[u8; 32], MachinesError> {
     let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(MachinesError::usage(format!(
+    rvisor_common::hex::decode_array::<32>(trimmed).map_err(|_| {
+        MachinesError::usage(format!(
             "invalid `{field}`: expected 64-character hex SHA-256 digest"
-        )));
-    }
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let start = idx * 2;
-        *slot = u8::from_str_radix(&trimmed[start..start + 2], 16).map_err(|_| {
-            MachinesError::usage(format!(
-                "invalid `{field}`: malformed hex byte at offset {start}"
-            ))
-        })?;
-    }
-    Ok(out)
+        ))
+    })
 }
 
 fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, MachinesError> {

@@ -45,13 +45,7 @@ pub(crate) fn worker_id_from_json(value: &JsonValue) -> Result<WorkerId> {
 
 /// Lowercase hex encoding for arbitrary byte slices.
 pub fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    rvisor_common::hex::encode_lower(bytes)
 }
 
 /// Decode a fixed-length hex string into an array of `N` bytes.
@@ -64,25 +58,8 @@ pub fn decode_hex<const N: usize>(input: &str, field: &str) -> Result<[u8; N]> {
             trimmed.len()
         )));
     }
-    let bytes = trimmed.as_bytes();
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = hex_nibble(bytes[i * 2])
-            .ok_or_else(|| Error::InvalidInput(format!("{field} contains non-hex character")))?;
-        let lo = hex_nibble(bytes[i * 2 + 1])
-            .ok_or_else(|| Error::InvalidInput(format!("{field} contains non-hex character")))?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    rvisor_common::hex::decode_array::<N>(trimmed)
+        .map_err(|_| Error::InvalidInput(format!("{field} contains non-hex character")))
 }
 
 /// Parse a 32-character hex [`RequestId`].

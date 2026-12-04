@@ -8,7 +8,6 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -19,25 +18,11 @@ const SAMPLE_CERT_PEM: &str =
 const SECRET_KEY_SENTINEL: &str = "CLI_SUPER_SECRET_PRIVATE_KEY_DO_NOT_LEAK_42";
 const SAMPLE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nCLI_SUPER_SECRET_PRIVATE_KEY_DO_NOT_LEAK_42\n-----END PRIVATE KEY-----\n";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-cli-ingress-certs-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-cli-ingress-certs-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn rvisor_bin() -> &'static str {
@@ -83,9 +68,9 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let url = sim.api_url();
     let key = Some("rvk_sim_test_key");
 
-    let dir = TempDir::new("sim");
-    let cert_path = dir.0.join("cert.pem");
-    let key_path = dir.0.join("key.pem");
+    let dir = tempdir("sim");
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
     fs::write(&cert_path, SAMPLE_CERT_PEM).unwrap();
     fs::write(&key_path, SAMPLE_KEY_PEM).unwrap();
     let cert_path_s = cert_path.to_str().unwrap();
@@ -420,7 +405,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
 struct LiveApi {
     child: Child,
     http_url: String,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LiveApi {
@@ -448,12 +433,12 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         eprintln!("skipping live CLI test: build `rvisor-infra-api` first");
         return;
     };
-    let dir = TempDir::new("live");
+    let dir = tempdir("live");
     let admin_key = "rvk_cli_live_ingress_certs_admin";
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -482,8 +467,8 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         }
     }
 
-    let cert_path = api._dir.0.join("cert.pem");
-    let key_path = api._dir.0.join("key.pem");
+    let cert_path = api._dir.path().join("cert.pem");
+    let key_path = api._dir.path().join("key.pem");
     fs::write(&cert_path, SAMPLE_CERT_PEM).unwrap();
     fs::write(&key_path, SAMPLE_KEY_PEM).unwrap();
 

@@ -13,7 +13,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,25 +24,11 @@ const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
     "x86_64-linux-musl"
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-real-worker-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-real-worker-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Stack children lead their own process groups, so only `rvisor`'s own Drop reaps them:
@@ -204,23 +189,23 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
 type StackEnv = std::collections::BTreeMap<String, String>;
 
 /// `rvisor local up --worker real` in `tmp`, with the `KEY=value` lines of its banner.
-fn local_up_real(bin_dir: &Path, tmp: &TempDir) -> (ChildGuard, StackEnv) {
+fn local_up_real(bin_dir: &Path, tmp: &tempfile::TempDir) -> (ChildGuard, StackEnv) {
     local_up_real_with_args(bin_dir, tmp, &[])
 }
 
 fn local_up_real_with_args(
     bin_dir: &Path,
-    tmp: &TempDir,
+    tmp: &tempfile::TempDir,
     extra_args: &[&str],
 ) -> (ChildGuard, StackEnv) {
-    let env_file = tmp.0.join("stack.env");
+    let env_file = tmp.path().join("stack.env");
     let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .args(["local", "up", "--mode", "real", "--worker", "real"])
         .args(extra_args)
         .arg("--bin-dir")
         .arg(bin_dir)
         .arg("--state-dir")
-        .arg(tmp.0.join("state"))
+        .arg(tmp.path().join("state"))
         .arg("--env-file")
         .arg(&env_file)
         .args(["--startup-timeout", "20000ms"])
@@ -283,7 +268,7 @@ fn local_up_real_worker_places_a_create_after_the_default_lease() {
     let Some(bin_dir) = real_bin_dir() else {
         return;
     };
-    let tmp = TempDir::new("lease");
+    let tmp = tempdir("lease");
     let (_guard, env) = local_up_real(&bin_dir, &tmp);
     create_running_guest(&env);
     thread::sleep(Duration::from_secs(31));
@@ -295,7 +280,7 @@ fn local_up_real_worker_sigterm_reaps_running_wardens() {
     let Some(bin_dir) = real_bin_dir() else {
         return;
     };
-    let tmp = TempDir::new("up");
+    let tmp = tempdir("up");
     let (mut guard, env) = local_up_real(&bin_dir, &tmp);
     let rvisor_pid = guard.0.as_ref().unwrap().id();
     create_running_guest(&env);
@@ -394,7 +379,7 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
     // 1. Default `--worker real`: spawns rvisor-worker with `--net --egress-uplink host`,
     //    and the worker attaches a NIC socket (`--nic-socket`) to spawned wardens.
     {
-        let tmp = TempDir::new("net-default");
+        let tmp = tempdir("net-default");
         let (guard, env) = local_up_real(&bin_dir, &tmp);
         let rvisor_pid = guard.0.as_ref().unwrap().id();
         create_running_guest(&env);
@@ -429,7 +414,7 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
     // 2. Opt-out `--no-net`: omits `--net` and `--egress-uplink` from rvisor-worker,
     //    and wardens are spawned without `--nic-socket`.
     {
-        let tmp = TempDir::new("no-net");
+        let tmp = tempdir("no-net");
         let (guard, env) = local_up_real_with_args(&bin_dir, &tmp, &["--no-net"]);
         let rvisor_pid = guard.0.as_ref().unwrap().id();
         create_running_guest(&env);
@@ -489,7 +474,7 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
         return;
     }
 
-    let tmp = TempDir::new("data-socket");
+    let tmp = tempdir("data-socket");
     let sock_path: PathBuf;
     {
         let (guard, env) = local_up_real(&bin_dir, &tmp);
@@ -611,13 +596,13 @@ fn local_up_real_worker_data_relay_wires_worker_data_socket() {
         return;
     }
 
-    let tmp = TempDir::new("data-relay");
-    let env_file = tmp.0.join("stack.env");
+    let tmp = tempdir("data-relay");
+    let env_file = tmp.path().join("stack.env");
     let opts = rvisor::local::LocalUpOptions {
         mode: rvisor::local::LocalMode::Real,
         worker: rvisor::local::WorkerKind::Warden,
         bin_dir: Some(bin_dir),
-        state_dir: Some(tmp.0.join("state")),
+        state_dir: Some(tmp.path().join("state")),
         env_file: Some(env_file.clone()),
         startup_timeout: Duration::from_secs(20),
         data_relay: true,
