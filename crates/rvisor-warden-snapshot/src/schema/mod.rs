@@ -26,7 +26,7 @@ pub use registry::SchemaRegistry;
 pub use step::{MigrationRowView, MultiHopSchemaStep};
 
 pub(crate) use chain::OfflineChainExecutor;
-pub(crate) use step::{RegisteredStep, RegisteredUpgradeKind};
+pub(crate) use step::RegisteredStep;
 
 /// Compute a deterministic 64-bit FNV-1a digest over a table's persisted schema
 /// descriptor (used in [`crate::TableImageRef::schema_digest`]).
