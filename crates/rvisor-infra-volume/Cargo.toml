@@ -22,7 +22,6 @@ signal-hook = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }
-rvisor-lease = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-warden-volume = { workspace = true }
 rvisor-worker-pager = { workspace = true }
@@ -36,10 +35,6 @@ harness = false
 
 [[bench]]
 name = "volume_saturation"
-harness = false
-
-[[bench]]
-name = "lease_eval_bench"
 harness = false
 
 [[bench]]
