@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rvisor_blob::{LocalDirStore, hex_encode};
+use rvisor_blob::{BlobStore, LocalDirStore, hex_encode};
 
 use super::fixtures::{
     VIVID_KERNEL_NAME, client_api_url, client_rpc_url, write_ephemeral_key_file,

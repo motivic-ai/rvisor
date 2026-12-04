@@ -80,7 +80,7 @@ fn snapshot_mode_accepts_stop_live_template_and_rejects_pass() {
 #[test]
 fn create_args_accepts_uniform_resource_flags_and_rejects_legacy() {
     let mut g = GlobalOpts::default();
-    let (req, _, _) = parse_create_args(
+    let req = parse_create_args(
         &mut g,
         &args(&[
             "--cpu",
@@ -93,7 +93,7 @@ fn create_args_accepts_uniform_resource_flags_and_rejects_legacy() {
             "--gpu",
             "h100:1",
             "--arch",
-            "arm64",
+            "aarch64",
             "--os",
             "linux",
         ]),
@@ -105,13 +105,13 @@ fn create_args_accepts_uniform_resource_flags_and_rejects_legacy() {
     assert_eq!(
         req.constraints,
         Some(SchedulingConstraints {
-            sensitive: Some(true),
-            guest_arch: Some(GuestArch::Arm64),
-            guest_os: Some(GuestOs::Linux),
+            sensitive: true,
+            arch: Some(GuestArch::Aarch64),
+            os: GuestOs::Linux,
+            disk_mib: 10 * 1024,
             gpu: Some(GpuRequirement {
-                count: ResourceRange::exact(1),
-                model: Some("h100".to_owned()),
-                min_vram_mib: None,
+                kind: "h100".to_owned(),
+                count: 1,
             }),
             ..SchedulingConstraints::default()
         })
@@ -178,7 +178,7 @@ fn dashboard_args_parses_human_upstream_deadline() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(parsed.upstream_deadline, Duration::from_secs(15));
+    assert_eq!(parsed.config.upstream_deadline, Duration::from_secs(15));
 }
 
 #[test]

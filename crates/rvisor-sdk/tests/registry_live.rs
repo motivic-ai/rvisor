@@ -6,7 +6,6 @@
 //! and skip cleanly when `rvisor-infra-registry` has not been built in this target profile.
 
 mod common;
-use common::parse_json;
 
 use std::fs;
 use std::io::{Read, Write};

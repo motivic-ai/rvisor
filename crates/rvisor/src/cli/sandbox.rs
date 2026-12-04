@@ -177,7 +177,8 @@ pub(crate) fn parse_create_args(
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                let _ = parse_size_mib(&raw, "--disk")?;
+                cf.disk_mib = Some(parse_size_mib(&raw, "--disk")?);
+                cf.any_set = true;
             }
             "--shape-class" => {
                 let raw = next_value(args, &mut i, "--shape-class")?;
@@ -560,10 +561,6 @@ pub(crate) fn cmd_wait(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 let raw = next_value(args, &mut i, "--timeout")?;
                 opts.timeout = Some(Duration::from_millis(parse_duration_ms(&raw, "--timeout")?));
             }
-            "--timeout" => {
-                let raw = next_value(args, &mut i, "--timeout")?;
-                opts.timeout = Some(Duration::from_secs(parse_duration_ms(&raw, "--timeout")?));
-            }
             "--poll" => {
                 let raw = next_value(args, &mut i, "--poll")?;
                 opts.poll_interval = Duration::from_millis(parse_duration_ms(&raw, "--poll")?);
@@ -771,7 +768,10 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                let _ = parse_size_mib(&raw, "--disk")?;
+                let disk_mib = parse_size_mib(&raw, "--disk")?;
+                req.constraints
+                    .get_or_insert_with(SchedulingConstraints::default)
+                    .disk_mib = disk_mib;
             }
             "--name" => {
                 req.name = Some(next_value(args, &mut i, "--name")?);
@@ -839,7 +839,10 @@ pub(crate) fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                let _ = parse_size_mib(&raw, "--disk")?;
+                let disk_mib = parse_size_mib(&raw, "--disk")?;
+                req.constraints
+                    .get_or_insert_with(SchedulingConstraints::default)
+                    .disk_mib = disk_mib;
             }
             "--name" => {
                 req.name = Some(next_value(args, &mut i, "--name")?);

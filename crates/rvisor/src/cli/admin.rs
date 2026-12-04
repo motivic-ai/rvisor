@@ -1285,7 +1285,7 @@ pub(crate) fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             }
             Ok(EXIT_OK)
         }
-        "revoke" | "rm" | "delete" | "rm" => {
+        "revoke" | "rm" | "delete" => {
             let mut token_id: Option<String> = None;
             let mut service: Option<String> = None;
             let mut tenant_id: Option<u64> = None;

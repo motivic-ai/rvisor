@@ -271,7 +271,7 @@ pub(super) fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>, mut log: Op
 
 /// RAII guard for a macOS Docker container tracked via `--cidfile`.
 pub(super) struct DockerCidGuard {
-    cid_file: PathBuf,
+    pub(super) cid_file: PathBuf,
 }
 
 impl Drop for DockerCidGuard {

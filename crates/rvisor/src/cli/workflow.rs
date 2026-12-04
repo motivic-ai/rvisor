@@ -213,7 +213,7 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
             }
             Ok(EXIT_OK)
         }
-        "update" | "patch" | "update" => {
+        "update" | "patch" => {
             let mut name: Option<String> = None;
             let mut req = PatchWorkflowRequest::new();
             let mut set_desc = false;

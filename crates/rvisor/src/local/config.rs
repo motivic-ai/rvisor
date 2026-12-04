@@ -328,7 +328,7 @@ impl LocalUpOptions {
         Ok(())
     }
 
-    fn validate_edge(&self, docker: bool) -> Result<(), String> {
+    pub(super) fn validate_edge(&self, docker: bool) -> Result<(), String> {
         if let Some(id) = &self.edge_service_id {
             if !self.edge {
                 return Err("`--edge-service-id` requires `--edge`".into());
@@ -382,7 +382,7 @@ impl LocalUpOptions {
         Ok(())
     }
 
-    fn validate_vivid(&self, docker: bool) -> Result<(), String> {
+    pub(super) fn validate_vivid(&self, docker: bool) -> Result<(), String> {
         if let Some(mib) = self.vivid_upper_mib {
             Self::validate_vivid_upper_mib(mib)?;
         }
