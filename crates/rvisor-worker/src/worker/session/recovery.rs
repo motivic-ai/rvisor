@@ -45,9 +45,11 @@ pub(super) struct RecoveredJournalState {
     pub(super) journal_dirty: bool,
 }
 
+pub(super) type LifecycleHooksBundle = (Vec<Arc<dyn JobLifecycleHook>>, Option<Arc<CgroupV2Hook>>);
+
 pub(super) fn init_job_lifecycle_hooks(
     config: &mut WorkerConfig,
-) -> io::Result<(Vec<Arc<dyn JobLifecycleHook>>, Option<Arc<CgroupV2Hook>>)> {
+) -> io::Result<LifecycleHooksBundle> {
     let mut job_lifecycle_hooks = std::mem::take(&mut config.job_lifecycle_hooks);
     let mut cgroup_hook: Option<Arc<CgroupV2Hook>> = None;
     if let Some(ref cgroup_root) = config.cgroup_root {
