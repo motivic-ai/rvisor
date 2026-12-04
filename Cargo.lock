@@ -1616,6 +1616,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "signal-hook",
  "socket2",
 ]
 

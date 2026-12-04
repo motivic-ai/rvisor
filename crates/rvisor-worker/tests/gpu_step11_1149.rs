@@ -1070,6 +1070,8 @@ fn run_broker_job(case: BrokerJob) {
         nvidia_driver_layer: Some(driver_layer.clone()),
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),

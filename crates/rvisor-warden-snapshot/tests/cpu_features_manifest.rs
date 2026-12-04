@@ -383,3 +383,172 @@ fn corrupt_and_truncated_guest_cpu_wire_payloads_are_rejected() {
         Err(SnapshotError::InvalidManifest(_))
     ));
 }
+
+#[test]
+fn captured_task_fp_ext_manifest_roundtrip_and_restore_compat() {
+    use rvisor_kernel_arch::FpStateLayout;
+    use rvisor_kernel_task::{
+        FpExtState, ProcessSnapshotState, RestartRecord, TaskFpState, TaskGeneralRegs,
+        TaskPrivateState,
+    };
+    use rvisor_warden_snapshot::{CapturedTaskState, validate_fp_ext_compat};
+
+    let make_tail = |len: usize, xstate_bv: u64, seed: u8| -> Vec<u8> {
+        let mut tail = vec![0u8; len];
+        tail[0..8].copy_from_slice(&xstate_bv.to_le_bytes());
+        for (i, b) in tail[64..].iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(17));
+        }
+        tail
+    };
+
+    let avx_ext = FpExtState {
+        feature_mask: 0x7,
+        tail: make_tail(320, 0x7, 0x11),
+    };
+    let avx512_ext = FpExtState {
+        feature_mask: 0xe7,
+        tail: make_tail(2176, 0xe7, 0x55),
+    };
+
+    let make_task = |tid: u32, fp_ext: Option<FpExtState>| CapturedTaskState {
+        tid,
+        tgid: tid,
+        address_space_object_id: 1,
+        general_regs: TaskGeneralRegs::default(),
+        fp_state: TaskFpState::default(),
+        fp_ext,
+        restart_record: RestartRecord::default(),
+        private_state: TaskPrivateState::initial(),
+        process: ProcessSnapshotState::default(),
+    };
+
+    // Round-trip manifest with both AVX (832B) and AVX-512 (2688B) tasks plus a None task.
+    let mut m = base_manifest(HostArch::X86_64, None);
+    m.live_tasks = vec![
+        make_task(1, Some(avx_ext.clone())),
+        make_task(2, Some(avx512_ext.clone())),
+        make_task(3, None),
+    ];
+    let env = m.to_envelope().expect("encode manifest with fp_ext");
+    let decoded = SnapshotManifest::from_envelope(&env).expect("decode manifest with fp_ext");
+    assert_eq!(decoded, m);
+
+    // Restore compatibility checks against destination FpStateLayout:
+    let fxsave_dst = FpStateLayout {
+        size: 512,
+        align: 16,
+        feature_mask: 0x3,
+    };
+    let avx_dst = FpStateLayout {
+        size: 832,
+        align: 64,
+        feature_mask: 0x7,
+    };
+    let avx512_dst = FpStateLayout {
+        size: 2688,
+        align: 64,
+        feature_mask: 0xe7,
+    };
+
+    // Same or superset destination succeeds.
+    assert!(validate_fp_ext_compat(&avx_ext, avx_dst).is_ok());
+    assert!(validate_fp_ext_compat(&avx_ext, avx512_dst).is_ok());
+    assert!(validate_fp_ext_compat(&avx512_ext, avx512_dst).is_ok());
+
+    // AVX-512 snapshot refused on AVX-only destination (missing bits 0xe0).
+    let err = validate_fp_ext_compat(&avx512_ext, avx_dst).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+        "expected IncompatibleGuestCpu, got {err:?}"
+    );
+
+    // AVX snapshot refused on FXSAVE-only destination.
+    let err = validate_fp_ext_compat(&avx_ext, fxsave_dst).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+        "expected IncompatibleGuestCpu, got {err:?}"
+    );
+
+    // Oversized tail (512 + tail.len() > dst.size) refused even if feature_mask matches.
+    let too_small_dst = FpStateLayout {
+        size: 800,
+        align: 64,
+        feature_mask: 0x7,
+    };
+    let err = validate_fp_ext_compat(&avx_ext, too_small_dst).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+        "expected IncompatibleGuestCpu, got {err:?}"
+    );
+
+    // XSTATE_BV mismatch (feature_mask matches destination, but XSTATE_BV sets AVX-512 bits).
+    let xstate_bv_mismatch = FpExtState {
+        feature_mask: 0x7,
+        tail: make_tail(320, 0xe7, 0x22),
+    };
+    let err = validate_fp_ext_compat(&xstate_bv_mismatch, avx_dst).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+        "expected IncompatibleGuestCpu for XSTATE_BV mismatch, got {err:?}"
+    );
+
+    // Zero feature_mask with non-empty tail must be rejected in both compat and manifest validation.
+    let zero_mask = FpExtState {
+        feature_mask: 0,
+        tail: make_tail(320, 0x7, 0x33),
+    };
+    assert!(matches!(
+        validate_fp_ext_compat(&zero_mask, avx_dst),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    let mut bad_zero_mask = base_manifest(HostArch::X86_64, None);
+    bad_zero_mask.live_tasks = vec![make_task(1, Some(zero_mask))];
+    assert!(matches!(
+        bad_zero_mask.validate(),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+
+    // Truncated XSAVE header (< 64 bytes: 0, 7, and 63 bytes) must be rejected.
+    for short_len in [0usize, 7, 63] {
+        let short_ext = FpExtState {
+            feature_mask: 0x7,
+            tail: vec![0x7u8; short_len],
+        };
+        assert!(
+            matches!(
+                validate_fp_ext_compat(&short_ext, avx_dst),
+                Err(SnapshotError::InvalidManifest(_))
+            ),
+            "expected InvalidManifest for short tail len={short_len}"
+        );
+        let mut bad_short = base_manifest(HostArch::X86_64, None);
+        bad_short.live_tasks = vec![make_task(1, Some(short_ext))];
+        assert!(
+            matches!(bad_short.validate(), Err(SnapshotError::InvalidManifest(_))),
+            "expected manifest validate error for short tail len={short_len}"
+        );
+    }
+
+    // Truncated manifest fp_ext payload must fail decode cleanly.
+    let trunc_payload = env.payload[..env.payload.len() - 16].to_vec();
+    let trunc_env = IndexEnvelope::new(IndexKind::Manifest, env.refs.clone(), trunc_payload);
+    assert!(matches!(
+        SnapshotManifest::from_envelope(&trunc_env),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+
+    // MANIFEST_FLAG_HAS_FP_EXT (1 << 4) without MANIFEST_FLAG_HAS_LIVE_TASKS (1 << 1) refused.
+    let no_tasks_env = base_manifest(HostArch::X86_64, None).to_envelope().unwrap();
+    let mut bad_flags_payload = no_tasks_env.payload.clone();
+    // Header layout: magic(4) + format_version(2) + flags(2)
+    let orig_flags = u16::from_le_bytes([bad_flags_payload[6], bad_flags_payload[7]]);
+    let forged_flags = (orig_flags & !(1u16 << 1)) | (1u16 << 4);
+    bad_flags_payload[6..8].copy_from_slice(&forged_flags.to_le_bytes());
+    let bad_flags_env =
+        IndexEnvelope::new(IndexKind::Manifest, no_tasks_env.refs, bad_flags_payload);
+    assert!(matches!(
+        SnapshotManifest::from_envelope(&bad_flags_env),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+}

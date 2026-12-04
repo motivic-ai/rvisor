@@ -8,6 +8,7 @@
 //!   up to 64 KiB GSO frames).
 //! - Explicit deferred wake events (`DeferredActions`) returned to callers after unlocking.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,13 +24,13 @@ use crate::tcp::columns::{
     HOT_FLAG_APP_LIMITED, HOT_FLAG_FIN_QUEUED, HOT_FLAG_FIN_SENT, HOT_FLAG_IN_RECOVERY,
     HOT_FLAG_NEED_ACK, HOT_FLAG_SHUT_RD, HOT_FLAG_SHUT_WR, HOT_FLAG_USER_CLOSED, NetSchemaVersion,
     OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
-    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_SNDBUF_LOCK, RttNsV3Row, SackCubicRackRow, StatsRow,
-    TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS, TUPLE_FLAG_ECN_NEGOTIATED,
-    TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM, TUPLE_FLAG_SYN_COOKIE_BORN,
-    TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY, TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow,
-    TcpState, TimersRow, WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV,
-    WARM_FLAG_PERSIST_ACTIVE, WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le,
-    seq_lt,
+    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_REUSEADDR, OPT_FLAG_REUSEPORT, OPT_FLAG_SNDBUF_LOCK, RttNsV3Row,
+    SackCubicRackRow, StatsRow, TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS,
+    TUPLE_FLAG_ECN_NEGOTIATED, TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM,
+    TUPLE_FLAG_SYN_COOKIE_BORN, TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY,
+    TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow, TcpState, TimersRow,
+    WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
+    WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
 };
 use crate::tcp::congestion::{self, HyStartState, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
@@ -379,6 +380,9 @@ pub struct TcpShard {
 
     /// O(1) open-addressing 4-tuple demux map (rebuilt from frozen `tuples` on restore).
     flow_map: FlowMap,
+    /// Per-local-port index of live non-closed slots in this shard, used by `TcpEngine::bind`
+    /// and ephemeral port allocation without scanning all slots or taking global locks on RX.
+    local_ports: HashMap<u16, Vec<u32>>,
     free_list: Vec<u32>,
     next_slot: u32,
     live_count: usize,
@@ -434,6 +438,7 @@ impl TcpShard {
             timer_tracked: Vec::with_capacity(c.min(1024)),
             timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
             flow_map: FlowMap::with_capacity(c * 2),
+            local_ports: HashMap::new(),
             free_list: Vec::new(),
             next_slot: 0,
             live_count: 0,
@@ -597,6 +602,9 @@ impl TcpShard {
             if self.flow_map.get(&key) == Some(h) {
                 self.flow_map.remove(&key);
             }
+        }
+        if tuple.local_port != 0 {
+            self.unregister_local_port(tuple.local_port, h.index);
         }
         self.rx_bufs[idx].clear(&mut self.extent_pool);
         self.tx_bufs[idx].clear(&mut self.extent_pool);
@@ -830,6 +838,7 @@ impl TcpShard {
             FlowKey::new(&local_ip, local_port, &remote_ip, remote_port),
             h,
         );
+        self.register_local_port(local_port, h.index);
         h
     }
 
@@ -942,6 +951,7 @@ impl TcpShard {
             FlowKey::new(&local_ip, local_port, &remote_ip, remote_port),
             h,
         );
+        self.register_local_port(local_port, h.index);
 
         self.emit_syn(idx, &tuple, &hot, now_us, false, sink);
         Ok(())
@@ -1092,6 +1102,7 @@ impl TcpShard {
             FlowKey::new(&seg.dst_ip, seg.dst_port, &seg.src_ip, seg.src_port),
             h,
         );
+        self.register_local_port(seg.dst_port, h.index);
 
         self.emit_syn(idx, &tuple, &hot, now_us, true, sink);
         h
@@ -1221,6 +1232,7 @@ impl TcpShard {
             FlowKey::new(&seg.dst_ip, seg.dst_port, &seg.src_ip, seg.src_port),
             h,
         );
+        self.register_local_port(seg.dst_port, h.index);
 
         // If the completing ACK also carried payload or FIN, process it immediately.
         if !seg.payload.is_empty() || (seg.flags & TCP_FIN) != 0 {
@@ -1773,6 +1785,11 @@ impl TcpShard {
                         TcpState::FinWait1 => {
                             hot.state = TcpState::FinWait2 as u8;
                             timers.rto_deadline_us = 0;
+                            if (hot.flags & HOT_FLAG_USER_CLOSED) != 0 {
+                                timers.timewait_deadline_us =
+                                    now_us.saturating_add(self.config.timewait_us);
+                                self.arm_timer(idx, timers.timewait_deadline_us);
+                            }
                         }
                         TcpState::Closing => {
                             hot.state = TcpState::TimeWait as u8;
@@ -2261,6 +2278,12 @@ impl TcpShard {
 
         if !wake_mask.is_empty() {
             actions.push_wake(h.wait_token(), wake_mask);
+        }
+
+        // If an orphaned (already-closed) socket completed its final transition to `Closed`
+        // (e.g. `LastAck` receiving the peer's final ACK), reclaim its slot immediately.
+        if hot.tcp_state() == TcpState::Closed && (hot.flags & HOT_FLAG_USER_CLOSED) != 0 {
+            self.free_slot(h);
         }
 
         outcome
@@ -2805,7 +2828,19 @@ impl TcpShard {
 
         hot.flags |= HOT_FLAG_USER_CLOSED;
         hot.encode(self.hot.row_bytes_mut(idx));
-        self.shutdown(h, true, true, now_us, sink, actions)
+        self.shutdown(h, true, true, now_us, sink, actions)?;
+        // An orphaned socket already in `FIN_WAIT2` (e.g. after `shutdown(SHUT_WR)` followed by
+        // `close()`) arms the `tcp_fin_timeout` orphan timer so its slot and port cannot leak
+        // forever if the peer never sends FIN or RST.
+        if state == TcpState::FinWait2 && self.is_handle_live(h) {
+            let mut timers = TimersRow::decode(self.timers.row_bytes(idx));
+            if timers.timewait_deadline_us == 0 {
+                timers.timewait_deadline_us = now_us.saturating_add(self.config.timewait_us);
+                timers.encode(self.timers.row_bytes_mut(idx));
+                self.arm_timer(idx, timers.timewait_deadline_us);
+            }
+        }
+        Ok(())
     }
 
     /// Immediately abort a connection (e.g. a `SYN_RCVD` child on listener shutdown) by sending
@@ -3072,8 +3107,10 @@ impl TcpShard {
             let mut timers = TimersRow::decode(self.timers.row_bytes(idx));
             let mut opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
 
-            // 1. TIME_WAIT 2MSL expiry.
-            if state == TcpState::TimeWait
+            // 1. TIME_WAIT 2MSL / orphaned FIN_WAIT2 expiry.
+            let is_orphan_fin_wait2 =
+                state == TcpState::FinWait2 && (hot.flags & HOT_FLAG_USER_CLOSED) != 0;
+            if (state == TcpState::TimeWait || is_orphan_fin_wait2)
                 && timers.timewait_deadline_us > 0
                 && now_us >= timers.timewait_deadline_us
             {
@@ -3392,7 +3429,9 @@ impl TcpShard {
 
             // Clear deadlines that `poll_timers` never services in the current state/options so
             // `next_timer_deadline_us` and `poll_timers` agree and a past deadline can never spin.
-            if state != TcpState::TimeWait {
+            if state != TcpState::TimeWait
+                && !(state == TcpState::FinWait2 && (hot.flags & HOT_FLAG_USER_CLOSED) != 0)
+            {
                 timers.timewait_deadline_us = 0;
             }
             if (opts.opt_flags & OPT_FLAG_CORK) == 0 {
@@ -3437,7 +3476,9 @@ impl TcpShard {
         if state == TcpState::Closed {
             return None;
         }
-        let timewait = if state == TcpState::TimeWait {
+        let timewait = if state == TcpState::TimeWait
+            || (state == TcpState::FinWait2 && (hot.flags & HOT_FLAG_USER_CLOSED) != 0)
+        {
             timers.timewait_deadline_us
         } else {
             0
@@ -4628,6 +4669,96 @@ impl TcpShard {
             h.wait_token(),
             Readiness::ERR | Readiness::HUP | Readiness::IN | Readiness::OUT,
         );
+        if (hot.flags & HOT_FLAG_USER_CLOSED) != 0 {
+            self.free_slot(h);
+        }
+    }
+
+    fn register_local_port(&mut self, local_port: u16, slot: u32) {
+        if local_port == 0 {
+            return;
+        }
+        let slots = self.local_ports.entry(local_port).or_default();
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+
+    fn unregister_local_port(&mut self, local_port: u16, slot: u32) {
+        if local_port == 0 {
+            return;
+        }
+        if let Some(slots) = self.local_ports.get_mut(&local_port) {
+            slots.retain(|&s| s != slot);
+            if slots.is_empty() {
+                self.local_ports.remove(&local_port);
+            }
+        }
+    }
+
+    /// Check whether any live non-closed connection in this shard conflicts with binding
+    /// `(ip, port)` under Linux `inet_csk_bind_conflict` rules.
+    ///
+    /// - `TIME_WAIT` sockets conflict unless the caller sets `SO_REUSEADDR` (or both set `SO_REUSEPORT`).
+    /// - Other live states (`FIN_WAIT2`, `FIN_WAIT1`, `ESTABLISHED`, etc.) conflict unless BOTH
+    ///   sockets set `SO_REUSEADDR` or BOTH set `SO_REUSEPORT`.
+    pub fn has_port_conflict(
+        &self,
+        ip: &IpAddrBytes,
+        port: u16,
+        reuse_addr: bool,
+        reuse_port: bool,
+        v6only: bool,
+    ) -> bool {
+        let Some(slots) = self.local_ports.get(&port) else {
+            return false;
+        };
+        for &slot in slots {
+            let idx = slot as usize;
+            if (self.read_generation(idx) & 1) == 0 {
+                continue;
+            }
+            let hot = TcpHotRow::decode(self.hot.row_bytes(idx));
+            let state = hot.tcp_state();
+            if state == TcpState::Closed {
+                continue;
+            }
+            let tuple = ConnTupleRow::decode(self.tuples.row_bytes(idx));
+            let ex_ip = tuple.local_addr();
+            if !addrs_overlap(ip, v6only, &ex_ip) {
+                continue;
+            }
+            let opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+            let ex_reuse_addr = (opts.opt_flags & OPT_FLAG_REUSEADDR) != 0;
+            let ex_reuse_port = (opts.opt_flags & OPT_FLAG_REUSEPORT) != 0;
+            if state == TcpState::TimeWait {
+                if !reuse_addr && !(reuse_port && ex_reuse_port) {
+                    return true;
+                }
+            } else if !(reuse_addr && ex_reuse_addr) && !(reuse_port && ex_reuse_port) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect all `(local_ip, local_port)` pairs currently held by live non-closed connections
+    /// in this shard (including `TIME_WAIT` and `FIN_WAIT2`) for ephemeral port selection.
+    pub fn collect_local_ports(&self, out: &mut Vec<(IpAddrBytes, u16)>) {
+        for (&port, slots) in &self.local_ports {
+            for &slot in slots {
+                let idx = slot as usize;
+                if (self.read_generation(idx) & 1) == 0 {
+                    continue;
+                }
+                let hot = TcpHotRow::decode(self.hot.row_bytes(idx));
+                if hot.tcp_state() == TcpState::Closed {
+                    continue;
+                }
+                let tuple = ConnTupleRow::decode(self.tuples.row_bytes(idx));
+                out.push((tuple.local_addr(), port));
+            }
+        }
     }
 
     fn remove_from_flow_map(&mut self, tuple: &ConnTupleRow, h: ConnHandle) {
@@ -4642,6 +4773,9 @@ impl TcpShard {
             if self.flow_map.get(&key) == Some(h) {
                 self.flow_map.remove(&key);
             }
+        }
+        if tuple.local_port != 0 {
+            self.unregister_local_port(tuple.local_port, h.index);
         }
     }
 
@@ -5174,6 +5308,7 @@ impl TcpShard {
         let mut timer_tracked = vec![false; n];
         let mut timer_active = Vec::new();
         let mut flow_map = FlowMap::with_capacity((snap.live_connections * 2).max(64));
+        let mut local_ports: HashMap<u16, Vec<u32>> = HashMap::new();
         let mut free_list = Vec::new();
         let mut live_count = 0usize;
         let mut earliest_armed = u64::MAX;
@@ -5264,6 +5399,10 @@ impl TcpShard {
                         },
                         h,
                     );
+                    local_ports
+                        .entry(tuple.local_port)
+                        .or_default()
+                        .push(idx as u32);
                 }
 
                 let ut_deadline = user_timeout_deadline_us(&t_row, &opts_row);
@@ -5344,6 +5483,7 @@ impl TcpShard {
             timer_tracked,
             timer_armed: Arc::new(AtomicU64::new(earliest_armed)),
             flow_map,
+            local_ports,
             free_list,
             next_slot: snap.next_slot,
             live_count,
@@ -5531,5 +5671,25 @@ impl SeqMinExt for u32 {
     #[inline]
     fn max_seq(self, other: Self) -> Self {
         if seq_gt(self, other) { self } else { other }
+    }
+}
+
+/// Returns `true` if a new bind address `(new_ip, new_v6only)` overlaps an existing shard
+/// connection's concrete local wire address `ex_ip` (IPv4 or pure IPv6).
+pub(crate) fn addrs_overlap(new_ip: &IpAddrBytes, new_v6only: bool, ex_ip: &IpAddrBytes) -> bool {
+    if new_ip.version == 4 {
+        ex_ip.version == 4
+            && (new_ip.is_unspecified()
+                || ex_ip.is_unspecified()
+                || new_ip.v4_octets() == ex_ip.v4_octets())
+    } else if let Some(mapped) = new_ip.to_v4_mapped() {
+        ex_ip.version == 4
+            && (mapped.is_unspecified()
+                || ex_ip.is_unspecified()
+                || mapped.octets() == ex_ip.v4_octets())
+    } else if new_ip.is_unspecified() {
+        ex_ip.version == 6 || !new_v6only
+    } else {
+        ex_ip.version == 6 && (ex_ip.is_unspecified() || new_ip.bytes == ex_ip.bytes)
     }
 }
