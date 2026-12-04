@@ -71,6 +71,33 @@ pub fn fstat_identity(fd: RawFd) -> Result<(u64, u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64, size))
 }
 
+/// Returns character-device metadata (`S_ISCHR`, major, minor) for an open descriptor via `fstat`.
+pub fn fstat_device(fd: RawFd) -> Result<crate::nv_query::DeviceStat> {
+    let mut st = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `st` points to writable stack storage for `libc::stat`.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(BrokerError::last_os_error("fstat"));
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    let is_char_device = (st.st_mode & libc::S_IFMT) == libc::S_IFCHR;
+    let (major, minor) = if is_char_device {
+        #[allow(clippy::unnecessary_cast)]
+        (
+            libc::major(st.st_rdev) as u32,
+            libc::minor(st.st_rdev) as u32,
+        )
+    } else {
+        (0, 0)
+    };
+    Ok(crate::nv_query::DeviceStat {
+        is_char_device,
+        major,
+        minor,
+    })
+}
+
 /// Maps `[offset, offset + len)` of `fd` at the exact virtual address `fixed_addr`
 /// using `MAP_SHARED | MAP_FIXED_NOREPLACE`.
 ///

@@ -2985,3 +2985,69 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     client.detach().unwrap();
     server_thread.join().unwrap();
 }
+
+#[test]
+fn open_device_refuses_mismatched_nvidia_char_devices_and_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("dev-identity");
+    let dev_dir = dir.join("dev");
+    let caps_dir = dev_dir.join("nvidia-caps");
+    std::fs::create_dir_all(&caps_dir).unwrap();
+
+    // Symlinks to real char device /dev/null (1, 3): canonicalize resolves inside `/dev`,
+    // then fstat detects `(1, 3)` does not match any NVIDIA major/minor.
+    let spoofed_card = dev_dir.join("nvidia0");
+    let spoofed_ctl = dev_dir.join("nvidiactl");
+    let spoofed_uvm = dev_dir.join("nvidia-uvm");
+    let spoofed_cap = caps_dir.join("nvidia-cap12");
+    symlink("/dev/null", &spoofed_card).unwrap();
+    symlink("/dev/null", &spoofed_ctl).unwrap();
+    symlink("/dev/null", &spoofed_uvm).unwrap();
+    symlink("/dev/null", &spoofed_cap).unwrap();
+
+    let reg_card = dev_dir.join("nvidia1");
+    std::fs::write(&reg_card, b"").unwrap();
+
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.arena_size = 256 * 1024;
+    cfg.workers = 1;
+    cfg.allowed_prefixes = vec![dev_dir.clone(), PathBuf::from("/dev/null")];
+    cfg.require_char_devices = true;
+
+    let server = BrokerServer::bind(cfg).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let client = BrokerClient::connect(&sock).unwrap();
+
+    for spoofed in [&spoofed_card, &spoofed_ctl, &spoofed_uvm, &spoofed_cap] {
+        let err = client
+            .open_device(spoofed, libc::O_RDONLY)
+            .expect_err("spoofed char device must be refused");
+        assert!(
+            matches!(err, BrokerError::PathNotAllowed(_)),
+            "expected PathNotAllowed for {}, got {err:?}",
+            spoofed.display()
+        );
+    }
+
+    // Regular file masquerading as nvidia1 must be refused when require_char_devices is set.
+    let err = client
+        .open_device(&reg_card, libc::O_RDONLY)
+        .expect_err("regular file nvidia1 must be refused");
+    assert!(
+        matches!(err, BrokerError::PathNotAllowed(_)),
+        "expected PathNotAllowed for regular file, got {err:?}"
+    );
+
+    // Zero descriptors leaked into the broker's fd table.
+    assert!(client.get_state().unwrap().fds.is_empty());
+
+    // Direct /dev/null (a real char device, non-NVIDIA name) still opens cleanly.
+    let null_fd = client.open_device("/dev/null", libc::O_RDONLY).unwrap();
+    client.close_fd(null_fd).unwrap();
+
+    client.detach().unwrap();
+    server_thread.join().unwrap();
+}

@@ -49,6 +49,10 @@ pub struct BrokerConfig {
     pub max_ioctl_param_len: u32,
     /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
     pub allowed_prefixes: Vec<PathBuf>,
+    /// Require every opened device descriptor to be a Linux character device (`S_ISCHR`),
+    /// even outside `/dev`. NVIDIA nodes under `/dev` always enforce `S_ISCHR` and exact
+    /// `(major, minor)` matching regardless of this flag.
+    pub require_char_devices: bool,
 }
 
 impl BrokerConfig {
@@ -64,6 +68,7 @@ impl BrokerConfig {
             reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
             allowed_prefixes: vec![PathBuf::from("/dev")],
+            require_char_devices: false,
         }
     }
 }
@@ -87,6 +92,7 @@ Options:
   --workers <n>              Bounded blocking-ioctl worker threads (default: 8)
   --max-ioctl-param <bytes>  Maximum ioctl parameter block length (default: 1048576)
   --allow-prefix <prefix>    Allowed device path prefix; repeatable (default: /dev)
+  --require-char-devices     Refuse OpenDevice targets that are not character devices
   --ready-fd <fd>            Write readiness line to inherited FD and close it (default: stdout)
   -h, --help                 Show this help message and exit";
 
@@ -106,6 +112,7 @@ where
     let mut workers: usize = DEFAULT_WORKER_COUNT;
     let mut max_ioctl_param_len: u32 = DEFAULT_MAX_IOCTL_PARAM_LEN;
     let mut allowed_prefixes: Vec<PathBuf> = Vec::new();
+    let mut require_char_devices = false;
     let mut ready_fd: Option<RawFd> = None;
 
     while let Some(arg) = iter.next() {
@@ -162,6 +169,9 @@ where
                     .ok_or_else(|| "missing value for --allow-prefix".to_owned())?;
                 allowed_prefixes.push(PathBuf::from(val));
             }
+            "--require-char-devices" => {
+                require_char_devices = true;
+            }
             "--ready-fd" => {
                 let val = iter
                     .next()
@@ -199,6 +209,7 @@ where
             reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len,
             allowed_prefixes,
+            require_char_devices,
         },
         ready_fd,
     }))
@@ -319,6 +330,7 @@ mod tests {
         assert_eq!(opts.config.workers, DEFAULT_WORKER_COUNT);
         assert_eq!(opts.config.max_ioctl_param_len, DEFAULT_MAX_IOCTL_PARAM_LEN);
         assert_eq!(opts.config.allowed_prefixes, vec![PathBuf::from("/dev")]);
+        assert!(!opts.config.require_char_devices);
         assert_eq!(opts.ready_fd, None);
 
         let custom = parse_cli_args([
@@ -336,6 +348,7 @@ mod tests {
             "/dev",
             "--allow-prefix",
             "/var/tmp/test",
+            "--require-char-devices",
             "--ready-fd",
             "5",
         ])
@@ -349,6 +362,7 @@ mod tests {
             custom.config.allowed_prefixes,
             vec![PathBuf::from("/dev"), PathBuf::from("/var/tmp/test")]
         );
+        assert!(custom.config.require_char_devices);
         assert_eq!(custom.ready_fd, Some(5));
 
         assert!(parse_cli_args(["--help"]).unwrap().is_none());
