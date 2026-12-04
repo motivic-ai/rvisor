@@ -126,6 +126,8 @@ impl Personality {
                                                  Link-local IPv6 requires a nonzero numeric zone. All other addresses require a zero or absent zone.\n\
                                                  The worker rejects its own tunnel address, including the equivalent IPv4-mapped or plain IPv4 form.\n\
                                                  When regional edges change, update the flags and restart every worker.\n\
+                   --net-api <ip:port>           Control-plane API address for sandbox location and alias lookups (requires --net)\n\
+                   --net-api-key-file <path>     Bearer token file for --net-api (requires --net-api)\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
@@ -772,39 +774,31 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             }
             "--net-edge" => {
                 let raw = next_val("--net-edge")?;
-                let addr: SocketAddr = raw.parse().map_err(|e| {
-                    format!("invalid --net-edge value `{raw}` (want <ip:port>): {e}")
-                })?;
-                let ip = addr.ip().to_canonical();
-                if ip.is_unspecified() || addr.port() == 0 {
-                    return Err(format!(
-                        "invalid --net-edge value `{raw}` (need a specified IP and nonzero port)"
-                    ));
-                }
-                if ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
-                    return Err(format!(
-                        "invalid --net-edge value `{raw}` (need the unicast address of one edge)"
-                    ));
-                }
-                if let SocketAddr::V6(v6) = addr {
-                    match (v6.ip().is_unicast_link_local(), v6.scope_id()) {
-                        (true, 0) => {
-                            return Err(format!(
-                                "invalid --net-edge value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
-                            ));
-                        }
-                        (false, 1..) => {
-                            return Err(format!(
-                                "invalid --net-edge value `{raw}` (a zone is only valid on a link-local address)"
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
+                let addr = parse_validated_net_addr(
+                    "--net-edge",
+                    &raw,
+                    "need the unicast address of one edge",
+                )?;
                 if net_config.edge_addrs.contains(&addr) {
                     return Err(format!("duplicate --net-edge value `{raw}`"));
                 }
                 net_config.edge_addrs.push(addr);
+            }
+            "--net-api" => {
+                let raw = next_val("--net-api")?;
+                let addr = parse_validated_net_addr(
+                    "--net-api",
+                    &raw,
+                    "need the unicast address of the API server",
+                )?;
+                net_config.api_addr = Some(addr);
+            }
+            "--net-api-key-file" => {
+                let raw = next_val("--net-api-key-file")?;
+                if raw.is_empty() {
+                    return Err("`--net-api-key-file` path must not be empty".into());
+                }
+                net_config.api_key_file = Some(PathBuf::from(raw));
             }
             "--egress-uplink" => {
                 let raw = next_val("--egress-uplink")?;
@@ -1001,9 +995,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
     if !net && (net_tunnel_bind_set || net_config != NetConfig::default()) {
         return Err(
-            "--net-tenant, --net-egress-block, --net-tunnel-bind, --net-edge, and --egress-uplink* need --net"
+            "--net-tenant, --net-egress-block, --net-tunnel-bind, --net-edge, --net-api, --net-api-key-file, and --egress-uplink* need --net"
                 .into(),
         );
+    }
+    if net_config.api_key_file.is_some() && net_config.api_addr.is_none() {
+        return Err("--net-api-key-file needs --net-api".into());
     }
     if net_config.egress_uplink != EgressUplinkMode::Host
         && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
@@ -1123,6 +1120,41 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     };
     config.validate_gpu_broker()?;
     Ok(config)
+}
+
+fn parse_validated_net_addr(
+    flag: &str,
+    raw: &str,
+    unicast_hint: &str,
+) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|e| format!("invalid {flag} value `{raw}` (want <ip:port>): {e}"))?;
+    let ip = addr.ip().to_canonical();
+    if ip.is_unspecified() || addr.port() == 0 {
+        return Err(format!(
+            "invalid {flag} value `{raw}` (need a specified IP and nonzero port)"
+        ));
+    }
+    if ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+        return Err(format!("invalid {flag} value `{raw}` ({unicast_hint})"));
+    }
+    if let SocketAddr::V6(v6) = addr {
+        match (v6.ip().is_unicast_link_local(), v6.scope_id()) {
+            (true, 0) => {
+                return Err(format!(
+                    "invalid {flag} value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
+                ));
+            }
+            (false, 1..) => {
+                return Err(format!(
+                    "invalid {flag} value `{raw}` (a zone is only valid on a link-local address)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(addr)
 }
 
 fn parse_egress_block(raw: &str) -> Option<(std::net::Ipv4Addr, u16, u16)> {
@@ -1553,6 +1585,122 @@ mod tests {
             err.contains("--net-edge") && err.contains("need --net"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn net_api_flags_parse_and_validate() {
+        // Valid `--net --net-api` without key file (space and `=` forms, IPv4 and IPv6).
+        assert_eq!(
+            parse(&["--net", "--net-api", "127.0.0.1:8080"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("127.0.0.1:8080".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-api=[::1]:8081"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("[::1]:8081".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-api", "[fe80::2%7]:8080"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("[fe80::2%7]:8080".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+
+        // Valid `--net --net-api` with `--net-api-key-file` (both space and `=` forms).
+        assert_eq!(
+            parse(&[
+                "--net",
+                "--net-api=127.0.0.1:8080",
+                "--net-api-key-file",
+                "/run/rvisor/api.key",
+            ]),
+            Ok(Some(NetConfig {
+                api_addr: Some("127.0.0.1:8080".parse().unwrap()),
+                api_key_file: Some(PathBuf::from("/run/rvisor/api.key")),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&[
+                "--net-api-key-file=/run/rvisor/api.key",
+                "--net",
+                "--net-api",
+                "10.0.0.5:8080",
+            ]),
+            Ok(Some(NetConfig {
+                api_addr: Some("10.0.0.5:8080".parse().unwrap()),
+                api_key_file: Some(PathBuf::from("/run/rvisor/api.key")),
+                ..NetConfig::default()
+            }))
+        );
+
+        // Missing `--net`.
+        let err = parse(&["--net-api=127.0.0.1:8080"]).unwrap_err();
+        assert!(
+            err.contains("--net-api") && err.contains("need --net"),
+            "{err}"
+        );
+        let err = parse(&["--net-api-key-file=/run/rvisor/api.key"]).unwrap_err();
+        assert!(
+            err.contains("--net-api-key-file") && err.contains("need --net"),
+            "{err}"
+        );
+
+        // `--net-api-key-file` without `--net-api`.
+        let err = parse(&["--net", "--net-api-key-file", "/run/rvisor/api.key"]).unwrap_err();
+        assert_eq!(err, "--net-api-key-file needs --net-api");
+
+        // Empty or missing `--net-api-key-file`.
+        for args in [
+            vec!["--net", "--net-api=127.0.0.1:8080", "--net-api-key-file"],
+            vec!["--net", "--net-api=127.0.0.1:8080", "--net-api-key-file="],
+            vec![
+                "--net",
+                "--net-api=127.0.0.1:8080",
+                "--net-api-key-file",
+                "",
+            ],
+        ] {
+            let err = parse(&args).unwrap_err();
+            assert!(err.contains("--net-api-key-file"), "{args:?}: {err}");
+        }
+
+        // Malformed, port-0, unspecified, multicast, broadcast, and invalid-zone `--net-api`.
+        let err = parse(&["--net", "--net-api"]).unwrap_err();
+        assert!(err.contains("--net-api"), "{err}");
+        for bad in [
+            "",
+            "invalid",
+            "127.0.0.1",
+            "::1:8080",
+            "localhost:8080",
+            "127.0.0.1:65536",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "[::ffff:0.0.0.0]:8080",
+            "239.255.73.19:8080",
+            "[ff02::1]:8080",
+            "[::ffff:239.255.73.19]:8080",
+            "255.255.255.255:8080",
+            "[::ffff:255.255.255.255]:8080",
+            "[fe80::2]:8080",
+            "[::1%7]:8080",
+            "[::ffff:127.0.0.1%7]:8080",
+        ] {
+            let err = parse(&["--net", "--net-api", bad]).unwrap_err();
+            assert!(
+                err.contains("--net-api") && err.contains(&format!("`{bad}`")),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
