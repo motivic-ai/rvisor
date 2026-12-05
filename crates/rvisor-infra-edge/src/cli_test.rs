@@ -7,6 +7,7 @@ fn rejects_all_secret_argv_flags_with_file_and_env_hint() {
         "--router-token",
         "--bearer-token",
         "--wakeup-token",
+        "--push-token",
         "--warden-auth-key",
     ] {
         let err = rejected_secret_argv_error(flag).expect("flag must be rejected");
@@ -30,6 +31,7 @@ fn service_router_options_rejects_secret_argv_without_echoing_value() {
         "--router-token",
         "--bearer-token",
         "--wakeup-token",
+        "--push-token",
         "--warden-auth-key",
     ] {
         for args in [

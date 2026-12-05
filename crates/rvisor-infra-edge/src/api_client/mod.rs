@@ -27,6 +27,7 @@ mod config;
 mod directory;
 mod http;
 mod parsers;
+mod push_activate;
 mod remote_signer;
 mod service_auth;
 mod types;
@@ -36,9 +37,12 @@ mod watcher;
 #[cfg(test)]
 mod auto_resume_test;
 #[cfg(test)]
+mod push_activate_test;
+#[cfg(test)]
 mod tests;
 
-pub use auto_resume::sandbox_resume_path;
+pub use auto_resume::{ReadyMemberActivation, ReadyMemberEndpoint, sandbox_resume_path};
+pub use push_activate::{INGRESS_ACTIVATE_PATH, MemberPushReceiver, MemberPushReceiverConfig};
 
 pub use cert_fetch::{FetchedCertMaterial, HttpCertFetchClient};
 pub(crate) use codec::json;

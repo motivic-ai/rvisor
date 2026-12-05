@@ -11,8 +11,8 @@ use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch};
 
 use crate::api_client::{
     ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiReplicaWakeup,
-    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpRemoteSignBackend, ServiceAuthFeed,
-    ServiceAuthFeedConfig, base64_decode,
+    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpRemoteSignBackend, MemberPushReceiver,
+    MemberPushReceiverConfig, ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
 };
 use crate::load_report::{
     DEFAULT_LOAD_REPORT_PERIOD, LoadReporter, LoadReporterConfig, MAX_LOAD_REPORT_PERIOD_MS,
@@ -75,6 +75,10 @@ fn rejected_secret_argv_error(flag: &str) -> Option<&'static str> {
         "--wakeup-token" => Some(
             "--wakeup-token is not accepted on the command line (secrets in argv leak to process lists); \
              use --wakeup-token-file or RVISOR_WAKEUP_TOKEN",
+        ),
+        "--push-token" => Some(
+            "--push-token is not accepted on the command line (secrets in argv leak to process lists); \
+             use --push-token-file or RVISOR_PUSH_TOKEN",
         ),
         "--warden-auth-key" => Some(
             "--warden-auth-key is not accepted on the command line (secrets in argv leak to process lists); \
@@ -339,6 +343,8 @@ const SERVICE_ROUTER_VALUE_FLAGS: &[&str] = &[
     "--load-report-ms",
     "--load-ttl-ms",
     "--policy",
+    "--push-listen",
+    "--push-token-file",
     "--region",
     "--router-token-file",
     "--run-ms",
@@ -569,11 +575,24 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     }
 
     let wakeup_token_file_flag = first_option(&options, "--wakeup-token-file");
+    let push_listen_addr = first_option(&options, "--push-listen")
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid --push-listen addr: {e}"))
+        })
+        .transpose()?;
+    let push_token_file_flag = first_option(&options, "--push-token-file");
     let tls_cert_flags = all_options(&options, "--tls-cert");
     let tls_custom_cert_flags = all_options(&options, "--tls-custom-cert");
     let service_domain = first_option(&options, "--service-domain");
     if api_host_check && api_addr.is_none() {
         return Err("--api-host-check requires --api ADDR".to_owned());
+    }
+    if push_listen_addr.is_some() && !api_host_check {
+        return Err("--push-listen requires --api-host-check".to_owned());
+    }
+    if push_token_file_flag.is_some() && push_listen_addr.is_none() {
+        return Err("--push-token-file requires --push-listen ADDR".to_owned());
     }
     if api_host_check && !backends.is_empty() {
         return Err(
@@ -779,6 +798,45 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None
     };
 
+    let mut push_receiver = match push_listen_addr {
+        Some(listen) => {
+            let dir = Arc::clone(
+                api_directory
+                    .as_ref()
+                    .expect("api_directory created for --api-host-check"),
+            );
+            let push_token = if let Some(path) = push_token_file_flag {
+                read_secret_file("--push-token-file", path)?
+            } else if let Ok(env_tok) = std::env::var("RVISOR_PUSH_TOKEN")
+                && !env_tok.trim().is_empty()
+            {
+                env_tok.trim().to_owned()
+            } else if let Some(tok) = api_client_cfg
+                .as_ref()
+                .and_then(|c| c.bearer_token.as_deref().or(c.signer_token.as_deref()))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                tok.to_owned()
+            } else {
+                return Err(
+                    "--push-listen requires authentication: provide --push-token-file, \
+                     RVISOR_PUSH_TOKEN, or an API/router token"
+                        .to_owned(),
+                );
+            };
+            let cfg = MemberPushReceiverConfig::new(listen).with_bearer_token(push_token);
+            Some(
+                MemberPushReceiver::start(cfg, dir)
+                    .map_err(|e| format!("start member push receiver: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let push_suffix = push_receiver
+        .as_ref()
+        .map_or_else(String::new, |r| format!(" push={}", r.local_addr()));
+
     let drain_timeout = Duration::from_millis(drain_timeout_ms);
     let cfg = ServiceRouterConfig {
         service_id: service_id.clone(),
@@ -808,14 +866,14 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     };
     if api_host_check {
         print_ready(format_args!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}",
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}{push_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
         ))?;
     } else {
         print_ready(format_args!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}{push_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
@@ -825,6 +883,9 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 
     if let Some(ms) = run_ms {
         thread::sleep(Duration::from_millis(ms));
+        if let Some(mut receiver) = push_receiver.take() {
+            receiver.shutdown();
+        }
         let _ = router.drain_and_shutdown(drain_timeout);
         #[cfg(target_os = "linux")]
         if let Some(mut tun) = tun {

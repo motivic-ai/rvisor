@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::blackout::derive_sandbox_ipv6;
 use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, IngressDirectory, IngressResolveError, ReplicaHealth,
     ResolvedService, ServicePool, is_valid_acme_token, normalize_hostname,
 };
 use crate::service_router::{VariantRoutingConfig, VariantRoutingSource};
 
+use super::auto_resume::{ReadyMemberActivation, ReadyMemberEndpoint};
 use super::codec::json;
 use super::config::ApiIngressDirectoryConfig;
 use super::http::{HttpApiClient, percent_encode_query};
@@ -23,7 +26,7 @@ use super::types::{
     ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget, AutoResumeTarget,
 };
 use super::variants::to_service_router_rule;
-use super::watcher::{WatcherShared, on_directory_restart};
+use super::watcher::{DirectoryRefreshCallback, WatcherShared, on_directory_restart};
 
 /// Above this many cached hostnames, expired entries are swept on insert, and a new negative
 /// entry is dropped rather than stored if the sweep frees nothing.
@@ -101,6 +104,9 @@ struct DirectoryCacheState {
     /// Weak handles to paired [`DirectoryVersionWatcher`] instances notified outside `state` when
     /// `directory_epoch` changes.
     restart_listeners: Vec<Weak<WatcherShared>>,
+    /// Callbacks invoked outside `state` whenever [`ApiIngressDirectory::activate_ready_member`]
+    /// activates a ready member in a live [`ServicePool`].
+    activation_listeners: Vec<DirectoryRefreshCallback>,
 }
 
 /// Apply the single epoch-scoped version rule to `st` under its write lock.
@@ -187,6 +193,7 @@ impl ApiIngressDirectory {
                 directory_version: 0,
                 directory_restarts_observed: 0,
                 restart_listeners: Vec::new(),
+                activation_listeners: Vec::new(),
             }),
             variant_routing_gen: AtomicU64::new(1),
         }
@@ -263,6 +270,172 @@ impl ApiIngressDirectory {
         st.restart_listeners.retain(|w| w.strong_count() > 0);
         st.restart_listeners.push(listener);
         st.directory_restarts_observed
+    }
+
+    /// Register a callback invoked outside all directory locks whenever
+    /// [`Self::activate_ready_member`] activates a ready member for a service.
+    pub fn register_activation_listener(&self, cb: DirectoryRefreshCallback) {
+        self.state.write().unwrap().activation_listeners.push(cb);
+    }
+
+    /// Immediately activate a ready member in an existing live [`ServicePool`] (e.g. from an
+    /// inline `/resume` response or an authenticated `POST /internal/v1/ingress/activate` push),
+    /// bypassing `tunnel_watcher` / version long-poll latency.
+    ///
+    /// Returns:
+    /// - `Ok(true)` when the member was upserted healthy and activation listeners were notified.
+    /// - `Ok(false)` when `directory_version` is older than the service's already-applied version
+    ///   within the current epoch (stale push ignored without mutating the pool).
+    /// - `Err(ApiClientError::InvalidInput(_))` for an empty `service_id` or port `0`.
+    /// - `Err(ApiClientError::ApiError { status: 404, code: "service_not_found", .. })` if no
+    ///   live pool exists for `service_id` (fail-closed; never fabricates an unknown pool).
+    /// - `Err(ApiClientError::ApiError { status: 403, code: "tenant_mismatch" | "job_mismatch", .. })`
+    ///   if `tenant_id` disagrees with the pool or `job_id` disagrees with the registered
+    ///   `auto_resume` target.
+    pub fn activate_ready_member(
+        &self,
+        activation: ReadyMemberActivation,
+    ) -> Result<bool, ApiClientError> {
+        let service_id = activation.service_id.trim();
+        if service_id.is_empty() {
+            return Err(ApiClientError::InvalidInput("empty service_id".into()));
+        }
+
+        let endpoint = match activation.endpoint {
+            ReadyMemberEndpoint::Addr(addr) => {
+                if addr.port() == 0 {
+                    return Err(ApiClientError::InvalidInput(
+                        "ready member endpoint port must be non-zero".into(),
+                    ));
+                }
+                addr
+            }
+            ReadyMemberEndpoint::Port(port) => {
+                if port == 0 {
+                    return Err(ApiClientError::InvalidInput(
+                        "ready member port must be non-zero".into(),
+                    ));
+                }
+                SocketAddr::from((
+                    derive_sandbox_ipv6(self.config.data_prefix_48, activation.job_id),
+                    port,
+                ))
+            }
+        };
+
+        let (activated, restart, listeners) = {
+            let mut st = self.state.write().unwrap();
+
+            let Some(pool) = st.pools_by_service.get(service_id).cloned() else {
+                return Err(ApiClientError::ApiError {
+                    status: 404,
+                    code: "service_not_found".into(),
+                    directory_epoch: activation.directory_epoch,
+                    directory_version: activation.directory_version,
+                });
+            };
+
+            if activation
+                .tenant_id
+                .is_some_and(|tid| tid != pool.tenant_id())
+            {
+                return Err(ApiClientError::ApiError {
+                    status: 403,
+                    code: "tenant_mismatch".into(),
+                    directory_epoch: activation.directory_epoch,
+                    directory_version: activation.directory_version,
+                });
+            }
+
+            if st
+                .auto_resume_targets
+                .get(service_id)
+                .is_some_and(|target| target.job_id != activation.job_id)
+            {
+                return Err(ApiClientError::ApiError {
+                    status: 403,
+                    code: "job_mismatch".into(),
+                    directory_epoch: activation.directory_epoch,
+                    directory_version: activation.directory_version,
+                });
+            }
+
+            let restart = activation
+                .directory_epoch
+                .zip(activation.directory_version)
+                .and_then(|(epoch, ver)| {
+                    record_epoch_version(&mut st, &self.variant_routing_gen, epoch, ver)
+                });
+
+            if activation.directory_version.is_some_and(|ver| {
+                st.applied_version_by_service
+                    .get(service_id)
+                    .is_some_and(|&applied| ver < applied)
+            }) {
+                (false, restart, Vec::new())
+            } else {
+                pool.upsert_replica_state(activation.job_id, endpoint, true, None);
+                if let Some(ver) = activation.directory_version {
+                    st.applied_version_by_service
+                        .insert(service_id.to_owned(), ver);
+                }
+                if let Some(hosts) = st.hostnames_by_service.get(service_id).cloned() {
+                    for host in hosts {
+                        if matches!(
+                            st.by_host.get(&host),
+                            Some(CachedLookupEntry::Negative { .. })
+                        ) {
+                            st.by_host.remove(&host);
+                        }
+                    }
+                }
+                let listeners = st.activation_listeners.clone();
+                (true, restart, listeners)
+            }
+        };
+
+        notify_directory_restart(restart);
+        if activated {
+            for cb in listeners {
+                cb(service_id);
+            }
+        }
+        Ok(activated)
+    }
+
+    /// Convenience wrapper around [`Self::activate_ready_member`] for a direct socket endpoint.
+    pub fn activate_ready_member_endpoint(
+        &self,
+        service_id: impl Into<String>,
+        job_id: JobId,
+        endpoint: SocketAddr,
+    ) -> Result<bool, ApiClientError> {
+        self.activate_ready_member(ReadyMemberActivation {
+            service_id: service_id.into(),
+            job_id,
+            endpoint: ReadyMemberEndpoint::Addr(endpoint),
+            tenant_id: None,
+            directory_epoch: None,
+            directory_version: None,
+        })
+    }
+
+    /// Convenience wrapper around [`Self::activate_ready_member`] for a guest port whose IPv6
+    /// address is derived from `(data_prefix_48, job_id)`.
+    pub fn activate_ready_member_port(
+        &self,
+        service_id: impl Into<String>,
+        job_id: JobId,
+        port: u16,
+    ) -> Result<bool, ApiClientError> {
+        self.activate_ready_member(ReadyMemberActivation {
+            service_id: service_id.into(),
+            job_id,
+            endpoint: ReadyMemberEndpoint::Port(port),
+            tenant_id: None,
+            directory_epoch: None,
+            directory_version: None,
+        })
     }
 
     /// Return the [`AutoResumeTarget`] registered for `service_id`, if it is a single-sandbox
