@@ -48,10 +48,6 @@ fn now_unix_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-fn hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 struct HttpResp {
     status: u16,
     headers: HashMap<String, String>,
@@ -778,7 +774,7 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     let bad_digest = send_http(
         addr,
         "DELETE",
-        "/v1/snapshots/not-a-digest",
+        "/v1/snapshots/snap-not-a-valid-id",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -788,14 +784,18 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         Some("invalid_snapshot_id")
     );
 
-    let raw_hex_digest = send_http(
+    let missing_named = send_http(
         addr,
         "DELETE",
-        &format!("/v1/snapshots/{}", hex(&[0u8; 32])),
+        "/v1/snapshots/not-a-digest",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
-    assert_eq!(raw_hex_digest.status, 400, "{}", raw_hex_digest.body);
+    assert_eq!(missing_named.status, 404, "{}", missing_named.body);
+    assert_eq!(
+        json_str_field(&missing_named.body, "error"),
+        Some("named_snapshot_not_found")
+    );
 
     // Other tenant gets 404.
     let foreign_del = send_http(

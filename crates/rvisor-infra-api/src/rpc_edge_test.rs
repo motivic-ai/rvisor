@@ -60,6 +60,7 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         clock: None,
         snapshots: crate::routes::SnapshotIdMap::new(),
         idle_tracker: Arc::new(crate::idle_pause::IdleActivityTracker::new()),
+        named_registry: crate::named_registry::NamedRegistryHandle::in_memory(),
     }
 }
 
