@@ -27,7 +27,7 @@ use rvisor_kernel_fs::{
     ExtentInodeChange, ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo,
 };
 use rvisor_kernel_table::RegisteredThread;
-use rvisor_warden_snapshot::ImageFileInodes;
+use rvisor_warden_snapshot::{ImageFileInodes, SnapshotError, SnapshotManifest};
 
 use crate::error::WardenError;
 use crate::fs_mount::MOUNTPOINTS;
@@ -222,6 +222,90 @@ pub fn image_delta(
     Ok(prepare_image_delta(efs, thread, base, scaffold, false)?.0)
 }
 
+/// Result of exporting a portable `RVIM` rootfs image from a live or stopped sandbox.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExportedImage {
+    /// Content-addressed `RVIM` index [`BlobId`] committed in the destination store.
+    pub image_id: BlobId,
+    /// Total bytes written (newly created data blobs + index/copied blobs) into the store.
+    pub bytes_written: u64,
+    /// Number of overlay-changed inodes included in the exported image delta.
+    pub changed_inodes: usize,
+}
+
+/// Export a portable `RVIM` rootfs image from `efs` (mounted over `base`) into `store`.
+///
+/// Unlike [`checkpoint_image_root`], this runs in non-strict mode (`strict = false`):
+/// empty warden mountpoint scaffolds (`scaffold`) are scrubbed and unrepresentable
+/// sockets are skipped so the resulting `RVIM` image boots cleanly as a standalone image.
+/// When `store` differs from `base.store`, any missing base blobs referenced by the
+/// exported index are copied so the exported image is 100% self-contained in `store`.
+pub fn export_portable_image_root(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &RvimExtentImageSource,
+    store: &Arc<dyn BlobStore>,
+    scaffold: &[&[u8]],
+) -> Result<ExportedImage, WardenError> {
+    let (delta, _ids, changed_inodes) =
+        prepare_image_delta(efs, thread, base.reader(), scaffold, false)?;
+    let export = commit_image_delta(
+        store.as_ref(),
+        base.reader(),
+        &delta,
+        &IngestOptions::default(),
+    )?;
+    let mut bytes_written = export.data_bytes_written;
+    if let Some(meta) = store.head(&export.image_id)? {
+        bytes_written = bytes_written.saturating_add(meta.size);
+    }
+    if !Arc::ptr_eq(&base.store, store) {
+        for id in export
+            .reader
+            .refs()
+            .iter()
+            .chain(std::iter::once(&export.image_id))
+        {
+            if store.head(id)?.is_none() {
+                let bytes = base.store.get_verified(id)?;
+                let len = bytes.len() as u64;
+                store.put(id, &bytes)?;
+                bytes_written = bytes_written.saturating_add(len);
+            }
+        }
+    }
+    Ok(ExportedImage {
+        image_id: export.image_id,
+        bytes_written,
+        changed_inodes,
+    })
+}
+
+/// Extract and verify the portable `RVIM` rootfs image referenced by a committed
+/// [`SnapshotManifest`] without loading any RAM extents.
+pub fn export_image_from_snapshot(
+    store: &dyn BlobStore,
+    manifest_id: &BlobId,
+) -> Result<ExportedImage, WardenError> {
+    let manifest = SnapshotManifest::load(store, manifest_id)?;
+    let image_id = manifest.rootfs_image_id().ok_or_else(|| {
+        WardenError::Snapshot(SnapshotError::InvalidArgument(
+            "snapshot manifest does not contain an RVIM root filesystem".into(),
+        ))
+    })?;
+    let reader = ImageReader::load(store, &image_id)?;
+    for blob_id in reader.refs() {
+        if store.head(blob_id)?.is_none() {
+            return Err(WardenError::Blob(BlobError::NotFound(*blob_id)));
+        }
+    }
+    Ok(ExportedImage {
+        image_id,
+        bytes_written: 0,
+        changed_inodes: 0,
+    })
+}
+
 /// Export files visible by pathname and the resulting image IDs of open or mapped
 /// inodes. An orphaned inode has no representation in this root.
 pub(crate) fn checkpoint_image_root(
@@ -231,7 +315,7 @@ pub(crate) fn checkpoint_image_root(
     store: &Arc<dyn BlobStore>,
     scaffold: &[&[u8]],
 ) -> Result<(BlobId, ImageFileInodes), WardenError> {
-    let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), scaffold, true)?;
+    let (delta, ids, _) = prepare_image_delta(efs, thread, base.reader(), scaffold, true)?;
     let (export, inode_map) = rvisor_image::commit_delta_with_inode_map(
         store.as_ref(),
         base.reader(),
@@ -283,7 +367,7 @@ fn prepare_image_delta(
     base: &ImageReader,
     scaffold: &[&[u8]],
     strict: bool,
-) -> Result<(ImageDelta, BTreeMap<u64, u32>), WardenError> {
+) -> Result<(ImageDelta, BTreeMap<u64, u32>, usize), WardenError> {
     let changes = efs.overlay_changes(thread).map_err(export_err)?;
     let inodes: BTreeMap<u64, ExtentInodeChange> =
         changes.inodes.into_iter().map(|i| (i.ino, i)).collect();
@@ -379,6 +463,7 @@ fn prepare_image_delta(
         }
     }
 
+    let mut changed_inodes = 0usize;
     for (&ino, i) in &inodes {
         let Some(n) = node(ino) else { continue };
         let is_base = matches!(n, DeltaNode::Base(_));
@@ -422,8 +507,9 @@ fn prepare_image_delta(
             continue;
         }
         delta.set_inode(n, DeltaInode { meta, content });
+        changed_inodes += 1;
     }
-    Ok((delta, new_ids))
+    Ok((delta, new_ids, changed_inodes))
 }
 
 fn export_err(errno: Errno) -> WardenError {

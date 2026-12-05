@@ -10,6 +10,7 @@ mod handle;
 mod state;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+pub mod wave4;
 
 use std::collections::HashMap;
 use std::fs;
@@ -34,6 +35,7 @@ use connection::{accept_loop, bind_unix_listener};
 use state::{BackgroundThreads, LifecycleState, ServerState, Shared};
 
 pub use handle::ControlHandle;
+pub use wave4::{Wave4FsDiffCommand, Wave4FsDiffEntry, Wave4FsDiffRequest, Wave4FsDiffResult};
 
 const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -210,6 +212,7 @@ pub struct WardenControlServer {
     socket_path: PathBuf,
     shared: Arc<Shared>,
     cmd_rx: Mutex<mpsc::Receiver<ControlCommand>>,
+    wave4_fs_diff_rx: Mutex<mpsc::Receiver<Wave4FsDiffCommand>>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     socket_removed: AtomicBool,
 }
@@ -241,6 +244,7 @@ impl WardenControlServer {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (wave4_fs_diff_tx, wave4_fs_diff_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             config,
             state: Mutex::new(ServerState {
@@ -254,6 +258,7 @@ impl WardenControlServer {
                 next_client_id: 1,
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
+                wave4_fs_diff_tx: Some(wave4_fs_diff_tx),
                 command_waker: None,
             }),
             terminate_requested: AtomicBool::new(false),
@@ -281,6 +286,7 @@ impl WardenControlServer {
             socket_path,
             shared,
             cmd_rx: Mutex::new(cmd_rx),
+            wave4_fs_diff_rx: Mutex::new(wave4_fs_diff_rx),
             accept_thread: Mutex::new(Some(accept_handle)),
             socket_removed: AtomicBool::new(false),
         })
@@ -354,6 +360,27 @@ impl WardenControlServer {
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
         }
+    }
+
+    /// Non-blockingly poll for the next Wave 4 [`Wave4FsDiffCommand`].
+    pub fn try_recv_fs_diff(&self) -> Result<Option<Wave4FsDiffCommand>, ControlError> {
+        let rx = self
+            .wave4_fs_diff_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(cmd) => Ok(Some(cmd)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    /// See [`ControlHandle::request_fs_diff`].
+    pub fn request_fs_diff(
+        &self,
+        request: Wave4FsDiffRequest,
+    ) -> Result<Wave4FsDiffResult, (i32, String)> {
+        self.handle().request_fs_diff(request)
     }
 
     fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
@@ -465,6 +492,7 @@ impl WardenControlServer {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.cmd_tx = None;
+            state.wave4_fs_diff_tx = None;
             for entry in state.clients.values() {
                 entry.conn.shutdown();
             }

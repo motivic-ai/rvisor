@@ -2,18 +2,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 
 use rvisor_protocol::{
     ExitRecord, WardenControlMessage, WardenExecResult, WardenSnapshotCommitted, WardenStatus,
 };
 
-use crate::error::ControlError;
+use crate::error::{ControlError, error_codes};
 use crate::lease::LeaseFence;
 
 #[cfg(doc)]
 use super::ControlCommand;
 use super::state::{LifecycleState, Shared};
+use super::wave4::{Wave4FsDiffCommand, Wave4FsDiffRequest, Wave4FsDiffResult};
 
 /// Cloneable handle for reporting warden lifecycle transitions from any runtime thread.
 #[derive(Clone)]
@@ -321,6 +323,57 @@ impl ControlHandle {
             correlation_id,
             &WardenControlMessage::NotifyMaintenanceAck,
         )
+    }
+
+    /// Submit a Wave 4 host-side `FsDiff` request to the live warden supervisor loop,
+    /// waking `command_waker` and waiting for the result.
+    ///
+    /// Rejects `Idle`/`Starting` with [`error_codes::INVALID_STATE`] and `Exited` with `-3` (`-ESRCH`).
+    pub fn request_fs_diff(
+        &self,
+        request: Wave4FsDiffRequest,
+    ) -> Result<Wave4FsDiffResult, (i32, String)> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let waker = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return Err((
+                    error_codes::INVALID_STATE,
+                    "control server shut down".into(),
+                ));
+            }
+            match state.lifecycle {
+                LifecycleState::Idle | LifecycleState::Starting { .. } => {
+                    return Err((error_codes::INVALID_STATE, "sandbox is not running".into()));
+                }
+                LifecycleState::Exited { .. } => {
+                    return Err((-3, "sandbox has already exited".into()));
+                }
+                LifecycleState::Running => {}
+            }
+            if state.admission_closed {
+                return Err((
+                    error_codes::INVALID_STATE,
+                    "sandbox admission closed (draining)".into(),
+                ));
+            }
+            let Some(ref tx) = state.wave4_fs_diff_tx else {
+                return Err((
+                    error_codes::INVALID_STATE,
+                    "control server shut down".into(),
+                ));
+            };
+            if tx.send(Wave4FsDiffCommand { request, reply_tx }).is_err() {
+                return Err((-3, "sandbox control loop is gone".into()));
+            }
+            state.command_waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err((-3, "sandbox exited before completing fs_diff".into())))
     }
 
     /// Record the terminal [`ExitRecord`], transition to [`WardenStatus::Exited`], and

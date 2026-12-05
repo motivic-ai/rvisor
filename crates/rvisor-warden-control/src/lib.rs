@@ -39,7 +39,10 @@ pub use rvisor_protocol::{
     WardenMaintenanceNotice, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
     WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
 };
-pub use server::{ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer};
+pub use server::{
+    ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer, Wave4FsDiffCommand,
+    Wave4FsDiffEntry, Wave4FsDiffRequest, Wave4FsDiffResult,
+};
 pub use version::{
     WARDEN_BINARY_VERSION, WARDEN_BINARY_VERSION_TAG, check_minimum_warden_build,
     parse_binary_version_tag,

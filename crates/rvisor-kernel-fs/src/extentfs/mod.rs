@@ -22,24 +22,26 @@ mod backing;
 mod file;
 mod host;
 mod image;
+#[cfg(test)]
+mod overlay_paths_test;
 
-use crate::abi::{S_IFDIR, is_reg, is_symlink};
+use crate::abi::{S_IFDIR, is_dir, is_reg, is_symlink};
 use crate::fs::{Filesystem, FilesystemConfig, FsBacking};
 use crate::ops::FileKind;
 use backing::{ExtentFsBacking, OverlayInodeMeta, OverlayState};
 use core::sync::atomic::AtomicU64;
-use file::{ExtentFileHandle, ExtentFsCounters, validate_base_ino};
+use file::{ExtentFileHandle, ExtentFsCounters, validate_and_sort_extents, validate_base_ino};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileContent, Inode};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub use file::{
     ExtentDataChange, ExtentDirChange, ExtentFileStore, ExtentFsConfig, ExtentFsStats,
-    ExtentInodeChange, ExtentOverlayChanges,
+    ExtentInodeChange, ExtentOverlayChanges, ExtentOverlayPaths,
 };
 pub use host::{FileContentHost, StandaloneFileContentHost};
 pub use image::{
@@ -306,6 +308,64 @@ impl ExtentFs {
         })
     }
 
+    /// Like [`Self::overlay_changes`], plus the minimal `dir_parents` ancestor chains and
+    /// `base_parents` parent links required to resolve canonical `/` paths for every changed
+    /// directory and inode in `O(dirty_inodes * path_depth)` with zero reads of untouched
+    /// base directories.
+    pub fn overlay_changes_with_paths(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Result<ExtentOverlayPaths, Errno> {
+        let changes = self.overlay_changes(thread)?;
+        let ov = self.backing.overlay.lock().unwrap();
+        let mut seed_dirs: BTreeSet<u64> = BTreeSet::new();
+        let mut base_parents: BTreeMap<u64, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
+
+        for d in &changes.dirs {
+            seed_dirs.insert(d.ino);
+            for &(_, child) in &d.entries {
+                if ov.dir_parents.contains_key(&child) {
+                    seed_dirs.insert(child);
+                }
+            }
+        }
+        for ino_change in &changes.inodes {
+            if Self::is_base_ino(ino_change.ino) {
+                if is_dir(ino_change.mode) {
+                    seed_dirs.insert(ino_change.ino);
+                } else if let Some(parents) = ov.base_parents.get(&ino_change.ino)
+                    && !parents.is_empty()
+                {
+                    let list: Vec<(u64, Vec<u8>)> = parents.iter().cloned().collect();
+                    for (parent_ino, _) in &list {
+                        seed_dirs.insert(*parent_ino);
+                    }
+                    base_parents.insert(ino_change.ino, list);
+                }
+            }
+        }
+
+        let mut dir_parents: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut stack: Vec<u64> = seed_dirs.into_iter().collect();
+        while let Some(cur) = stack.pop() {
+            if cur == EXTENT_ROOT_INO || dir_parents.contains_key(&cur) {
+                continue;
+            }
+            if let Some((parent, name)) = ov.dir_parents.get(&cur) {
+                dir_parents.insert(cur, (*parent, name.clone()));
+                if *parent != EXTENT_ROOT_INO && !dir_parents.contains_key(parent) {
+                    stack.push(*parent);
+                }
+            }
+        }
+
+        Ok(ExtentOverlayPaths {
+            changes,
+            dir_parents,
+            base_parents,
+        })
+    }
+
     /// Read regular file `ino`'s current bytes (overlay and base alike) at `offset`.
     pub fn read_overlay_file(&self, ino: u64, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
         let fh = self
@@ -318,6 +378,61 @@ impl ExtentFs {
             .map(|e| Arc::clone(&e.fh))
             .ok_or(Errno::ENOENT)?;
         fh.read_at(offset, dst)
+    }
+
+    /// Read regular file `ino`'s current bytes at `offset`, reading from live overlay state
+    /// when present and falling back to the read-only [`ExtentImageSource`] for untouched
+    /// base files.
+    pub fn read_file_bytes(&self, ino: u64, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let fh = self
+            .backing
+            .overlay
+            .lock()
+            .unwrap()
+            .live_files
+            .get(&ino)
+            .map(|e| Arc::clone(&e.fh));
+        if let Some(fh) = fh {
+            return fh.read_at(offset, dst);
+        }
+        if !Self::is_base_ino(ino) {
+            return Err(Errno::ENOENT);
+        }
+        let Some(info) = self.backing.image.inode_info(ino)? else {
+            return Err(Errno::ENOENT);
+        };
+        if !is_reg(info.mode) {
+            return Err(Errno::EINVAL);
+        }
+        if offset >= info.size {
+            return Ok(0);
+        }
+        let len = usize::try_from(info.size.saturating_sub(offset))
+            .map_or(dst.len(), |n| n.min(dst.len()));
+        let out = &mut dst[..len];
+        let end = offset.saturating_add(len as u64);
+        let extents = validate_and_sort_extents(self.backing.image.file_extents(ino)?)?;
+        let mut pos = offset;
+        let first = extents.partition_point(|e| e.file_offset.saturating_add(e.len) <= offset);
+        for ext in extents[first..].iter().take_while(|e| e.file_offset < end) {
+            let start = ext.file_offset.max(pos);
+            let stop = ext.file_offset.saturating_add(ext.len).min(end);
+            out[(pos - offset) as usize..(start - offset) as usize].fill(0);
+            let slice = &mut out[(start - offset) as usize..(stop - offset) as usize];
+            let blob_off = ext.blob_offset + (start - ext.file_offset);
+            let n = self
+                .backing
+                .image
+                .read_blob_range(ext.blob_id, blob_off, slice)?
+                .min(slice.len());
+            slice[n..].fill(0);
+            pos = stop;
+        }
+        out[(pos - offset) as usize..].fill(0);
+        Ok(len)
     }
 
     /// File contents owned by this root, including mapped orphans without a linked image inode.

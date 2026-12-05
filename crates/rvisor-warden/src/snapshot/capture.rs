@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rvisor_blob::BlobStore;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
@@ -46,7 +47,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         if !options.parts.contains(SnapshotParts::MEMORY) {
             return LiveSnapshotWithHookOutcome::Phase1Failed(WardenError::Snapshot(
                 SnapshotError::InvalidParts(
-                    "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
+                    "live memory snapshots require SnapshotParts::MEMORY; use export_image_live for filesystem-only image exports",
                 ),
             ));
         }
@@ -627,6 +628,173 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             | LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(err) => Err(err),
             LiveSnapshotWithHookOutcome::HookFailed(msg) => Err(WardenError::Internal(msg)),
         }
+    }
+
+    fn fs_diff(
+        &self,
+        opts: &rvisor_warden_guestfs::FsDiffOptions,
+    ) -> Result<rvisor_warden_guestfs::FsDiff, WardenError> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+        if !self.fs_guard.has_image_root() {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "fs_diff requires an RVIM image-backed root filesystem (unsupported on bare TmpFs roots)"
+                    .into(),
+            )));
+        }
+        let busy = || {
+            WardenError::Snapshot(SnapshotError::UnsupportedTaskState(
+                "sandbox operation in progress; retry fs_diff after it finishes",
+            ))
+        };
+        let gate = match self.teardown_gate.try_write() {
+            Ok(gate) => gate,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(if self.exited.load(Ordering::Acquire) {
+                    WardenError::SandboxExited
+                } else {
+                    busy()
+                });
+            }
+        };
+        if !*gate || self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+        let Some(mm) = self.mm.upgrade() else {
+            return Err(WardenError::SandboxExited);
+        };
+        if self.tasks.alive_tasks().is_empty() {
+            return Err(WardenError::SandboxExited);
+        }
+        let stopped = self
+            .stw
+            .stop_the_world(
+                &self.tasks,
+                &self.quiescence,
+                Duration::from_secs(5),
+                |task| {
+                    self.vcpus.kick_task(task);
+                },
+            )
+            .map_err(|err| WardenError::Snapshot(SnapshotError::from(err)))?;
+        let thread = self.quiescence.register();
+        let alive = self.tasks.alive_tasks();
+        if alive.is_empty() {
+            let _ = stopped.resume();
+            return Err(WardenError::SandboxExited);
+        }
+        let mut seen_as = HashSet::new();
+        for &task_h in &alive {
+            if let Some(handles) = self.tasks.task_handles(&thread, task_h)
+                && handles.address_space.is_valid()
+                && seen_as.insert(handles.address_space)
+                && let Err(err) = mm.quiesce_address_space(handles.address_space)
+            {
+                let _ = stopped.resume();
+                return Err(WardenError::Mm(err));
+            }
+        }
+        let result = self.fs_guard.compute_fs_diff(&thread, opts);
+        let _ = stopped.resume();
+        result
+    }
+
+    fn export_image_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        stop_after: bool,
+        on_committed: Option<&mut dyn FnMut(&crate::rootfs::ExportedImage) -> bool>,
+    ) -> Result<crate::rootfs::ExportedImage, WardenError> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+        if !self.fs_guard.has_image_root() {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidParts(
+                "filesystem-only image export requires an RVIM image-backed root filesystem",
+            )));
+        }
+        let busy = || {
+            WardenError::Snapshot(SnapshotError::UnsupportedTaskState(
+                "sandbox operation in progress; retry image export after it finishes",
+            ))
+        };
+        let gate = match self.teardown_gate.try_write() {
+            Ok(gate) => gate,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(if self.exited.load(Ordering::Acquire) {
+                    WardenError::SandboxExited
+                } else {
+                    busy()
+                });
+            }
+        };
+        if !*gate || self.exited.load(Ordering::Acquire) {
+            return Err(WardenError::SandboxExited);
+        }
+        let Some(mm) = self.mm.upgrade() else {
+            return Err(WardenError::SandboxExited);
+        };
+        if self.tasks.alive_tasks().is_empty() {
+            return Err(WardenError::SandboxExited);
+        }
+        let stopped = self
+            .stw
+            .stop_the_world(
+                &self.tasks,
+                &self.quiescence,
+                Duration::from_secs(5),
+                |task| {
+                    self.vcpus.kick_task(task);
+                },
+            )
+            .map_err(|err| WardenError::Snapshot(SnapshotError::from(err)))?;
+        let thread = self.quiescence.register();
+        let alive = self.tasks.alive_tasks();
+        if alive.is_empty() {
+            let _ = stopped.resume();
+            return Err(WardenError::SandboxExited);
+        }
+        let mut seen_as = HashSet::new();
+        for &task_h in &alive {
+            if let Some(handles) = self.tasks.task_handles(&thread, task_h)
+                && handles.address_space.is_valid()
+                && seen_as.insert(handles.address_space)
+                && let Err(err) = mm.quiesce_address_space(handles.address_space)
+            {
+                let _ = stopped.resume();
+                return Err(WardenError::Mm(err));
+            }
+        }
+        let exported = match self.fs_guard.export_portable_image(&thread, store) {
+            Ok(exported) => exported,
+            Err(err) => {
+                let _ = stopped.resume();
+                return Err(err);
+            }
+        };
+        if stop_after {
+            let should_kill = on_committed.is_none_or(|cb| cb(&exported));
+            if should_kill {
+                if let Some(k) = self.kernel.upgrade() {
+                    k.kill_all(&thread);
+                } else {
+                    let tg = self.tasks.init_thread_group();
+                    let _ = self
+                        .tasks
+                        .queue_group_signal(tg, SIGKILL, SigInfo::default(), &thread);
+                }
+            }
+            drop(stopped);
+        } else {
+            let _ = stopped.resume();
+            if let Some(cb) = on_committed {
+                let _ = cb(&exported);
+            }
+        }
+        Ok(exported)
     }
 
     fn backing_stats(&self) -> BackingStatsSnapshot {

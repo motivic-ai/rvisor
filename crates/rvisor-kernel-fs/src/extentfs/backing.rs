@@ -69,6 +69,11 @@ pub(super) struct OverlayState {
     pub(super) overlay_meta: HashMap<u64, OverlayInodeMeta>,
     /// Live regular-file handles keyed by `ino`.
     pub(super) live_files: HashMap<u64, LiveFileEntry>,
+    /// Visited or overlay-created directory parent links: `dir_ino -> (parent_ino, name)`.
+    pub(super) dir_parents: HashMap<u64, (u64, Vec<u8>)>,
+    /// Materialized/touched non-directory base inode parent links:
+    /// `base_ino -> {(parent_ino, name)}` (pruned on clean non-dirty eviction).
+    pub(super) base_parents: HashMap<u64, BTreeSet<(u64, Vec<u8>)>>,
     /// Inode numbers whose `FileContent` is currently undergoing lock-free teardown
     /// (`destroy_file_content`); concurrent lookups/teardowns wait on `overlay_cv`.
     pub(super) tearing_down: HashSet<u64>,
@@ -223,6 +228,9 @@ impl ExtentFsBacking {
             Ok(()) => {
                 {
                     let mut ov = self.overlay.lock().unwrap();
+                    if Self::is_base_ino(ino) && !ov.overlay_meta.contains_key(&ino) {
+                        ov.base_parents.remove(&ino);
+                    }
                     ov.tearing_down.remove(&ino);
                 }
                 self.overlay_cv.notify_all();
@@ -304,6 +312,8 @@ impl ExtentFsBacking {
             ov.base_inode_handles.clear();
             ov.overlay_meta.clear();
             ov.entries.clear();
+            ov.dir_parents.clear();
+            ov.base_parents.clear();
             let live: Vec<LiveFileEntry> = ov.live_files.drain().map(|(_, v)| v).collect();
             let orphans = core::mem::take(&mut ov.orphaned_fcs);
             (live, orphans)
@@ -388,6 +398,14 @@ impl FsBacking for ExtentFsBacking {
         let (existing_inode, meta_override) = {
             let mut ov = self.overlay.lock().unwrap();
             ov.known_base_entries.insert((parent_ino, name.to_vec()));
+            if is_dir(info.mode) {
+                ov.dir_parents.insert(child_id, (parent_ino, name.to_vec()));
+            } else {
+                ov.base_parents
+                    .entry(child_id)
+                    .or_default()
+                    .insert((parent_ino, name.to_vec()));
+            }
             (
                 ov.base_inode_handles.get(&child_id).copied(),
                 ov.overlay_meta.get(&child_id).copied(),
@@ -683,7 +701,7 @@ impl FsBacking for ExtentFsBacking {
         name: &[u8],
         child_ino: u64,
         child_inode: Handle<Inode>,
-        _mode: u32,
+        mode: u32,
         _backend_id: u64,
     ) {
         let mut ov = self.overlay.lock().unwrap();
@@ -697,6 +715,15 @@ impl FsBacking for ExtentFsBacking {
             .entry(parent_ino)
             .or_default()
             .insert(name.to_vec(), (child_ino, child_inode));
+        if is_dir(mode) {
+            ov.dir_parents
+                .insert(child_ino, (parent_ino, name.to_vec()));
+        } else if Self::is_base_ino(child_ino) {
+            ov.base_parents
+                .entry(child_ino)
+                .or_default()
+                .insert((parent_ino, name.to_vec()));
+        }
         if !Self::is_base_ino(child_ino)
             && let Some(entry) = ov.live_files.get_mut(&child_ino)
         {
@@ -704,9 +731,25 @@ impl FsBacking for ExtentFsBacking {
         }
     }
 
-    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], _child_ino: u64, _is_dir: bool) {
+    fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, is_dir_flag: bool) {
         let mut ov = self.overlay.lock().unwrap();
         ov.take_entry(parent_ino, name);
+        if is_dir_flag {
+            if ov
+                .dir_parents
+                .get(&child_ino)
+                .is_some_and(|(p, n)| *p == parent_ino && n.as_slice() == name)
+            {
+                ov.dir_parents.remove(&child_ino);
+            }
+        } else if Self::is_base_ino(child_ino)
+            && let Some(parents) = ov.base_parents.get_mut(&child_ino)
+        {
+            parents.remove(&(parent_ino, name.to_vec()));
+            if parents.is_empty() {
+                ov.base_parents.remove(&child_ino);
+            }
+        }
         if !Self::is_base_ino(parent_ino) {
             return;
         }
@@ -731,8 +774,8 @@ impl FsBacking for ExtentFsBacking {
         new_parent_ino: u64,
         new_name: &[u8],
         moved_ino: u64,
-        _replaced_ino: Option<u64>,
-        _is_dir: bool,
+        replaced_ino: Option<u64>,
+        is_dir_flag: bool,
     ) {
         let mut ov = self.overlay.lock().unwrap();
         let moved = ov
@@ -744,6 +787,37 @@ impl FsBacking for ExtentFsBacking {
             .entry(new_parent_ino)
             .or_default()
             .insert(new_name.to_vec(), (moved_ino, moved));
+        if is_dir_flag {
+            ov.dir_parents
+                .insert(moved_ino, (new_parent_ino, new_name.to_vec()));
+            if let Some(rep) = replaced_ino
+                && ov
+                    .dir_parents
+                    .get(&rep)
+                    .is_some_and(|(p, n)| *p == new_parent_ino && n.as_slice() == new_name)
+            {
+                ov.dir_parents.remove(&rep);
+            }
+        } else {
+            if Self::is_base_ino(moved_ino) {
+                if let Some(parents) = ov.base_parents.get_mut(&moved_ino) {
+                    parents.remove(&(old_parent_ino, old_name.to_vec()));
+                }
+                ov.base_parents
+                    .entry(moved_ino)
+                    .or_default()
+                    .insert((new_parent_ino, new_name.to_vec()));
+            }
+            if let Some(rep) = replaced_ino
+                && Self::is_base_ino(rep)
+                && let Some(parents) = ov.base_parents.get_mut(&rep)
+            {
+                parents.remove(&(new_parent_ino, new_name.to_vec()));
+                if parents.is_empty() {
+                    ov.base_parents.remove(&rep);
+                }
+            }
+        }
         // Record whiteout at source if `(old_parent_ino, old_name)` belongs to the base image.
         if Self::is_base_ino(old_parent_ino)
             && ov
@@ -889,6 +963,18 @@ impl FsBacking for ExtentFsBacking {
             } else {
                 false
             };
+            // Prune `base_parents` only when permanently unlinked (`nlink == 0`) or
+            // when a clean non-file/non-live base inode is evicted immediately. For
+            // live base files undergoing `finish_teardown_entry`, wait until
+            // `destroy_file_content` succeeds so an `EBUSY` (`MAP_SHARED`-mapped)
+            // eviction preserves `base_parents` for future mmap dirty writes.
+            if is_base {
+                let has_live = ov.live_files.contains_key(&ino);
+                let has_overlay_meta = ov.overlay_meta.contains_key(&ino);
+                if nlink == 0 || (!has_live && !has_overlay_meta) {
+                    ov.base_parents.remove(&ino);
+                }
+            }
 
             if should_reclaim {
                 let removed = ov.live_files.remove(&ino);

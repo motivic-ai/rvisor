@@ -146,6 +146,22 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError>;
 
+    /// Compute a host-side `O(dirty_inodes)` overlay diff under a brief STW pause.
+    fn fs_diff(
+        &self,
+        opts: &rvisor_warden_guestfs::FsDiffOptions,
+    ) -> Result<rvisor_warden_guestfs::FsDiff, WardenError>;
+
+    /// Export a portable `RVIM` rootfs image under a brief STW pause without capturing
+    /// RAM, `RVFS`, `RVPT`, or GPU state. When `stop_after` is `true`, keeps the world
+    /// stopped through `on_committed` and kills the guest if it returns `true`.
+    fn export_image_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        stop_after: bool,
+        on_committed: Option<&mut dyn FnMut(&crate::rootfs::ExportedImage) -> bool>,
+    ) -> Result<crate::rootfs::ExportedImage, WardenError>;
+
     fn backing_stats(&self) -> BackingStatsSnapshot;
 
     fn finish_blob_profile(&self) -> Option<BlobProfile>;

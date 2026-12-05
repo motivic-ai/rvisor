@@ -82,6 +82,63 @@ impl FsSnapshotGuard {
         self.has_volumes
     }
 
+    /// Return `true` when this sandbox's root `/` is backed by an `RVIM` image (`ExtentFs`).
+    pub(crate) const fn has_image_root(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// Compute a host-side `O(dirty_inodes)` [`rvisor_warden_guestfs::FsDiff`] while guest
+    /// tasks are stopped under STW. Fails closed on non-image (`TmpFs`) roots.
+    pub(crate) fn compute_fs_diff(
+        &self,
+        thread: &RegisteredThread,
+        opts: &rvisor_warden_guestfs::FsDiffOptions,
+    ) -> Result<rvisor_warden_guestfs::FsDiff, crate::error::WardenError> {
+        let Some((fs, base)) = &self.image else {
+            return Err(crate::error::WardenError::Snapshot(
+                SnapshotError::InvalidArgument(
+                    "fs_diff requires an RVIM image-backed root filesystem (unsupported on bare TmpFs roots)"
+                        .into(),
+                ),
+            ));
+        };
+        let fs = fs
+            .upgrade()
+            .ok_or(crate::error::WardenError::SandboxExited)?;
+        rvisor_warden_guestfs::compute_extent_fs_diff(
+            &fs,
+            thread,
+            base.as_ref(),
+            self.scaffold,
+            opts,
+        )
+        .map_err(|errno| crate::error::WardenError::Fs {
+            context: "compute ExtentFs overlay diff".into(),
+            errno,
+        })
+    }
+
+    /// Export a portable `RVIM` rootfs image while guest tasks are stopped under STW.
+    /// Fails closed on non-image (`TmpFs`) roots.
+    pub(crate) fn export_portable_image(
+        &self,
+        thread: &RegisteredThread,
+        store: &Arc<dyn rvisor_blob::BlobStore>,
+    ) -> Result<crate::rootfs::ExportedImage, crate::error::WardenError> {
+        let Some((fs, base)) = &self.image else {
+            return Err(crate::error::WardenError::Snapshot(
+                SnapshotError::InvalidArgument(
+                    "image export requires an RVIM image-backed root filesystem (unsupported on bare TmpFs roots)"
+                        .into(),
+                ),
+            ));
+        };
+        let fs = fs
+            .upgrade()
+            .ok_or(crate::error::WardenError::SandboxExited)?;
+        crate::rootfs::export_portable_image_root(&fs, thread, base, store, self.scaffold)
+    }
+
     #[cfg(test)]
     pub(crate) fn detached_with_volumes() -> Self {
         let mut guard = Self::detached();
