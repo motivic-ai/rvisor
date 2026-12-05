@@ -354,18 +354,44 @@ impl EgressProxyServer {
         self.listen_addr
     }
 
-    /// Register a sandbox with its egress secret rules, generating a fresh per-sandbox
-    /// ephemeral ECDSA P-256 Root CA and cryptographically random `proxy_token`.
+    /// Register (or replace) a sandbox with its egress secret rules, generating a fresh
+    /// per-sandbox ephemeral ECDSA P-256 Root CA and cryptographically random `proxy_token`.
+    ///
+    /// If `job_id` is already registered (for example when a newer placement attempt or epoch
+    /// supersedes an earlier one in `rvisor-worker`), the previous entry's token and CA are
+    /// atomically replaced. Callers that want duplicate registration to fail with
+    /// [`EgressProxyError::SandboxAlreadyRegistered`] should use [`Self::register_sandbox_exclusive`].
     pub fn register_sandbox(
         &self,
         job_id: JobId,
         tenant_id: TenantId,
         rules: Vec<EgressSecretRule>,
     ) -> Result<SandboxProxyHandle, EgressProxyError> {
+        self.register_sandbox_inner(job_id, tenant_id, rules, false)
+    }
+
+    /// Register a sandbox with its egress secret rules, failing with
+    /// [`EgressProxyError::SandboxAlreadyRegistered`] if `job_id` is already registered.
+    pub fn register_sandbox_exclusive(
+        &self,
+        job_id: JobId,
+        tenant_id: TenantId,
+        rules: Vec<EgressSecretRule>,
+    ) -> Result<SandboxProxyHandle, EgressProxyError> {
+        self.register_sandbox_inner(job_id, tenant_id, rules, true)
+    }
+
+    fn register_sandbox_inner(
+        &self,
+        job_id: JobId,
+        tenant_id: TenantId,
+        rules: Vec<EgressSecretRule>,
+        exclusive: bool,
+    ) -> Result<SandboxProxyHandle, EgressProxyError> {
         for rule in &rules {
             rule.validate()?;
         }
-        if self.core.sandboxes.read().unwrap().contains_key(&job_id) {
+        if exclusive && self.core.sandboxes.read().unwrap().contains_key(&job_id) {
             return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
         }
 
@@ -398,7 +424,7 @@ impl EgressProxyServer {
         });
 
         let mut map = self.core.sandboxes.write().unwrap();
-        if map.contains_key(&job_id) {
+        if exclusive && map.contains_key(&job_id) {
             return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
         }
         map.insert(job_id, entry);

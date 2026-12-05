@@ -263,3 +263,26 @@ fn redirect_maps_unspecified_bind_ips_to_loopback() {
         (gw, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
     );
 }
+
+#[test]
+fn register_sandbox_upserts_while_register_sandbox_exclusive_rejects_duplicates() {
+    let (_dir, proxy, _admin, _client) = start_test_admin();
+    let job_id = JobId::new(1, 77);
+
+    let first = proxy.register_sandbox(job_id, 42, vec![]).expect("first");
+    assert_eq!(proxy.stats().registered_sandboxes, 1);
+
+    // Exclusive registration rejects the duplicate job_id.
+    let dup = proxy
+        .register_sandbox_exclusive(job_id, 42, vec![])
+        .expect_err("exclusive duplicate must fail");
+    assert!(matches!(dup, EgressProxyError::SandboxAlreadyRegistered(id) if id == job_id));
+
+    // In-process upsert replaces token and CA cleanly (required by rvisor-worker placement fencing).
+    let second = proxy
+        .register_sandbox(job_id, 42, vec![])
+        .expect("upsert replacement must succeed");
+    assert_eq!(proxy.stats().registered_sandboxes, 1);
+    assert_ne!(first.proxy_token(), second.proxy_token());
+    assert_ne!(first.ca_cert_pem(), second.ca_cert_pem());
+}

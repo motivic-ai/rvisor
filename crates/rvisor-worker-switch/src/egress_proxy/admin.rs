@@ -570,7 +570,7 @@ fn handle_register_sandbox(
         Err((status, msg)) => return (status, json_error_value(&msg)),
     };
 
-    match proxy.register_sandbox(job_id, tenant_id, rules) {
+    match proxy.register_sandbox_exclusive(job_id, tenant_id, rules) {
         Ok(handle) => {
             let proxy_url = handle.proxy_url(gateway_addr);
             let guest_env = handle.guest_env(gateway_addr, ca_bundle_path);
