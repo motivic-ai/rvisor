@@ -327,7 +327,7 @@ impl ChaosCluster {
 
         let srv_cfg = make_server_cfg(
             authority,
-            &SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, &format!("node-{id}")),
+            &SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, format!("node-{id}")),
         )?;
         let server = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), srv_cfg)?
             .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
@@ -941,7 +941,7 @@ pub fn run_seeded_chaos(cfg: ChaosRunConfig) -> Result<ChaosRunReport, DataError
         loop {
             match cluster
                 .scheduler_client(leader_id)
-                .and_then(|mut c| c.dict_debit(billing_dict_id, &[item.clone()], true))
+                .and_then(|mut c| c.dict_debit(billing_dict_id, std::slice::from_ref(&item), true))
             {
                 Ok(resp) => {
                     if resp.outcomes.len() != 1
@@ -1082,11 +1082,11 @@ pub fn run_seeded_chaos(cfg: ChaosRunConfig) -> Result<ChaosRunReport, DataError
             }
         }
 
-        for j in 0..tenant_count {
+        for (j, other_tenant) in tenants.iter().enumerate() {
             if i == j {
                 continue;
             }
-            match worker_i.dict_get(tenants[j].dict_id, &[b"probe"], false) {
+            match worker_i.dict_get(other_tenant.dict_id, &[b"probe"], false) {
                 Err(DataError::NotFound(_)) => {}
                 other => {
                     return Err(DataError::InternalError(format!(
@@ -1095,7 +1095,7 @@ pub fn run_seeded_chaos(cfg: ChaosRunConfig) -> Result<ChaosRunReport, DataError
                     )));
                 }
             }
-            match worker_i.counter_get(tenants[j].counter_id, false) {
+            match worker_i.counter_get(other_tenant.counter_id, false) {
                 Err(DataError::NotFound(_)) => {}
                 other => {
                     return Err(DataError::InternalError(format!(
@@ -1104,7 +1104,7 @@ pub fn run_seeded_chaos(cfg: ChaosRunConfig) -> Result<ChaosRunReport, DataError
                     )));
                 }
             }
-            match worker_i.open_object(&tenants[j].namespace, "kv", Some(ObjectKind::Dict)) {
+            match worker_i.open_object(&other_tenant.namespace, "kv", Some(ObjectKind::Dict)) {
                 Err(DataError::NotFound(_) | DataError::Unauthorized(_)) => {}
                 other => {
                     return Err(DataError::InternalError(format!(
@@ -1113,7 +1113,7 @@ pub fn run_seeded_chaos(cfg: ChaosRunConfig) -> Result<ChaosRunReport, DataError
                     )));
                 }
             }
-            match worker_i.open_object(&tenants[j].namespace, "ctr", Some(ObjectKind::Counter)) {
+            match worker_i.open_object(&other_tenant.namespace, "ctr", Some(ObjectKind::Counter)) {
                 Err(DataError::NotFound(_) | DataError::Unauthorized(_)) => {}
                 other => {
                     return Err(DataError::InternalError(format!(

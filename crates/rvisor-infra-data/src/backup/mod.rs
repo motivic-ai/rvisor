@@ -5,8 +5,8 @@ pub mod manifest;
 pub mod store;
 
 pub use drill::{
-    BackupExportResult, RestoreDrillReport, RestoreDrillSeedStats, export_raft_node_backup,
-    export_service_backup, fetch_and_verify_backup, list_cluster_backups,
+    BackupExportResult, RestoreDrillReport, RestoreDrillSeedStats, VerifiedBackupData,
+    export_raft_node_backup, export_service_backup, fetch_and_verify_backup, list_cluster_backups,
     restore_backup_into_service, seed_raft_dir_from_backup, select_point_in_time_backup,
     verify_point_in_time_restore_drill,
 };

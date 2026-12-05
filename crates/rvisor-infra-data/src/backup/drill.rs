@@ -306,12 +306,15 @@ pub fn select_point_in_time_backup(
         })
 }
 
+/// Verified snapshot payload bytes paired with its verified referenced spilled blobs.
+pub type VerifiedBackupData = (Vec<u8>, Vec<(BlobId, Vec<u8>)>);
+
 /// Fetch and cryptographically verify the snapshot payload and every referenced spilled blob
 /// named by `manifest`.
 pub fn fetch_and_verify_backup(
     store: &dyn BackupObjectStore,
     manifest: &BackupManifest,
-) -> Result<(Vec<u8>, Vec<(BlobId, Vec<u8>)>), DataError> {
+) -> Result<VerifiedBackupData, DataError> {
     let snap_bytes = store.get_blob(&manifest.snapshot_blob_id)?;
     if snap_bytes.len() as u64 != manifest.snapshot_bytes_len {
         return Err(DataError::InvalidFrame(format!(
