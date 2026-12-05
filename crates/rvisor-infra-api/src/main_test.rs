@@ -536,3 +536,88 @@ fn parses_version_tunnel_key_and_internal_listen_flags() {
     assert!(!help.contains("C0 membership"));
     assert!(!help.contains("c468eec"));
 }
+
+#[test]
+fn parses_enroll_listen_and_validates_dependent_flags() {
+    let to_vec = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
+    let parsed = parse_args(&to_vec(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--state-dir",
+        "state",
+        "--enroll-listen",
+        "127.0.0.1:0",
+        "--enroll-mtls-listen=127.0.0.1:0",
+        "--enroll-trust-domain",
+        "rvisor.prod",
+        "--enroll-region",
+        "us-west-2",
+        "--enroll-scheduler-addr",
+        "10.0.0.10:7001",
+        "--enroll-api-url",
+        "https://api.rvisor.prod:8443",
+        "--enroll-addr-file",
+        "/tmp/enroll.addr",
+        "--enroll-mtls-addr-file",
+        "/tmp/enroll-mtls.addr",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.enroll_listen.as_deref(), Some("127.0.0.1:0"));
+    assert_eq!(parsed.enroll_mtls_listen.as_deref(), Some("127.0.0.1:0"));
+    assert_eq!(parsed.enroll_trust_domain.as_deref(), Some("rvisor.prod"));
+    assert_eq!(parsed.enroll_region.as_deref(), Some("us-west-2"));
+    assert_eq!(
+        parsed.enroll_scheduler_addr.as_deref(),
+        Some("10.0.0.10:7001")
+    );
+    assert_eq!(
+        parsed.enroll_api_url.as_deref(),
+        Some("https://api.rvisor.prod:8443")
+    );
+    assert_eq!(
+        parsed.enroll_addr_file,
+        Some(PathBuf::from("/tmp/enroll.addr"))
+    );
+    assert_eq!(
+        parsed.enroll_mtls_addr_file,
+        Some(PathBuf::from("/tmp/enroll-mtls.addr"))
+    );
+
+    // Dependent flags without --enroll-listen / --enroll-mtls-listen must fail.
+    assert!(
+        parse_args(&to_vec(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state",
+            "--enroll-mtls-listen",
+            "127.0.0.1:0",
+        ]))
+        .is_err()
+    );
+    assert!(
+        parse_args(&to_vec(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state",
+            "--enroll-addr-file",
+            "/tmp/enroll.addr",
+        ]))
+        .is_err()
+    );
+    assert!(
+        parse_args(&to_vec(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state",
+            "--enroll-listen",
+            "127.0.0.1:0",
+            "--enroll-mtls-addr-file",
+            "/tmp/enroll-mtls.addr",
+        ]))
+        .is_err()
+    );
+}

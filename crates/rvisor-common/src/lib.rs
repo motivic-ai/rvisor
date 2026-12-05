@@ -13,6 +13,7 @@
 //! - [`http1`]: strict blocking HTTP/1.1 framing, query parsing, and percent-encoding.
 //! - [`id`]: canonical `#2906` opaque resource IDs (20-char Crockford base32) and `Idempotency-Key` validation.
 //! - [`cli`]: uniform daemon CLI parsing helpers built on `lexopt`.
+//! - [`worker_config`]: zero-dependency `/etc/rvisor/worker.toml` parser, defaults, and renderer.
 
 pub mod base64;
 pub mod bin;
@@ -24,3 +25,4 @@ pub mod hex;
 pub mod http1;
 pub mod id;
 pub mod json;
+pub mod worker_config;

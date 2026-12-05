@@ -13,6 +13,16 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// On any write/sync/rename failure, the temporary file is removed best-effort before returning the
 /// error so no stale partial file is left behind.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_file_inner(path, bytes, false)
+}
+
+/// Atomically write sensitive `bytes` (such as private keys) to `path` via a unique sibling
+/// temporary file created with mode `0o600` on Unix, `sync_all`, and `rename`.
+pub fn atomic_write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_file_inner(path, bytes, true)
+}
+
+fn atomic_write_file_inner(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -24,10 +34,16 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp_path: PathBuf = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     let write_result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = secret;
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::net::{EgressUplinkMode, NetConfig};
 
-use super::toml_config::{DEFAULT_TOML_TRUST_DOMAIN, derive_locality_id, load_worker_toml};
+use super::toml_config::{derive_locality_id, load_worker_toml};
 use super::{CliAction, Personality, VividConfig, WorkerConfig, WorkerTlsConfig};
 
 /// Parse `argv[0]` and argument vector into a [`CliAction`].
@@ -75,12 +75,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     let mut control_plane: Option<String> = toml_cfg
         .as_ref()
         .and_then(|t| t.control_plane.scheduler_addr.clone());
-    let mut listen: Option<String> = toml_cfg
-        .as_ref()
-        .and_then(|t| t.worker.listen.clone().or_else(|| t.private_addr.clone()));
-    let mut blob_dir: Option<PathBuf> = toml_cfg.as_ref().and_then(|t| t.worker.blob_dir.clone());
-    let mut journal_dir: Option<PathBuf> =
-        toml_cfg.as_ref().and_then(|t| t.worker.journal_dir.clone());
+    let mut listen: Option<String> = toml_cfg.as_ref().map(|t| t.effective_listen());
+    let mut blob_dir: Option<PathBuf> = toml_cfg.as_ref().map(|t| t.effective_blob_dir());
+    let mut journal_dir: Option<PathBuf> = toml_cfg.as_ref().map(|t| t.effective_journal_dir());
     let mut warden_bin: Option<PathBuf> =
         toml_cfg.as_ref().and_then(|t| t.worker.warden_bin.clone());
     let mut identity: Option<String> = toml_cfg.as_ref().and_then(|t| t.worker.identity.clone());
@@ -140,7 +137,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
             .clone()
             .or_else(|| t.svid.trust_domain.clone())
     });
-    let toml_has_svid_paths = tls_cert.is_some() && tls_key.is_some() && tls_trust_bundle.is_some();
+    let toml_has_svid_paths = toml_cfg.as_ref().is_some_and(|t| t.has_svid_paths());
+    let mut svid_renew_url: Option<String> =
+        toml_cfg.as_ref().and_then(|t| t.svid.renew_url.clone());
     let mut tls_region: Option<String> = None;
     let mut region_override: Option<String> = toml_cfg.as_ref().and_then(|t| t.region.clone());
     let mut upgrade_handover_sock: Option<PathBuf> = None;
@@ -466,6 +465,13 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
                 }
                 tls_region = Some(raw);
             }
+            "--svid-renew-url" => {
+                let raw = next_val("--svid-renew-url")?;
+                if raw.trim().is_empty() {
+                    return Err("--svid-renew-url must not be empty".into());
+                }
+                svid_renew_url = Some(raw);
+            }
             "--upgrade-handover-socket" | "--upgrade-handover-sock" => {
                 let raw = next_val(flag)?;
                 if raw.is_empty() {
@@ -568,13 +574,14 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     }
 
     if toml_has_svid_paths && tls_trust_domain.is_none() {
-        tls_trust_domain = Some(DEFAULT_TOML_TRUST_DOMAIN.to_owned());
+        tls_trust_domain = toml_cfg.as_ref().map(|t| t.effective_trust_domain());
     }
     let any_tls = tls_cert.is_some()
         || tls_key.is_some()
         || tls_trust_bundle.is_some()
         || tls_trust_domain.is_some()
-        || tls_region.is_some();
+        || tls_region.is_some()
+        || svid_renew_url.is_some();
     let tls = if any_tls {
         let cert_path = tls_cert.ok_or_else(|| {
             "partial TLS configuration: missing --tls-cert (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
@@ -597,6 +604,7 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
             trust_bundle_path,
             trust_domain,
             region,
+            renew_url: svid_renew_url,
         })
     } else {
         None

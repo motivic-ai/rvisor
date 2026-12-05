@@ -39,6 +39,7 @@ pub mod pool;
 pub mod probe;
 pub mod stage_trace;
 pub mod supervisor;
+pub mod svid_renew;
 pub mod telemetry;
 pub mod vivid;
 pub mod wire;

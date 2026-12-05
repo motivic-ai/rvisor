@@ -189,6 +189,77 @@ use routes::{
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// Configuration for mounting [`rvisor_infra_svid::EnrollmentHttpServer`] inside [`ApiServer`].
+#[derive(Clone)]
+pub struct ApiEnrollmentConfig {
+    /// Plain TCP address to bind for bootstrap enrollment (`POST /v1/join-tokens`,
+    /// `POST /v1/enroll`, `GET /v1/trust-bundle`). Supports ephemeral port `127.0.0.1:0`.
+    pub plain_listen_addr: SocketAddr,
+    /// Optional mTLS 1.3 listener address for authenticated worker SVID renewals
+    /// (`POST /v1/renew`). Supports ephemeral port `127.0.0.1:0`.
+    pub mtls_listen_addr: Option<SocketAddr>,
+    /// Optional custom mTLS 1.3 server configuration for `mtls_listen_addr`.
+    /// When `None` and `mtls_listen_addr` is `Some`, [`ApiServer::start`] mints an API
+    /// leaf SVID from `service.authority()` and accepts `Worker` and control-plane peers
+    /// in the authority's trust domain.
+    pub mtls_server_config: Option<rvisor_infra_svid::ServiceMtlsServerConfig>,
+    /// Backing worker enrollment service (join tokens, two-loop CA, revocations, endpoints).
+    pub service: Arc<rvisor_infra_svid::WorkerEnrollmentService>,
+    /// HTTP/1.1 framing, timeouts, clock, and optional admin bearer token.
+    /// When `admin_bearer_token` is `None` and [`ApiConfig::api_key`] is set,
+    /// [`ApiServer::start`] propagates the API admin key automatically.
+    pub http_config: rvisor_infra_svid::EnrollmentHttpConfig,
+}
+
+impl fmt::Debug for ApiEnrollmentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiEnrollmentConfig")
+            .field("plain_listen_addr", &self.plain_listen_addr)
+            .field("mtls_listen_addr", &self.mtls_listen_addr)
+            .field("has_mtls_server_config", &self.mtls_server_config.is_some())
+            .field("http_config", &self.http_config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApiEnrollmentConfig {
+    /// Constructs a new enrollment listener configuration bound to `plain_listen_addr`
+    /// with default HTTP/1.1 limits and no mTLS listener.
+    pub fn new(
+        plain_listen_addr: SocketAddr,
+        service: Arc<rvisor_infra_svid::WorkerEnrollmentService>,
+    ) -> Self {
+        Self {
+            plain_listen_addr,
+            mtls_listen_addr: None,
+            mtls_server_config: None,
+            service,
+            http_config: rvisor_infra_svid::EnrollmentHttpConfig::default(),
+        }
+    }
+
+    /// Enables the companion mTLS 1.3 listener on `addr` for authenticated `/v1/renew` requests.
+    pub fn with_mtls_listen(mut self, addr: SocketAddr) -> Self {
+        self.mtls_listen_addr = Some(addr);
+        self
+    }
+
+    /// Supplies a custom [`rvisor_infra_svid::ServiceMtlsServerConfig`] for the mTLS listener.
+    pub fn with_mtls_server_config(
+        mut self,
+        config: rvisor_infra_svid::ServiceMtlsServerConfig,
+    ) -> Self {
+        self.mtls_server_config = Some(config);
+        self
+    }
+
+    /// Overrides the [`rvisor_infra_svid::EnrollmentHttpConfig`].
+    pub fn with_http_config(mut self, config: rvisor_infra_svid::EnrollmentHttpConfig) -> Self {
+        self.http_config = config;
+        self
+    }
+}
+
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(5);
 const ACCEPT_WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -331,6 +402,9 @@ pub struct ApiConfig {
     /// Optional background sweep interval for idle auto-pause (`None` disables the background
     /// sweeper so callers/tests can drive [`ApiServer::sweep_idle_pauses_once`] explicitly).
     pub idle_pause_sweep_interval: Option<Duration>,
+    /// Optional worker enrollment HTTP/1.1 + mTLS 1.3 server (`--enroll-listen` /
+    /// `--enroll-mtls-listen`) mounted alongside the public and internal API listeners.
+    pub enrollment: Option<ApiEnrollmentConfig>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -414,6 +488,7 @@ impl fmt::Debug for ApiConfig {
             .field("admission_sample_stale", &self.admission_sample_stale)
             .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
             .field("idle_pause_sweep_interval", &self.idle_pause_sweep_interval)
+            .field("enrollment", &self.enrollment)
             .finish()
     }
 }
@@ -473,6 +548,7 @@ impl ApiConfig {
             admission_sample_stale: ADMISSION_SAMPLE_STALE,
             clock: None,
             idle_pause_sweep_interval: Some(DEFAULT_IDLE_PAUSE_SWEEP_INTERVAL),
+            enrollment: None,
         }
     }
 
@@ -802,6 +878,12 @@ impl ApiConfig {
         self.attach_ticket_edge_addr = addr;
         self
     }
+
+    /// Mount an [`rvisor_infra_svid::EnrollmentHttpServer`] alongside the API server.
+    pub fn with_enrollment(mut self, enrollment: ApiEnrollmentConfig) -> Self {
+        self.enrollment = Some(enrollment);
+        self
+    }
 }
 
 /// Compute the effective cap on parked `GET /v1/internal/ingress/version` waiters:
@@ -852,6 +934,7 @@ pub struct ApiServer {
     idle_pause_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
     rpc_server: Option<rvisor_rpc::RvrpServer>,
+    enrollment_server: Option<rvisor_infra_svid::EnrollmentHttpServer>,
 }
 
 impl ApiServer {
@@ -885,8 +968,10 @@ impl ApiServer {
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
         let context_upload_deadline = config.context_upload_deadline;
-        let admin_key = match normalize_api_key(config.api_key)
-            .map(|k| AdminKeyHash::from_plaintext(&k))
+        let raw_api_key = normalize_api_key(config.api_key);
+        let admin_key = match raw_api_key
+            .as_deref()
+            .map(AdminKeyHash::from_plaintext)
             .transpose()
         {
             Ok(k) => k,
@@ -1043,6 +1128,19 @@ impl ApiServer {
             }
         } else {
             None
+        };
+
+        let enrollment_server = match config.enrollment {
+            Some(enroll_cfg) => match start_enrollment_server(enroll_cfg, raw_api_key.as_deref()) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    drop(rpc_server);
+                    state.functions.shutdown();
+                    state.backend.shutdown();
+                    return Err(err);
+                }
+            },
+            None => None,
         };
 
         enum InternalListenerKind {
@@ -1413,6 +1511,7 @@ impl ApiServer {
             idle_pause_thread,
             active_clients,
             rpc_server,
+            enrollment_server,
         })
     }
 
@@ -1429,6 +1528,20 @@ impl ApiServer {
     /// Return the actual bound `RVRP` binary SDK edge socket address, if enabled.
     pub fn rpc_addr(&self) -> Option<SocketAddr> {
         self.rpc_server.as_ref().map(rvisor_rpc::RvrpServer::addr)
+    }
+
+    /// Return the actual bound plain-TCP worker enrollment listener address, if enabled.
+    pub fn enroll_addr(&self) -> Option<SocketAddr> {
+        self.enrollment_server
+            .as_ref()
+            .map(rvisor_infra_svid::EnrollmentHttpServer::plain_addr)
+    }
+
+    /// Return the actual bound mTLS 1.3 worker enrollment renewal listener address, if enabled.
+    pub fn enroll_mtls_addr(&self) -> Option<SocketAddr> {
+        self.enrollment_server
+            .as_ref()
+            .and_then(rvisor_infra_svid::EnrollmentHttpServer::mtls_addr)
     }
 
     /// Initiate graceful `GOAWAY` drain on the `RVRP` binary SDK edge server, if enabled.
@@ -1566,6 +1679,7 @@ impl ApiServer {
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }
+        drop(self.enrollment_server.take());
         if let Some(handle) = self.accept_thread.take()
             && wake_accept(self.addr)
         {
@@ -1600,6 +1714,89 @@ impl ApiServer {
     pub(crate) fn test_state(&self) -> &Arc<ApiState> {
         &self.state
     }
+}
+
+/// Starts [`rvisor_infra_svid::EnrollmentHttpServer`] from [`ApiEnrollmentConfig`], propagating
+/// the API server's admin key into `EnrollmentHttpConfig` when no explicit bearer token was set.
+fn start_enrollment_server(
+    cfg: ApiEnrollmentConfig,
+    api_key: Option<&str>,
+) -> io::Result<rvisor_infra_svid::EnrollmentHttpServer> {
+    let mut http_config = cfg.http_config;
+    if http_config.admin_bearer_token.is_none()
+        && let Some(key) = api_key
+    {
+        http_config = http_config.with_admin_bearer_token(key.to_owned());
+    }
+
+    let mtls_listener = match cfg.mtls_listen_addr {
+        Some(mtls_addr) => {
+            let server_cfg = match cfg.mtls_server_config {
+                Some(custom) => custom,
+                None => {
+                    let now = i64::try_from(http_config.clock.now_unix_secs()).unwrap_or(0);
+                    let (trust_domain, trust_bundle, leaf) = {
+                        let auth = cfg
+                            .service
+                            .authority()
+                            .read()
+                            .expect("TwoLoopAuthority lock poisoned");
+                        let td = auth.trust_domain().to_owned();
+                        let api_id = rvisor_infra_svid::SvidId::from_role(
+                            td.clone(),
+                            &rvisor_infra_svid::SvidRole::api("control-plane", "enrollment-api"),
+                        )
+                        .map_err(|e| {
+                            io::Error::other(format!("invalid enrollment API SVID identity: {e}"))
+                        })?;
+                        let leaf = auth
+                            .issue_leaf(&api_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+                            .map_err(|e| {
+                                io::Error::other(format!(
+                                    "failed to issue enrollment API leaf SVID: {e}"
+                                ))
+                            })?;
+                        (td, auth.trust_bundle_store(), leaf)
+                    };
+                    let resolver = Arc::new(
+                        rvisor_infra_svid::RotatingSvidStore::new(&leaf).map_err(|e| {
+                            io::Error::other(format!(
+                                "failed to initialize enrollment SVID resolver: {e}"
+                            ))
+                        })?,
+                    );
+                    rvisor_infra_svid::ServiceMtlsServerConfig::new(
+                        trust_domain,
+                        "",
+                        vec![
+                            rvisor_infra_svid::SvidRoleKind::Worker,
+                            rvisor_infra_svid::SvidRoleKind::Api,
+                            rvisor_infra_svid::SvidRoleKind::Scheduler,
+                            rvisor_infra_svid::SvidRoleKind::Autoscaler,
+                            rvisor_infra_svid::SvidRoleKind::Membership,
+                        ],
+                        resolver,
+                        trust_bundle,
+                    )
+                }
+            };
+            let listener = rvisor_infra_svid::ServiceMtlsListener::bind(mtls_addr, server_cfg)
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "failed to bind enrollment mTLS listener on {mtls_addr}: {e}"
+                    ))
+                })?;
+            Some(listener)
+        }
+        None => None,
+    };
+
+    rvisor_infra_svid::EnrollmentHttpServer::bind(
+        cfg.plain_listen_addr,
+        mtls_listener,
+        cfg.service,
+        http_config,
+    )
 }
 
 /// Unblock the accept loop by connecting to it once; false if the connect failed.

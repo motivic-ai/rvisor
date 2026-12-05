@@ -48,7 +48,7 @@ pub struct VividConfig {
     pub upper_mib: u64,
 }
 
-/// mTLS 1.3 X.509-SVID configuration parsed from `--tls-*` CLI flags.
+/// mTLS 1.3 X.509-SVID configuration parsed from `--tls-*` CLI flags or `worker.toml` `[svid]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerTlsConfig {
     /// Path to PEM-encoded leaf (+ intermediate) X.509-SVID certificate chain.
@@ -61,6 +61,17 @@ pub struct WorkerTlsConfig {
     pub trust_domain: String,
     /// Expected SPIFFE region for this worker and mesh peers (e.g. `"us-west"`).
     pub region: String,
+    /// Optional mTLS HTTPS renewal endpoint (`POST /v1/renew`) from `[svid].renew_url`
+    /// or `--svid-renew-url`.
+    pub renew_url: Option<String>,
+}
+
+impl WorkerTlsConfig {
+    /// Sets the background mTLS SVID renewal endpoint URL (`--svid-renew-url` / `[svid].renew_url`).
+    pub fn with_renew_url(mut self, url: impl Into<String>) -> Self {
+        self.renew_url = Some(url.into());
+        self
+    }
 }
 
 /// Validated runtime configuration for the `worker` personality.
@@ -385,6 +396,11 @@ impl WorkerConfig {
     pub fn with_tls(mut self, tls: WorkerTlsConfig) -> Self {
         self.tls = Some(tls);
         self
+    }
+
+    /// Returns the configured background SVID renewal URL, if TLS and renewal are configured.
+    pub fn svid_renew_url(&self) -> Option<&str> {
+        self.tls.as_ref().and_then(|t| t.renew_url.as_deref())
     }
 
     /// Configure the live-upgrade handover Unix domain socket (`--upgrade-handover-sock`).

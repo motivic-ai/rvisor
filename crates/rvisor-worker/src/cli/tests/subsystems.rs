@@ -393,6 +393,7 @@ fn parse_tls_and_upgrade_handover_sock_flags() {
                     trust_bundle_path: PathBuf::from("/etc/rvisor/bundle.pem"),
                     trust_domain: "rvisor.internal".into(),
                     region: "us-west".into(),
+                    renew_url: None,
                 })
             );
             assert_eq!(

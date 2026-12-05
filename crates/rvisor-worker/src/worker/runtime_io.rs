@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use rvisor_infra_svid::service::ServicePemBootstrap;
 use rvisor_infra_svid::{
-    MtlsClientStream, MtlsServerStream, PemReloadOutcome, PemReloadTrigger, SvidPemPaths, SvidRole,
-    SvidRoleKind,
+    MtlsClientStream, MtlsServerStream, PemReloadOutcome, PemReloadTrigger, PemSvidReloader,
+    RotatingSvidStore, SvidPemPaths, SvidRole, SvidRoleKind, TrustBundleStore,
 };
 
 use crate::cli::WorkerTlsConfig;
@@ -75,6 +75,9 @@ pub(crate) struct WorkerMtlsRuntime {
     trust_domain: String,
     connector: WorkerMtlsConnector,
     listener: Arc<WorkerMtlsListener>,
+    resolver: Arc<RotatingSvidStore>,
+    trust_bundle: TrustBundleStore,
+    reloader: PemSvidReloader,
     #[cfg(unix)]
     _reload_handle: rvisor_infra_svid::PemSvidReloadHandle,
 }
@@ -128,7 +131,7 @@ impl WorkerMtlsRuntime {
             &tls.trust_domain,
             &tls.region,
             Arc::clone(&resolver),
-            trust_bundle,
+            trust_bundle.clone(),
         )
         .with_allowed_roles(WORKER_LISTEN_ALLOWED_ROLES);
         let listener = Arc::new(
@@ -142,7 +145,7 @@ impl WorkerMtlsRuntime {
 
         #[cfg(unix)]
         let reload_handle = rvisor_infra_svid::spawn_pem_reloader(
-            reloader,
+            reloader.clone(),
             Some(PERIODIC_SVID_RELOAD_INTERVAL),
             |trigger, res| match res {
                 Ok(PemReloadOutcome::Swapped(svid_id)) => {
@@ -163,13 +166,14 @@ impl WorkerMtlsRuntime {
             },
         )
         .map_err(|e| io::Error::other(format!("failed to register SIGHUP SVID reloader: {e}")))?;
-        #[cfg(not(unix))]
-        let _ = reloader;
 
         Ok(Self {
             trust_domain: tls.trust_domain.clone(),
             connector,
             listener,
+            resolver,
+            trust_bundle,
+            reloader,
             #[cfg(unix)]
             _reload_handle: reload_handle,
         })
@@ -177,6 +181,18 @@ impl WorkerMtlsRuntime {
 
     pub(crate) fn listener(&self) -> &Arc<WorkerMtlsListener> {
         &self.listener
+    }
+
+    pub(crate) fn resolver(&self) -> &Arc<RotatingSvidStore> {
+        &self.resolver
+    }
+
+    pub(crate) fn trust_bundle(&self) -> &TrustBundleStore {
+        &self.trust_bundle
+    }
+
+    pub(crate) fn reloader(&self) -> &PemSvidReloader {
+        &self.reloader
     }
 
     /// Dial `--control-plane` over mTLS 1.3, verifying the server presents a

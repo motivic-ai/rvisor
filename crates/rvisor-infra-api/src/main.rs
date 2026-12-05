@@ -12,23 +12,27 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::LocalDirStore;
 use rvisor_infra_api::mtls::{ApiMtlsConfig, ApiMtlsConnector};
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MIN_TUNNEL_TOKEN_KEY_LEN, MembershipApiBridge, MembershipApiBridgeConfig, MultiShardConfig,
-    RingIngressRemoteSigner, ShardEndpoint, SpecStore, parse_image_alias, probe_remote_log,
-    probe_remote_log_with_mtls,
+    ApiBackend, ApiConfig, ApiEnrollmentConfig, ApiServer, DEFAULT_APPS_DOMAIN,
+    DEFAULT_BATCH_WINDOW, IngressDirectory, MIN_TUNNEL_TOKEN_KEY_LEN, MembershipApiBridge,
+    MembershipApiBridgeConfig, MultiShardConfig, RingIngressRemoteSigner, ShardEndpoint, SpecStore,
+    parse_image_alias, probe_remote_log, probe_remote_log_with_mtls,
 };
 use rvisor_infra_log::{LogMtlsConnector, ShardLog, SharedShardLog};
 use rvisor_infra_membership::MembershipMtlsConnector;
 use rvisor_infra_svid::service::ServicePemBootstrap;
-use rvisor_infra_svid::{PemSvidReloader, SvidId, SvidPemPaths, SvidRoleKind};
+use rvisor_infra_svid::{
+    ControlPlaneEndpoints, DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_ROOT_TTL_SECS, EnrollmentConfig,
+    JoinTokenStore, PemSvidReloader, RevocationStore, SvidId, SvidPemPaths, SvidRoleKind,
+    TwoLoopAuthority, WorkerEnrollmentService, now_unix_secs,
+};
 use rvisor_protocol::{BINARY_VERSION_TAG, LeaderTerm, ShardId};
 
 const SCHEDULER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -67,6 +71,14 @@ struct CliArgs {
     listen: String,
     internal_listen: Option<String>,
     internal_addr_file: Option<PathBuf>,
+    enroll_listen: Option<String>,
+    enroll_mtls_listen: Option<String>,
+    enroll_trust_domain: Option<String>,
+    enroll_region: Option<String>,
+    enroll_scheduler_addr: Option<String>,
+    enroll_api_url: Option<String>,
+    enroll_addr_file: Option<PathBuf>,
+    enroll_mtls_addr_file: Option<PathBuf>,
     rpc_listen: Option<String>,
     rpc_tls_cert: Option<PathBuf>,
     rpc_tls_key: Option<PathBuf>,
@@ -107,6 +119,14 @@ fn usage() -> &'static str {
      Optional options:\n\
        --internal-listen <host:port>      Dedicated internal HTTP/1.1 listener serving /internal/v1/* (default: 127.0.0.1:0; uses mTLS when --tls-* is set)\n\
        --internal-addr-file <path>        Atomically write bound internal <host:port> address to file\n\
+       --enroll-listen <host:port>        Worker enrollment HTTP/1.1 listener (/v1/join-tokens, /v1/enroll, /v1/trust-bundle; supports 127.0.0.1:0)\n\
+       --enroll-mtls-listen <host:port>   Companion mTLS 1.3 listener for worker SVID renewal (/v1/renew; requires --enroll-listen)\n\
+       --enroll-trust-domain <domain>     SPIFFE trust domain for enrollment CA (default: --tls-trust-domain or rvisor.internal)\n\
+       --enroll-region <region>           Default region for enrolled workers (default: --tls-region or default)\n\
+       --enroll-scheduler-addr <addr>     Scheduler address advertised in enrollment responses (default: --scheduler)\n\
+       --enroll-api-url <url>             Internal API URL advertised in enrollment responses\n\
+       --enroll-addr-file <path>          Atomically write bound enrollment <host:port> address to file\n\
+       --enroll-mtls-addr-file <path>     Atomically write bound enrollment mTLS <host:port> address to file\n\
        --rpc-listen <host:port>           Enable rvisor-rpc (RVRP) binary SDK edge TCP listener (supports 127.0.0.1:0)\n\
        --rpc-tls-cert <path>              PEM certificate chain for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-key)\n\
        --rpc-tls-key <path>               PEM private key for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-cert)\n\
@@ -138,6 +158,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut listen: Option<String> = None;
     let mut internal_listen: Option<String> = None;
     let mut internal_addr_file: Option<PathBuf> = None;
+    let mut enroll_listen: Option<String> = None;
+    let mut enroll_mtls_listen: Option<String> = None;
+    let mut enroll_trust_domain: Option<String> = None;
+    let mut enroll_region: Option<String> = None;
+    let mut enroll_scheduler_addr: Option<String> = None;
+    let mut enroll_api_url: Option<String> = None;
+    let mut enroll_addr_file: Option<PathBuf> = None;
+    let mut enroll_mtls_addr_file: Option<PathBuf> = None;
     let mut rpc_listen: Option<String> = None;
     let mut rpc_tls_cert: Option<PathBuf> = None;
     let mut rpc_tls_key: Option<PathBuf> = None;
@@ -196,6 +224,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--listen" => listen = Some(next_val()?),
             "--internal-listen" => internal_listen = Some(next_val()?),
             "--internal-addr-file" => internal_addr_file = Some(PathBuf::from(next_val()?)),
+            "--enroll-listen" => enroll_listen = Some(next_val()?),
+            "--enroll-mtls-listen" => enroll_mtls_listen = Some(next_val()?),
+            "--enroll-trust-domain" => enroll_trust_domain = Some(next_val()?),
+            "--enroll-region" => enroll_region = Some(next_val()?),
+            "--enroll-scheduler-addr" => enroll_scheduler_addr = Some(next_val()?),
+            "--enroll-api-url" => enroll_api_url = Some(next_val()?),
+            "--enroll-addr-file" => enroll_addr_file = Some(PathBuf::from(next_val()?)),
+            "--enroll-mtls-addr-file" => enroll_mtls_addr_file = Some(PathBuf::from(next_val()?)),
             "--rpc-listen" => rpc_listen = Some(next_val()?),
             "--rpc-tls-cert" => rpc_tls_cert = Some(PathBuf::from(next_val()?)),
             "--rpc-tls-key" => rpc_tls_key = Some(PathBuf::from(next_val()?)),
@@ -291,6 +327,15 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     if rpc_tls_cert.is_some() && rpc_listen.is_none() {
         return Err("`--rpc-tls-cert` and `--rpc-tls-key` require `--rpc-listen`".to_owned());
     }
+    if enroll_mtls_listen.is_some() && enroll_listen.is_none() {
+        return Err("`--enroll-mtls-listen` requires `--enroll-listen`".to_owned());
+    }
+    if enroll_addr_file.is_some() && enroll_listen.is_none() {
+        return Err("`--enroll-addr-file` requires `--enroll-listen`".to_owned());
+    }
+    if enroll_mtls_addr_file.is_some() && enroll_mtls_listen.is_none() {
+        return Err("`--enroll-mtls-addr-file` requires `--enroll-mtls-listen`".to_owned());
+    }
     if blob_dir.is_none() && !image_aliases.is_empty() {
         return Err("`--image-alias` requires `--blob-dir`".to_owned());
     }
@@ -368,6 +413,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         listen,
         internal_listen,
         internal_addr_file,
+        enroll_listen,
+        enroll_mtls_listen,
+        enroll_trust_domain,
+        enroll_region,
+        enroll_scheduler_addr,
+        enroll_api_url,
+        enroll_addr_file,
+        enroll_mtls_addr_file,
         rpc_listen,
         rpc_tls_cert,
         rpc_tls_key,
@@ -929,12 +982,37 @@ fn main() {
         }
         None => None,
     };
+    let enroll_addr = match cli
+        .enroll_listen
+        .as_deref()
+        .map(|raw| resolve_socket_addrs(raw, "--enroll-listen"))
+    {
+        Some(Ok(addrs)) => Some(addrs[0]),
+        Some(Err(msg)) => {
+            eprintln!("rvisor-infra-api: {msg}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
+    let enroll_mtls_addr = match cli
+        .enroll_mtls_listen
+        .as_deref()
+        .map(|raw| resolve_socket_addrs(raw, "--enroll-mtls-listen"))
+    {
+        Some(Ok(addrs)) => Some(addrs[0]),
+        Some(Err(msg)) => {
+            eprintln!("rvisor-infra-api: {msg}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
     let plaintext_internal_addr = internal_mtls_config.is_none().then_some(internal_addr);
     if api_key.is_none()
         && !cli.allow_unauthenticated
         && let Some(exposed) = std::iter::once(listen_addr)
             .chain(rpc_addr)
             .chain(plaintext_internal_addr)
+            .chain(enroll_addr)
             .find(|a| !a.ip().is_loopback())
     {
         eprintln!(
@@ -969,6 +1047,56 @@ fn main() {
     }
     if let Some(rpc_addr) = rpc_addr {
         config = config.with_rpc_listen(rpc_addr);
+    }
+    if let Some(enroll_plain_addr) = enroll_addr {
+        let trust_domain = cli
+            .enroll_trust_domain
+            .as_deref()
+            .or_else(|| cli.tls.as_ref().map(|t| t.trust_domain.as_str()))
+            .unwrap_or(rvisor_common::worker_config::DEFAULT_TOML_TRUST_DOMAIN);
+        let default_region = cli
+            .enroll_region
+            .as_deref()
+            .or_else(|| cli.tls.as_ref().map(|t| t.region.as_str()))
+            .unwrap_or("default");
+        let authority = match TwoLoopAuthority::new(
+            trust_domain,
+            now_unix_secs(),
+            DEFAULT_ROOT_TTL_SECS,
+            DEFAULT_INTERMEDIATE_TTL_SECS,
+        ) {
+            Ok(a) => Arc::new(RwLock::new(a)),
+            Err(err) => {
+                eprintln!(
+                    "rvisor-infra-api: failed to initialize enrollment CA for trust domain `{trust_domain}`: {err}"
+                );
+                std::process::exit(1);
+            }
+        };
+        let endpoints = ControlPlaneEndpoints {
+            api_internal_url: cli
+                .enroll_api_url
+                .clone()
+                .unwrap_or_else(|| format!("http://{enroll_plain_addr}")),
+            scheduler_addr: cli
+                .enroll_scheduler_addr
+                .clone()
+                .or_else(|| cli.scheduler.clone())
+                .unwrap_or_default(),
+            ..ControlPlaneEndpoints::default()
+        };
+        let enroll_svc = Arc::new(WorkerEnrollmentService::new(
+            authority,
+            Arc::new(JoinTokenStore::new()),
+            Arc::new(RevocationStore::new(trust_domain)),
+            None,
+            EnrollmentConfig::new(default_region, endpoints),
+        ));
+        let mut enroll_cfg = ApiEnrollmentConfig::new(enroll_plain_addr, enroll_svc);
+        if let Some(mtls_addr) = enroll_mtls_addr {
+            enroll_cfg = enroll_cfg.with_mtls_listen(mtls_addr);
+        }
+        config = config.with_enrollment(enroll_cfg);
     }
     if let (Some(cert_path), Some(key_path)) = (&cli.rpc_tls_cert, &cli.rpc_tls_key) {
         let cert_pem = match fs::read(cert_path) {
@@ -1077,6 +1205,30 @@ fn main() {
     println!("internal_listen={internal_bound}");
     if let Some(rpc_bound) = server.rpc_addr() {
         println!("rpc_listen={rpc_bound}");
+    }
+    if let Some(enroll_bound) = server.enroll_addr() {
+        if let Some(ref addr_file) = cli.enroll_addr_file
+            && let Err(err) = write_addr_file_atomic(addr_file, enroll_bound)
+        {
+            eprintln!(
+                "rvisor-infra-api: failed to write --enroll-addr-file `{}`: {err}",
+                addr_file.display()
+            );
+            std::process::exit(1);
+        }
+        println!("enroll_listen={enroll_bound}");
+    }
+    if let Some(enroll_mtls_bound) = server.enroll_mtls_addr() {
+        if let Some(ref addr_file) = cli.enroll_mtls_addr_file
+            && let Err(err) = write_addr_file_atomic(addr_file, enroll_mtls_bound)
+        {
+            eprintln!(
+                "rvisor-infra-api: failed to write --enroll-mtls-addr-file `{}`: {err}",
+                addr_file.display()
+            );
+            std::process::exit(1);
+        }
+        println!("enroll_mtls_listen={enroll_mtls_bound}");
     }
     let _ = io::stdout().flush();
 

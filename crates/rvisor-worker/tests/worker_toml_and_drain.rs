@@ -101,6 +101,10 @@ identity = "worker-00000000000000000001"
             trust_bundle_path: PathBuf::from("/etc/rvisor/svid/trust-bundle.pem"),
             trust_domain: "rvisor.internal".to_owned(),
             region: "us-west-2".to_owned(),
+            renew_url: Some(
+                "https://api.us-west-2.rvisor.internal:8443/internal/v1/workers/svid/renew"
+                    .to_owned()
+            ),
         })
     );
 
@@ -137,6 +141,69 @@ identity = "worker-00000000000000000001"
     assert_eq!(
         cfg2.tls.as_ref().map(|t| t.trust_domain.as_str()),
         Some("rvisor.override")
+    );
+}
+
+#[test]
+fn cli_config_minimal_worker_toml_uses_canonical_defaults_and_renew_url_override() {
+    use rvisor_common::worker_config::{
+        DEFAULT_TOML_TRUST_DOMAIN, DEFAULT_WORKER_BLOB_DIR, DEFAULT_WORKER_JOURNAL_DIR,
+        DEFAULT_WORKER_LISTEN,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let toml_path = tmp.path().join("minimal.toml");
+    fs::write(
+        &toml_path,
+        r#"
+region = "us-east-1"
+
+[control_plane]
+scheduler_addr = "10.0.0.10:7001"
+
+[svid]
+cert_path = "/etc/rvisor/svid/worker.pem"
+key_path = "/etc/rvisor/svid/worker-key.pem"
+trust_bundle_path = "/etc/rvisor/svid/trust-bundle.pem"
+renew_url = "https://10.0.0.10:8443/v1/renew"
+"#,
+    )
+    .expect("write minimal worker.toml");
+
+    let CliAction::RunWorker(cfg) =
+        parse_args("rvisor-worker", ["--config", toml_path.to_str().unwrap()])
+            .expect("parse minimal --config")
+    else {
+        panic!("expected RunWorker");
+    };
+    assert_eq!(cfg.control_plane, "10.0.0.10:7001");
+    assert_eq!(cfg.listen, DEFAULT_WORKER_LISTEN);
+    assert_eq!(cfg.blob_dir, PathBuf::from(DEFAULT_WORKER_BLOB_DIR));
+    assert_eq!(cfg.journal_dir, PathBuf::from(DEFAULT_WORKER_JOURNAL_DIR));
+    let tls = cfg.tls.as_ref().expect("tls configured from [svid]");
+    assert_eq!(tls.trust_domain, DEFAULT_TOML_TRUST_DOMAIN);
+    assert_eq!(tls.region, "us-east-1");
+    assert_eq!(
+        cfg.svid_renew_url(),
+        Some("https://10.0.0.10:8443/v1/renew")
+    );
+
+    // Explicit --svid-renew-url overrides [svid].renew_url.
+    let CliAction::RunWorker(cfg_override) = parse_args(
+        "rvisor-worker",
+        [
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--svid-renew-url",
+            "https://10.0.0.99:9443/v1/renew",
+        ],
+    )
+    .expect("parse with --svid-renew-url override") else {
+        panic!("expected RunWorker");
+    };
+    assert_eq!(
+        cfg_override.svid_renew_url(),
+        Some("https://10.0.0.99:9443/v1/renew")
     );
 }
 

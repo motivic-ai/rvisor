@@ -649,6 +649,32 @@ fn run_session(
         }
     }
 
+    // Spawn optional background mTLS X.509-SVID renewal loop (`POST /v1/renew`).
+    if let (Some(mtls), Some(tls)) = (mtls_runtime, config.tls.as_ref())
+        && let Some(ref renew_url) = tls.renew_url
+    {
+        let paths = rvisor_infra_svid::SvidPemPaths::new(
+            &tls.cert_path,
+            &tls.key_path,
+            &tls.trust_bundle_path,
+            &tls.trust_domain,
+        );
+        let renew_cfg = crate::svid_renew::SvidRenewConfig::new(
+            renew_url.clone(),
+            paths,
+            Arc::clone(mtls.resolver()),
+            mtls.trust_bundle().clone(),
+        )
+        .with_reloader(mtls.reloader().clone());
+        let renew_shared = Arc::clone(&shared);
+        if let Ok(h) = thread::Builder::new()
+            .name("svid-renew".into())
+            .spawn(move || crate::svid_renew::run_worker_svid_renew_loop(renew_shared, renew_cfg))
+        {
+            bg_threads.push(h);
+        }
+    }
+
     // Main bidirectional control-plane read loop.
     let loop_result = run_connection_loop(
         cp_reader,

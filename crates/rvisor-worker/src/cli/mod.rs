@@ -146,6 +146,7 @@ impl Personality {
                    --tls-trust-bundle <pem>      PEM SPIFFE trust-anchor bundle\n\
                    --tls-trust-domain <domain>   SPIFFE trust domain (e.g. rvisor.internal)\n\
                    --tls-region <region>         Expected SPIFFE region for this worker and mesh peers\n\
+                   --svid-renew-url <url>        Optional HTTPS mTLS endpoint for background SVID renewal (POST /v1/renew)\n\
                    --upgrade-handover-socket <path> Unix domain socket path for side-by-side live worker handover\n\
                    -V, --version                 Print version and exit\n\
                    -h, --help                    Print this help message and exit\n"
