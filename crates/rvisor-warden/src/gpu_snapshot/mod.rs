@@ -16,9 +16,15 @@
 //!   **pre-lock refusal** (`NvidiaProxy::check_checkpointable()` BEFORE any CUDA
 //!   lock or checkpoint call).
 
+mod active_cuda;
+#[cfg(test)]
+mod active_cuda_test;
 mod bridge;
 mod codec;
 mod helper;
+mod rollback;
+#[cfg(test)]
+mod rollback_test;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -28,6 +34,9 @@ use rvisor_warden_gpu::snapshot::GpuSnapshotImage;
 #[cfg(doc)]
 use rvisor_warden_snapshot::GpuSnapshotMeta;
 
+pub use active_cuda::{
+    GpuActiveContextProbe, SnapshotValidationError, validate_control_snapshot_request_with_probe,
+};
 pub use bridge::{
     CapturedGpuSnapshot, GpuSnapshotBridgeError, capture_gpu_snapshot, pack_gpu_snapshot_meta,
     restore_gpu_from_manifest, resume_gpu_snapshot, unpack_gpu_snapshot_meta,
@@ -47,4 +56,5 @@ pub use helper::{
 pub(crate) use helper::{
     run_gpu_checkpoint_quiesce, run_gpu_checkpoint_resume, run_gpu_checkpoint_resume_watched,
 };
+pub(crate) use rollback::{DefaultGpuRollbackHook, GpuRollbackHook};
 pub use sink::{BlobStoreCustomStorageSink, DEFAULT_HELPER_CONTEXT_OVERHEAD_BYTES};

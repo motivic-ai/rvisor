@@ -7,6 +7,7 @@
 mod connection;
 mod dispatch;
 mod handle;
+mod rollback;
 mod state;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -35,6 +36,7 @@ use connection::{accept_loop, bind_unix_listener};
 use state::{BackgroundThreads, LifecycleState, ServerState, Shared};
 
 pub use handle::ControlHandle;
+pub use rollback::{PendingRollback, RollbackCommitted, RollbackReply, RollbackRequest};
 pub use wave4::{Wave4FsDiffCommand, Wave4FsDiffEntry, Wave4FsDiffRequest, Wave4FsDiffResult};
 
 const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -213,6 +215,7 @@ pub struct WardenControlServer {
     shared: Arc<Shared>,
     cmd_rx: Mutex<mpsc::Receiver<ControlCommand>>,
     wave4_fs_diff_rx: Mutex<mpsc::Receiver<Wave4FsDiffCommand>>,
+    rollback_rx: Mutex<mpsc::Receiver<PendingRollback>>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     socket_removed: AtomicBool,
 }
@@ -245,6 +248,7 @@ impl WardenControlServer {
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (wave4_fs_diff_tx, wave4_fs_diff_rx) = mpsc::channel();
+        let (rollback_tx, rollback_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             config,
             state: Mutex::new(ServerState {
@@ -259,6 +263,7 @@ impl WardenControlServer {
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
                 wave4_fs_diff_tx: Some(wave4_fs_diff_tx),
+                rollback_tx: Some(rollback_tx),
                 command_waker: None,
             }),
             terminate_requested: AtomicBool::new(false),
@@ -287,6 +292,7 @@ impl WardenControlServer {
             shared,
             cmd_rx: Mutex::new(cmd_rx),
             wave4_fs_diff_rx: Mutex::new(wave4_fs_diff_rx),
+            rollback_rx: Mutex::new(rollback_rx),
             accept_thread: Mutex::new(Some(accept_handle)),
             socket_removed: AtomicBool::new(false),
         })
@@ -381,6 +387,21 @@ impl WardenControlServer {
         request: Wave4FsDiffRequest,
     ) -> Result<Wave4FsDiffResult, (i32, String)> {
         self.handle().request_fs_diff(request)
+    }
+
+    /// Non-blockingly poll for the next queued in-place [`PendingRollback`].
+    pub fn try_recv_rollback(&self) -> Result<Option<PendingRollback>, ControlError> {
+        let rx = self.rollback_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(req) => Ok(Some(req)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    /// See [`ControlHandle::reset_guest_ready_for_rollback`].
+    pub fn reset_guest_ready_for_rollback(&self) {
+        self.handle().reset_guest_ready_for_rollback();
     }
 
     fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
@@ -493,6 +514,7 @@ impl WardenControlServer {
             state.shutdown = true;
             state.cmd_tx = None;
             state.wave4_fs_diff_tx = None;
+            state.rollback_tx = None;
             for entry in state.clients.values() {
                 entry.conn.shutdown();
             }

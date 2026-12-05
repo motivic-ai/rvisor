@@ -116,6 +116,14 @@ impl Wave3ControlState {
             let _ = handle.join();
         }
     }
+
+    /// Tear down all active write streams, watches, and streaming forwarders for
+    /// an in-place rollback, then re-arm `shutdown = false` so the restored guest
+    /// can serve fresh Wave 3 FS/Exec commands seamlessly.
+    pub(crate) fn reset_for_rollback(&mut self) {
+        self.shutdown();
+        self.shutdown.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Wave3ControlState {

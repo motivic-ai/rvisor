@@ -25,9 +25,9 @@ use rvisor_protocol::{
     WardenStartColdBoot, WardenStartFromManifest, WorkerId,
 };
 use rvisor_warden_control::{
-    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
-    WardenControlConfig, WardenControlServer, WardenTerminate, check_minimum_warden_build,
-    error_codes,
+    ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, PendingRollback,
+    RollbackCommitted, WARDEN_BINARY_VERSION, WardenControlConfig, WardenControlServer,
+    WardenTerminate, check_minimum_warden_build, error_codes,
 };
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::GuestReadySink;
@@ -41,6 +41,10 @@ use crate::control_wave3::{self, Wave3ControlState};
 use crate::error::WardenError;
 use crate::exec::{ExecWatch, GuestExecutor, KILL_REAP_WAIT};
 use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
+use crate::gpu_snapshot::{
+    DefaultGpuRollbackHook, GpuActiveContextProbe, GpuRollbackHook,
+    validate_control_snapshot_request_with_probe,
+};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion,
@@ -176,13 +180,50 @@ impl Drop for ControlCleanupGuard {
     }
 }
 
+/// Optional runtime hooks for [`run_control_socket_with_options`], enabling
+/// callers and integration tests to obtain the bound [`ControlHandle`] (for
+/// submitting in-place rollback requests) and inject custom GPU probes or
+/// rollback hooks without physical GPUs.
+pub struct ControlRuntimeOptions {
+    /// Invoked once immediately after `WardenControlServer::bind_with_config` succeeds.
+    pub on_server_bound: Option<Box<dyn FnOnce(ControlHandle) + Send>>,
+    /// Optional override for active-CUDA detection during `gpu=False` snapshot validation.
+    pub gpu_active_context_probe: Option<Arc<dyn GpuActiveContextProbe>>,
+    /// GPU teardown/restore hook invoked across in-place rollback.
+    pub(crate) gpu_rollback_hook: Arc<dyn GpuRollbackHook>,
+}
+
+impl Default for ControlRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            on_server_bound: None,
+            gpu_active_context_probe: None,
+            gpu_rollback_hook: Arc::new(DefaultGpuRollbackHook),
+        }
+    }
+}
+
 /// Run `rvisor-warden` in standard control-socket mode using the host's native
 /// guest platform backend.
 pub fn run_control_socket(args: &ControlSocketArgs) -> Result<ControlRunOutcome, WardenError> {
-    run_control_socket_with_fs_launcher(args, |boot, mut fs| {
-        fs.gpus = args.gpus.clone();
-        RunningSandbox::launch_with_fs(args.platform, boot, fs)
-    })
+    run_control_socket_with_options(args, ControlRuntimeOptions::default())
+}
+
+/// Run `rvisor-warden` in standard control-socket mode with explicit [`ControlRuntimeOptions`].
+pub fn run_control_socket_with_options(
+    args: &ControlSocketArgs,
+    runtime_options: ControlRuntimeOptions,
+) -> Result<ControlRunOutcome, WardenError> {
+    run_control_socket_inner(
+        args,
+        WardenControlConfig::default(),
+        |boot, mut fs| {
+            fs.gpus = args.gpus.clone();
+            RunningSandbox::launch_with_fs(args.platform, boot, fs)
+        },
+        runtime_options,
+        ControlTestHooks::none(),
+    )
 }
 
 /// Run `rvisor-warden` in control-socket mode with an injectable sandbox launcher
@@ -210,6 +251,7 @@ where
         args,
         WardenControlConfig::default(),
         launcher,
+        ControlRuntimeOptions::default(),
         ControlTestHooks::none(),
     )
 }
@@ -218,6 +260,7 @@ fn run_control_socket_inner<F>(
     args: &ControlSocketArgs,
     control_config: WardenControlConfig,
     mut launcher: F,
+    mut runtime_options: ControlRuntimeOptions,
     hooks: ControlTestHooks,
 ) -> Result<ControlRunOutcome, WardenError>
 where
@@ -259,6 +302,9 @@ where
         &args.control_socket,
         control_config,
     )?);
+    if let Some(cb) = runtime_options.on_server_bound.take() {
+        cb(server.handle());
+    }
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
 
@@ -475,12 +521,14 @@ where
         executor: sandbox.executor.clone(),
         gpus: args.gpus.clone(),
         installed_gpus: sandbox.installed_gpus_weak(),
+        gpu_probe_override: runtime_options.gpu_active_context_probe.clone(),
         ending: Arc::clone(&term_state.ending),
         wake: Arc::clone(&wake),
         console_output: sandbox.console_output(),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
+    let mut sandbox_opt = Some(sandbox);
     let mut lease_expired = false;
     let mut host_signal_forwarded = false;
 
@@ -488,11 +536,15 @@ where
         // Take pending guest/internal events and clear `command_ready` BEFORE
         // polling `server.try_recv_command` so no wakeup is lost.
         let events = wake.take_events();
-        if events.forced_terminate {
-            term_state.apply_terminate(&sandbox, 0);
+        if events.forced_terminate
+            && let Some(sb) = sandbox_opt.as_ref()
+        {
+            term_state.apply_terminate(sb, 0);
         }
-        if events.guest_ready {
-            on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+        if events.guest_ready
+            && let Some(sb) = sandbox_opt.as_ref()
+        {
+            on_guest_ready(&server, sb, &term_state, &mut guest_ready_sent);
         }
         if let Some(comp) = events.guest_done {
             break comp;
@@ -503,15 +555,17 @@ where
         loop {
             match server.try_recv_command() {
                 Ok(Some(cmd)) => {
-                    on_running_command(
-                        cmd,
-                        &sandbox,
-                        &mut term_state,
-                        &mut snapshots,
-                        &mut execs,
-                        &mut wave3_state,
-                        &hooks,
-                    );
+                    if let Some(sb) = sandbox_opt.as_ref() {
+                        on_running_command(
+                            cmd,
+                            sb,
+                            &mut term_state,
+                            &mut snapshots,
+                            &mut execs,
+                            &mut wave3_state,
+                            &hooks,
+                        );
+                    }
                 }
                 Ok(None) => break,
                 Err(ControlError::Shutdown) => {
@@ -523,7 +577,11 @@ where
         }
         while !server_shutdown {
             match server.try_recv_fs_diff() {
-                Ok(Some(cmd)) => crate::fs_diff::handle_wave4_fs_diff_command(cmd, &sandbox),
+                Ok(Some(cmd)) => {
+                    if let Some(sb) = sandbox_opt.as_ref() {
+                        crate::fs_diff::handle_wave4_fs_diff_command(cmd, sb);
+                    }
+                }
                 Ok(None) => break,
                 Err(ControlError::Shutdown) => {
                     server_shutdown = true;
@@ -544,12 +602,40 @@ where
             };
         }
 
+        // Drain queued in-place rollback requests (`#3163`).
+        let mut rollback_fatal: Option<SandboxCompletion> = None;
+        while let Ok(Some(pending)) = server.try_recv_rollback() {
+            if let Some(fatal) = handle_in_place_rollback(
+                pending,
+                args,
+                start_req,
+                &server,
+                &mut sandbox_opt,
+                &mut cleanup,
+                &wake,
+                &host_signals,
+                &term_state,
+                lease_expired,
+                &mut snapshots,
+                &mut execs,
+                &mut wave3_state,
+                &mut guest_ready_sent,
+                runtime_options.gpu_rollback_hook.as_ref(),
+            ) {
+                rollback_fatal = Some(fatal);
+                break;
+            }
+        }
+        if let Some(comp) = rollback_fatal {
+            break comp;
+        }
+
         // Re-check guest completion BEFORE sampling the lease fence so a guest
         // that already finished `exit_group(0)` while commands were draining is
         // never misclassified as lease-expired.
         if let Some((forced, comp)) = wake.take_completion() {
-            if forced {
-                term_state.apply_terminate(&sandbox, 0);
+            if forced && let Some(sb) = sandbox_opt.as_ref() {
+                term_state.apply_terminate(sb, 0);
             }
             break comp;
         }
@@ -564,20 +650,26 @@ where
         {
             lease_expired = true;
             term_state.ending.request();
-            sandbox.guestfs().set_ready_sink(None);
-            term_state.forced_kill = true;
-            sandbox.discard_console_output();
-            let _ = sandbox.send_sigkill();
+            if let Some(sb) = sandbox_opt.as_ref() {
+                sb.guestfs().set_ready_sink(None);
+                term_state.forced_kill = true;
+                sb.discard_console_output();
+                let _ = sb.send_sigkill();
+            }
         }
 
         // Check host SIGTERM/SIGINT forwarded to the warden process itself.
         if !host_signal_forwarded && host_signals.is_triggered() {
             host_signal_forwarded = true;
-            term_state.apply_terminate(&sandbox, HOST_SIGNAL_GRACE_MS);
+            if let Some(sb) = sandbox_opt.as_ref() {
+                term_state.apply_terminate(sb, HOST_SIGNAL_GRACE_MS);
+            }
         }
 
         // Check monotonic grace-period expiration for `Terminate { grace_ms }`.
-        term_state.enforce_deadline(&sandbox);
+        if let Some(sb) = sandbox_opt.as_ref() {
+            term_state.enforce_deadline(sb);
+        }
 
         let active_fence = if lease_expired || term_state.forced_kill {
             None
@@ -603,7 +695,9 @@ where
     for exec in execs {
         let _ = exec.join();
     }
-    sandbox.finish_after_completion();
+    if let Some(sandbox) = sandbox_opt {
+        sandbox.finish_after_completion();
+    }
     if let Some(h) = cleanup.guest_bridge.take() {
         let _ = h.join();
     }
@@ -1161,6 +1255,203 @@ fn drain_admitted_commands_on_exit(server: &WardenControlServer) {
             | ControlCommand::FsWatchClose { .. } => {}
         }
     }
+    while let Ok(Some(pending)) = server.try_recv_rollback() {
+        pending.respond(Err((
+            -Errno::ESRCH.raw(),
+            "sandbox has already exited".into(),
+        )));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_in_place_rollback(
+    pending: PendingRollback,
+    args: &ControlSocketArgs,
+    identity: StartIdentity,
+    server: &WardenControlServer,
+    sandbox_opt: &mut Option<RunningSandbox>,
+    cleanup: &mut ControlCleanupGuard,
+    wake: &Arc<SupervisorWake>,
+    host_signals: &HostStopSignals,
+    term_state: &TerminationState,
+    lease_expired: bool,
+    snapshots: &mut SnapshotRunner,
+    execs: &mut Vec<thread::JoinHandle<()>>,
+    wave3_state: &mut Wave3ControlState,
+    guest_ready_sent: &mut bool,
+    gpu_hook: &dyn GpuRollbackHook,
+) -> Option<SandboxCompletion> {
+    if term_state.ending.is_ending() || term_state.forced_kill || lease_expired {
+        pending.respond(Err((-Errno::ESRCH.raw(), "sandbox is terminating".into())));
+        return None;
+    }
+    if snapshots.busy.swap(true, Ordering::AcqRel) {
+        pending.respond(Err((
+            error_codes::SNAPSHOT_FAILED,
+            "snapshot or rollback already in progress".into(),
+        )));
+        return None;
+    }
+
+    // 1. Pre-validate target snapshot manifest BEFORE touching the running guest.
+    let prepared = match crate::rollback::prepare_in_place_rollback(
+        args,
+        identity.job_id,
+        identity.epoch,
+        pending.request,
+        SNAPSHOT_BUILD,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            snapshots.busy.store(false, Ordering::Release);
+            pending.respond(Err(wire_error(&err)));
+            return None;
+        }
+    };
+
+    // 2. Run GPU pre-rollback hook before tearing down the prior guest.
+    let installed_gpus = snapshots.installed_gpus.as_ref().and_then(Weak::upgrade);
+    if let Err(err) = gpu_hook.before_rollback(installed_gpus.as_deref()) {
+        drop(installed_gpus);
+        snapshots.busy.store(false, Ordering::Release);
+        pending.respond(Err(wire_error(&err)));
+        return None;
+    }
+    drop(installed_gpus);
+
+    // 3. Quiesce and tear down Wave 3 streams/watches, in-flight snapshots, and
+    //    the prior guest (preserving `--nic-socket` switch connectivity), then join
+    //    in-flight `Exec` threads once SIGKILL has woken/terminated their guest tasks.
+    let Some(old_sandbox) = sandbox_opt.take() else {
+        snapshots.busy.store(false, Ordering::Release);
+        pending.respond(Err((
+            error_codes::INVALID_STATE,
+            "sandbox is no longer live".into(),
+        )));
+        return None;
+    };
+    wave3_state.reset_for_rollback();
+    snapshots.join();
+    let teardown = old_sandbox.teardown_for_rollback();
+    for exec in execs.drain(..) {
+        let _ = exec.join();
+    }
+    if let Some(h) = cleanup.guest_bridge.take() {
+        let _ = h.join();
+    }
+    wake.clear_for_rollback();
+
+    if args.nic_socket.is_some() && teardown.preserved_nic.is_none() {
+        snapshots.busy.store(false, Ordering::Release);
+        pending.respond(Err((
+            error_codes::INTERNAL_ERROR,
+            "cannot complete in-place rollback: prior guest exited before switch NIC could be preserved".into(),
+        )));
+        return Some(SandboxCompletion {
+            result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                rvisor_kernel_core::PlatformError::Backend(-1),
+            )),
+            stats: None,
+            live_frames_after_teardown: teardown.live_frames_after_teardown,
+            root_export: None,
+            volume_sync_error: None,
+        });
+    }
+
+    // 4. Restore the target snapshot under the exact same job_id, control socket, and NIC.
+    let cancelled = || {
+        host_signals.is_triggered()
+            || server.terminate_requested()
+            || server.lease_fence().is_some_and(|f| f.is_expired())
+    };
+    let (new_sandbox, info, restored_gpu) = match crate::rollback::restore_prepared_rollback(
+        args,
+        prepared,
+        teardown.preserved_nic,
+        identity.epoch,
+        gpu_hook,
+        &cancelled,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            snapshots.busy.store(false, Ordering::Release);
+            pending.respond(Err(wire_error(&err)));
+            return Some(SandboxCompletion {
+                result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                    rvisor_kernel_core::PlatformError::Backend(-1),
+                )),
+                stats: None,
+                live_frames_after_teardown: teardown.live_frames_after_teardown,
+                root_export: None,
+                volume_sync_error: None,
+            });
+        }
+    };
+
+    // 5. Re-attach guest completion watcher, guest readiness sink, and snapshot runner.
+    let mut new_sandbox = new_sandbox;
+    let guest_done_rx = new_sandbox
+        .take_completion_rx()
+        .expect("fresh restored RunningSandbox owns completion receiver");
+    let guest_wake = Arc::clone(wake);
+    match thread::Builder::new()
+        .name("warden-guest-watch".into())
+        .spawn(move || {
+            let comp = guest_done_rx.recv().unwrap_or(SandboxCompletion {
+                result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                    rvisor_kernel_core::PlatformError::Backend(-1),
+                )),
+                stats: None,
+                live_frames_after_teardown: 0,
+                root_export: None,
+                volume_sync_error: None,
+            });
+            guest_wake.notify_guest_done(comp);
+        }) {
+        Ok(h) => cleanup.guest_bridge = Some(h),
+        Err(err) => {
+            let _ = new_sandbox.send_sigkill();
+            drop(new_sandbox);
+            snapshots.busy.store(false, Ordering::Release);
+            pending.respond(Err((
+                error_codes::INTERNAL_ERROR,
+                format!("failed to spawn guest watch thread after rollback: {err}"),
+            )));
+            return Some(SandboxCompletion {
+                result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                    rvisor_kernel_core::PlatformError::Backend(-1),
+                )),
+                stats: None,
+                live_frames_after_teardown: teardown.live_frames_after_teardown,
+                root_export: None,
+                volume_sync_error: None,
+            });
+        }
+    }
+
+    server.reset_guest_ready_for_rollback();
+    *guest_ready_sent = false;
+    let ready_sink = Arc::new(ControlReadySink {
+        wake: Arc::downgrade(wake),
+    });
+    if new_sandbox.guestfs().set_ready_sink(Some(ready_sink)) {
+        new_sandbox.guestfs().set_ready_sink(None);
+        *guest_ready_sent = true;
+        let _ = server.notify_guest_ready();
+    }
+
+    snapshots.replace_sandbox(&new_sandbox);
+    *sandbox_opt = Some(new_sandbox);
+    snapshots.busy.store(false, Ordering::Release);
+
+    pending.respond(Ok(RollbackCommitted {
+        manifest: info.manifest_id,
+        effective_job_id: info.effective_job_id,
+        sandbox_epoch: info.sandbox_epoch,
+        restored_gpu,
+        prior_live_frames_after_teardown: teardown.live_frames_after_teardown,
+    }));
+    None
 }
 
 fn on_running_command(
@@ -1356,6 +1647,7 @@ struct SnapshotRunner {
     executor: GuestExecutor,
     gpus: Option<SandboxGpus>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
+    gpu_probe_override: Option<Arc<dyn GpuActiveContextProbe>>,
     ending: Arc<SandboxEnding>,
     wake: Arc<SupervisorWake>,
     console_output: Arc<ConsoleOutputPump>,
@@ -1364,30 +1656,51 @@ struct SnapshotRunner {
 }
 
 impl SnapshotRunner {
+    fn replace_sandbox(&mut self, sandbox: &RunningSandbox) {
+        self.snapshotter = sandbox.live_snapshotter();
+        self.executor = sandbox.executor.clone();
+        self.installed_gpus = sandbox.installed_gpus_weak();
+        self.console_output = sandbox.console_output();
+    }
+
     fn start(&mut self, request: WardenSnapshot, client_id: u64, correlation_id: u64) {
-        let refusal = if request.epoch != self.identity.epoch {
-            Some("stale placement epoch".to_owned())
+        let refusal: Option<(i32, String)> = if request.epoch != self.identity.epoch {
+            Some((
+                error_codes::SNAPSHOT_FAILED,
+                "stale placement epoch".to_owned(),
+            ))
         } else {
             let installed = self.installed_gpus.as_ref().and_then(Weak::upgrade);
-            let check = crate::gpu_snapshot::validate_control_snapshot_request(
-                self.gpus.is_some(),
-                installed.as_deref(),
+            let probe: Option<&dyn GpuActiveContextProbe> = match self.gpu_probe_override.as_deref()
+            {
+                Some(custom) => Some(custom),
+                None => installed
+                    .as_deref()
+                    .map(|g| g as &dyn GpuActiveContextProbe),
+            };
+            let checkpointable = installed
+                .as_deref()
+                .map(InstalledSandboxGpus::is_checkpointable);
+            let check = validate_control_snapshot_request_with_probe(
+                self.gpus.is_some() || self.gpu_probe_override.is_some(),
+                probe,
+                checkpointable,
                 request.parts,
             );
             drop(installed);
-            if let Err(msg) = check {
-                Some(msg)
+            if let Err(err) = check {
+                Some((err.error_code(), err.message().to_owned()))
             } else if self.busy.swap(true, Ordering::AcqRel) {
-                Some("snapshot already in progress".to_owned())
+                Some((
+                    error_codes::SNAPSHOT_FAILED,
+                    "snapshot already in progress".to_owned(),
+                ))
             } else {
                 None
             }
         };
-        if let Some(msg) = refusal {
-            let err = (
-                error_codes::SNAPSHOT_FAILED,
-                truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
-            );
+        if let Some((code, msg)) = refusal {
+            let err = (code, truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES));
             let _ = self
                 .server
                 .notify_snapshot_result(client_id, correlation_id, Err(err));
@@ -1574,7 +1887,8 @@ fn take_snapshot_with_store(
         ))));
     }
 
-    let gpu_quiesced = if let Some(gpus) = gpus {
+    let wants_gpu = request.parts.contains(SnapshotParts::GPU);
+    let gpu_quiesced = if wants_gpu && let Some(gpus) = gpus {
         let gpu_image = match crate::gpu_snapshot::build_helper_gpu_snapshot_image(gpus) {
             Ok(img) => img,
             Err(err) => return reply(Err(wire_error(&err))),
@@ -1874,6 +2188,15 @@ impl SupervisorWake {
         let comp = st.guest_done.take()?;
         let forced = std::mem::take(&mut st.forced_terminate);
         Some((forced, comp))
+    }
+
+    /// Clear stale completion/readiness signals from the prior guest during an
+    /// in-place rollback so the torn-down guest never triggers `Exited`.
+    fn clear_for_rollback(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.guest_done = None;
+        st.guest_ready = false;
+        st.forced_terminate = false;
     }
 
     fn wait_timeout(&self, timeout: Duration) {
@@ -2997,6 +3320,7 @@ mod tests {
                 &args,
                 WardenControlConfig::default(),
                 move |boot, _fs| RunningSandbox::launch_with_platform(Arc::clone(&plat_bg), boot),
+                ControlRuntimeOptions::default(),
                 hooks,
             )
         });
@@ -3196,6 +3520,7 @@ mod tests {
                     ..WardenControlConfig::default()
                 },
                 move |boot, _fs| RunningSandbox::launch_with_platform(Arc::clone(&plat_bg), boot),
+                ControlRuntimeOptions::default(),
                 hooks,
             )
         });

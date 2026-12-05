@@ -40,7 +40,8 @@ pub use rvisor_protocol::{
     WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
 };
 pub use server::{
-    ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer, Wave4FsDiffCommand,
+    ControlCommand, ControlHandle, PendingRollback, RollbackCommitted, RollbackReply,
+    RollbackRequest, WardenControlConfig, WardenControlServer, Wave4FsDiffCommand,
     Wave4FsDiffEntry, Wave4FsDiffRequest, Wave4FsDiffResult,
 };
 pub use version::{

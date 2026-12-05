@@ -14,6 +14,7 @@ use crate::lease::LeaseFence;
 
 #[cfg(doc)]
 use super::ControlCommand;
+use super::rollback::{PendingRollback, RollbackReply, RollbackRequest};
 use super::state::{LifecycleState, Shared};
 use super::wave4::{Wave4FsDiffCommand, Wave4FsDiffRequest, Wave4FsDiffResult};
 
@@ -432,5 +433,66 @@ impl ControlHandle {
         }
 
         Ok(())
+    }
+
+    /// Reset `guest_ready` state after an in-place rollback so the restored guest can
+    /// report readiness again while the control server remains [`WardenStatus::Running`].
+    pub fn reset_guest_ready_for_rollback(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(state.lifecycle, LifecycleState::Running) {
+            state.guest_ready = false;
+            for entry in state.clients.values_mut() {
+                entry.guest_ready_sent = false;
+            }
+        }
+    }
+
+    /// Queue an in-place [`RollbackRequest`] onto the live warden supervisor loop and
+    /// return a oneshot receiver for its [`RollbackReply`].
+    ///
+    /// Rejects immediately with `error_codes::INVALID_STATE` when `Idle`/`Starting`,
+    /// `-ESRCH` (`-3`) when `Exited` or admission is closed, and `ControlError::Shutdown`
+    /// once the server has shut down.
+    pub fn submit_rollback(
+        &self,
+        request: RollbackRequest,
+    ) -> Result<mpsc::Receiver<RollbackReply>, ControlError> {
+        let (pending, rx) = PendingRollback::new(request);
+        let waker = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return Err(ControlError::Shutdown);
+            }
+            match state.lifecycle {
+                LifecycleState::Idle | LifecycleState::Starting { .. } => {
+                    pending.respond(Err((
+                        error_codes::INVALID_STATE,
+                        "sandbox is not running".into(),
+                    )));
+                    return Ok(rx);
+                }
+                LifecycleState::Exited { .. } => {
+                    pending.respond(Err((-3, "sandbox has already exited".into())));
+                    return Ok(rx);
+                }
+                LifecycleState::Running => {
+                    if state.admission_closed {
+                        pending.respond(Err((-3, "sandbox is exiting".into())));
+                        return Ok(rx);
+                    }
+                    let Some(tx) = state.rollback_tx.as_ref() else {
+                        return Err(ControlError::Shutdown);
+                    };
+                    if tx.send(pending).is_err() {
+                        return Err(ControlError::Shutdown);
+                    }
+                    state.command_waker.clone()
+                }
+            }
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+        Ok(rx)
     }
 }

@@ -548,7 +548,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     let (spec_blob, _) = store
         .put_cold_boot_spec(&ColdBootSpec {
             image,
-            argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
+            argv: vec!["/gpu_probe".into(), "nvidia-hold-uvm".into()],
             env: vec![],
             tty: false,
             options: Default::default(),
@@ -582,11 +582,15 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     });
     conn.write_all(&snapshot.encode_frame(2).unwrap()).unwrap();
     match read_frame(&mut conn) {
-        WardenControlMessage::Error { message, .. } => assert!(
-            message.contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU"),
-            "{message}"
-        ),
-        other => panic!("the snapshot must be refused, got {other:?}"),
+        WardenControlMessage::Error { code, message } => {
+            assert_eq!(
+                code,
+                rvisor_warden_control::error_codes::ACTIVE_CUDA_CONTEXT,
+                "active-CUDA gpu=False snapshot must fail closed with ACTIVE_CUDA_CONTEXT: {message}"
+            );
+            assert!(message.contains("active CUDA context"), "{message}");
+        }
+        other => panic!("the snapshot must be refused fail-closed, got {other:?}"),
     }
 
     let snapshot_gpu_no_mem = WardenControlMessage::Snapshot(WardenSnapshot {

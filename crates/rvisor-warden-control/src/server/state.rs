@@ -13,6 +13,7 @@ use rvisor_protocol::{ExitRecord, WardenControlMessage, WardenStatus};
 
 use crate::lease::LeaseFence;
 
+use super::rollback::PendingRollback;
 use super::wave4::Wave4FsDiffCommand;
 use super::{CommandWaker, ControlCommand, WardenControlConfig};
 
@@ -48,6 +49,7 @@ pub(super) struct ServerState {
     pub(super) clients: HashMap<u64, ClientEntry>,
     pub(super) cmd_tx: Option<mpsc::Sender<ControlCommand>>,
     pub(super) wave4_fs_diff_tx: Option<mpsc::Sender<Wave4FsDiffCommand>>,
+    pub(super) rollback_tx: Option<mpsc::Sender<PendingRollback>>,
     pub(super) command_waker: Option<CommandWaker>,
 }
 

@@ -1083,34 +1083,84 @@ fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
 #[test]
 fn validate_control_snapshot_request_enforces_step13_invariants() {
     use rvisor_protocol::SnapshotParts as ProtoParts;
+    use rvisor_warden::gpu_snapshot::{
+        GpuActiveContextProbe, SnapshotValidationError,
+        validate_control_snapshot_request_with_probe,
+    };
+    use rvisor_warden_control::error_codes;
+
+    struct StaticProbe(bool);
+    impl GpuActiveContextProbe for StaticProbe {
+        fn has_active_cuda_context(&self) -> bool {
+            self.0
+        }
+    }
 
     let proto_all = ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0);
 
-    // Non-GPU sandbox: refuses GPU part, accepts non-GPU parts.
+    // Non-GPU sandbox: refuses GPU part, accepts non-GPU parts and image-only exports.
     assert!(
         validate_control_snapshot_request(false, None, ProtoParts::GPU)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requested on a sandbox without GPUs")
     );
     assert!(
         validate_control_snapshot_request(false, None, proto_all)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requested on a sandbox without GPUs")
     );
     assert_eq!(
         validate_control_snapshot_request(false, None, ProtoParts::FS_AND_MEMORY),
         Ok(())
     );
+    assert_eq!(
+        validate_control_snapshot_request(false, None, ProtoParts::FILESYSTEM),
+        Ok(())
+    );
 
-    // GPU sandbox: requires GPU, MEMORY, and FILESYSTEM parts.
+    // GPU sandbox (Wave 4 opt-in GPU policy):
+    // - Image-only (FILESYSTEM) is always allowed.
+    assert_eq!(
+        validate_control_snapshot_request(true, None, ProtoParts::FILESYSTEM),
+        Ok(())
+    );
+    // - gpu=False with torn-down GPU state fails closed.
     assert!(
         validate_control_snapshot_request(true, None, ProtoParts::FS_AND_MEMORY)
             .unwrap_err()
-            .contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU")
+            .message()
+            .contains("GPU sandbox state is no longer live")
     );
+    // - gpu=False pre-CUDA (active_cuda == false) succeeds!
+    assert_eq!(
+        validate_control_snapshot_request_with_probe(
+            true,
+            Some(&StaticProbe(false)),
+            Some(Ok(())),
+            ProtoParts::FS_AND_MEMORY,
+        ),
+        Ok(())
+    );
+    // - gpu=False with active CUDA context fails closed with ACTIVE_CUDA_CONTEXT (-18).
+    let active_err = validate_control_snapshot_request_with_probe(
+        true,
+        Some(&StaticProbe(true)),
+        Some(Ok(())),
+        ProtoParts::FS_AND_MEMORY,
+    )
+    .unwrap_err();
+    assert_eq!(active_err.error_code(), error_codes::ACTIVE_CUDA_CONTEXT);
+    assert!(matches!(
+        active_err,
+        SnapshotValidationError::ActiveCudaContext(_)
+    ));
+    // - gpu=True requires MEMORY and FILESYSTEM and live checkpointable GPU state.
     assert!(
         validate_control_snapshot_request(true, None, ProtoParts::GPU)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requires SnapshotParts::MEMORY")
     );
     assert!(
@@ -1120,11 +1170,13 @@ fn validate_control_snapshot_request_enforces_step13_invariants() {
             ProtoParts(ProtoParts::MEMORY.0 | ProtoParts::GPU.0),
         )
         .unwrap_err()
+        .message()
         .contains("GPU snapshot requires SnapshotParts::FILESYSTEM")
     );
     assert!(
         validate_control_snapshot_request(true, None, proto_all)
             .unwrap_err()
+            .message()
             .contains("GPU sandbox state is no longer live")
     );
 }
@@ -1907,7 +1959,9 @@ mod linux_x86_64_control_socket_tests {
         assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
         let _ = lines_until(&lines, "held");
 
-        // 1. Snapshot without SnapshotParts::GPU -> refused.
+        // 1. Wave 4 opt-in GPU snapshot policy: `gpu=False` (`FS_AND_MEMORY`) on a GPU
+        //    sandbox with NO active CUDA context (`nvidia-hold` closed its GPU FDs)
+        //    commits cleanly as a CPU-only snapshot without `SnapshotParts::GPU`.
         let req1 = WardenControlMessage::Snapshot(WardenSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
@@ -1915,11 +1969,14 @@ mod linux_x86_64_control_socket_tests {
         });
         conn.write_all(&req1.encode_frame(2).unwrap()).unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => assert!(
-                message.contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU"),
-                "{message}"
-            ),
-            other => panic!("expected Error, got {other:?}"),
+            WardenControlMessage::SnapshotCommitted(committed) => {
+                assert_eq!(
+                    committed.captured_parts,
+                    ProtoParts::FS_AND_MEMORY,
+                    "pre-CUDA opt-in snapshot must capture FS_AND_MEMORY without GPU"
+                );
+            }
+            other => panic!("expected SnapshotCommitted for pre-CUDA gpu=False, got {other:?}"),
         }
 
         // 2. Snapshot with GPU but without MEMORY -> refused at wire encoding (and by validate_control_snapshot_request).
@@ -1951,6 +2008,85 @@ mod linux_x86_64_control_socket_tests {
         // Guest must still be running cleanly and respond to Terminate.
         let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
         conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
+        let exit = loop {
+            if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+                break rec.reason;
+            }
+        };
+        assert_eq!(exit, ExitReason::Killed);
+        drop(conn);
+        assert!(guard.wait_timeout(Duration::from_secs(10)).success());
+        assert!(broker.wait_exit().success());
+    }
+
+    #[test]
+    fn control_socket_gpu_snapshot_refuses_non_gpu_when_cuda_active() {
+        let tmp = UniqueTempDir::new("ctrl-gpu-snap-active-cuda");
+        let dev = standin_dev(&tmp);
+        let broker = Broker::spawn(tmp.path.join("gpuio.sock"), &dev);
+        let store = LocalDirStore::open(tmp.path.join("blobs")).unwrap();
+        let (image, _) = store.put_data(&fs::read(guest_elf()).unwrap()).unwrap();
+        let (spec_blob, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["/gpu_probe".into(), "nvidia-hold-uvm".into()],
+                env: vec![],
+                tty: false,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        let gpu = format!(
+            "minor=3,id=0x300,uuid={UUID},pci=0000:03:00.0,pci-id=10de:2330,vram=10737418240,model=NVIDIA H100 80GB HBM3"
+        );
+        let flags = [
+            "--gpu-broker",
+            broker.socket.to_str().unwrap(),
+            "--nvidia-driver",
+            DRIVER,
+            "--nvidia-dev-dir",
+            dev.to_str().unwrap(),
+            "--nvidia-gpu",
+            &gpu,
+        ];
+        let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
+
+        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: JobId::new(9, 2),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        });
+        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        let _ = lines_until(&lines, "held");
+
+        // Wave 4 opt-in GPU snapshot policy: `gpu=False` (`FS_AND_MEMORY`) while
+        // `/dev/nvidia-uvm` is open (`has_active_cuda_context() == true`) MUST fail
+        // closed with `ACTIVE_CUDA_CONTEXT` (`-18`, HTTP 409 Conflict).
+        let req = WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: ProtoParts::FS_AND_MEMORY,
+        });
+        conn.write_all(&req.encode_frame(2).unwrap()).unwrap();
+        match read_frame(&mut conn) {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(
+                    code,
+                    rvisor_warden_control::error_codes::ACTIVE_CUDA_CONTEXT,
+                    "active-CUDA gpu=False snapshot must fail closed with ACTIVE_CUDA_CONTEXT: {message}"
+                );
+                assert!(message.contains("active CUDA context"), "{message}");
+            }
+            other => panic!("expected ACTIVE_CUDA_CONTEXT Error, got {other:?}"),
+        }
+
+        // Guest must still be running cleanly and respond to Terminate.
+        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
         let exit = loop {
             if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
                 break rec.reason;
