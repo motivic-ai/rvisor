@@ -190,4 +190,78 @@ describe('Sandbox Workbench tabs', () => {
     await flush();
     expect(container.textContent).toContain('Rolled back');
   });
+
+  it('rejects non-http VNC URLs, sets referrerPolicy, resets exec state on sandbox switch, and clears dismissed secret value', async () => {
+    const { DesktopTab } = await import('./DesktopTab');
+    const { TerminalTab } = await import('./TerminalTab');
+    const { AssetsSecretsView } = await import('../assets/AssetsSecretsView');
+
+    const demoApi = new DemoDashboardApi();
+    const unsafeApi = Object.assign(Object.create(Object.getPrototypeOf(demoApi)), demoApi, {
+      listTunnels: vi.fn().mockResolvedValue({
+        items: [{ id: 'tun-bad', port: 6080, url: 'javascript:alert(1)', auth: 'token' }],
+      }),
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // Blocker 1: DesktopTab must reject javascript: URLs and include referrerPolicy on safe URLs
+    act(() => root!.render(<DesktopTab api={unsafeApi} jobId="job-unsafe" />));
+    await flush();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('a')).toBeNull();
+
+    const safeApi = Object.assign(Object.create(Object.getPrototypeOf(demoApi)), demoApi, {
+      listTunnels: vi.fn().mockResolvedValue({
+        items: [{ id: 'tun-ok', port: 6080, url: 'https://vnc.example.test:6080', auth: 'token' }],
+      }),
+    });
+    act(() => root!.render(<DesktopTab api={safeApi} jobId="job-safe" />));
+    await flush();
+    const safeIframe = container.querySelector('iframe');
+    expect(safeIframe).not.toBeNull();
+    expect(safeIframe?.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+    // Blocker 2: TerminalTab resets execSession when switching jobId
+    act(() => root!.render(<TerminalTab api={demoApi} jobId="job-0000000000000001" />));
+    await flush();
+    const runBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Run Exec')!;
+    act(() => runBtn.click());
+    await flush();
+    expect(container.querySelector('[data-testid="exec-output"]')).not.toBeNull();
+
+    act(() => root!.render(<TerminalTab api={demoApi} jobId="job-0000000000000002" />));
+    await flush();
+    expect(container.querySelector('[data-testid="exec-output"]')).toBeNull();
+
+    // Blocker 3: Dismissing Write-Only Secret modal clears secretValue from state
+    act(() =>
+      root!.render(
+        <AssetsSecretsView
+          api={demoApi}
+          images={[]}
+          snapshots={[]}
+          volumes={[]}
+          secrets={[]}
+          onRefresh={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    const openBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('+ Put Secret'))!;
+    act(() => openBtn.click());
+    await flush();
+    const secretInput = container.querySelector('#sec-value') as HTMLInputElement;
+    act(() => setInputValue(secretInput, 'super-secret-draft'));
+    expect(secretInput.value).toBe('super-secret-draft');
+    const cancelBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Cancel')!;
+    act(() => cancelBtn.click());
+    await flush();
+    act(() => openBtn.click());
+    await flush();
+    const reopenedInput = container.querySelector('#sec-value') as HTMLInputElement;
+    expect(reopenedInput.value).toBe('');
+  });
 });

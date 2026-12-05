@@ -7,6 +7,22 @@ interface DesktopTabProps {
   jobId: string;
 }
 
+function buildSafeVncUrl(tunnel: Tunnel | undefined): string | null {
+  if (!tunnel) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(tunnel.url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const base = parsed.toString().replace(/\/$/, '');
+  const tokenQuery = tunnel.token ? `&token=${encodeURIComponent(tunnel.token)}` : '';
+  return `${base}/vnc.html?autoconnect=1&resize=scale${tokenQuery}`;
+}
+
 export function DesktopTab({ api, jobId }: DesktopTabProps) {
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
   const [reconnectSeq, setReconnectSeq] = useState(0);
@@ -38,11 +54,7 @@ export function DesktopTab({ api, jobId }: DesktopTabProps) {
   const vncTunnel =
     tunnels.find((t) => t.port === 6080 || t.port === 5900 || t.port === 5901) ?? tunnels[0];
 
-  const vncUrl = vncTunnel
-    ? `${vncTunnel.url.replace(/\/$/, '')}/vnc.html?autoconnect=1&resize=scale${
-        vncTunnel.token ? `&token=${encodeURIComponent(vncTunnel.token)}` : ''
-      }`
-    : null;
+  const vncUrl = buildSafeVncUrl(vncTunnel);
 
   if (loading) {
     return <div className="empty-state">Probing VNC desktop tunnels…</div>;
@@ -102,6 +114,7 @@ export function DesktopTab({ api, jobId }: DesktopTabProps) {
             key={`${jobId}-${reconnectSeq}`}
             title={`noVNC Desktop for ${jobId}`}
             src={vncUrl}
+            referrerPolicy="no-referrer"
             sandbox="allow-scripts allow-same-origin allow-forms"
             style={{
               width: '100%',

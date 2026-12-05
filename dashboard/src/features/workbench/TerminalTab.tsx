@@ -12,6 +12,7 @@ interface TerminalTabProps {
 export function TerminalTab({ api, jobId }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [ptyStatus, setPtyStatus] = useState<'connecting' | 'connected' | 'demo' | 'fallback'>('connecting');
+  const [xtermMounted, setXtermMounted] = useState(false);
   const [fallbackLines, setFallbackLines] = useState<string[]>([]);
   const [cmdInput, setCmdInput] = useState('uname -a');
   const [stdinInput, setStdinInput] = useState('');
@@ -22,7 +23,15 @@ export function TerminalTab({ api, jobId }: TerminalTabProps) {
   const wsUrl = api.getAttachWebSocketUrl(jobId);
 
   useEffect(() => {
+    setExecSession(null);
+    setExecError(null);
+    setExecBusy(false);
+    setStdinInput('');
+  }, [jobId]);
+
+  useEffect(() => {
     setFallbackLines([`[pty] attach target: ${wsUrl}`]);
+    setXtermMounted(false);
     const el = containerRef.current;
     if (!el) return;
 
@@ -56,6 +65,7 @@ export function TerminalTab({ api, jobId }: TerminalTabProps) {
       term.loadAddon(fit);
       term.open(el);
       fit.fit();
+      setXtermMounted(true);
 
       if (api.mode === 'demo') {
         setPtyStatus('demo');
@@ -173,8 +183,9 @@ export function TerminalTab({ api, jobId }: TerminalTabProps) {
           </div>
           <span className="badge">{ptyStatus === 'connected' ? 'PTY live' : ptyStatus === 'demo' ? 'PTY preview' : 'PTY fallback'}</span>
         </div>
-        <div ref={containerRef} className="terminal-canvas" data-testid="pty-surface">
-          {(ptyStatus === 'fallback' || ptyStatus === 'demo') && (
+        <div className="terminal-canvas" data-testid="pty-surface">
+          <div ref={containerRef} style={{ display: xtermMounted ? 'block' : 'none', width: '100%', height: '100%' }} />
+          {!xtermMounted && (ptyStatus === 'fallback' || ptyStatus === 'demo') && (
             <div className="mono text-secondary" style={{ fontSize: 12 }}>
               {fallbackLines.map((line, i) => (
                 <div key={i}>{line}</div>

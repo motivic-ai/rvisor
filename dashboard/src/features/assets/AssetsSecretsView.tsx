@@ -30,6 +30,14 @@ export function AssetsSecretsView({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const closeModal = () => {
+    setSecretValue('');
+    setSecretName('');
+    setSecretDesc('');
+    setHostInput('');
+    setModalOpen(false);
+  };
+
   const handleAddHost = () => {
     const trimmed = hostInput.trim();
     if (!trimmed || allowedHosts.includes(trimmed)) return;
@@ -49,10 +57,7 @@ export function AssetsSecretsView({
         allowed_hosts: secretMode === 'egress' ? allowedHosts : undefined,
       });
       // Immediately clear secret value from React state (strictly write-only).
-      setSecretValue('');
-      setSecretName('');
-      setSecretDesc('');
-      setModalOpen(false);
+      closeModal();
       setNotice('Secret stored (write-only metadata updated).');
       onRefresh();
     } catch (err) {
@@ -237,12 +242,21 @@ export function AssetsSecretsView({
       </section>
 
       {modalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Put Write-Only Secret" onClick={() => setModalOpen(false)}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Put Write-Only Secret"
+          onClick={closeModal}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') closeModal();
+          }}
+        >
           <div className="modal-standard" onClick={(e) => e.stopPropagation()}>
             <form onSubmit={handleSaveSecret} className="flex-col" style={{ padding: 18, gap: 12 }}>
               <div className="flex-between">
                 <h3 className="card-title" style={{ fontSize: 15 }}>Put Write-Only Secret</h3>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>Close</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={closeModal}>Close</button>
               </div>
 
               <div className="form-field">
@@ -331,7 +345,7 @@ export function AssetsSecretsView({
               <div className="flex-between" style={{ marginTop: 6 }}>
                 <span className="text-muted" style={{ fontSize: 11 }}>PUT /v1/secrets/{'{name}'}</span>
                 <div className="row-actions">
-                  <button type="button" className="btn" onClick={() => setModalOpen(false)}>Cancel</button>
+                  <button type="button" className="btn" onClick={closeModal}>Cancel</button>
                   <button type="submit" className="btn btn-primary" disabled={busy}>Save Secret</button>
                 </div>
               </div>
