@@ -206,6 +206,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         method: "GET".into(),
         path: "/v1/replication/status".into(),
         query: None,
+        headers: Vec::new(),
         body: Vec::new(),
         peer_role: None,
     });
@@ -214,6 +215,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         method: "POST".into(),
         path: "/v1/regions/region-b/state".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"state":"blackout"}"#.to_vec(),
         peer_role: None,
     });
@@ -222,6 +224,7 @@ fn replication_status_and_region_state_transitions_via_http() {
         method: "POST".into(),
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"target_region":"region-b"}"#.to_vec(),
         peer_role: None,
     });
@@ -949,6 +952,7 @@ fn evacuation_fail_closed_validation() {
             method: "POST".into(),
             path: path.into(),
             query: None,
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             peer_role: None,
         })
@@ -1315,6 +1319,7 @@ fn family_arena_scoped_snapshot_evacuates_shared_descendants_without_not_found()
         method: "POST".into(),
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"target_region":"region-b"}"#.to_vec(),
         peer_role: None,
     });
@@ -1543,6 +1548,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         method: "GET".into(),
         path: "/v1/replication/status".into(),
         query: None,
+        headers: Vec::new(),
         body: Vec::new(),
         peer_role: None,
     });
@@ -1560,6 +1566,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         method: "POST".into(),
         path: "/v1/regions/region-b/state".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"state":"degraded"}"#.to_vec(),
         peer_role: None,
     });
@@ -1568,6 +1575,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         method: "POST".into(),
         path: "/v1/regions/region-b/state".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"state":"healthy"}"#.to_vec(),
         peer_role: None,
     });
@@ -1579,6 +1587,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         method: "POST".into(),
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"target_region":"region-c"}"#.to_vec(),
         peer_role: None,
     });
@@ -1598,6 +1607,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
         method: "POST".into(),
         path: "/v1/regions/region-a/evacuate".into(),
         query: None,
+        headers: Vec::new(),
         body: br#"{"target_region":"region-b"}"#.to_vec(),
         peer_role: None,
     });

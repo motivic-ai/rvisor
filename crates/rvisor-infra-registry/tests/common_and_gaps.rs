@@ -437,6 +437,7 @@ fn http_accepts_canonical_66_hex_blob_ids_on_templates_builds_and_snapshots() {
         method: method.to_owned(),
         path: path.to_owned(),
         query: None,
+        headers: Vec::new(),
         body: body.as_bytes().to_vec(),
         peer_role: None,
     };

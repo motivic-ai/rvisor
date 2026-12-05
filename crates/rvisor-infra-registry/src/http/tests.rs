@@ -32,6 +32,7 @@ fn req_with_role(method: &str, path: &str, role: Option<SvidRoleKind>) -> HttpRe
         method: method.to_owned(),
         path: path.to_owned(),
         query: None,
+        headers: Vec::new(),
         body: Vec::new(),
         peer_role: role,
     }

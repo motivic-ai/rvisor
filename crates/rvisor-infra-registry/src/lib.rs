@@ -49,6 +49,7 @@ pub mod family;
 pub mod gc;
 pub mod http;
 pub mod mtls;
+pub mod oci;
 pub mod region;
 pub mod registry;
 pub mod roots;
@@ -65,9 +66,9 @@ pub use family::{
 };
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{
-    DEFAULT_MAX_CONNECTIONS, HttpRequest, HttpResponse, MtlsHttpResponse, RegistryHttpHandler,
-    RegistryHttpServer, RegistryHttpServerHandle, RegistryMtlsClient, authorize_request,
-    send_mtls_http_request, wake_http_listener,
+    DEFAULT_MAX_CONNECTIONS, HttpRequest, HttpResponse, MAX_OCI_BODY_BYTES, MtlsHttpResponse,
+    RegistryHttpHandler, RegistryHttpServer, RegistryHttpServerHandle, RegistryMtlsClient,
+    authorize_request, send_mtls_http_request, wake_http_listener,
 };
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
@@ -77,6 +78,14 @@ pub use mtls::{
     DEFAULT_VOLUME_TLS_SERVER_NAME, RegistrySvidPemMaterial, build_data_client_tls,
     build_log_client_tls, build_registry_server_tls, build_volume_client_tls,
     load_svid_from_pem_files, parse_client_roles, parse_server_name,
+};
+pub use oci::{
+    DEFAULT_MAX_OCI_BLOB_BYTES, DEFAULT_MAX_OCI_MANIFEST_BYTES, DEFAULT_OCI_SERVICE_NAME,
+    IssuedBearerToken, OCI_API_VERSION_HEADER, OCI_API_VERSION_VALUE, OciAction, OciAuthError,
+    OciBlobRecord, OciDiskCache, OciError, OciErrorCode, OciIngestOutcome, OciManifestRecord,
+    OciPrincipal, OciRegistry, OciRegistryConfig, OciTokenAuthenticator, UploadManager,
+    UploadSessionInfo, WorkspaceTokenAuthenticator, WorkspaceTokenGrant, format_sha256_digest,
+    oci_named_image_name, parse_sha256_digest, validate_repo_name, validate_tag,
 };
 pub use region::{
     RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,

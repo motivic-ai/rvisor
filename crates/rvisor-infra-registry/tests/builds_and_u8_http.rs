@@ -482,6 +482,7 @@ fn builds_and_u8_http_input_hardening() {
             method: method.to_owned(),
             path: path.to_owned(),
             query: query.map(str::to_owned),
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             peer_role: None,
         })
@@ -760,6 +761,7 @@ fn template_empty_min_build_and_zero_manifest_rejected_without_mutation() {
             method: method.to_owned(),
             path: path.to_owned(),
             query: None,
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             peer_role: None,
         })
@@ -847,6 +849,7 @@ fn template_data_blob_manifest_rejected_without_mutation() {
             method: method.to_owned(),
             path: path.to_owned(),
             query: None,
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             peer_role: None,
         })

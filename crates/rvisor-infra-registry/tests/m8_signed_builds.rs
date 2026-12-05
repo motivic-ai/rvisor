@@ -28,6 +28,7 @@ fn req(method: &str, path: &str, query: Option<&str>, body: &str) -> HttpRequest
         method: method.to_owned(),
         path: path.to_owned(),
         query: query.map(str::to_owned),
+        headers: Vec::new(),
         body: body.as_bytes().to_vec(),
         peer_role: None,
     }

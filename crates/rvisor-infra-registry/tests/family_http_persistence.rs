@@ -847,6 +847,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
         method: "GET".into(),
         path: "/v1/families".into(),
         query: None,
+        headers: Vec::new(),
         body: vec![],
         peer_role: None,
     });
@@ -988,6 +989,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
             method: case.method.into(),
             path: case.path.into(),
             query: case.query.map(str::to_owned),
+            headers: Vec::new(),
             body: case.body.to_vec(),
             peer_role: None,
         });
@@ -1009,6 +1011,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
         method: "POST".into(),
         path: "/v1/families/1/snapshots".into(),
         query: None,
+        headers: Vec::new(),
         body: format!("{{\"snapshot_id\":\"{valid_blob}\",\"pinned\":false}}").into_bytes(),
         peer_role: None,
     });
@@ -1021,6 +1024,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
         query: Some(format!(
             "target_blob={valid_blob}&workload_key=fn&tenant_id=1&tenant_id=2"
         )),
+        headers: Vec::new(),
         body: vec![],
         peer_role: None,
     });
@@ -1164,6 +1168,7 @@ fn call(
             method: method.into(),
             path: path.into(),
             query: query.map(str::to_owned),
+            headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             peer_role: None,
         })
@@ -1815,6 +1820,7 @@ fn call_body(
         method: method.into(),
         path: path.into(),
         query: query.map(str::to_owned),
+        headers: Vec::new(),
         body: body.as_bytes().to_vec(),
         peer_role: None,
     });
