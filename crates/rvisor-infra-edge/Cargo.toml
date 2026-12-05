@@ -90,3 +90,7 @@ harness = false
 [[bench]]
 name = "router_sni_bench"
 harness = false
+
+[[bench]]
+name = "auto_resume_wake_bench"
+harness = false

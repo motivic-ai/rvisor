@@ -554,3 +554,71 @@ What the numbers say:
 Decided from it: nothing new. The per-sender subkey was chosen on #2219 before it was
 measured; this is its cost, recorded as that decision asked. Sender and receiver keep the
 subkey, so a frame from a sender with a live window does not pay the derivation.
+
+
+---
+
+## Wave 3A D3b (#2891): `auto_resume` Wake Latency — Immediate Pushed Activation vs 1,000 ms `tunnel_watcher` Polling Baseline
+
+### Environment & Reproduction
+
+- **Commit**: `a8183106f`
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench auto_resume_wake_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (32 vCPUs), 78 GiB RAM
+- **Repetitions**: 3 consecutive trials inside the same invocation (30 wake cycles/trial for pushed & inline activation; 3 wake cycles/trial for the 1,000 ms `tunnel_watcher` lag baseline)
+
+### Summary (3 Trials, Median + Min–Max Spread)
+
+End-to-end held HTTP request -> `ServiceRouter` -> `ApiReplicaWakeup` (scoped `rvrt_*` router token) -> ready-member activation -> `200 OK` response from resumed sandbox backend over loopback:
+
+| Activation Mode | Median p50 | Min–Max p50 Spread | Median p99 | Min–Max p99 Spread | Speedup vs 1,000 ms Poll |
+|---|---:|---|---:|---|---:|
+| `inline_resume` (`ready_member` on `/resume` response) | **1.342 ms** | `1.340–1.363 ms` | **1.616 ms** | `1.521–2.166 ms` | **747.7x** |
+| `pushed_activate` (`POST /internal/v1/ingress/activate`) | **1.493 ms** | `1.491–1.503 ms` | **1.761 ms** | `1.710–1.803 ms` | **672.1x** |
+| `polling_1000ms` (`tunnel_watcher` 1,000 ms lag baseline) | **1,003.431 ms** | `1,003.022–1,003.531 ms` | **1,003.882 ms** | `1,003.787–1,003.899 ms` | `1.0x` |
+
+### Decision Guided by These Numbers
+
+1. **Eliminate the 1,000 ms `tunnel_watcher` lag with immediate ready-member activation:** Accepting pushed ready-member activations on `POST /internal/v1/ingress/activate` (`MemberPushReceiver` -> `ApiIngressDirectory::activate_ready_member` -> immediate `ScaleFromZeroCoordinator::notify_replica_ready`) cuts edge wake overhead from **1,003.431 ms** down to **1.493 ms p50** (**672.1x faster**, with tight `0.012 ms` spread).
+2. **Opportunistically parse inline `ready_member` on `/resume` responses:** When the control plane already knows the resumed endpoint (e.g., race with an already-live sandbox), inline activation completes in **1.342 ms p50** (**747.7x faster**) with zero extra HTTP round-trips or version-watcher polls.
+3. **Keep `DirectoryVersionWatcher` as fallback:** If a push is missed or unconfigured, the existing long-poll watcher still converges cleanly without stalling held requests.
+
+### What Was Not Measured Here
+
+- Sandbox checkpoint restore / VM resume time inside the worker/warden (this benchmark isolates the edge wake-and-activation path once the sandbox backend is listening).
+- Cross-AZ network RTT between edge, control plane, and worker, and arm64 Linux hardware.
+
+### Raw Output
+
+```text
+=== rvisor-infra-edge auto_resume wake latency benchmark (#2891 D3b) ===
+trials=3 fast_cycles=30 poll_cycles=3 tunnel_watcher_lag=1000ms
+
+mode: pushed_activate (POST /internal/v1/ingress/activate)
+  trial 1: p50=1.491 ms  p99=1.803 ms  min=1.320 ms  max=1.803 ms  (n=30)
+  trial 2: p50=1.493 ms  p99=1.761 ms  min=1.392 ms  max=1.761 ms  (n=30)
+  trial 3: p50=1.503 ms  p99=1.710 ms  min=1.354 ms  max=1.710 ms  (n=30)
+  => median p50=1.493 ms (spread 1.491..1.503 ms) | median p99=1.761 ms (spread 1.710..1.803 ms)
+
+mode: inline_resume   (ready_member on /resume 202)
+  trial 1: p50=1.363 ms  p99=1.521 ms  min=1.104 ms  max=1.521 ms  (n=30)
+  trial 2: p50=1.342 ms  p99=1.616 ms  min=1.197 ms  max=1.616 ms  (n=30)
+  trial 3: p50=1.340 ms  p99=2.166 ms  min=1.174 ms  max=2.166 ms  (n=30)
+  => median p50=1.342 ms (spread 1.340..1.363 ms) | median p99=1.616 ms (spread 1.521..2.166 ms)
+
+mode: polling_1000ms  (tunnel_watcher 1000ms lag baseline)
+  trial 1: p50=1003.531 ms  p99=1003.787 ms  min=1003.150 ms  max=1003.787 ms  (n=3)
+  trial 2: p50=1003.431 ms  p99=1003.899 ms  min=1002.757 ms  max=1003.899 ms  (n=3)
+  trial 3: p50=1003.022 ms  p99=1003.882 ms  min=1003.006 ms  max=1003.882 ms  (n=3)
+  => median p50=1003.431 ms (spread 1003.022..1003.531 ms) | median p99=1003.882 ms (spread 1003.787..1003.899 ms)
+
+=== Summary ===
+pushed_activate vs polling_1000ms: 672.1x faster (1.493 ms vs 1003.431 ms)
+inline_resume   vs polling_1000ms: 747.7x faster (1.342 ms vs 1003.431 ms)
+```

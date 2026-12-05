@@ -22,7 +22,8 @@ use hyper_util::rt::TokioIo;
 use rvisor_common::hex::encode_lower;
 use rvisor_infra_edge::api_client::{
     ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiReplicaWakeup,
-    SERVICE_TOKEN_HASH_SCHEME, ServiceAuthFeed, ServiceAuthFeedConfig, sandbox_resume_path,
+    INGRESS_ACTIVATE_PATH, MemberPushReceiver, MemberPushReceiverConfig, SERVICE_TOKEN_HASH_SCHEME,
+    ServiceAuthFeed, ServiceAuthFeedConfig, sandbox_resume_path,
 };
 use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
@@ -193,6 +194,7 @@ impl StubBackend {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ResumeMode {
     Accept202,
+    Accept202InlineReady,
     AlreadyLive409,
     NotResumable409,
 }
@@ -210,7 +212,10 @@ struct MockApiState {
     running: AtomicBool,
     resume_mode: Mutex<ResumeMode>,
     version_tx: watch::Sender<u64>,
-    resume_calls: Mutex<Vec<(String, String)>>,
+    resume_calls: Mutex<Vec<(String, String, Option<String>)>>,
+    lookup_calls: AtomicUsize,
+    version_calls: AtomicUsize,
+    version_responses: AtomicUsize,
     wakeup_calls: AtomicUsize,
 }
 
@@ -269,6 +274,9 @@ impl MockAutoResumeApi {
             resume_mode: Mutex::new(resume_mode),
             version_tx,
             resume_calls: Mutex::new(Vec::new()),
+            lookup_calls: AtomicUsize::new(0),
+            version_calls: AtomicUsize::new(0),
+            version_responses: AtomicUsize::new(0),
             wakeup_calls: AtomicUsize::new(0),
         });
 
@@ -298,6 +306,11 @@ impl MockAutoResumeApi {
                             let method = req.method().as_str().to_owned();
                             let path = req.uri().path().to_owned();
                             let query = req.uri().query().unwrap_or("").to_owned();
+                            let auth_header = req
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
                             let path_and_query = req
                                 .uri()
                                 .path_and_query()
@@ -310,6 +323,7 @@ impl MockAutoResumeApi {
                                 .unwrap_or_default();
 
                             if method == "GET" && path == "/internal/v1/ingress/lookup" {
+                                st.lookup_calls.fetch_add(1, Ordering::AcqRel);
                                 let ver = st.current_version();
                                 let replicas = if st.running.load(Ordering::Acquire) {
                                     format!(
@@ -343,6 +357,7 @@ impl MockAutoResumeApi {
                             }
 
                             if method == "GET" && path == "/internal/v1/ingress/version" {
+                                st.version_calls.fetch_add(1, Ordering::AcqRel);
                                 let after = parse_query_u64(&query, "after").unwrap_or(0);
                                 let timeout_ms = parse_query_u64(&query, "timeout_ms")
                                     .unwrap_or(1_000)
@@ -369,6 +384,7 @@ impl MockAutoResumeApi {
                                     }
                                 }
                                 let ver = st.current_version();
+                                st.version_responses.fetch_add(1, Ordering::AcqRel);
                                 let json = format!(
                                     r#"{{"directory_epoch":"{TEST_EPOCH_HEX}","directory_version":{ver}}}"#
                                 );
@@ -379,10 +395,11 @@ impl MockAutoResumeApi {
                                 && path == format!("/internal/v1/sandboxes/{}/resume", st.job_id)
                             {
                                 let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-                                st.resume_calls
-                                    .lock()
-                                    .unwrap()
-                                    .push((path_and_query, body_str));
+                                st.resume_calls.lock().unwrap().push((
+                                    path_and_query,
+                                    body_str,
+                                    auth_header,
+                                ));
                                 let ver = st.current_version();
                                 let mode = *st.resume_mode.lock().unwrap();
                                 let (status, json) = match mode {
@@ -392,6 +409,19 @@ impl MockAutoResumeApi {
                                             r#"{{"state":"starting","directory_epoch":"{TEST_EPOCH_HEX}","directory_version":{ver}}}"#
                                         ),
                                     ),
+                                    ResumeMode::Accept202InlineReady => {
+                                        let next_ver = ver + 1;
+                                        (
+                                            StatusCode::ACCEPTED,
+                                            format!(
+                                                r#"{{"state":"running","directory_epoch":"{TEST_EPOCH_HEX}","directory_version":{next_ver},"ready_member":{{"service_id":"{}","job_id":"{}","endpoint":"{}","tenant_id":{}}}}}"#,
+                                                st.service_id,
+                                                st.job_id,
+                                                st.backend_addr,
+                                                st.tenant_id
+                                            ),
+                                        )
+                                    }
                                     ResumeMode::AlreadyLive409 => (
                                         StatusCode::CONFLICT,
                                         format!(
@@ -440,12 +470,24 @@ impl MockAutoResumeApi {
         })
     }
 
-    fn resume_calls(&self) -> Vec<(String, String)> {
+    fn resume_calls(&self) -> Vec<(String, String, Option<String>)> {
         self.state.resume_calls.lock().unwrap().clone()
     }
 
     fn resume_count(&self) -> usize {
         self.state.resume_calls.lock().unwrap().len()
+    }
+
+    fn lookup_calls(&self) -> usize {
+        self.state.lookup_calls.load(Ordering::Acquire)
+    }
+
+    fn version_calls(&self) -> usize {
+        self.state.version_calls.load(Ordering::Acquire)
+    }
+
+    fn version_responses(&self) -> usize {
+        self.state.version_responses.load(Ordering::Acquire)
     }
 
     fn wakeup_calls(&self) -> usize {
@@ -479,11 +521,13 @@ fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
 struct AutoResumeHarness {
     api: MockAutoResumeApi,
     backend: StubBackend,
+    dir: Arc<ApiIngressDirectory>,
     wakeup: Arc<ApiReplicaWakeup>,
     coord: Arc<ScaleFromZeroCoordinator>,
     _auth_feed: ServiceAuthFeed,
     router: ServiceRouter,
     host: String,
+    service_id: String,
     job_id: JobId,
 }
 
@@ -493,6 +537,16 @@ impl AutoResumeHarness {
         job_seq: u64,
         hold_timeout_ms: u64,
         resume_mode: ResumeMode,
+    ) -> Self {
+        Self::start_with_router_token(label, job_seq, hold_timeout_ms, resume_mode, None).await
+    }
+
+    async fn start_with_router_token(
+        label: &str,
+        job_seq: u64,
+        hold_timeout_ms: u64,
+        resume_mode: ResumeMode,
+        router_token: Option<&str>,
     ) -> Self {
         let host = format!("{label}.apps.rvisor.test");
         let service_id = format!("tunnel-{label}");
@@ -511,7 +565,10 @@ impl AutoResumeHarness {
         .await
         .expect("spawn mock api");
 
-        let api_cfg = ApiClientConfig::new(api.addr);
+        let mut api_cfg = ApiClientConfig::new(api.addr);
+        if let Some(tok) = router_token {
+            api_cfg = api_cfg.with_bearer_token(tok);
+        }
         let dir = Arc::new(ApiIngressDirectory::new(
             ApiIngressDirectoryConfig::new(api_cfg.clone()).with_ttls(LOOKUP_TTL, LOOKUP_TTL),
         ));
@@ -553,7 +610,7 @@ impl AutoResumeHarness {
 
         let router = ServiceRouter::start(
             ServiceRouterConfig {
-                service_id,
+                service_id: service_id.clone(),
                 tenant_id: TENANT_ID,
                 worker_threads: 2,
                 auth: auth_feed.auth_config(),
@@ -568,11 +625,13 @@ impl AutoResumeHarness {
         Self {
             api,
             backend,
+            dir,
             wakeup,
             coord,
             _auth_feed: auth_feed,
             router,
             host,
+            service_id,
             job_id,
         }
     }
@@ -690,7 +749,10 @@ fn burst_of_16_requests_coalesces_to_single_resume_and_strips_auth() {
         let calls = h.api.resume_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, sandbox_resume_path(h.job_id));
-        assert_eq!(calls[0].1, r#"{"wait":false}"#);
+        assert_eq!(
+            calls[0].1,
+            format!(r#"{{"service_id":"{}","wait":false}}"#, h.service_id)
+        );
 
         // Transition sandbox to running and bump directory version.
         h.api.set_running(true);
@@ -892,6 +954,199 @@ fn second_pause_and_wake_cycle_triggers_fresh_resume_and_serves_websocket() {
         assert_hold_invariant(&sig);
         assert_eq!(sig.held_total, 2);
         assert_eq!(sig.held_served, 2);
+
+        h.shutdown().await;
+    });
+}
+
+async fn send_push_h1(addr: SocketAddr, bearer: Option<&str>, body: String) -> (StatusCode, Bytes) {
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect push receiver");
+    let _ = stream.set_nodelay(true);
+    let (mut sender, conn) = h1_client::handshake(TokioIo::new(stream))
+        .await
+        .expect("push h1 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender.ready().await.expect("push sender ready");
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(INGRESS_ACTIVATE_PATH)
+        .header(header::HOST, "127.0.0.1")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = builder.body(Full::new(Bytes::from(body))).unwrap();
+    let resp = sender.send_request(req).await.expect("send push request");
+    let status = resp.status();
+    let resp_body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read push body")
+        .to_bytes();
+    drop(sender);
+    conn_task.abort();
+    (status, resp_body)
+}
+
+#[test]
+fn scoped_router_token_and_pushed_activation_wake_held_request_without_version_poll() {
+    run_async(async {
+        const SCOPED_ROUTER_TOKEN: &str = "rvrt_scoped_edge_token_abc123";
+        const PUSH_TOKEN: &str = "rvrt_push_activate_secret_xyz789";
+
+        let h = AutoResumeHarness::start_with_router_token(
+            "pushwake",
+            21,
+            10_000,
+            ResumeMode::Accept202,
+            Some(SCOPED_ROUTER_TOKEN),
+        )
+        .await;
+
+        let mut receiver = MemberPushReceiver::start(
+            MemberPushReceiverConfig::new("127.0.0.1:0".parse().unwrap())
+                .with_bearer_token(PUSH_TOKEN),
+            Arc::clone(&h.dir),
+        )
+        .expect("start MemberPushReceiver");
+        let push_addr = receiver.local_addr();
+
+        let router_addr = h.router.local_addr();
+        let host = h.host.clone();
+        let req_task = tokio::spawn(async move {
+            send_h1(router_addr, &host, "/push-wake", Some(VALID_TOKEN)).await
+        });
+
+        wait_until(
+            || h.coord.hold_stats().global_held_conns == 1 && h.api.resume_count() == 1,
+            "held request and scoped resume POST",
+        )
+        .await;
+
+        // Verify scoped router token + service_id were sent on /resume.
+        let calls = h.api.resume_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, sandbox_resume_path(h.job_id));
+        assert_eq!(
+            calls[0].1,
+            format!(r#"{{"service_id":"{}","wait":false}}"#, h.service_id)
+        );
+        assert_eq!(
+            calls[0].2.as_deref(),
+            Some("Bearer rvrt_scoped_edge_token_abc123")
+        );
+
+        // Unauthorized (401) and mismatched job_id (403) pushes fail closed and do not wake.
+        let bad_body = format!(
+            r#"{{"service_id":"{}","job_id":"{}","endpoint":"{}","tenant_id":{}}}"#,
+            h.service_id, h.job_id, h.backend.addr, TENANT_ID
+        );
+        let (st_unauth, _) = send_push_h1(push_addr, Some("rvrt_wrong"), bad_body).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        let wrong_job = JobId::new(1, 9999);
+        let wrong_job_body = format!(
+            r#"{{"service_id":"{}","job_id":"{}","endpoint":"{}","tenant_id":{}}}"#,
+            h.service_id, wrong_job, h.backend.addr, TENANT_ID
+        );
+        let (st_job, _) = send_push_h1(push_addr, Some(PUSH_TOKEN), wrong_job_body).await;
+        assert_eq!(st_job, StatusCode::FORBIDDEN);
+        assert_eq!(
+            h.coord.hold_stats().global_held_conns,
+            1,
+            "rejected pushes must not wake held request"
+        );
+        assert_eq!(h.backend.hits.load(Ordering::Acquire), 0);
+
+        // Authenticated push activates immediately (< 100 ms) with zero completed /version polls.
+        let t_push = Instant::now();
+        let ok_body = format!(
+            r#"{{"service_id":"{}","job_id":"{}","endpoint":"{}","tenant_id":{},"directory_epoch":"{TEST_EPOCH_HEX}","directory_version":2}}"#,
+            h.service_id, h.job_id, h.backend.addr, TENANT_ID
+        );
+        let (st_ok, resp_body) = send_push_h1(push_addr, Some(PUSH_TOKEN), ok_body).await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert!(
+            std::str::from_utf8(&resp_body)
+                .unwrap()
+                .contains(r#""activated":true"#)
+        );
+
+        let (status, _, body) = req_task.await.unwrap();
+        let wake_elapsed = t_push.elapsed();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"resumed-ok");
+        assert!(
+            wake_elapsed < Duration::from_millis(100),
+            "pushed activation should wake held request in < 100ms, got {wake_elapsed:?}"
+        );
+        assert_eq!(
+            h.api.version_responses(),
+            0,
+            "pushed activation must wake held request without waiting for GET /internal/v1/ingress/version"
+        );
+        assert!(
+            !h.wakeup.watcher().is_watching(&h.service_id),
+            "pushed activation must remove service_id from DirectoryVersionWatcher"
+        );
+
+        let sig = wait_router_idle(&h.router, &h.coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 1);
+        assert_eq!(sig.held_served, 1);
+
+        receiver.shutdown();
+        h.shutdown().await;
+    });
+}
+
+#[test]
+fn inline_ready_member_on_resume_response_wakes_immediately_with_zero_version_polls() {
+    run_async(async {
+        const SCOPED_ROUTER_TOKEN: &str = "rvrt_inline_router_token_456";
+
+        let h = AutoResumeHarness::start_with_router_token(
+            "inlinewake",
+            22,
+            10_000,
+            ResumeMode::Accept202InlineReady,
+            Some(SCOPED_ROUTER_TOKEN),
+        )
+        .await;
+        let router_addr = h.router.local_addr();
+
+        let t0 = Instant::now();
+        let (status, _, body) = send_h1(router_addr, &h.host, "/inline", Some(VALID_TOKEN)).await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"resumed-ok");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "inline ready-member resume should complete rapidly, elapsed={elapsed:?}"
+        );
+        assert_eq!(h.api.resume_count(), 1);
+        assert_eq!(
+            h.api.lookup_calls(),
+            1,
+            "inline ready-member should require only the initial lookup and zero refresh lookups"
+        );
+        assert_eq!(
+            h.api.version_calls(),
+            0,
+            "inline ready-member must never start a GET /internal/v1/ingress/version poll"
+        );
+        assert!(!h.wakeup.watcher().is_watching(&h.service_id));
+
+        let sig = wait_router_idle(&h.router, &h.coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 1);
+        assert_eq!(sig.held_served, 1);
 
         h.shutdown().await;
     });

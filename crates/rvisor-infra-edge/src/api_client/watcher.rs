@@ -12,7 +12,8 @@ use crate::proxy_tier::{
 };
 
 use super::auto_resume::{
-    build_sandbox_resume_body, parse_sandbox_resume_response, sandbox_resume_path,
+    ReadyMemberActivation, build_sandbox_resume_body, parse_sandbox_resume_response,
+    sandbox_resume_path,
 };
 
 use super::codec::json;
@@ -655,6 +656,25 @@ fn service_has_ready_replica(directory: &ApiIngressDirectory, service_id: &str) 
         .is_some_and(|pool| pool.eligible_replica_count() > 0)
 }
 
+fn unwatch_service(shared: &WatcherShared, service_id: &str) {
+    let stream_to_abort = {
+        let mut st = shared.state.lock().unwrap();
+        if st.watched.remove(service_id).is_none() {
+            return;
+        }
+        st.clear_retry_if_idle();
+        shared.cv.notify_all();
+        if st.watched.is_empty() && st.active_poll.is_some() {
+            st.request_poll_restart()
+        } else {
+            None
+        }
+    };
+    if let Some(stream) = stream_to_abort {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}
+
 pub(crate) fn duration_to_ms_ceil(d: Duration) -> u64 {
     if d.is_zero() {
         0
@@ -756,13 +776,21 @@ impl ApiReplicaWakeup {
         lock
     }
 
+    fn auth_token(&self) -> Option<&str> {
+        self.config
+            .bearer_token
+            .as_deref()
+            .or(self.config.signer_token.as_deref())
+    }
+
     pub fn watcher(&self) -> &Arc<DirectoryVersionWatcher> {
         &self.watcher
     }
 
-    /// Wire the watcher's refresh callback to notify `coordinator` whenever a refreshed service
-    /// has a ready replica. Holds a weak reference to avoid a coordinator -> wakeup -> watcher
-    /// reference cycle.
+    /// Wire both the watcher's refresh callback and the directory's ready-member activation
+    /// listener to notify `coordinator` whenever a service gains a ready replica (either via
+    /// version long-poll refresh, inline `/resume` activation, or pushed `/ingress/activate`).
+    /// Holds weak references to avoid a coordinator -> wakeup -> watcher/directory reference cycle.
     pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
         let weak = Arc::downgrade(&coordinator);
         let dir = Arc::clone(&self.directory);
@@ -773,6 +801,18 @@ impl ApiReplicaWakeup {
                 coord.notify_replica_ready(service_id);
             }
         }));
+
+        let weak_coord = Arc::downgrade(&coordinator);
+        let weak_watcher = Arc::downgrade(&self.watcher.shared);
+        self.directory
+            .register_activation_listener(Arc::new(move |service_id| {
+                if let Some(watcher) = weak_watcher.upgrade() {
+                    unwatch_service(&watcher, service_id);
+                }
+                if let Some(coord) = weak_coord.upgrade() {
+                    coord.notify_replica_ready(service_id);
+                }
+            }));
     }
 
     /// Post a non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`) for `service_id`
@@ -797,26 +837,46 @@ impl ApiReplicaWakeup {
             "POST",
             INGRESS_WAKEUP_PATH,
             Some(body.as_bytes()),
-            self.config.bearer_token.as_deref(),
+            self.auth_token(),
             self.config.io_timeout,
         )?;
 
         parse_wakeup_response(&resp, &self.directory)
     }
 
-    /// Post a non-blocking `POST /v1/sandboxes/{job_id}/resume?wait=false` (`{"wait":false}`)
-    /// to wake a paused sandbox backing an `auto_resume` job tunnel.
-    pub fn resume_sandbox(&self, job_id: JobId) -> Result<(), ApiClientError> {
+    /// Post a non-blocking `POST /internal/v1/sandboxes/{job_id}/resume?wait=false` to wake a
+    /// paused sandbox backing an `auto_resume` job tunnel.
+    ///
+    /// When `service_id` is `Some`, includes `"service_id"` in the JSON request body so
+    /// `rvisor-infra-api` can validate a scoped router token (`rvrt_*`) against
+    /// `(tenant_id, service_id)`. If the response carries an inline [`ReadyMemberActivation`],
+    /// immediately applies it to the paired [`ApiIngressDirectory`].
+    pub fn resume_sandbox_for_service(
+        &self,
+        job_id: JobId,
+        service_id: Option<&str>,
+    ) -> Result<Option<ReadyMemberActivation>, ApiClientError> {
         let path = sandbox_resume_path(job_id);
-        let body = build_sandbox_resume_body();
+        let body = build_sandbox_resume_body(service_id);
         let resp = self.client.request(
             "POST",
             &path,
             Some(body.as_bytes()),
-            self.config.bearer_token.as_deref(),
+            self.auth_token(),
             self.config.io_timeout,
         )?;
-        parse_sandbox_resume_response(&resp, &self.directory)
+        let activation =
+            parse_sandbox_resume_response(&resp, &self.directory, service_id, Some(job_id))?;
+        if let Some(ref act) = activation {
+            let _ = self.directory.activate_ready_member(act.clone());
+        }
+        Ok(activation)
+    }
+
+    /// Post a non-blocking `POST /internal/v1/sandboxes/{job_id}/resume?wait=false`
+    /// (`{"wait":false}`) to wake a paused sandbox backing an `auto_resume` job tunnel.
+    pub fn resume_sandbox(&self, job_id: JobId) -> Result<(), ApiClientError> {
+        self.resume_sandbox_for_service(job_id, None).map(|_| ())
     }
 }
 
@@ -833,8 +893,12 @@ impl ReplicaWakeup for ApiReplicaWakeup {
                     self.watcher.watch(service_id, Instant::now() + demand.wait);
                     return Ok(());
                 }
-                self.resume_sandbox(target.job_id)
+                let _ = self
+                    .resume_sandbox_for_service(target.job_id, Some(service_id))
                     .map_err(|e| WakeupError(e.to_string()))?;
+                if service_has_ready_replica(&self.directory, service_id) {
+                    return Ok(());
+                }
                 self.watcher.watch(service_id, Instant::now() + demand.wait);
             }
             self.watcher.refresh_service(service_id);
