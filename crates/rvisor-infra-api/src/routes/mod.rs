@@ -205,6 +205,14 @@ pub(crate) struct ApiState {
     /// Deduplication set of jobs currently awaiting `Ready` for an immediate tunnel push.
     pub(crate) resume_ready_in_flight:
         std::sync::Mutex<std::collections::HashSet<rvisor_protocol::JobId>>,
+    /// Optional unified `api`-role `ControlStore` over `rvisor-infra-data` (`rvisor.control`).
+    pub(crate) control_store: Option<crate::control_store::ControlStore>,
+    /// Bounded outbox -> Parquet history segments + bounded `Dict(capacity, ttl_ms)` hot cache.
+    pub(crate) history: crate::control_store::HistoryStore,
+    /// Singleton lease gate electing the active `idle_pause` sweeper across API fronts.
+    pub(crate) idle_pause_lease: std::sync::Arc<crate::control_store::SingletonLeaseGate>,
+    /// Singleton lease gate electing the active `tunnel_watcher` across API fronts.
+    pub(crate) tunnel_watcher_lease: std::sync::Arc<crate::control_store::SingletonLeaseGate>,
 }
 
 impl ApiState {
@@ -283,6 +291,17 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/billing" || req.path.starts_with("/v1/billing/") {
         return crate::billing::dispatch_billing(req, auth, state);
+    }
+
+    if req.path == "/v1/usage" {
+        return crate::control_store::handlers::handle_get_usage(req, auth, state);
+    }
+
+    if let Some(job_id) = req.path.strip_prefix("/v1/history/jobs/")
+        && !job_id.is_empty()
+        && !job_id.contains('/')
+    {
+        return crate::control_store::handlers::handle_get_exited_job(job_id, req, auth, state);
     }
 
     if req.path == "/v1/image-builds" || req.path.starts_with("/v1/image-builds/") {

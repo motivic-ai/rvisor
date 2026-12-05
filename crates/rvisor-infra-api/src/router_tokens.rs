@@ -269,15 +269,23 @@ impl RouterTokenStore {
 
     /// Revoke one router token by `(service_id, token_id)`. Returns `true` if it existed.
     pub fn revoke(&self, service_id: &str, token_id: &str) -> bool {
+        self.revoke_returning_meta(service_id, token_id).is_some()
+    }
+
+    /// Revoke one router token by `(service_id, token_id)`, returning its metadata if it existed.
+    pub(crate) fn revoke_returning_meta(
+        &self,
+        service_id: &str,
+        token_id: &str,
+    ) -> Option<RouterTokenMetadata> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let matches_service = guard
+        let meta = guard
             .tokens
             .get(token_id)
-            .is_some_and(|t| t.metadata.service_id == service_id);
-        if !matches_service {
-            return false;
-        }
-        guard.remove(token_id)
+            .filter(|t| t.metadata.service_id == service_id)
+            .map(|t| t.metadata.clone())?;
+        guard.remove(token_id);
+        Some(meta)
     }
 
     /// Revoke all router tokens bound to `(tenant_id, service_id)`. Returns count revoked.
@@ -587,7 +595,10 @@ fn handle_revoke_router_token(service_id: &str, token_id: &str, state: &ApiState
             &format!("service `{service_id}` is owned by a sandbox tunnel"),
         );
     }
-    if !state.router_tokens.revoke(service_id, token_id) {
+    let Some(meta) = state
+        .router_tokens
+        .revoke_returning_meta(service_id, token_id)
+    else {
         return HttpResponse::error(
             true,
             404,
@@ -595,6 +606,14 @@ fn handle_revoke_router_token(service_id: &str, token_id: &str, state: &ApiState
             "not_found",
             &format!("router token `{token_id}` not found for service `{service_id}`"),
         );
+    };
+    if let Some(ref cs) = state.control_store {
+        let _ = cs.publish_revocation(&crate::control_store::RevocationEvent::RouterToken {
+            project_id: meta.tenant_id,
+            service_id: meta.service_id,
+            token_id: meta.token_id,
+            revoked_at_unix_ms: state.now_unix_ms(),
+        });
     }
     deleted_response(token_id)
 }

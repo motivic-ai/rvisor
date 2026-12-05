@@ -99,7 +99,11 @@ pub(crate) fn spawn_tunnel_watcher(
                 }
                 drop(guard);
 
-                reconcile_tunnels_once(&state, budget, &mut pending);
+                if state.tunnel_watcher_lease.is_leader() {
+                    reconcile_tunnels_once(&state, budget, &mut pending);
+                } else {
+                    pending.clear();
+                }
             }
         })
 }

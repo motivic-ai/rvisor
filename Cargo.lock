@@ -1161,6 +1161,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "ring",
+ "rustls",
  "rvisor-blob",
  "rvisor-common",
  "rvisor-image",
@@ -1170,6 +1171,7 @@ dependencies = [
  "rvisor-infra-registry",
  "rvisor-infra-scheduler",
  "rvisor-infra-svid",
+ "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
  "signal-hook",

@@ -608,6 +608,14 @@ pub(super) fn make_test_api_state_with_backend(
         bucket_mounts: crate::bucket_mounts::BucketMountRegistry::new(),
         self_weak: std::sync::OnceLock::new(),
         resume_ready_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        control_store: None,
+        history: crate::control_store::HistoryStore::in_memory(),
+        idle_pause_lease: Arc::new(crate::control_store::SingletonLeaseGate::always_leader(
+            crate::control_store::CONTROL_LEASE_IDLE_PAUSE,
+        )),
+        tunnel_watcher_lease: Arc::new(crate::control_store::SingletonLeaseGate::always_leader(
+            crate::control_store::CONTROL_LEASE_TUNNEL_WATCHER,
+        )),
     })
 }
 

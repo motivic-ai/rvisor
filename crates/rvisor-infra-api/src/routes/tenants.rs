@@ -135,6 +135,22 @@ pub(crate) fn dispatch_tenants(
                 "cannot access another tenant's resources",
             );
         }
+        if let Some(key_id) = action.strip_prefix("keys/")
+            && !key_id.is_empty()
+            && !key_id.contains('/')
+        {
+            return match req.method.as_str() {
+                "DELETE" => {
+                    if let Err(resp) =
+                        require_admin(auth, true, "only admin can revoke tenant API keys")
+                    {
+                        return resp;
+                    }
+                    handle_revoke_tenant_key(tenant_id, key_id, state)
+                }
+                _ => HttpResponse::method_not_allowed(true, "DELETE", "use DELETE"),
+            };
+        }
         return match action {
             "keys" => match req.method.as_str() {
                 "POST" => {
@@ -418,6 +434,30 @@ fn handle_create_tenant_key(
             );
             HttpResponse::json(201, "Created", &JsonValue::Object(obj))
         }
+        Err(err) => map_tenancy_error(&err),
+    }
+}
+
+fn handle_revoke_tenant_key(tenant_id: TenantId, key_id: &str, state: &ApiState) -> HttpResponse {
+    match state.tenants.revoke_api_key(tenant_id, key_id) {
+        Ok(true) => {
+            if let Some(ref cs) = state.control_store {
+                let _ =
+                    cs.publish_revocation(&crate::control_store::RevocationEvent::TenantApiKey {
+                        project_id: tenant_id,
+                        key_id: key_id.to_owned(),
+                        revoked_at_unix_ms: state.now_unix_ms(),
+                    });
+            }
+            super::deleted_response(key_id)
+        }
+        Ok(false) => HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("API key `{key_id}` not found for tenant {tenant_id}"),
+        ),
         Err(err) => map_tenancy_error(&err),
     }
 }

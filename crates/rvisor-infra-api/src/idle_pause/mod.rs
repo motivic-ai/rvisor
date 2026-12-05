@@ -89,8 +89,10 @@ pub(crate) fn spawn_idle_pause_sweeper(
                 }
                 drop(guard);
 
-                let now_ms = state.now_unix_ms();
-                let _ = sweep_idle_pauses_once(&state, now_ms);
+                if state.idle_pause_lease.is_leader() {
+                    let now_ms = state.now_unix_ms();
+                    let _ = sweep_idle_pauses_once(&state, now_ms);
+                }
             }
         })
 }

@@ -307,6 +307,21 @@ impl TenantRegistry {
         Ok(false)
     }
 
+    /// Enable or disable an existing tenant record in place.
+    pub fn set_tenant_enabled(
+        &self,
+        tenant_id: TenantId,
+        enabled: bool,
+    ) -> Result<bool, TenancyError> {
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = guard.tenants.get_mut(&tenant_id) else {
+            return Err(TenancyError::TenantNotFound(tenant_id));
+        };
+        let changed = rec.enabled != enabled;
+        rec.enabled = enabled;
+        Ok(changed)
+    }
+
     /// Verify a bearer token against stored salted SHA-256 tenant API keys in constant time.
     ///
     /// Returns `Some(tenant_id)` if the key is valid and not revoked (even if the tenant is

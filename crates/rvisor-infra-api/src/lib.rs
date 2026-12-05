@@ -22,6 +22,7 @@ pub mod billing;
 pub mod bucket_mounts;
 mod console;
 pub mod constraints;
+pub mod control_store;
 pub mod cron;
 mod cursor;
 pub mod data_grants;
@@ -72,6 +73,19 @@ pub use billing::{
     MAX_LEDGER_LIMIT, tenant_account_key,
 };
 pub use bucket_mounts::{ApiCloudBucketMount, BucketMountRegistry, MAX_BUCKET_MOUNTS_PER_SANDBOX};
+pub use control_store::{
+    CONTROL_HISTORY_CATALOG_DICT, CONTROL_HOT_HISTORY_DICT, CONTROL_LEASE_IDLE_PAUSE,
+    CONTROL_LEASE_TUNNEL_WATCHER, CONTROL_NAMESPACE, CONTROL_REVOCATIONS_DICT, ControlStore,
+    ControlStoreConfig, ControlStoreError, DEFAULT_CONTROL_FAILOVER_BUDGET,
+    DEFAULT_CONTROL_RPC_TIMEOUT, DEFAULT_HOT_CACHE_CAPACITY, DEFAULT_HOT_CACHE_TTL_MS,
+    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ENTRIES, DEFAULT_REVOCATION_DICT_CAPACITY,
+    DEFAULT_REVOCATION_DICT_TTL_MS, DEFAULT_REVOCATION_WATCH_WAIT_MS,
+    DEFAULT_SINGLETON_LEASE_TTL_MS, FlushReport, HistoryOutbox, HistoryOutboxConfig, HistoryStore,
+    HistoryStoreConfig, OutboxOverflowPolicy, OutboxStats, ProjectId, REVOCATION_EVENT_MAGIC,
+    REVOCATION_EVENT_VERSION, RevocationCallback, RevocationEvent, RevocationWatcher,
+    RevocationWatcherConfig, SingletonLeaseConfig, SingletonLeaseGate, UsageQuery,
+    UsageQueryResult, decode_revocation_event, encode_revocation_event,
+};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -401,9 +415,23 @@ pub struct ApiConfig {
     /// Optional HMAC-SHA256 key bytes deriving sandbox tunnel tokens (`--tunnel-token-key-file`);
     /// must be at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes when set. Drawn randomly at start if `None`.
     pub tunnel_token_key: Option<Vec<u8>>,
-    /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
-    /// When empty, function pools use the default in-memory backing.
+    /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence,
+    /// unified `ControlStore` (`rvisor.control`), cross-front revocation watching, and singleton
+    /// leases. When empty, uses the default in-memory / single-front mode.
     pub data_addrs: Vec<String>,
+    /// Optional TLS 1.3 mTLS client config presenting an `SvidRoleKind::Api` leaf SVID for
+    /// outbound `ControlStore` connections to `rvisor-infra-data`.
+    pub control_store_mtls: Option<Arc<rustls::ClientConfig>>,
+    /// Lease TTL (ms) for distributed `idle_pause` and `tunnel_watcher` singletons
+    /// (default [`DEFAULT_SINGLETON_LEASE_TTL_MS`], 5,000 ms).
+    pub singleton_lease_ttl_ms: u64,
+    /// Optional hook invoked on every cross-front [`RevocationEvent`] received via `DictChanges`.
+    pub revocation_callback: Option<RevocationCallback>,
+    /// Configuration for the bounded shard outbox, Parquet partition width, and bounded hot cache.
+    pub history_store_config: HistoryStoreConfig,
+    /// Optional [`rvisor_blob::BlobStore`] backing per-project Parquet history segments
+    /// (defaults to an in-memory store when `None`).
+    pub history_blob_store: Option<Arc<dyn rvisor_blob::BlobStore>>,
     /// Hold duration keeping a function revision's desired count at least 1 after an admission.
     pub admission_hold: Duration,
     /// Warm admission validity window (ms) returned when at least one replica is ready.
@@ -501,6 +529,20 @@ impl fmt::Debug for ApiConfig {
                 &self.tunnel_token_key.as_ref().map(|_| "<redacted>"),
             )
             .field("data_addrs", &self.data_addrs)
+            .field(
+                "control_store_mtls",
+                &self.control_store_mtls.as_ref().map(|_| "<mtls-api>"),
+            )
+            .field("singleton_lease_ttl_ms", &self.singleton_lease_ttl_ms)
+            .field(
+                "revocation_callback",
+                &self.revocation_callback.as_ref().map(|_| "<custom>"),
+            )
+            .field("history_store_config", &self.history_store_config)
+            .field(
+                "history_blob_store",
+                &self.history_blob_store.as_ref().map(|_| "<configured>"),
+            )
             .field("admission_hold", &self.admission_hold)
             .field("admission_valid_ms", &self.admission_valid_ms)
             .field("admission_sample_stale", &self.admission_sample_stale)
@@ -563,6 +605,11 @@ impl ApiConfig {
             tunnel_watch_budget: DEFAULT_TUNNEL_WATCH_BUDGET,
             tunnel_token_key: None,
             data_addrs: Vec::new(),
+            control_store_mtls: None,
+            singleton_lease_ttl_ms: DEFAULT_SINGLETON_LEASE_TTL_MS,
+            revocation_callback: None,
+            history_store_config: HistoryStoreConfig::default(),
+            history_blob_store: None,
             admission_hold: ADMISSION_HOLD,
             admission_valid_ms: ADMISSION_VALID,
             admission_sample_stale: ADMISSION_SAMPLE_STALE,
@@ -590,9 +637,41 @@ impl ApiConfig {
         self
     }
 
-    /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
+    /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence
+    /// and the unified `ControlStore` (`rvisor.control`).
     pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
         self.data_addrs = addrs;
+        self
+    }
+
+    /// Attach an `SvidRoleKind::Api` mTLS `ClientConfig` for outbound `ControlStore` connections
+    /// to `rvisor-infra-data`.
+    pub fn with_control_store_mtls(mut self, tls_config: Arc<rustls::ClientConfig>) -> Self {
+        self.control_store_mtls = Some(tls_config);
+        self
+    }
+
+    /// Override the distributed singleton lease TTL (ms) for `idle_pause` and `tunnel_watcher`.
+    pub fn with_singleton_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.singleton_lease_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Register a callback invoked whenever the `DictChanges` revocation watcher applies an event.
+    pub fn with_revocation_callback(mut self, cb: RevocationCallback) -> Self {
+        self.revocation_callback = Some(cb);
+        self
+    }
+
+    /// Override the bounded outbox / hot cache / Parquet partition configuration for `HistoryStore`.
+    pub fn with_history_store_config(mut self, cfg: HistoryStoreConfig) -> Self {
+        self.history_store_config = cfg;
+        self
+    }
+
+    /// Attach a [`rvisor_blob::BlobStore`] for persisting per-project Parquet history segments.
+    pub fn with_history_blob_store(mut self, store: Arc<dyn rvisor_blob::BlobStore>) -> Self {
+        self.history_blob_store = Some(store);
         self
     }
 
@@ -968,6 +1047,7 @@ pub struct ApiServer {
     tunnel_watch_thread: Option<JoinHandle<()>>,
     idle_pause_wake: Arc<(Mutex<bool>, Condvar)>,
     idle_pause_thread: Option<JoinHandle<()>>,
+    revocation_watcher: Option<RevocationWatcher>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
     rpc_server: Option<rvisor_rpc::RvrpServer>,
     enrollment_server: Option<rvisor_infra_svid::EnrollmentHttpServer>,
@@ -1050,17 +1130,99 @@ impl ApiServer {
             }
         };
 
-        let start_function_poll = !config.data_addrs.is_empty();
-        let functions = if config.data_addrs.is_empty() {
+        let data_addrs = config.data_addrs;
+        let start_function_poll = !data_addrs.is_empty();
+        let functions = if data_addrs.is_empty() {
             Arc::new(FunctionPoolStore::default())
         } else {
-            let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
+            let backing = Arc::new(function_store::DataFunctionBacking::new(data_addrs.clone()));
             match FunctionPoolStore::try_with_backing(backing, None) {
                 Ok(store) => Arc::new(store),
                 Err(msg) => {
                     backend.shutdown();
                     return Err(io::Error::new(ErrorKind::InvalidData, msg));
                 }
+            }
+        };
+
+        let control_store = if data_addrs.is_empty() {
+            None
+        } else {
+            let mut cs_cfg = ControlStoreConfig::new(data_addrs);
+            if let Some(tls_cfg) = config.control_store_mtls {
+                cs_cfg = cs_cfg.with_tls_config(tls_cfg);
+            }
+            match ControlStore::new(cs_cfg) {
+                Ok(cs) => Some(cs),
+                Err(err) => {
+                    functions.shutdown();
+                    backend.shutdown();
+                    return Err(io::Error::new(ErrorKind::InvalidInput, err.to_string()));
+                }
+            }
+        };
+
+        let mut front_id_bytes = [0u8; 8];
+        let _ = tenancy::fill_random_bytes(&mut front_id_bytes);
+        let front_id = tenancy::encode_hex(&front_id_bytes);
+        let (idle_pause_lease, tunnel_watcher_lease) = match control_store.as_ref() {
+            Some(cs) => {
+                let idle_gate = match SingletonLeaseGate::start(
+                    cs.clone(),
+                    SingletonLeaseConfig::new(
+                        CONTROL_LEASE_IDLE_PAUSE,
+                        format!("api-{front_id}-idle-pause"),
+                        config.singleton_lease_ttl_ms,
+                    ),
+                ) {
+                    Ok(g) => Arc::new(g),
+                    Err(err) => {
+                        functions.shutdown();
+                        backend.shutdown();
+                        return Err(err);
+                    }
+                };
+                let tunnel_gate = match SingletonLeaseGate::start(
+                    cs.clone(),
+                    SingletonLeaseConfig::new(
+                        CONTROL_LEASE_TUNNEL_WATCHER,
+                        format!("api-{front_id}-tunnel-watcher"),
+                        config.singleton_lease_ttl_ms,
+                    ),
+                ) {
+                    Ok(g) => Arc::new(g),
+                    Err(err) => {
+                        idle_gate.shutdown();
+                        functions.shutdown();
+                        backend.shutdown();
+                        return Err(err);
+                    }
+                };
+                (idle_gate, tunnel_gate)
+            }
+            None => (
+                Arc::new(SingletonLeaseGate::always_leader(CONTROL_LEASE_IDLE_PAUSE)),
+                Arc::new(SingletonLeaseGate::always_leader(
+                    CONTROL_LEASE_TUNNEL_WATCHER,
+                )),
+            ),
+        };
+
+        let history_blobs: Arc<dyn rvisor_blob::BlobStore> = config
+            .history_blob_store
+            .unwrap_or_else(|| Arc::new(rvisor_blob::MemoryStore::new()));
+        let history = match HistoryStore::new(
+            history_blobs,
+            control_store.clone(),
+            config.history_store_config,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                tunnel_watcher_lease.shutdown();
+                idle_pause_lease.shutdown();
+                functions.shutdown();
+                backend.shutdown();
+                return Err(io::Error::new(ErrorKind::InvalidInput, err.to_string()));
             }
         };
 
@@ -1124,8 +1286,38 @@ impl ApiServer {
             bucket_mounts: bucket_mounts::BucketMountRegistry::new(),
             self_weak: std::sync::OnceLock::new(),
             resume_ready_in_flight: Mutex::new(std::collections::HashSet::new()),
+            control_store: control_store.clone(),
+            history,
+            idle_pause_lease,
+            tunnel_watcher_lease,
         });
         let _ = state.self_weak.set(Arc::downgrade(&state));
+
+        let revocation_watcher = match control_store.as_ref() {
+            Some(cs) => {
+                let wcfg = RevocationWatcherConfig {
+                    on_event: config.revocation_callback,
+                    ..RevocationWatcherConfig::default()
+                };
+                match RevocationWatcher::start(
+                    cs.clone(),
+                    state.tenants.clone(),
+                    state.router_tokens.clone(),
+                    state.service_tokens.clone(),
+                    wcfg,
+                ) {
+                    Ok(w) => Some(w),
+                    Err(err) => {
+                        state.tunnel_watcher_lease.shutdown();
+                        state.idle_pause_lease.shutdown();
+                        state.functions.shutdown();
+                        state.backend.shutdown();
+                        return Err(err);
+                    }
+                }
+            }
+            None => None,
+        };
 
         if start_function_poll {
             state
@@ -1547,6 +1739,7 @@ impl ApiServer {
             tunnel_watch_thread: Some(tunnel_watch_thread),
             idle_pause_wake,
             idle_pause_thread,
+            revocation_watcher,
             active_clients,
             rpc_server,
             enrollment_server,
@@ -1679,6 +1872,51 @@ impl ApiServer {
         self.state.context_upload_slots.active()
     }
 
+    /// Access the unified `rvisor.control` [`ControlStore`], when `--data-addr` is configured.
+    pub fn control_store(&self) -> Option<&ControlStore> {
+        self.state.control_store.as_ref()
+    }
+
+    /// Access the server's bounded outbox + Parquet + hot-cache [`HistoryStore`].
+    pub fn history_store(&self) -> &HistoryStore {
+        &self.state.history
+    }
+
+    /// Returns `true` iff this front currently holds the `idle_pause` singleton lease.
+    pub fn is_idle_pause_leader(&self) -> bool {
+        self.state.idle_pause_lease.is_leader()
+    }
+
+    /// Returns `true` iff this front currently holds the `tunnel_watcher` singleton lease.
+    pub fn is_tunnel_watcher_leader(&self) -> bool {
+        self.state.tunnel_watcher_lease.is_leader()
+    }
+
+    /// Access the `idle_pause` [`SingletonLeaseGate`].
+    pub fn idle_pause_lease(&self) -> &Arc<SingletonLeaseGate> {
+        &self.state.idle_pause_lease
+    }
+
+    /// Access the `tunnel_watcher` [`SingletonLeaseGate`].
+    pub fn tunnel_watcher_lease(&self) -> &Arc<SingletonLeaseGate> {
+        &self.state.tunnel_watcher_lease
+    }
+
+    /// Number of cross-front revocation events applied by the `DictChanges` watcher.
+    pub fn revocation_events_applied(&self) -> u64 {
+        self.revocation_watcher
+            .as_ref()
+            .map_or(0, RevocationWatcher::events_applied)
+    }
+
+    /// Returns `true` once the `DictChanges` revocation watcher has completed initial sync
+    /// (always `true` when running in single-front mode without `--data-addr`).
+    pub fn is_revocation_watcher_ready(&self) -> bool {
+        self.revocation_watcher
+            .as_ref()
+            .is_none_or(RevocationWatcher::is_ready)
+    }
+
     /// Block until the accept loop terminates (used by the standalone CLI binary).
     pub fn wait(&mut self) {
         if let Some(handle) = self.accept_thread.take() {
@@ -1709,6 +1947,11 @@ impl ApiServer {
         if let Some(handle) = self.tunnel_watch_thread.take() {
             let _ = handle.join();
         }
+        if let Some(mut watcher) = self.revocation_watcher.take() {
+            watcher.shutdown();
+        }
+        self.state.idle_pause_lease.shutdown();
+        self.state.tunnel_watcher_lease.shutdown();
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }

@@ -638,6 +638,19 @@ pub(crate) fn dispatch_services(
             if !state.service_tokens.revoke(tenant_id, &scope, id) {
                 return not_found("service token not found");
             }
+            if let Some(ref cs) = state.control_store {
+                let service_id = match &scope {
+                    ServiceTokenScope::Service(svc) => Some(svc.clone()),
+                    ServiceTokenScope::Workspace => None,
+                };
+                let _ =
+                    cs.publish_revocation(&crate::control_store::RevocationEvent::ServiceToken {
+                        project_id: tenant_id,
+                        service_id,
+                        token_id: id.to_owned(),
+                        revoked_at_unix_ms: state.now_unix_ms(),
+                    });
+            }
             deleted_response(id)
         }
         _ => {

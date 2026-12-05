@@ -20,7 +20,7 @@ use std::time::Duration;
 use rvisor_blob::LocalDirStore;
 use rvisor_infra_api::mtls::{ApiMtlsConfig, ApiMtlsConnector};
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiEnrollmentConfig, ApiServer, DEFAULT_APPS_DOMAIN,
+    ApiBackend, ApiConfig, ApiEnrollmentConfig, ApiServer, ControlStoreConfig, DEFAULT_APPS_DOMAIN,
     DEFAULT_BATCH_WINDOW, IngressDirectory, MIN_TUNNEL_TOKEN_KEY_LEN, MembershipApiBridge,
     MembershipApiBridgeConfig, MultiShardConfig, RingIngressRemoteSigner, ShardEndpoint, SpecStore,
     parse_image_alias, probe_remote_log, probe_remote_log_with_mtls,
@@ -147,7 +147,7 @@ fn usage() -> &'static str {
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
        --enable-batch-tier                Accept \"tier\":\"batch\" creates\n\
-       --data-addr <host:port[,...]>      Durable rvisor-infra-data endpoint for function pools (repeatable; comma-separated replicas)\n\
+       --data-addr <host:port[,...]>      Durable rvisor-infra-data endpoint for ControlStore (rvisor.control), function pools, revocations, and singleton leases (repeatable; comma-separated replicas)\n\
        --blob-dir <dir>                   Blob directory for specs composed from a create's image/argv/env/tty (the worker's --blob-dir on one machine)\n\
        --image-alias <name>=<blob id hex> Name a create may give as `image` (repeatable; 66 hex digits; requires --blob-dir)\n\
        -V, --version                      Print version and exit\n\
@@ -447,15 +447,21 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     })))
 }
 
-fn build_spec_store(blob_dir: &Path, image_aliases: &[String]) -> Result<SpecStore, String> {
-    let store = LocalDirStore::open(blob_dir)
-        .map_err(|e| format!("failed to open --blob-dir `{}`: {e}", blob_dir.display()))?;
-    let mut specs = SpecStore::new(Arc::new(store));
+fn build_spec_store(
+    blob_dir: &Path,
+    image_aliases: &[String],
+) -> Result<(SpecStore, Arc<LocalDirStore>), String> {
+    let store = Arc::new(
+        LocalDirStore::open(blob_dir)
+            .map_err(|e| format!("failed to open --blob-dir `{}`: {e}", blob_dir.display()))?,
+    );
+    let blob_store: Arc<dyn rvisor_blob::BlobStore> = store.clone();
+    let mut specs = SpecStore::new(blob_store);
     for raw in image_aliases {
         let (name, image) = parse_image_alias(raw)?;
         specs = specs.with_image_alias(name, image)?;
     }
-    Ok(specs)
+    Ok((specs, store))
 }
 
 fn parse_shard_spec(spec: &str) -> Result<ShardEndpoint, String> {
@@ -1034,7 +1040,9 @@ fn main() {
         .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
     if let Some(ref blob_dir) = cli.blob_dir {
         match build_spec_store(blob_dir, &cli.image_aliases) {
-            Ok(specs) => config = config.with_spec_store(specs),
+            Ok((specs, store)) => {
+                config = config.with_spec_store(specs).with_history_blob_store(store);
+            }
             Err(msg) => {
                 eprintln!("rvisor-infra-api: {msg}");
                 std::process::exit(2);
@@ -1042,8 +1050,26 @@ fn main() {
         }
     }
     config = config.with_internal_listen(internal_addr);
+    let control_store_mtls = if !cli.data_addrs.is_empty() {
+        if let Some(ref mtls_cfg) = internal_mtls_config {
+            match ControlStoreConfig::new(cli.data_addrs.clone()).with_api_mtls(mtls_cfg) {
+                Ok(cs_cfg) => cs_cfg.tls_config,
+                Err(err) => {
+                    eprintln!("rvisor-infra-api: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Some(mtls_cfg) = internal_mtls_config {
         config = config.with_internal_mtls(mtls_cfg);
+    }
+    if let Some(tls_cfg) = control_store_mtls {
+        config = config.with_control_store_mtls(tls_cfg);
     }
     if let Some(rpc_addr) = rpc_addr {
         config = config.with_rpc_listen(rpc_addr);
