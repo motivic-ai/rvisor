@@ -5,13 +5,21 @@
 //!   the file through that table drops them all ([`Vfs::release_posix_locks`]).
 //! - OFD and `flock` locks belong to a [`FileDescription`] and go away with its last
 //!   reference ([`FileReleaseHook`]).
-//! - Byte ranges of one file sit in a start-sorted `Vec` ([`RangeLocks`]); see
-//!   this crate's `BENCHMARKS.md` for the comparison with a segment `BTreeMap`.
+//! - Local filesystems store byte ranges of one file in a start-sorted `Vec`
+//!   ([`RangeLocks`]); see this crate's `BENCHMARKS.md` for the comparison with a
+//!   segment `BTreeMap`.
+//! - Filesystems that coordinate locks remotely (such as `VolumeFs`) or reject
+//!   advisory locks (such as `BucketFs`) supply a [`FileLockBackend`] through
+//!   [`crate::fs::FsBacking::file_lock_backend`]; blocking calls park on
+//!   [`FileLockOutcome::Contended`] and resume via [`LockWaker`].
 //! - Waiters park in [`WaitKind::Interruptible`] and retry after every release on
 //!   their file; nothing is held across the wait, so a signal or a stop-the-world
 //!   unwind leaves no trace.
 
-use core::sync::atomic::{AtomicUsize, Ordering, fence};
+mod backend;
+mod vfs;
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -20,10 +28,12 @@ use rvisor_kernel_core::kind::{FileDescription, Task};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult};
 
-use crate::abi::{OpenFlags, SEEK_CUR, SEEK_END, SEEK_SET};
-use crate::fd_table::FdTable;
-use crate::file::{FileReleaseHook, PinnedFile};
-use crate::vfs::Vfs;
+use crate::abi::SEEK_SET;
+use crate::file::FileReleaseHook;
+
+pub use backend::{
+    FileLockBackend, FileLockOutcome, FileLockTarget, LockWaker, UnsupportedFileLockBackend,
+};
 
 pub const EDEADLK: Errno = Errno(35);
 pub const ENOLCK: Errno = Errno(37);
@@ -292,20 +302,41 @@ impl FileLockSet {
     }
 }
 
-struct Waiter {
-    task: Handle<Task>,
-    key: LockKey,
-    flock: bool,
-    owner: LockOwner,
-    blocker: LockOwner,
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct BackendHoldFlags {
+    pub(super) range: bool,
+    pub(super) flock: bool,
+}
+
+impl BackendHoldFlags {
+    pub(super) const fn is_empty(self) -> bool {
+        !self.range && !self.flock
+    }
+}
+
+pub(super) struct BackendOfdEntry {
+    pub(super) key: LockKey,
+    pub(super) target: FileLockTarget,
+    pub(super) backend: Arc<dyn FileLockBackend>,
+}
+
+pub(super) struct Waiter {
+    pub(super) task: Handle<Task>,
+    pub(super) key: LockKey,
+    pub(super) flock: bool,
+    pub(super) owner: LockOwner,
+    /// Local blocker for POSIX deadlock cycle checks (`None` for backend-managed locks).
+    pub(super) blocker: Option<LockOwner>,
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     files: HashMap<LockKey, FileLockSet>,
     ofds: HashMap<Handle<FileDescription>, LockKey>,
-    waiters: Vec<Waiter>,
-    /// Range and `flock` records held across all files.
+    pub(super) backend_holders: HashMap<LockKey, HashMap<LockOwner, BackendHoldFlags>>,
+    pub(super) backend_ofds: HashMap<Handle<FileDescription>, BackendOfdEntry>,
+    pub(super) waiters: Vec<Waiter>,
+    /// Range and `flock` records held across all local files.
     records: usize,
 }
 
@@ -331,7 +362,7 @@ impl State {
 
     /// Wake `key`'s waiters and forget them, as Linux does: a woken waiter is no
     /// deadlock edge until its retry blocks again.
-    fn wake(&mut self, key: LockKey, flock: bool, out: &mut Vec<Handle<Task>>) {
+    pub(super) fn wake(&mut self, key: LockKey, flock: bool, out: &mut Vec<Handle<Task>>) {
         self.waiters.retain(|w| {
             let hit = w.key == key && w.flock == flock;
             if hit {
@@ -341,7 +372,7 @@ impl State {
         });
     }
 
-    fn unwait(&mut self, task: Handle<Task>) {
+    pub(super) fn unwait(&mut self, task: Handle<Task>) {
         self.waiters.retain(|w| w.task != task);
     }
 
@@ -354,7 +385,10 @@ impl State {
                 return true;
             }
             match self.waiters.iter().find(|w| !w.flock && w.owner == blocker) {
-                Some(w) => blocker = w.blocker,
+                Some(w) => match w.blocker {
+                    Some(next) => blocker = next,
+                    None => return false,
+                },
                 None => return false,
             }
         }
@@ -381,7 +415,7 @@ impl State {
             key,
             flock,
             owner,
-            blocker,
+            blocker: Some(blocker),
         });
         Errno::EAGAIN
     }
@@ -399,10 +433,14 @@ pub struct RangeRequest {
 
 /// Sandbox-wide advisory lock state.
 pub struct FileLocks {
-    tasks: Arc<TaskTables>,
-    state: Mutex<State>,
-    /// Number of files with locks: lets `close` skip the mutex when nothing is locked.
+    pub(super) tasks: Arc<TaskTables>,
+    pub(super) state: Mutex<State>,
+    /// Number of files with active local or backend-managed locks: lets `close`
+    /// skip the mutex when nothing is locked.
     active: AtomicUsize,
+    /// Monotonic counter bumped (`SeqCst`) on every backend wakeup to prevent
+    /// lost wakeups between a `Contended` RPC return and parking in `waiters`.
+    pub(super) backend_wake_gen: AtomicU64,
 }
 
 impl FileLocks {
@@ -411,6 +449,7 @@ impl FileLocks {
             tasks,
             state: Mutex::new(State::default()),
             active: AtomicUsize::new(0),
+            backend_wake_gen: AtomicU64::new(0),
         })
     }
 
@@ -429,14 +468,16 @@ impl FileLocks {
         }
         let st = self.state.lock().unwrap();
         st.files.keys().any(|k| k.space == space)
+            || st.backend_holders.keys().any(|k| k.space == space)
     }
 
-    fn run<R>(&self, op: impl FnOnce(&mut State, &mut Vec<Handle<Task>>) -> R) -> R {
+    pub(super) fn run<R>(&self, op: impl FnOnce(&mut State, &mut Vec<Handle<Task>>) -> R) -> R {
         let mut wake = Vec::new();
         let res = {
             let mut st = self.state.lock().unwrap();
             let res = op(&mut st, &mut wake);
-            self.active.store(st.files.len(), Ordering::SeqCst);
+            self.active
+                .store(st.files.len() + st.backend_holders.len(), Ordering::SeqCst);
             res
         };
         for task in wake {
@@ -457,12 +498,6 @@ impl FileLocks {
             &mut Vec<Handle<Task>>,
         ) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        struct Unwait<'a>(&'a FileLocks, Handle<Task>);
-        impl Drop for Unwait<'_> {
-            fn drop(&mut self) {
-                self.0.state.lock().unwrap().unwait(self.1);
-            }
-        }
         let task = owner.handle();
         let _unwait = Unwait(self, task);
         loop {
@@ -641,217 +676,53 @@ impl FileLocks {
     }
 }
 
+pub(super) struct Unwait<'a>(pub(super) &'a FileLocks, pub(super) Handle<Task>);
+
+impl Drop for Unwait<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().unwait(self.1);
+    }
+}
+
 impl FileReleaseHook for FileLocks {
     fn on_file_release(&self, _thread: &RegisteredThread, file: Handle<FileDescription>) {
         if self.active.load(Ordering::Acquire) == 0 {
             return;
         }
-        self.run(|st, wake| {
-            let Some(key) = st.ofds.remove(&file) else {
-                return;
-            };
-            let removed = st
-                .files
-                .get_mut(&key)
-                .map_or(0, |set| set.remove_file(file));
-            if removed != 0 {
-                st.records -= removed;
-                st.wake(key, false, wake);
-                st.wake(key, true, wake);
+        let backend_release = self.run(|st, wake| {
+            if let Some(key) = st.ofds.remove(&file) {
+                let removed = st
+                    .files
+                    .get_mut(&key)
+                    .map_or(0, |set| set.remove_file(file));
+                if removed != 0 {
+                    st.records -= removed;
+                    st.wake(key, false, wake);
+                    st.wake(key, true, wake);
+                }
+                st.tidy(key);
             }
-            st.tidy(key);
+            if let Some(entry) = st.backend_ofds.remove(&file) {
+                if let Some(owners) = st.backend_holders.get_mut(&entry.key) {
+                    owners.remove(&LockOwner::File(file));
+                    if owners.is_empty() {
+                        st.backend_holders.remove(&entry.key);
+                    }
+                }
+                return Some(entry);
+            }
+            None
         });
-    }
-}
-
-impl Vfs {
-    fn lock_key(
-        &self,
-        thread: &RegisteredThread,
-        file: Handle<FileDescription>,
-    ) -> Result<(LockKey, OpenFlags), Errno> {
-        let pin = thread.pin();
-        let files = self.file_table();
-        let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
-        let flags = files.status_flags(&pin, file).ok_or(Errno::EBADF)?;
-        let key = if meta.inode.is_valid() && meta.mount.is_valid() {
-            let fs = self
-                .mounts()
-                .get_fs_for_thread(thread, meta.mount)
-                .ok_or(Errno::EBADF)?;
-            LockKey {
-                space: fs.id().0,
-                id: meta.inode.to_u64(),
-            }
-        } else {
-            LockKey {
-                space: u64::MAX - u64::from(meta.kind),
-                id: meta.backend_id,
-            }
-        };
-        Ok((key, flags))
-    }
-
-    /// Drop `fd_table`'s POSIX locks on the file behind `file` (any close of one of its fds).
-    pub(crate) fn release_posix_locks(
-        &self,
-        thread: &RegisteredThread,
-        fd_table: &FdTable,
-        file: Handle<FileDescription>,
-    ) {
-        if !self.locks().any() {
-            return;
+        // Release remote locks strictly outside `self.state` so blocking RPCs or
+        // re-entrant `LockWaker` calls cannot deadlock.
+        if let Some(entry) = backend_release {
+            entry
+                .backend
+                .release_owner(entry.target, LockOwner::File(file));
+            self.wake_backend_key(entry.key, None);
         }
-        if let Ok((key, _)) = self.lock_key(thread, file) {
-            self.locks()
-                .release_owner(key, LockOwner::Posix(fd_table.id()));
-        }
-    }
-
-    /// `fcntl(2)` record locks (`F_GETLK`, `F_SETLK`, `F_SETLKW` and the `F_OFD_*`
-    /// variants) on `fd`. `pid` is the caller's thread-group id. `F_GETLK` rewrites `fl`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fcntl_lock(
-        &self,
-        fd_table: &FdTable,
-        fd: u32,
-        cmd: i32,
-        fl: &mut Flock,
-        pid: i32,
-        owner: &PrivateOwner<Task>,
-        thread: &mut RegisteredThread,
-    ) -> Result<(), Errno> {
-        let pinned = fd_table.get_and_pin(thread, self.file_table(), fd)?;
-        let file = pinned.handle();
-        let res = self.fcntl_lock_pinned(fd_table, fd, file, cmd, fl, pid, owner, thread);
-        self.unpin_file(thread, pinned);
-        res
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fcntl_lock_pinned(
-        &self,
-        fd_table: &FdTable,
-        fd: u32,
-        file: Handle<FileDescription>,
-        cmd: i32,
-        fl: &mut Flock,
-        pid: i32,
-        owner: &PrivateOwner<Task>,
-        thread: &mut RegisteredThread,
-    ) -> Result<(), Errno> {
-        let (key, flags) = self.lock_key(thread, file)?;
-        if flags.contains(OpenFlags::PATH) {
-            return Err(Errno::EBADF);
-        }
-        let getlk = matches!(cmd, F_GETLK | F_OFD_GETLK);
-        let queryable =
-            matches!(fl.l_type, F_RDLCK | F_WRLCK) || (cmd == F_OFD_GETLK && fl.l_type == F_UNLCK);
-        if getlk && !queryable {
-            return Err(Errno::EINVAL);
-        }
-        let base = match i32::from(fl.l_whence) {
-            SEEK_SET => 0,
-            SEEK_CUR => self
-                .file_table()
-                .offset(&thread.pin(), file)
-                .ok_or(Errno::EBADF)? as i64,
-            SEEK_END => {
-                let size = self
-                    .with_pinned_file_ops(thread, file, |ops, ctx| ops.stat(ctx))?
-                    .size;
-                i64::try_from(size).map_err(|_| EOVERFLOW)?
-            }
-            _ => return Err(Errno::EINVAL),
-        };
-        let range = fl.range(base)?;
-        let kind = match fl.l_type {
-            F_RDLCK => Some(false),
-            F_WRLCK => Some(true),
-            F_UNLCK => None,
-            _ => return Err(Errno::EINVAL),
-        };
-        let ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
-        if ofd && fl.l_pid != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let (lock_owner, lock_pid) = if ofd {
-            (LockOwner::File(file), -1)
-        } else {
-            (LockOwner::Posix(fd_table.id()), pid)
-        };
-        if getlk {
-            match self.locks().test(key, range, kind, lock_owner) {
-                Some(c) => fl.report(&c),
-                None => fl.l_type = F_UNLCK,
-            }
-            return Ok(());
-        }
-        match kind {
-            Some(false) if !flags.is_readable() => return Err(Errno::EBADF),
-            Some(true) if !flags.is_writable() => return Err(Errno::EBADF),
-            _ => {}
-        }
-        let req = RangeRequest {
-            range,
-            kind,
-            owner: lock_owner,
-            pid: lock_pid,
-        };
-        let locks = self.locks();
-        if matches!(cmd, F_SETLKW | F_OFD_SETLKW) {
-            locks.set_wait(key, req, owner, thread)?;
-        } else {
-            locks.set(key, req)?;
-        }
-        if !ofd && kind.is_some() && !Self::fd_still_refers(fd_table, fd, file) {
-            locks.release_owner(key, lock_owner);
-            return Err(Errno::EBADF);
-        }
-        Ok(())
-    }
-
-    /// Linux `fcntl_setlk` close race: a POSIX lock taken while another thread closed
-    /// `fd` would otherwise outlive the close.
-    fn fd_still_refers(fd_table: &FdTable, fd: u32, file: Handle<FileDescription>) -> bool {
-        fence(Ordering::SeqCst);
-        fd_table.file_at(fd) == Some(file)
-    }
-
-    /// `flock(2)` on `fd`: `LOCK_SH`, `LOCK_EX` or `LOCK_UN`, optionally `| LOCK_NB`.
-    pub fn flock(
-        &self,
-        fd_table: &FdTable,
-        fd: u32,
-        op: u32,
-        owner: &PrivateOwner<Task>,
-        thread: &mut RegisteredThread,
-    ) -> Result<(), Errno> {
-        if op & LOCK_MAND != 0 {
-            return Ok(());
-        }
-        let kind = match op & !LOCK_NB {
-            LOCK_SH => Some(false),
-            LOCK_EX => Some(true),
-            LOCK_UN => None,
-            _ => return Err(Errno::EINVAL),
-        };
-        let pinned: PinnedFile = fd_table.get_and_pin(thread, self.file_table(), fd)?;
-        let file = pinned.handle();
-        let res = self.lock_key(thread, file).and_then(|(key, flags)| {
-            if flags.contains(OpenFlags::PATH) {
-                Err(Errno::EBADF)
-            } else if op & LOCK_NB != 0 || kind.is_none() {
-                self.locks().flock(key, file, kind)
-            } else {
-                self.locks().flock_wait(key, file, kind, owner, thread)
-            }
-        });
-        self.unpin_file(thread, pinned);
-        res
     }
 }
 
 #[cfg(test)]
-#[path = "lock_tests.rs"]
 mod tests;

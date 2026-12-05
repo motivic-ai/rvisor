@@ -30,6 +30,7 @@ mod pending;
 mod rename;
 
 use crate::abi::S_IFDIR;
+use crate::lock::FileLockBackend;
 use crate::name::{FrozenStrTable, hash_name};
 use crate::ops::FileKind;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -196,6 +197,7 @@ pub struct Filesystem {
     budget: RwLock<FsBudget>,
     evict_cursor: AtomicU32,
     backing: Option<Arc<dyn FsBacking>>,
+    file_lock_backend: Option<Arc<dyn FileLockBackend>>,
     supports_lookup_miss: bool,
     allows_namespace_mutations: bool,
     needs_revalidate: bool,
@@ -350,6 +352,7 @@ impl Filesystem {
         sibling_links.init(&mut root_dentry_draft, ListLinks::unlinked());
         let root_dentry = root_dentry_draft.publish();
 
+        let file_lock_backend = backing.as_ref().and_then(|b| b.file_lock_backend());
         let supports_lookup_miss = backing.as_ref().is_some_and(|b| b.supports_lookup_miss());
         let allows_namespace_mutations = backing
             .as_ref()
@@ -367,6 +370,7 @@ impl Filesystem {
             budget: RwLock::new(config.budget),
             evict_cursor: AtomicU32::new(0),
             backing,
+            file_lock_backend,
             supports_lookup_miss,
             allows_namespace_mutations,
             needs_revalidate,
@@ -422,6 +426,12 @@ impl Filesystem {
     #[inline]
     pub fn fs_type(&self) -> &'static str {
         self.fs_type
+    }
+
+    /// Optional per-filesystem advisory lock backend cached from [`FsBacking::file_lock_backend`].
+    #[inline]
+    pub fn file_lock_backend(&self) -> Option<&Arc<dyn FileLockBackend>> {
+        self.file_lock_backend.as_ref()
     }
 
     #[inline]

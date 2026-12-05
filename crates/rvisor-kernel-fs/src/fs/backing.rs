@@ -1,10 +1,12 @@
 use super::budget::CreateInodeSpec;
 use super::{Filesystem, InodeMeta};
 use crate::abi::{Dirent, UtimeSpec, is_dir};
+use crate::lock::FileLockBackend;
 use crate::ops::FileKind;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, Inode, Mount};
 use rvisor_kernel_table::{Handle, OnlinePin, RegisteredThread};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Backing-store and inode-release hooks
@@ -483,6 +485,15 @@ pub trait FsBacking: Send + Sync {
 
     /// Optional `tmpfs` quota limits `(max_bytes, max_inodes)` for VFS snapshotting.
     fn tmpfs_limits(&self) -> Option<(Option<u64>, Option<u64>)> {
+        None
+    }
+
+    /// Optional per-filesystem advisory lock backend (`fcntl` record locks and `flock`).
+    ///
+    /// Local filesystems leave this `None` and use the in-kernel [`crate::lock::FileLocks`]
+    /// table directly with zero overhead. Distributed filesystems (such as `VolumeFs`) or
+    /// filesystems that reject advisory locks (such as `BucketFs`) return `Some(...)`.
+    fn file_lock_backend(&self) -> Option<Arc<dyn FileLockBackend>> {
         None
     }
 }

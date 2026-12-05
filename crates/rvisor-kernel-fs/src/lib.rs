@@ -124,9 +124,10 @@ pub use fs::{
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{
     EDEADLK, ENOLCK, EOVERFLOW, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK,
-    F_SETLKW, F_UNLCK, F_WRLCK, FLOCK_LEN, FileLocks, Flock, LOCK_EOF, LOCK_EX, LOCK_MAND, LOCK_NB,
-    LOCK_SH, LOCK_UN, LockKey, LockOwner, LockRange, MAX_LOCK_RECORDS, RangeLock, RangeLocks,
-    RangeRequest,
+    F_SETLKW, F_UNLCK, F_WRLCK, FLOCK_LEN, FileLockBackend, FileLockOutcome, FileLockTarget,
+    FileLocks, Flock, LOCK_EOF, LOCK_EX, LOCK_MAND, LOCK_NB, LOCK_SH, LOCK_UN, LockKey, LockOwner,
+    LockRange, LockWaker, MAX_LOCK_RECORDS, RangeLock, RangeLocks, RangeRequest,
+    UnsupportedFileLockBackend,
 };
 pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cookie};
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};

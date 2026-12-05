@@ -332,6 +332,9 @@ impl Vfs {
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
         self.memory_tracker.register(&root_fs);
+        if let Some(lock_backend) = root_fs.file_lock_backend() {
+            lock_backend.bind_waker(self.locks.waker_for_space(root_fs.id().raw()));
+        }
         self.mounts.mount_root(thread, root_fs, flags)
     }
 
@@ -363,6 +366,9 @@ impl Vfs {
             match attempt? {
                 MountAttempt::Mounted(m) => {
                     self.memory_tracker.register(&child_fs);
+                    if let Some(lock_backend) = child_fs.file_lock_backend() {
+                        lock_backend.bind_waker(self.locks.waker_for_space(child_fs.id().raw()));
+                    }
                     return Ok(m);
                 }
                 MountAttempt::PendingDir(parent_fs) => {
