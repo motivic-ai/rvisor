@@ -86,7 +86,7 @@ pub(crate) fn handle_internal_location(
                 return worker_scope_forbidden();
             };
             let hosted_on_requester = loc.worker.as_ref().is_some_and(|w| {
-                w.identity == peer.peer_id || format_worker_id(w.worker_id) == peer.peer_id
+                w.identity == peer.peer_id || format_worker_id(w.worker_id).as_str() == peer.peer_id
             });
             if !hosted_on_requester {
                 let Ok(worker_nets) = state.backend.worker_networks(&peer.peer_id) else {

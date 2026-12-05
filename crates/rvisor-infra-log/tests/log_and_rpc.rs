@@ -5282,7 +5282,7 @@ fn gpu_class_and_worker_networks_rpc_roundtrip_and_queries() {
         placed_at_unix_ms: 1_000,
         network_id: created.job_id.private_network_id().unwrap(),
         kind: PlacementKind::Assigned,
-        egress_block: None,
+        egress_block: 0,
     };
     client
         .append_placement(LeaderTerm(1), placement)
