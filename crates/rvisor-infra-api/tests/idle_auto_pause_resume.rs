@@ -581,7 +581,7 @@ fn internal_sandbox_resume_enforces_router_token_scope_and_pushes_ready_tunnel_i
         Some(TENANT_KEY),
         "PUT",
         &format!("/v1/sandboxes/{job_id}/tunnels/8080"),
-        r#"{"auth":"none"}"#,
+        r#"{"auth":"public"}"#,
     );
     assert_eq!(status, 201, "{tunnel_body}");
     let tunnel_host = extract_json_str(&tunnel_body, "hostname");
@@ -708,7 +708,7 @@ fn wake_on_demand_scales_function_pool_from_zero_to_one() {
         .upsert_route(
             TENANT_ID,
             true,
-            "svc-wake.apps.rvisor.internal",
+            "svc-wake.apps.rvisor.local",
             rvisor_infra_api::ExposureMode::SharedProxy,
             rvisor_infra_api::IngressTarget::ReplicaPool {
                 service_id: "svc-wake".to_owned(),

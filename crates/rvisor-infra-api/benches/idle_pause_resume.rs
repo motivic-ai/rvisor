@@ -206,7 +206,7 @@ fn bench_router_token_resume_ready_push() {
         TENANT_KEY,
         "PUT",
         &format!("/v1/sandboxes/{job_id}/tunnels/8080"),
-        r#"{"auth":"none"}"#,
+        r#"{"auth":"public"}"#,
     );
     assert_eq!(st, 201, "{tunnel_body}");
     let host = extract_json_str(&tunnel_body, "hostname");
