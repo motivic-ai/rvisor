@@ -84,7 +84,7 @@ fn sample_entry() -> FunctionPoolEntry {
     current.cpu_millis = 2000;
     current.memory_mib = 4096;
     current.tier = JobTier::OnDemand;
-    current.runtime = JobRuntime::Bare;
+    current.runtime = JobRuntime::Rvisor;
     current.target_concurrency = 4;
     current.max_concurrency = 8;
     current.min_replicas = 1;
@@ -95,6 +95,15 @@ fn sample_entry() -> FunctionPoolEntry {
     current.stale_after_ms = 15_000;
     current.queue_age_target_ms = Some(750);
     current.max_queued = Some(500);
+    current.init_snapshot = true;
+    current.init_snapshot_id = Some(rvisor_common::id::format_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_SNAP,
+        0x1234_5678,
+    ));
+    current.base_snapshot_id = Some(rvisor_common::id::format_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_SNAP,
+        0x0000_0042,
+    ));
     current.created_at_unix_ms = 1_700_000_000_000;
     current.updated_at_unix_ms = 1_700_000_010_000;
 
@@ -103,6 +112,7 @@ fn sample_entry() -> FunctionPoolEntry {
             revision: 1,
             image: Some("registry.local/infer:v1".to_owned()),
             spec_digest: None,
+            init_snapshot_id: None,
             queue_object_id: 201,
             created_at_unix_ms: 1_700_000_000_000,
         },
@@ -134,6 +144,7 @@ fn sample_entry() -> FunctionPoolEntry {
             revision: 2,
             image: current.image.clone(),
             spec_digest: current.spec_digest.clone(),
+            init_snapshot_id: current.init_snapshot_id.clone(),
             queue_object_id: 202,
             created_at_unix_ms: 1_700_000_010_000,
         },
@@ -179,6 +190,7 @@ fn codec_round_trips_minimal_and_full_entries() {
                 revision: 1,
                 image: None,
                 spec_digest: min_rec.spec_digest.clone(),
+                init_snapshot_id: None,
                 queue_object_id: 1,
                 created_at_unix_ms: 0,
             }),
@@ -212,8 +224,8 @@ fn codec_rejects_bad_magic_unknown_version_and_invalid_tags() {
     bad_magic[0] = b'X';
     assert!(decode_entry(&bad_magic).is_err());
 
-    // Unsupported versions (0, 1, and 3).
-    for bad_ver in [0u16, 1u16, 3u16, u16::MAX] {
+    // Unsupported versions (0, 1, 2, and 4).
+    for bad_ver in [0u16, 1u16, 2u16, 4u16, u16::MAX] {
         let mut v = bytes.clone();
         v[4..6].copy_from_slice(&bad_ver.to_le_bytes());
         assert!(decode_entry(&v).is_err(), "version {bad_ver} must fail");
@@ -555,6 +567,7 @@ fn load_all_handles_over_twenty_max_size_entries_through_real_data_server() {
                         revision: r,
                         image: Some(max_image.clone()),
                         spec_digest: Some(max_digest.clone()),
+                        init_snapshot_id: None,
                         queue_object_id: 1000 + r,
                         created_at_unix_ms: 1_700_000_000_000 + r,
                     },

@@ -273,6 +273,8 @@ impl FunctionPoolStore {
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
         normalize_optional_string(&mut record.image);
         normalize_optional_string(&mut record.spec_digest);
+        normalize_optional_string(&mut record.init_snapshot_id);
+        normalize_optional_string(&mut record.base_snapshot_id);
         let slot_seed = generate_request_id();
         record.revision = 1;
         // Validate all caller-supplied fields (name, image, replicas, etc.) before
@@ -309,6 +311,7 @@ impl FunctionPoolStore {
             revision: 1,
             image: record.image.clone(),
             spec_digest: record.spec_digest.clone(),
+            init_snapshot_id: record.init_snapshot_id.clone(),
             queue_object_id: record.queue_object_id,
             created_at_unix_ms: record.created_at_unix_ms,
         };

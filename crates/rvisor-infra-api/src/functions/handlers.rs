@@ -112,6 +112,17 @@ pub(crate) fn dispatch_functions(
             )
             .with_header("Allow", "POST"),
         },
+        [name, "init-snapshot"] => match req.method.as_str() {
+            "POST" => handle_set_init_snapshot(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
         [name, "revisions", rev_str] => match req.method.as_str() {
             "DELETE" => handle_retire_revision(req, auth, state, name, rev_str),
             _ => HttpResponse::error(
@@ -348,6 +359,24 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.max_queued = Some(n);
     }
+    if let Some(v) = get_non_null(&obj, "init_snapshot") {
+        let Some(b) = v.as_bool() else {
+            return bad_request("`init_snapshot` must be a boolean");
+        };
+        rec.init_snapshot = b;
+    }
+    if let Some(v) = get_non_null(&obj, "init_snapshot_id") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`init_snapshot_id` must be a string");
+        };
+        rec.init_snapshot_id = Some(s.to_owned());
+    }
+    if let Some(v) = get_non_null(&obj, "base_snapshot_id") {
+        let Some(s) = v.as_str() else {
+            return bad_request("`base_snapshot_id` must be a string");
+        };
+        rec.base_snapshot_id = Some(s.to_owned());
+    }
 
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,6 +384,8 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
     if let Some(spec) = &inline_spec {
         normalize_optional_string(&mut rec.image);
         normalize_optional_string(&mut rec.spec_digest);
+        normalize_optional_string(&mut rec.init_snapshot_id);
+        normalize_optional_string(&mut rec.base_snapshot_id);
         rec.revision = 1;
         if let Err(err) = rec.validate() {
             return map_store_error(err);
@@ -724,6 +755,30 @@ fn handle_patch_function(
             return bad_request("`max_queued` must be a positive integer or null");
         }
     }
+    if let Some(v) = get_non_null(&obj, "init_snapshot") {
+        let Some(b) = v.as_bool() else {
+            return bad_request("`init_snapshot` must be a boolean");
+        };
+        patch.init_snapshot = Some(b);
+    }
+    if let Some(v) = obj.get("init_snapshot_id") {
+        if v.is_null() {
+            patch.init_snapshot_id = Some(None);
+        } else if let Some(s) = v.as_str() {
+            patch.init_snapshot_id = Some(Some(s.to_owned()));
+        } else {
+            return bad_request("`init_snapshot_id` must be a string or null");
+        }
+    }
+    if let Some(v) = obj.get("base_snapshot_id") {
+        if v.is_null() {
+            patch.base_snapshot_id = Some(None);
+        } else if let Some(s) = v.as_str() {
+            patch.base_snapshot_id = Some(Some(s.to_owned()));
+        } else {
+            return bad_request("`base_snapshot_id` must be a string or null");
+        }
+    }
 
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,6 +852,67 @@ fn handle_patch_function(
             )))
         },
     )
+}
+
+fn handle_set_init_snapshot(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let mut patch = FunctionPoolUpdate::default();
+    let Some(v) = obj.get("init_snapshot_id") else {
+        return bad_request("`init_snapshot_id` is required (string or null)");
+    };
+    if v.is_null() {
+        patch.init_snapshot_id = Some(None);
+    } else if let Some(s) = v.as_str() {
+        patch.init_snapshot_id = Some(Some(s.to_owned()));
+    } else {
+        return bad_request("`init_snapshot_id` must be a string or null");
+    }
+
+    if let Some(v) = get_non_null(&obj, "init_snapshot") {
+        let Some(b) = v.as_bool() else {
+            return bad_request("`init_snapshot` must be a boolean");
+        };
+        patch.init_snapshot = Some(b);
+    }
+    if let Some(v) = obj.get("base_snapshot_id") {
+        if v.is_null() {
+            patch.base_snapshot_id = Some(None);
+        } else if let Some(s) = v.as_str() {
+            patch.base_snapshot_id = Some(Some(s.to_owned()));
+        } else {
+            return bad_request("`base_snapshot_id` must be a string or null");
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "expected_revision") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`expected_revision` must be a non-negative integer");
+        };
+        patch.expected_revision = Some(n);
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(resp) = resolve_intents(state, tenant_id, name) {
+        return resp;
+    }
+    match state.functions.update_entry(tenant_id, name, patch) {
+        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+        Err(err) => map_store_error(err),
+    }
 }
 
 fn handle_rollback_function(

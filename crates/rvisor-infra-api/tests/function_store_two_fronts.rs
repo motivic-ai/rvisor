@@ -794,7 +794,7 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     };
 
     assert_eq!(take(&mut pos, 4), b"RVFN");
-    assert_eq!(read_u16(&mut pos), 2);
+    assert_eq!(read_u16(&mut pos), 3);
     let _gen = read_u64(&mut pos);
     let _seed = take(&mut pos, 16);
     let _highest_rev = read_u64(&mut pos);
@@ -826,6 +826,9 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     if read_u8(&mut pos) == 1 {
         let _mq = read_u64(&mut pos);
     }
+    let _init_snapshot = read_u8(&mut pos);
+    skip_opt_str(&mut pos); // init_snapshot_id
+    skip_opt_str(&mut pos); // base_snapshot_id
     let _created = read_u64(&mut pos);
     let _updated = read_u64(&mut pos);
 
@@ -835,6 +838,7 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
         let rev_num = read_u64(&mut pos);
         skip_opt_str(&mut pos);
         skip_opt_str(&mut pos);
+        skip_opt_str(&mut pos); // init_snapshot_id
         let _q = read_u64(&mut pos);
         let _c = read_u64(&mut pos);
         let desired_replicas = read_u32(&mut pos);

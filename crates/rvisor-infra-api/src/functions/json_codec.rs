@@ -92,6 +92,16 @@ pub(super) fn public_record_fields_to_json(entry: &FunctionPoolEntry) -> JsonObj
     if let Some(mq) = rec.max_queued {
         obj.insert("max_queued".into(), JsonValue::from(mq));
     }
+    obj.insert("init_snapshot".into(), JsonValue::from(rec.init_snapshot));
+    if let Some(ref snap_id) = rec.init_snapshot_id {
+        obj.insert("init_snapshot_id".into(), JsonValue::from(snap_id.as_str()));
+    }
+    if let Some(ref base_snap_id) = rec.base_snapshot_id {
+        obj.insert(
+            "base_snapshot_id".into(),
+            JsonValue::from(base_snap_id.as_str()),
+        );
+    }
     obj.insert(
         "created_at_unix_ms".into(),
         JsonValue::from(rec.created_at_unix_ms),
@@ -155,6 +165,16 @@ pub(super) fn internal_record_fields_to_json(rec: &FunctionPoolRecord) -> JsonOb
     if let Some(mq) = rec.max_queued {
         obj.insert("max_queued".into(), JsonValue::from(mq));
     }
+    obj.insert("init_snapshot".into(), JsonValue::from(rec.init_snapshot));
+    if let Some(ref snap_id) = rec.init_snapshot_id {
+        obj.insert("init_snapshot_id".into(), JsonValue::from(snap_id.as_str()));
+    }
+    if let Some(ref base_snap_id) = rec.base_snapshot_id {
+        obj.insert(
+            "base_snapshot_id".into(),
+            JsonValue::from(base_snap_id.as_str()),
+        );
+    }
     obj.insert(
         "created_at_unix_ms".into(),
         JsonValue::from(rec.created_at_unix_ms),
@@ -171,6 +191,9 @@ pub(super) fn revision_to_json(rev: &FunctionRevision, current: bool) -> JsonVal
     obj.insert("revision".into(), JsonValue::from(rev.revision));
     if let Some(ref image) = rev.image {
         obj.insert("image".into(), JsonValue::from(image.as_str()));
+    }
+    if let Some(ref snap_id) = rev.init_snapshot_id {
+        obj.insert("init_snapshot_id".into(), JsonValue::from(snap_id.as_str()));
     }
     obj.insert(
         "created_at_unix_ms".into(),
@@ -205,6 +228,7 @@ pub(super) fn push_internal_entry_json(entry: &FunctionPoolEntry, items: &mut Ve
         draining.queue_object_id = rev.meta.queue_object_id;
         draining.image = rev.meta.image.clone();
         draining.spec_digest = rev.meta.spec_digest.clone();
+        draining.init_snapshot_id = rev.meta.init_snapshot_id.clone();
         draining.min_replicas = 0;
         draining.buffer_replicas = 0;
         let mut obj = internal_record_fields_to_json(&draining);
