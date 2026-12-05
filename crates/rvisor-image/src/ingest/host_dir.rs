@@ -194,15 +194,16 @@ fn ensure_top_dir_fd(stack: &mut [HostDirFrame]) -> Result<(), ImageError> {
 
 #[cfg(unix)]
 fn evict_oldest_dir_fd_if_needed(stack: &mut [HostDirFrame]) {
+    let target = MAX_OPEN_DIR_FDS.saturating_sub(1);
     let mut open_count = stack.iter().filter(|f| f.dir_fd.is_some()).count();
-    if open_count <= MAX_OPEN_DIR_FDS {
+    if open_count <= target {
         return;
     }
     for frame in stack.iter_mut().skip(1) {
         if frame.dir_fd.is_some() {
             frame.dir_fd = None;
             open_count -= 1;
-            if open_count <= MAX_OPEN_DIR_FDS {
+            if open_count <= target {
                 break;
             }
         }
@@ -410,7 +411,7 @@ pub(super) fn walk_host_dir_fd<S: BlobStore + ?Sized>(
                 openat(
                     dir_fd,
                     name_bytes.as_slice(),
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                     Mode::empty(),
                 )
                 .map_err(|err| {

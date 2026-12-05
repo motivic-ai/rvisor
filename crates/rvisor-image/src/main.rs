@@ -467,25 +467,6 @@ fn dir_fd_is_within(
 }
 
 #[cfg(unix)]
-fn ancestor_is_within(path: &Path, source_id: (u64, u64)) -> Result<bool, String> {
-    use rustix::fs::{CWD, Mode, openat};
-    use std::os::fd::AsFd;
-
-    let walk_flags = dir_walk_flags();
-    for anc in path.ancestors().skip(1) {
-        if anc.as_os_str().is_empty() {
-            break;
-        }
-        match openat(CWD, anc, walk_flags, Mode::empty()) {
-            Ok(fd) => return dir_fd_is_within(fd.as_fd(), source_id).map_err(err),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
-            Err(e) => return Err(err(std::io::Error::from(e))),
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(unix)]
 fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
     use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
 
@@ -508,40 +489,63 @@ fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
 #[cfg(unix)]
 fn check_store_path_unix(source_id: (u64, u64), path: &Path) -> Result<(), String> {
     use rustix::fs::{CWD, Mode, openat};
-    use std::os::fd::AsFd;
+    use std::ffi::OsString;
+    use std::os::fd::{AsFd, OwnedFd};
 
     let message = "--blob-dir must be outside the source directory";
     let walk_flags = dir_walk_flags();
-    let mut resolved = PathBuf::new();
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut missing_tail: Vec<OsString> = Vec::new();
     for component in path.components() {
-        if component == Component::ParentDir {
-            resolved.pop();
-            continue;
-        }
-        resolved.push(component);
-        match openat(CWD, &resolved, walk_flags, Mode::empty()) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
-                // Opening the store would create this directory, even before a later `..`.
-                if ancestor_is_within(&resolved, source_id)? {
-                    return Err(message.into());
+        match component {
+            Component::RootDir => {
+                cur_fd = Some(
+                    openat(CWD, "/", walk_flags, Mode::empty())
+                        .map_err(|e| err(std::io::Error::from(e)))?,
+                );
+                missing_tail.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_tail.pop().is_none()
+                    && let Some(fd) = cur_fd.as_ref()
+                {
+                    let parent = openat(fd.as_fd(), "..", walk_flags, Mode::empty())
+                        .map_err(|e| err(std::io::Error::from(e)))?;
+                    cur_fd = Some(parent);
                 }
             }
-            Err(e) => return Err(err(std::io::Error::from(e))),
+            Component::Normal(name) => {
+                if !missing_tail.is_empty() {
+                    missing_tail.push(name.to_os_string());
+                    continue;
+                }
+                let next = match cur_fd.as_ref() {
+                    Some(fd) => openat(fd.as_fd(), name, walk_flags, Mode::empty()),
+                    None => openat(CWD, name, walk_flags, Mode::empty()),
+                };
+                match next {
+                    Ok(next_fd) => cur_fd = Some(next_fd),
+                    Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+                        // Opening the store would create this directory inside `cur_fd`,
+                        // even before a later `..`.
+                        if let Some(fd) = cur_fd.as_ref()
+                            && dir_fd_is_within(fd.as_fd(), source_id).map_err(err)?
+                        {
+                            return Err(message.into());
+                        }
+                        missing_tail.push(name.to_os_string());
+                    }
+                    Err(e) => return Err(err(std::io::Error::from(e))),
+                }
+            }
+            Component::Prefix(_) => {}
         }
     }
-    match openat(CWD, &resolved, walk_flags, Mode::empty()) {
-        Ok(fd) => {
-            if dir_fd_is_within(fd.as_fd(), source_id).map_err(err)? {
-                return Err(message.into());
-            }
-        }
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
-            if ancestor_is_within(&resolved, source_id)? {
-                return Err(message.into());
-            }
-        }
-        Err(e) => return Err(err(std::io::Error::from(e))),
+    if let Some(fd) = cur_fd.as_ref()
+        && dir_fd_is_within(fd.as_fd(), source_id).map_err(err)?
+    {
+        return Err(message.into());
     }
     Ok(())
 }
