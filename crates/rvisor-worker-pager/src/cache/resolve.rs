@@ -1,7 +1,9 @@
 use std::fs::{self, File};
 use std::io::ErrorKind;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -168,6 +170,96 @@ impl PagerCache {
         Err(PagerError::Io(std::io::Error::other(
             "cache file was replaced repeatedly during query_present",
         )))
+    }
+
+    /// Read `[offset, offset + len)` directly from already-present fetch units in the local sparse
+    /// cache file WITHOUT pinning `blob_id`, charging any job/tenant budget, or triggering any
+    /// upstream S3 fetch.
+    ///
+    /// Returns `Ok(None)` if `blob_id` is not cached or any unit covering `[offset, offset + len)`
+    /// is not yet present. On a hit, returns `Ok(Some((bytes, total_len)))`.
+    pub fn read_cached_range(
+        &self,
+        blob_id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, PagerError> {
+        let _alg = blob_id
+            .tag
+            .algorithm()
+            .map_err(|e| PagerError::InvalidRequest(format!("invalid BlobId tag: {e}")))?;
+        let unit_bytes = self.config.fetch_unit_bytes as u64;
+        let len_u64 = len as u64;
+
+        for _attempt in 0..MAX_RESOLVE_RETRIES {
+            let hit = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(hit) = check_fast_hit(&guard, blob_id, offset, len_u64, unit_bytes)?
+                else {
+                    return Ok(None);
+                };
+                if !hit.all_present {
+                    return Ok(None);
+                }
+                hit
+            };
+
+            if len == 0 {
+                return Ok(Some((Vec::new(), hit.total_len)));
+            }
+
+            let opened = open_shared(&hit.path);
+            self.step(Step::Opened);
+            if let Err(ref err) = opened
+                && err.kind() == ErrorKind::WouldBlock
+            {
+                self.detach_leased_file(blob_id, Some(hit.generation));
+                continue;
+            }
+
+            let (file, _locked) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let still_live = guard
+                    .entries
+                    .get(blob_id)
+                    .is_some_and(|e| e.generation == hit.generation);
+                if !still_live {
+                    continue;
+                }
+                let opened_file = opened?;
+                let tick = guard.next_tick();
+                if let Some(entry) = guard.entries.get_mut(blob_id) {
+                    entry.last_access = tick;
+                }
+                opened_file
+            };
+
+            let mut buf = vec![0u8; len];
+            read_exact_at_offset(&file, &mut buf, offset)?;
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some((buf, hit.total_len)));
+        }
+
+        Err(PagerError::Io(std::io::Error::other(
+            "cache file was replaced repeatedly during read_cached_range",
+        )))
+    }
+
+    /// Read the full bytes of `blob_id` from the local sparse cache ONLY if the entire blob is
+    /// already present. Never triggers an upstream fetch or pins/charges any job.
+    pub fn read_cached_blob(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, PagerError> {
+        let total_len = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = guard.entries.get(blob_id) else {
+                return Ok(None);
+            };
+            entry.presence.total_len
+        };
+        let len = usize::try_from(total_len)
+            .map_err(|_| PagerError::InvalidRequest("cached blob length exceeds usize".into()))?;
+        Ok(self
+            .read_cached_range(blob_id, 0, len)?
+            .map(|(bytes, _)| bytes))
     }
 
     /// Prefetch `[offset, offset + len)` of `blob_id` into the cache without permanently pinning
@@ -1022,4 +1114,15 @@ fn compute_present_span(
             (start, end.saturating_sub(start))
         }
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at_offset(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_offset(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
 }

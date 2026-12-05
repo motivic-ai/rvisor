@@ -12,6 +12,7 @@ pub mod external;
 pub mod job_disk;
 pub mod lazy_disk;
 pub mod mtls;
+pub mod p2p;
 pub mod peer;
 pub mod presence;
 pub mod profile;
@@ -50,6 +51,14 @@ pub use mtls::{
     DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,
     PagerSvidPemMaterial, build_peer_stream_mtls_configs, build_volume_relay_client_tls,
     load_svid_from_pem_files, parse_server_name,
+};
+pub use p2p::{
+    AzChunkTracker, AzTrackerClient, AzTrackerServer, AzTrackerServerConfig, ChunkBloomFilter,
+    ChunkKey, ChunkPeerPlan, ChunkSeederClient, ChunkSeederConfig, ChunkSeederServer, ChunkSource,
+    DEFAULT_HEDGE_TIMEOUT, DirectS3Directory, GossipBloomDirectory, GossipBloomMesh,
+    MemoryChunkSource, P2pError, P2pMetrics, P2pMetricsSnapshot, P2pSeedingConfig, P2pSeedingStore,
+    PagerCacheChunkSource, PeerDirectory, PeerEndpoint, TrackerStats, verify_blob_bytes,
+    verify_chunk_sha256,
 };
 pub use peer::PeerRegistry;
 pub use presence::{
