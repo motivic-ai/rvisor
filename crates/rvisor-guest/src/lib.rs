@@ -57,7 +57,7 @@ pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
 pub use network::{
     DEFAULT_GUEST_DNS, DEFAULT_GUEST_NETWORK_DOC_PATH, DEFAULT_GUEST_RESOLV_CONF,
     DEFAULT_GUEST_SEARCH, GUEST_NETWORK_DOC_VERSION, GuestNetworkConfig, install_resolv_conf,
-    load_and_install_resolv_conf,
+    load_and_install_resolv_conf, load_guest_network_config,
 };
 pub use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
 pub use signal::{

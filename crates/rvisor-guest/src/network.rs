@@ -246,22 +246,16 @@ fn validate_search_domain(domain: &str) -> Result<(), String> {
 
 /// Atomically install `<etc_dir>/resolv.conf` with mode `0644`.
 ///
-/// If `<etc_dir>/resolv.conf` is an existing symlink (including a dangling symlink
-/// such as Ubuntu's `/run/systemd/resolve/stub-resolv.conf`), it is unlinked without
-/// following the target before replacing it with a regular file.
+/// On Unix, `rename(2)` atomically replaces any existing regular file or symlink
+/// (including a dangling symlink such as Ubuntu's `/run/systemd/resolve/stub-resolv.conf`)
+/// without following the symlink target and without leaving a window where
+/// `<etc_dir>/resolv.conf` is absent.
 pub fn install_resolv_conf(etc_dir: &Path, cfg: &GuestNetworkConfig) -> Result<PathBuf, String> {
     let body = cfg.render_resolv_conf()?;
     fs::create_dir_all(etc_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", etc_dir.display()))?;
 
     let target = etc_dir.join("resolv.conf");
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
-    {
-        fs::remove_file(&target)
-            .map_err(|e| format!("failed to unlink symlink `{}`: {e}", target.display()))?;
-    }
-
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = etc_dir.join(format!(".resolv.conf.tmp.{}.{seq}", std::process::id()));
 
@@ -288,6 +282,13 @@ pub fn install_resolv_conf(etc_dir: &Path, cfg: &GuestNetworkConfig) -> Result<P
         return Err(err);
     }
 
+    #[cfg(not(unix))]
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&target);
+    }
+
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to install `{}`: {e}", target.display()));
@@ -296,19 +297,23 @@ pub fn install_resolv_conf(etc_dir: &Path, cfg: &GuestNetworkConfig) -> Result<P
     Ok(target)
 }
 
+/// Load `<root>/run/rvisor/network.json` if present, failing closed on invalid JSON
+/// or unsupported schema versions, or fall back to [`GuestNetworkConfig::default_resolver`].
+pub fn load_guest_network_config(root: &Path) -> Result<GuestNetworkConfig, String> {
+    let doc_path = root.join(DEFAULT_GUEST_NETWORK_DOC_PATH.trim_start_matches('/'));
+    match fs::read_to_string(&doc_path) {
+        Ok(raw) => GuestNetworkConfig::from_json_str(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(GuestNetworkConfig::default_resolver())
+        }
+        Err(e) => Err(format!("failed to read `{}`: {e}", doc_path.display())),
+    }
+}
+
 /// Load `<root>/run/rvisor/network.json` if present (falling back to
 /// [`GuestNetworkConfig::default_resolver`]) and install `<root>/etc/resolv.conf`.
 pub fn load_and_install_resolv_conf(root: &Path) -> Result<GuestNetworkConfig, String> {
-    let doc_path = root.join(DEFAULT_GUEST_NETWORK_DOC_PATH.trim_start_matches('/'));
-    let cfg = match fs::read_to_string(&doc_path) {
-        Ok(raw) => GuestNetworkConfig::from_json_str(&raw)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            GuestNetworkConfig::default_resolver()
-        }
-        Err(e) => {
-            return Err(format!("failed to read `{}`: {e}", doc_path.display()));
-        }
-    };
+    let cfg = load_guest_network_config(root)?;
     install_resolv_conf(&root.join("etc"), &cfg)?;
     Ok(cfg)
 }
