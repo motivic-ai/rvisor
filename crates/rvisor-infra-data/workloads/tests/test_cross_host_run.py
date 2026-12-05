@@ -24,10 +24,22 @@ _REST = ["--client", "c", "--node-bin", "/x", "--src", "/y"]
 
 
 def _run(argv: list[str], **env: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, "-B", str(_SCRIPT), *argv],
-        capture_output=True, text=True, timeout=60, env={**os.environ, **env},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **env},
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        # Give cross_host_run.py a chance to run its SIGTERM cleanup handler before SIGKILL.
+        proc.terminate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 class CrossHostRunArgumentTests(unittest.TestCase):
@@ -75,7 +87,10 @@ class RvisorAdapter:
 """,
     "__main__.py": """
 import os, sys, time
+deadline = time.monotonic() + 30.0
 while not os.path.exists("mark"):
+    if time.monotonic() >= deadline:
+        sys.exit("timed out waiting for mark")
     time.sleep(0.05)
 if os.environ["FAKE_SUMMARY"]:
     os.makedirs("hist")
@@ -125,6 +140,7 @@ class CrossHostRunExitStatusTests(unittest.TestCase):
             cases = [
                 (0, (5, 5), "comparable", 0, result),
                 (1, (5, 5), "comparable", 1, result),
+                (1, (5, 0), "comparable", 1, result),  # violation: nothing after the kill is allowed
                 (3, (5, 0), "comparable", 3, result),  # incomplete: nothing after the kill is allowed
                 (0, (5, 0), "comparable", 2, result),
                 (0, (0, 5), "comparable", 2, result),

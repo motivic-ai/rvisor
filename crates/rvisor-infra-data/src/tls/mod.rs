@@ -237,11 +237,11 @@ fn map_service_mtls_error(paths: &SvidPemPaths, err: ServiceMtlsError) -> DataEr
 #[derive(Clone, Debug)]
 pub struct DataNodeMtlsConfig {
     /// Expected SPIFFE trust domain for this node and its peers.
-    pub trust_domain: String,
+    trust_domain: String,
     /// Local region segment enforced for intra-region Raft peers.
-    pub region: String,
+    region: String,
     /// Expected `SvidRole::Log` shard segment (default: [`DEFAULT_DATA_SVID_SHARD`]).
-    pub expected_shard: String,
+    expected_shard: String,
     /// TLS SNI server name used on outbound Raft peer and cross-region connections.
     pub server_name: String,
     /// SPIFFE client roles permitted on the client-facing `RVDT` listener.
@@ -249,9 +249,9 @@ pub struct DataNodeMtlsConfig {
     /// Timeout applied to TCP connect and TLS 1.3 handshakes.
     pub handshake_timeout: Duration,
     /// Hot-swappable leaf X.509-SVID store shared across all three transports.
-    pub resolver: Arc<RotatingSvidStore>,
+    resolver: Arc<RotatingSvidStore>,
     /// Hot-swappable trust bundle store shared across all three transports.
-    pub trust_bundle: TrustBundleStore,
+    trust_bundle: TrustBundleStore,
     reloader: PemSvidReloader,
 }
 
@@ -326,6 +326,31 @@ impl DataNodeMtlsConfig {
             trust_bundle: loaded.trust_bundle,
             reloader,
         })
+    }
+
+    /// Returns the expected SPIFFE trust domain for this node and its peers.
+    pub fn trust_domain(&self) -> &str {
+        &self.trust_domain
+    }
+
+    /// Returns the local region segment enforced for intra-region Raft peers.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// Returns the expected `SvidRole::Log` shard segment.
+    pub fn expected_shard(&self) -> &str {
+        &self.expected_shard
+    }
+
+    /// Returns the hot-swappable leaf X.509-SVID store shared across all three transports.
+    pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
+        &self.resolver
+    }
+
+    /// Returns the hot-swappable trust bundle store shared across all three transports.
+    pub fn trust_bundle(&self) -> &TrustBundleStore {
+        &self.trust_bundle
     }
 
     /// Returns the canonical serialized [`PemSvidReloader`] bound to this node's PEM files and

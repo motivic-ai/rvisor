@@ -322,8 +322,14 @@ fn data_node_mtls_from_pem_maps_canonical_errors_and_checks_role() {
         true,
     )
     .expect("valid PEM files should load");
-    assert_eq!(loaded.resolver.current_svid_id(), valid_id);
-    assert_eq!(loaded.trust_bundle.current().trust_domain(), "rvisor.test");
+    assert_eq!(loaded.trust_domain(), "rvisor.test");
+    assert_eq!(loaded.region(), "us-west");
+    assert_eq!(loaded.expected_shard(), "data");
+    assert_eq!(loaded.resolver().current_svid_id(), valid_id);
+    assert_eq!(
+        loaded.trust_bundle().current().trust_domain(),
+        "rvisor.test"
+    );
 
     let load = |c: &Path, k: &Path, ca: &Path| {
         DataNodeMtlsConfig::from_pem_files(c, k, ca, "rvisor.test", "us-west", "data", true)
@@ -519,7 +525,7 @@ fn data_node_mtls_config_reload_valid_and_fail_safe() {
         true,
     )
     .expect("initial load");
-    assert_eq!(cfg.resolver.current_svid_id(), id1);
+    assert_eq!(cfg.resolver().current_svid_id(), id1);
 
     // Build all three transports once and verify they all share the reloaded stores.
     let rvdt_acceptor = MtlsTcpAcceptor::new(cfg.build_rvdt_server_tls().expect("rvdt tls"));
@@ -563,11 +569,11 @@ fn data_node_mtls_config_reload_valid_and_fail_safe() {
         cfg.reloader().reload_if_changed().expect("valid reload"),
         rvisor_infra_svid::PemReloadOutcome::Swapped(id2.clone())
     );
-    assert_eq!(cfg.resolver.current_svid_id(), id2);
+    assert_eq!(cfg.resolver().current_svid_id(), id2);
     assert_all_transports_present(&leaf2_der);
 
     let anchor_ders = |c: &DataNodeMtlsConfig| -> Vec<Vec<u8>> {
-        c.trust_bundle
+        c.trust_bundle()
             .current()
             .anchors()
             .iter()
@@ -576,7 +582,7 @@ fn data_node_mtls_config_reload_valid_and_fail_safe() {
     };
     let initial_anchors = anchor_ders(&cfg);
     let assert_untouched = || {
-        assert_eq!(cfg.resolver.current_svid_id(), id2);
+        assert_eq!(cfg.resolver().current_svid_id(), id2);
         assert_eq!(anchor_ders(&cfg), initial_anchors);
     };
 
@@ -646,4 +652,116 @@ fn data_node_mtls_config_reload_valid_and_fail_safe() {
     }
 
     assert_all_transports_present(&leaf2_der);
+}
+
+#[test]
+fn data_node_mtls_config_reload_without_log_role_requirement() {
+    let dir = temp_dir("node-reload-no-log-role");
+    let now = now_unix_secs();
+    let authority = rvisor_infra_svid::TwoLoopAuthority::new(
+        "rvisor.test",
+        now - 10_000,
+        rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+        rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("authority");
+    let bundle = authority.trust_bundle_store().current();
+
+    let id1 = SvidId::from_role("rvisor.test", &SvidRole::worker("us-west", "w1")).unwrap();
+    let leaf1 = authority
+        .issue_leaf(&id1, now - 60, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (cert_p, key_p, ca_p) = write_pem_bundle(dir.path(), "node", &leaf1, &bundle);
+
+    let cfg = DataNodeMtlsConfig::from_pem_files(
+        &cert_p,
+        &key_p,
+        &ca_p,
+        "rvisor.test",
+        "us-west",
+        "data",
+        false,
+    )
+    .expect("initial load with require_log_role=false");
+    assert_eq!(cfg.resolver().current_svid_id(), id1);
+
+    // Non-Log role, different shard, and different region all reload cleanly when
+    // require_log_role == false.
+    let mut last_id = id1;
+    for role in [
+        SvidRole::worker("us-west", "w2"),
+        SvidRole::log("us-west", "0", "n2"),
+        SvidRole::log("eu-west", "data", "n3"),
+    ] {
+        let next_id = SvidId::from_role("rvisor.test", &role).unwrap();
+        let next_leaf = authority
+            .issue_leaf(&next_id, now - 30, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let _ = write_pem_bundle(dir.path(), "node", &next_leaf, &bundle);
+        assert_eq!(
+            cfg.reloader().reload_if_changed().expect("reload allowed"),
+            rvisor_infra_svid::PemReloadOutcome::Swapped(next_id.clone())
+        );
+        assert_eq!(cfg.resolver().current_svid_id(), next_id);
+        last_id = next_id;
+    }
+
+    let anchor_ders = |c: &DataNodeMtlsConfig| -> Vec<Vec<u8>> {
+        c.trust_bundle()
+            .current()
+            .anchors()
+            .iter()
+            .map(|a| a.raw_der.clone())
+            .collect()
+    };
+    let initial_anchors = anchor_ders(&cfg);
+    let assert_untouched = || {
+        assert_eq!(cfg.resolver().current_svid_id(), last_id);
+        assert_eq!(anchor_ders(&cfg), initial_anchors);
+    };
+
+    // Invalid PEM still fails safe.
+    std::fs::write(&cert_p, "corrupt pem\n").unwrap();
+    assert!(cfg.reloader().reload_if_changed().is_err());
+    assert_untouched();
+
+    // Untrusted CA (leaf signed by another authority against the current trust bundle) fails safe.
+    let untrusted_ca = rvisor_infra_svid::TwoLoopAuthority::new(
+        "rvisor.test",
+        now - 1000,
+        rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+        rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("untrusted_ca");
+    let untrusted_leaf = untrusted_ca
+        .issue_leaf(&last_id, now - 30, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let _ = write_pem_bundle(dir.path(), "node", &untrusted_leaf, &bundle);
+    assert!(cfg.reloader().reload_if_changed().is_err());
+    assert_untouched();
+
+    // Wrong trust domain still fails safe even with its matching bundle.
+    let foreign_td_ca = rvisor_infra_svid::TwoLoopAuthority::new(
+        "other.test",
+        now - 1000,
+        rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+        rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("foreign_td_ca");
+    let foreign_id = SvidId::from_role("other.test", &SvidRole::worker("us-west", "w9")).unwrap();
+    let foreign_leaf = foreign_td_ca
+        .issue_leaf(
+            &foreign_id,
+            now - 30,
+            rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS,
+        )
+        .unwrap();
+    let _ = write_pem_bundle(
+        dir.path(),
+        "node",
+        &foreign_leaf,
+        &foreign_td_ca.trust_bundle_store().current(),
+    );
+    assert!(cfg.reloader().reload_if_changed().is_err());
+    assert_untouched();
 }

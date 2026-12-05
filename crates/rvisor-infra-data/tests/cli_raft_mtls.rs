@@ -58,6 +58,7 @@ impl ChildGuard {
         }
     }
 
+    #[cfg(unix)]
     fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -264,6 +265,7 @@ fn wait_addr_file(path: &Path, timeout: Duration, procs: &mut [ChildGuard]) -> S
     panic!("timed out waiting for addr file {}", path.display());
 }
 
+#[cfg(unix)]
 fn probe_leaf_der(connector: &MtlsTcpConnector, addr: SocketAddr) -> Result<Vec<u8>, String> {
     let stream = connector
         .connect(addr, DEFAULT_TLS_SERVER_NAME)
@@ -280,6 +282,7 @@ struct RaftClusterProcs {
     procs: Vec<ChildGuard>,
     client_addrs: Vec<SocketAddr>,
     raft_addrs: Vec<SocketAddr>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pem_files: Vec<PemFiles>,
 }
 
