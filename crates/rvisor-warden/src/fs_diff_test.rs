@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION};
 use rvisor_warden_control::{WardenControlServer, Wave4FsDiffRequest, error_codes};
@@ -9,19 +8,6 @@ use super::{
     FsDiff, FsDiffEntry, FsDiffFileKind, FsDiffOptions, file_kind_to_wire,
     fs_diff_options_from_request, fs_diff_to_wave4_result,
 };
-
-fn unique_sock_path(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "rvisor-w4-fsdiff-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp socket dir");
-    dir.join("control.sock")
-}
 
 #[test]
 fn wave4_fs_diff_request_conversion_and_wire_mapping() {
@@ -70,8 +56,11 @@ fn wave4_fs_diff_request_conversion_and_wire_mapping() {
 
 #[test]
 fn wave4_control_seam_rejects_idle_and_exited_states() {
-    let sock = unique_sock_path("lifecycle");
-    let dir = sock.parent().unwrap().to_path_buf();
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-w4-fsdiff-lifecycle-")
+        .tempdir()
+        .expect("create tempdir");
+    let sock = tmp.path().join("control.sock");
     let server = WardenControlServer::bind(&sock).expect("bind control server");
 
     // Idle state must be rejected with INVALID_STATE.
@@ -108,5 +97,4 @@ fn wave4_control_seam_rejects_idle_and_exited_states() {
     })));
     server.shutdown();
     assert!(woken.load(Ordering::SeqCst));
-    let _ = std::fs::remove_dir_all(dir);
 }

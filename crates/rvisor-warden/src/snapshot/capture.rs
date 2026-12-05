@@ -643,7 +643,22 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                     .into(),
             )));
         }
-        let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
+        let busy = || {
+            WardenError::Snapshot(SnapshotError::UnsupportedTaskState(
+                "sandbox operation in progress; retry fs_diff after it finishes",
+            ))
+        };
+        let gate = match self.teardown_gate.try_write() {
+            Ok(gate) => gate,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(if self.exited.load(Ordering::Acquire) {
+                    WardenError::SandboxExited
+                } else {
+                    busy()
+                });
+            }
+        };
         if !*gate || self.exited.load(Ordering::Acquire) {
             return Err(WardenError::SandboxExited);
         }
@@ -700,7 +715,22 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 "filesystem-only image export requires an RVIM image-backed root filesystem",
             )));
         }
-        let gate = self.teardown_gate.read().unwrap_or_else(|e| e.into_inner());
+        let busy = || {
+            WardenError::Snapshot(SnapshotError::UnsupportedTaskState(
+                "sandbox operation in progress; retry image export after it finishes",
+            ))
+        };
+        let gate = match self.teardown_gate.try_write() {
+            Ok(gate) => gate,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(if self.exited.load(Ordering::Acquire) {
+                    WardenError::SandboxExited
+                } else {
+                    busy()
+                });
+            }
+        };
         if !*gate || self.exited.load(Ordering::Acquire) {
             return Err(WardenError::SandboxExited);
         }

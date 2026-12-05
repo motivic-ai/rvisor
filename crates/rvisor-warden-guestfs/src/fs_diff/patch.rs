@@ -46,6 +46,7 @@ pub(super) struct PatchBuilder {
     max_patch_bytes: usize,
     max_file_bytes: usize,
     truncated: bool,
+    patch_limit_reached: bool,
 }
 
 impl PatchBuilder {
@@ -55,11 +56,12 @@ impl PatchBuilder {
             max_patch_bytes: opts.max_patch_bytes,
             max_file_bytes: opts.max_file_bytes,
             truncated: false,
+            patch_limit_reached: false,
         }
     }
 
     pub(super) fn is_full(&self) -> bool {
-        self.truncated && self.buf.len() >= self.max_patch_bytes
+        self.patch_limit_reached
     }
 
     pub(super) fn finish(self) -> (String, bool) {
@@ -67,9 +69,10 @@ impl PatchBuilder {
     }
 
     fn push_str_bounded(&mut self, s: &str) {
-        if self.buf.len() >= self.max_patch_bytes {
+        if self.patch_limit_reached || self.buf.len() >= self.max_patch_bytes {
             if !s.is_empty() {
                 self.truncated = true;
+                self.patch_limit_reached = true;
             }
             return;
         }
@@ -83,6 +86,7 @@ impl PatchBuilder {
             }
             self.buf.push_str(&s[..end]);
             self.truncated = true;
+            self.patch_limit_reached = true;
         }
     }
 

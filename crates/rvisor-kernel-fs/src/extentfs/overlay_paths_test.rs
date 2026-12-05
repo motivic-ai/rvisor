@@ -1,7 +1,7 @@
 use super::{
-    EXTENT_ROOT_INO, ExtentFsConfig, ExtentImageSource, ExtentOverlayPaths, ImageBlobId,
-    ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
-    StandaloneFileContentHost,
+    EXTENT_ROOT_INO, ExtentFsConfig, ExtentImageSource, ExtentOverlayPaths, FileContentHost,
+    ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder,
+    MemoryImageSource, StandaloneFileContentHost,
 };
 use crate::abi::{MountFlags, OpenFlags};
 use crate::fd_table::FdTable;
@@ -316,6 +316,183 @@ fn overlay_changes_with_paths_resolves_deep_paths_with_zero_base_dir_scans() {
         let n = efs.read_file_bytes(untouched, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"stay put\n");
 
+        let _ = efs.unmount(&thread);
+    });
+}
+
+struct BusyMappedHost {
+    inner: Arc<StandaloneFileContentHost>,
+    busy: core::sync::atomic::AtomicBool,
+    ebusy_returns: AtomicU64,
+}
+
+impl super::FileContentHost for BusyMappedHost {
+    fn create_file_content(
+        &self,
+        thread: &rvisor_kernel_table::RegisteredThread,
+        size: u64,
+        backing: Option<Arc<dyn rvisor_kernel_mm::FileBacking>>,
+    ) -> Result<rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>, Errno> {
+        self.inner.create_file_content(thread, size, backing)
+    }
+
+    fn read_file(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        self.inner.read_file(fc, offset, dst)
+    }
+
+    fn write_file(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+        offset: u64,
+        src: &[u8],
+    ) -> Result<usize, Errno> {
+        self.inner.write_file(fc, offset, src)
+    }
+
+    fn truncate_file(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+        new_size: u64,
+    ) -> Result<(), Errno> {
+        self.inner.truncate_file(fc, new_size)
+    }
+
+    fn file_size(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    ) -> Result<u64, Errno> {
+        self.inner.file_size(fc)
+    }
+
+    fn is_page_dirty_writable(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+        file_page: u64,
+    ) -> bool {
+        self.inner.is_page_dirty_writable(fc, file_page)
+    }
+
+    fn has_dirty_pages(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    ) -> bool {
+        self.inner.has_dirty_pages(fc)
+    }
+
+    fn resident_page_runs(
+        &self,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    ) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        self.inner.resident_page_runs(fc)
+    }
+
+    fn destroy_file_content(
+        &self,
+        thread: &rvisor_kernel_table::RegisteredThread,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    ) -> Result<(), Errno> {
+        if self.busy.load(Ordering::Acquire) {
+            self.ebusy_returns.fetch_add(1, Ordering::AcqRel);
+            return Err(Errno::EBUSY);
+        }
+        self.inner.destroy_file_content(thread, fc)
+    }
+
+    fn release_file_content(
+        &self,
+        thread: &rvisor_kernel_table::RegisteredThread,
+        fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    ) {
+        self.inner.release_file_content(thread, fc)
+    }
+}
+
+#[test]
+fn clean_eviction_with_ebusy_mmap_preserves_base_parents_for_later_dirty_write() {
+    static HOST: std::sync::OnceLock<OverlayTestHost> = std::sync::OnceLock::new();
+    with_scoped_host(HOST.get_or_init(OverlayTestHost::default), || {
+        let mut b = MemoryImageBuilder::new();
+        let etc = b.add_dir(EXTENT_ROOT_INO, b"etc", 0o755);
+        let mapped_ino = b.add_file(etc, b"mapped.bin", 0o644, b"original\n");
+
+        let image = b.build();
+        let q = QuiescenceDomain::new();
+        let vfs = Vfs::new(Arc::clone(&q)).unwrap();
+        let mut thread = q.register();
+        let root_fs = TmpFs::new(
+            Arc::clone(&q),
+            &thread,
+            TmpFsConfig::default(),
+            Arc::clone(vfs.mem_store()),
+        )
+        .unwrap();
+        vfs.mount_root(&thread, root_fs.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fd_table = FdTable::new(16);
+        let busy_host = Arc::new(BusyMappedHost {
+            inner: StandaloneFileContentHost::new(Arc::new(ExtentPool::new())),
+            busy: core::sync::atomic::AtomicBool::new(true),
+            ebusy_returns: AtomicU64::new(0),
+        });
+
+        vfs.mkdir(&thread, fs_ctx, b"/img", 0o755).unwrap();
+        let efs = vfs
+            .mount_extentfs(
+                &thread,
+                fs_ctx,
+                b"/img",
+                Arc::clone(&image) as Arc<dyn ExtentImageSource>,
+                Arc::clone(&busy_host) as Arc<dyn FileContentHost>,
+                ExtentFsConfig {
+                    budget: crate::fs::FsBudget {
+                        max_dentries: Some(0),
+                        max_bytes: None,
+                    },
+                    ..ExtentFsConfig::default()
+                },
+            )
+            .unwrap();
+
+        // Open and close clean base file (simulating a process that mmap'd then closed fd).
+        let fd = vfs
+            .open(
+                &thread,
+                fs_ctx,
+                &fd_table,
+                b"/img/etc/mapped.bin",
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        vfs.close(&thread, &fd_table, fd).unwrap();
+        let fc = efs
+            .file_content_for_ino(mapped_ino)
+            .expect("live FileContent for base file");
+
+        // Force clean eviction while `destroy_file_content` returns EBUSY (`MAP_SHARED` mapped).
+        let _ = efs.filesystem().evict_to_budget(&mut thread);
+        assert!(
+            busy_host.ebusy_returns.load(Ordering::Acquire) >= 1,
+            "evict_to_budget must have hit destroy_file_content -> EBUSY"
+        );
+
+        // Now dirty the still-mapped `FileContent` directly (as a `MAP_SHARED` write does).
+        busy_host.inner.write_file(fc, 0, b"mutated!\n").unwrap();
+
+        let ov_paths = efs.overlay_changes_with_paths(&thread).unwrap();
+        assert_eq!(
+            ov_paths.base_parents.get(&mapped_ino),
+            Some(&vec![(etc, b"mapped.bin".to_vec())]),
+            "base_parents must survive EBUSY clean eviction for MAP_SHARED dirtying"
+        );
+
+        busy_host.busy.store(false, Ordering::Release);
         let _ = efs.unmount(&thread);
     });
 }

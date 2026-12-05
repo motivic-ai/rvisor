@@ -228,6 +228,9 @@ impl ExtentFsBacking {
             Ok(()) => {
                 {
                     let mut ov = self.overlay.lock().unwrap();
+                    if Self::is_base_ino(ino) && !ov.overlay_meta.contains_key(&ino) {
+                        ov.base_parents.remove(&ino);
+                    }
                     ov.tearing_down.remove(&ino);
                 }
                 self.overlay_cv.notify_all();
@@ -939,13 +942,6 @@ impl FsBacking for ExtentFsBacking {
             if !is_base || nlink == 0 {
                 ov.overlay_meta.remove(&ino);
             }
-            if is_base {
-                let is_dirty = ov.live_files.get(&ino).is_some_and(|e| e.fh.is_dirty());
-                let has_overlay_meta = ov.overlay_meta.contains_key(&ino);
-                if nlink == 0 || (!is_dirty && !has_overlay_meta) {
-                    ov.base_parents.remove(&ino);
-                }
-            }
             let should_reclaim = if let Some(entry) = ov.live_files.get_mut(&ino) {
                 if entry.active_inode == Some(inode) {
                     entry.active_inode = None;
@@ -967,6 +963,18 @@ impl FsBacking for ExtentFsBacking {
             } else {
                 false
             };
+            // Prune `base_parents` only when permanently unlinked (`nlink == 0`) or
+            // when a clean non-file/non-live base inode is evicted immediately. For
+            // live base files undergoing `finish_teardown_entry`, wait until
+            // `destroy_file_content` succeeds so an `EBUSY` (`MAP_SHARED`-mapped)
+            // eviction preserves `base_parents` for future mmap dirty writes.
+            if is_base {
+                let has_live = ov.live_files.contains_key(&ino);
+                let has_overlay_meta = ov.overlay_meta.contains_key(&ino);
+                if nlink == 0 || (!has_live && !has_overlay_meta) {
+                    ov.base_parents.remove(&ino);
+                }
+            }
 
             if should_reclaim {
                 let removed = ov.live_files.remove(&ino);
