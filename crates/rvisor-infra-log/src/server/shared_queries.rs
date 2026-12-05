@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, Digest, JobId, JobTier, PlacementEpoch, PreemptionOutcome, TenantId, WorkerId,
+    Attempt, Digest, GpuClass, JobId, JobTier, PlacementEpoch, PreemptionOutcome, TenantId,
+    WorkerId, format_worker_id,
 };
 
 use super::handler::{
@@ -10,7 +11,7 @@ use super::handler::{
 use super::shared::{ReadinessEntry, SharedShardLog};
 use super::{
     JobLocation, JobQueryStatus, JobReadyStatus, MAX_LONG_POLL_WAIT_MS, MAX_POLL_PENDING_BATCH,
-    PendingCreatesBatch, ReadyReport,
+    PendingCreatesBatch, ReadyReport, WorkerNetworks,
 };
 use crate::error::LogError;
 use crate::log::{LiveJobRoot, ShardCapabilities};
@@ -305,7 +306,13 @@ impl SharedShardLog {
                 return Err(err);
             }
         }
-        self.lock_state().log.apply_wal_record_committed(&rec);
+        {
+            let mut guard = self.lock_state();
+            guard.log.apply_wal_record_committed(&rec);
+            if let Some(gc) = guard.job_gpu_classes.get(&job_id.sequence).cloned() {
+                guard.snapshot_gpu_classes.insert(manifest, gc);
+            }
+        }
         solo.set_wal_touched(false);
         Ok(())
     }
@@ -361,5 +368,70 @@ impl SharedShardLog {
     /// Return this shard's supported and effective state-machine capabilities.
     pub fn capabilities(&self) -> ShardCapabilities {
         self.lock_state().log.capabilities()
+    }
+
+    /// Record the exact [`GpuClass`] of a live GPU job once ready on a worker (#1778).
+    pub fn record_job_gpu_class(&self, job_id: JobId, gpu_class: GpuClass) {
+        self.lock_state()
+            .job_gpu_classes
+            .insert(job_id.sequence, gpu_class);
+    }
+
+    /// Record the exact [`GpuClass`] captured for a GPU snapshot manifest (#1778).
+    pub fn record_snapshot_gpu_class(&self, manifest: Digest, gpu_class: GpuClass) {
+        self.lock_state()
+            .snapshot_gpu_classes
+            .insert(manifest, gpu_class);
+    }
+
+    /// Query the exact [`GpuClass`] recorded for a GPU snapshot manifest (#1778).
+    pub fn query_snapshot_gpu_class(&self, manifest: &Digest) -> Option<GpuClass> {
+        self.lock_state()
+            .snapshot_gpu_classes
+            .get(manifest)
+            .cloned()
+    }
+
+    /// Query all home network IDs and mesh IDs hosted by live placements on `worker_identity` (#2352).
+    pub fn query_worker_networks(&self, worker_identity: &str) -> WorkerNetworks {
+        let guard = self.lock_state();
+        let matching_workers: Vec<WorkerId> = guard
+            .workers
+            .values()
+            .filter(|w| {
+                w.identity == worker_identity
+                    || format_worker_id(w.worker_id).as_str() == worker_identity
+            })
+            .map(|w| w.worker_id)
+            .collect();
+        if matching_workers.is_empty() {
+            return WorkerNetworks::default();
+        }
+        let mut network_ids = Vec::new();
+        let mut mesh_ids = Vec::new();
+        for entry in guard.log.jobs() {
+            let Some(placement) = entry.current_placement else {
+                continue;
+            };
+            if !matching_workers.contains(&placement.worker_id) {
+                continue;
+            }
+            if placement.network_id != 0 {
+                network_ids.push(placement.network_id);
+            }
+            for &mid in &entry.create_request.mesh_ids {
+                if mid != 0 {
+                    mesh_ids.push(mid);
+                }
+            }
+        }
+        network_ids.sort_unstable();
+        network_ids.dedup();
+        mesh_ids.sort_unstable();
+        mesh_ids.dedup();
+        WorkerNetworks {
+            network_ids,
+            mesh_ids,
+        }
     }
 }

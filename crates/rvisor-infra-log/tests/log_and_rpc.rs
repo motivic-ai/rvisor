@@ -5219,3 +5219,120 @@ fn from_snapshot_rejects_unexpected_result_on_exited_sandbox() {
     let loaded = ShardLog::from_snapshot(&valid_ib_snap).expect("valid image-build snapshot");
     assert_eq!(loaded.job(jid).unwrap().result, Some(valid_blob));
 }
+
+#[test]
+fn gpu_class_and_worker_networks_rpc_roundtrip_and_queries() {
+    let gc = rvisor_protocol::GpuClass {
+        pci_vendor_id: 0x10de,
+        pci_device_id: 0x2330,
+        memory_mib: 81_920,
+        driver_version: "580.105.08".to_owned(),
+        mig_profile: "1g.10gb".to_owned(),
+    };
+    let manifest = [0xAB; 32];
+    let job_id = JobId::new(1, 7);
+
+    // Wire round-trip for all new ControlMessage variants (#1778 and #2352).
+    for msg in [
+        ControlMessage::RecordJobGpuClass {
+            job_id,
+            gpu_class: gc.clone(),
+        },
+        ControlMessage::RecordSnapshotGpuClass {
+            manifest,
+            gpu_class: gc.clone(),
+        },
+        ControlMessage::QuerySnapshotGpuClass { manifest },
+        ControlMessage::QuerySnapshotGpuClassReply {
+            gpu_class: Some(gc.clone()),
+        },
+        ControlMessage::QuerySnapshotGpuClassReply { gpu_class: None },
+        ControlMessage::QueryWorkerNetworks {
+            worker_identity: "worker-alpha".to_owned(),
+        },
+        ControlMessage::QueryWorkerNetworksReply {
+            network_ids: vec![1, 42],
+            mesh_ids: vec![1u64 << 63 | 9],
+        },
+    ] {
+        let frame = msg.encode_frame(99).expect("encode frame");
+        let (hdr, decoded) = ControlMessage::decode_frame(&frame).expect("decode frame");
+        assert_eq!(hdr.correlation_id, 99);
+        assert_eq!(decoded, msg);
+    }
+
+    // End-to-end SharedShardLog + LogServer + LogClient verification.
+    let shared = SharedShardLog::new(ShardLog::in_memory(1, LeaderTerm(1)));
+    let mut server = LogServer::bind("127.0.0.1:0", shared).expect("start log server");
+    let mut client =
+        LogClient::connect(server.local_addr(), Duration::from_secs(5)).expect("connect");
+
+    let mut req = make_create([0xCC; 16], 50_000);
+    req.mesh_ids = [1u64 << 63 | 5, 0, 0, 0];
+    let created = client
+        .append_create(Some(LeaderTerm(1)), req, 1_000)
+        .expect("append_create rpc")
+        .expect("append_create committed");
+    let placement = PlacementRecord {
+        record_version: RECORD_VERSION,
+        job_id: created.job_id,
+        worker_id: 77,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        placed_at_unix_ms: 1_000,
+        network_id: created.job_id.private_network_id().unwrap(),
+        kind: PlacementKind::Assigned,
+        egress_block: 0,
+    };
+    client
+        .append_placement(LeaderTerm(1), placement)
+        .expect("append_placement rpc")
+        .expect("append_placement committed");
+    client
+        .register_worker(WorkerSummary {
+            worker_id: 77,
+            identity: "worker-alpha".to_owned(),
+            listen_addr: "10.0.0.77:9100".to_owned(),
+            tunnel_addr: "10.0.0.77:9200".to_owned(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 8_000,
+            free_cpu_millis: 6_000,
+            total_memory_mib: 16_384,
+            free_memory_mib: 12_288,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 1,
+        })
+        .expect("register_worker");
+
+    // Record job GpuClass -> record_manifest_owner automatically populates snapshot GpuClass.
+    client
+        .record_job_gpu_class(created.job_id, gc.clone())
+        .expect("record_job_gpu_class");
+    client
+        .record_manifest_owner(created.job_id, manifest, 0)
+        .expect("record_manifest_owner rpc")
+        .expect("record_manifest_owner committed");
+    assert_eq!(
+        client
+            .query_snapshot_gpu_class(manifest)
+            .expect("query_snapshot_gpu_class"),
+        Some(gc)
+    );
+
+    // Query worker networks returns the live placement's home network and mesh IDs.
+    let nets = client
+        .query_worker_networks("worker-alpha")
+        .expect("query_worker_networks");
+    assert_eq!(nets.network_ids, vec![placement.network_id]);
+    assert_eq!(nets.mesh_ids, vec![1u64 << 63 | 5]);
+    assert_eq!(
+        client
+            .query_worker_networks("unknown-worker")
+            .expect("query_worker_networks unknown"),
+        rvisor_infra_log::WorkerNetworks::default()
+    );
+
+    server.shutdown();
+}

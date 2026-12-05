@@ -183,7 +183,7 @@ use backend::LogBackend;
 use internal_ingress::{SignRateLimiter, VersionWaiterSlots, WakeDemandTracker};
 use routes::{
     AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_internal_listener_request,
-    dispatch_request,
+    dispatch_internal_listener_request_with_peer, dispatch_request,
 };
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
@@ -1188,7 +1188,7 @@ impl ApiServer {
                                         );
                                     }
                                     AcceptedInternal::MtlsPending { listener, stream } => {
-                                        if let Ok((mtls_stream, _peer)) =
+                                        if let Ok((mtls_stream, peer)) =
                                             listener.accept_internal_stream(stream)
                                         {
                                             http::serve_buffered_connection(
@@ -1196,9 +1196,10 @@ impl ApiServer {
                                                 &client_stop,
                                                 request_read_timeout,
                                                 |req| {
-                                                    dispatch_internal_listener_request(
+                                                    dispatch_internal_listener_request_with_peer(
                                                         req,
                                                         &client_state,
+                                                        Some(&peer),
                                                     )
                                                 },
                                             );

@@ -171,6 +171,23 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                 if batch.log_index > after_log_index {
                     after_log_index = batch.log_index;
                 }
+                // Resolve exact GpuClass for GPU snapshot restores outside the state lock (#1778).
+                let mut snapshot_gpu_classes: HashMap<
+                    rvisor_protocol::Digest,
+                    rvisor_protocol::GpuClass,
+                > = HashMap::new();
+                for item in &batch.items {
+                    if item.request.gpu_count > 0
+                        && item.request.manifest_digest != [0u8; 32]
+                        && !item.request.flags.allow_gpu_cross_driver_resume()
+                        && !snapshot_gpu_classes.contains_key(&item.request.manifest_digest)
+                        && let Ok(Some(gc)) = shared
+                            .log
+                            .query_snapshot_gpu_class(item.request.manifest_digest)
+                    {
+                        snapshot_gpu_classes.insert(item.request.manifest_digest, gc);
+                    }
+                }
                 let (woke, updated_summaries) = {
                     let mut state = shared.lock_state();
                     let mut woke = false;
@@ -243,6 +260,16 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         )),
                                         Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
                                     };
+                                    let gpu_exact_class = if item.request.gpu_count > 0
+                                        && item.request.manifest_digest != [0u8; 32]
+                                        && !item.request.flags.allow_gpu_cross_driver_resume()
+                                    {
+                                        snapshot_gpu_classes
+                                            .get(&item.request.manifest_digest)
+                                            .cloned()
+                                    } else {
+                                        None
+                                    };
                                     state.refused_jobs.remove(&item.job_id);
                                     state.jobs.insert(
                                         item.job_id,
@@ -261,6 +288,7 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                                             consecutive_failures: 0,
                                             active_placement: None,
                                             batch_promote_at,
+                                            gpu_exact_class,
                                         },
                                     );
                                     state.enqueue_pending_back(item.job_id);

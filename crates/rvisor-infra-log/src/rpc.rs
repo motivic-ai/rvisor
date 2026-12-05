@@ -9,9 +9,9 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
-    JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, ShardId,
-    TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, GpuClass, HostArch, JobCreateRequest, JobId,
+    JobRuntime, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome,
+    ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::log::{
@@ -351,6 +351,31 @@ pub enum ControlMessage {
         placement: Option<PlacementRecord>,
         worker: Option<WorkerSummary>,
     },
+    /// Record the exact [`GpuClass`] of a live GPU job once placed/ready on a worker (#1778).
+    RecordJobGpuClass {
+        job_id: JobId,
+        gpu_class: GpuClass,
+    },
+    /// Record the exact [`GpuClass`] captured for a GPU snapshot manifest (#1778).
+    RecordSnapshotGpuClass {
+        manifest: Digest,
+        gpu_class: GpuClass,
+    },
+    /// Query the exact [`GpuClass`] recorded for a GPU snapshot manifest (#1778).
+    QuerySnapshotGpuClass {
+        manifest: Digest,
+    },
+    QuerySnapshotGpuClassReply {
+        gpu_class: Option<GpuClass>,
+    },
+    /// Query all home network IDs and mesh IDs hosted by live placements on `worker_identity` (#2352).
+    QueryWorkerNetworks {
+        worker_identity: String,
+    },
+    QueryWorkerNetworksReply {
+        network_ids: Vec<u64>,
+        mesh_ids: Vec<u64>,
+    },
     /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
     /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
     /// no inline error field.
@@ -395,6 +420,12 @@ impl ControlMessage {
     const MSG_ERROR: u16 = 33;
     const MSG_QUERY_JOB_LOCATION: u16 = 34;
     const MSG_QUERY_JOB_LOCATION_REPLY: u16 = 35;
+    const MSG_RECORD_JOB_GPU_CLASS: u16 = 36;
+    const MSG_RECORD_SNAPSHOT_GPU_CLASS: u16 = 37;
+    const MSG_QUERY_SNAPSHOT_GPU_CLASS: u16 = 38;
+    const MSG_QUERY_SNAPSHOT_GPU_CLASS_REPLY: u16 = 39;
+    const MSG_QUERY_WORKER_NETWORKS: u16 = 40;
+    const MSG_QUERY_WORKER_NETWORKS_REPLY: u16 = 41;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -846,6 +877,55 @@ impl ControlMessage {
                     }
                 }
                 Self::MSG_QUERY_JOB_LOCATION_REPLY
+            }
+            Self::RecordJobGpuClass { job_id, gpu_class } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                encode_gpu_class(&mut payload, gpu_class)?;
+                Self::MSG_RECORD_JOB_GPU_CLASS
+            }
+            Self::RecordSnapshotGpuClass {
+                manifest,
+                gpu_class,
+            } => {
+                payload.extend_from_slice(manifest);
+                encode_gpu_class(&mut payload, gpu_class)?;
+                Self::MSG_RECORD_SNAPSHOT_GPU_CLASS
+            }
+            Self::QuerySnapshotGpuClass { manifest } => {
+                payload.extend_from_slice(manifest);
+                Self::MSG_QUERY_SNAPSHOT_GPU_CLASS
+            }
+            Self::QuerySnapshotGpuClassReply { gpu_class } => {
+                match gpu_class {
+                    None => payload.push(0),
+                    Some(gc) => {
+                        payload.push(1);
+                        encode_gpu_class(&mut payload, gc)?;
+                    }
+                }
+                Self::MSG_QUERY_SNAPSHOT_GPU_CLASS_REPLY
+            }
+            Self::QueryWorkerNetworks { worker_identity } => {
+                put_str(&mut payload, worker_identity)?;
+                Self::MSG_QUERY_WORKER_NETWORKS
+            }
+            Self::QueryWorkerNetworksReply {
+                network_ids,
+                mesh_ids,
+            } => {
+                let net_count = u32::try_from(network_ids.len())
+                    .map_err(|_| WireError::InvalidField("query_worker_networks_reply.nets"))?;
+                put_u32(&mut payload, net_count);
+                for &id in network_ids {
+                    put_u64(&mut payload, id);
+                }
+                let mesh_count = u32::try_from(mesh_ids.len())
+                    .map_err(|_| WireError::InvalidField("query_worker_networks_reply.meshes"))?;
+                put_u32(&mut payload, mesh_count);
+                for &id in mesh_ids {
+                    put_u64(&mut payload, id);
+                }
+                Self::MSG_QUERY_WORKER_NETWORKS_REPLY
             }
             Self::Error { message } => {
                 put_str(&mut payload, message)?;
@@ -1409,6 +1489,62 @@ impl ControlMessage {
                     worker,
                 }
             }
+            Self::MSG_RECORD_JOB_GPU_CLASS => Self::RecordJobGpuClass {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
+                gpu_class: decode_gpu_class(&mut cur)?,
+            },
+            Self::MSG_RECORD_SNAPSHOT_GPU_CLASS => Self::RecordSnapshotGpuClass {
+                manifest: cur.get_array::<32>()?,
+                gpu_class: decode_gpu_class(&mut cur)?,
+            },
+            Self::MSG_QUERY_SNAPSHOT_GPU_CLASS => Self::QuerySnapshotGpuClass {
+                manifest: cur.get_array::<32>()?,
+            },
+            Self::MSG_QUERY_SNAPSHOT_GPU_CLASS_REPLY => {
+                let gpu_class = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(decode_gpu_class(&mut cur)?),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_snapshot_gpu_class_reply.present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::QuerySnapshotGpuClassReply { gpu_class }
+            }
+            Self::MSG_QUERY_WORKER_NETWORKS => Self::QueryWorkerNetworks {
+                worker_identity: cur.get_str("query_worker_networks.worker_identity")?,
+            },
+            Self::MSG_QUERY_WORKER_NETWORKS_REPLY => {
+                let net_count = cur.get_u32()? as usize;
+                let max_u64s = cur.remaining() / 8;
+                if net_count > max_u64s {
+                    return Err(WireError::BufferTooShort {
+                        expected: net_count.saturating_mul(8),
+                        actual: cur.remaining(),
+                    });
+                }
+                let mut network_ids = Vec::with_capacity(net_count);
+                for _ in 0..net_count {
+                    network_ids.push(cur.get_u64()?);
+                }
+                let mesh_count = cur.get_u32()? as usize;
+                if mesh_count > cur.remaining() / 8 {
+                    return Err(WireError::BufferTooShort {
+                        expected: mesh_count.saturating_mul(8),
+                        actual: cur.remaining(),
+                    });
+                }
+                let mut mesh_ids = Vec::with_capacity(mesh_count);
+                for _ in 0..mesh_count {
+                    mesh_ids.push(cur.get_u64()?);
+                }
+                Self::QueryWorkerNetworksReply {
+                    network_ids,
+                    mesh_ids,
+                }
+            }
             Self::MSG_ERROR => Self::Error {
                 message: cur.get_str("error.message")?,
             },
@@ -1575,6 +1711,25 @@ fn decode_exit_reason(v: u8) -> Result<ExitReason, WireError> {
             value: other as u64,
         }),
     }
+}
+
+fn encode_gpu_class(out: &mut Vec<u8>, gc: &GpuClass) -> Result<(), WireError> {
+    put_u16(out, gc.pci_vendor_id);
+    put_u16(out, gc.pci_device_id);
+    put_u32(out, gc.memory_mib);
+    put_str(out, &gc.driver_version)?;
+    put_str(out, &gc.mig_profile)?;
+    Ok(())
+}
+
+fn decode_gpu_class(cur: &mut Cursor<'_>) -> Result<GpuClass, WireError> {
+    Ok(GpuClass {
+        pci_vendor_id: cur.get_u16()?,
+        pci_device_id: cur.get_u16()?,
+        memory_mib: cur.get_u32()?,
+        driver_version: cur.get_str("gpu_class.driver_version")?,
+        mig_profile: cur.get_str("gpu_class.mig_profile")?,
+    })
 }
 
 fn put_u16(out: &mut Vec<u8>, v: u16) {

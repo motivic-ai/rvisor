@@ -91,7 +91,7 @@ impl SchedulerState {
             min_cpu_perf_score: 0.0,
             gpu_kind: req_gpu_kind.clone(),
             gpu_count: cand.request.gpu_count,
-            gpu_exact_class: None,
+            gpu_exact_class: cand.gpu_exact_class.clone(),
             region: region_name.clone(),
             sensitive: false,
         };
@@ -176,6 +176,19 @@ impl SchedulerState {
                 self.workers
                     .values()
                     .filter(|w| w.outbound.protocol_version() < PROTOCOL_VERSION)
+                    .map(|w| w.worker_id),
+            );
+        }
+        // Exact GPU class enforcement for GPU snapshot restore/resume (#1778):
+        // default-on unless the request explicitly opted into cross-driver resume.
+        if job.request.gpu_count > 0
+            && let Some(ref exact_class) = job.gpu_exact_class
+        {
+            let req = crate::GpuClassRequirement::exact(exact_class.clone(), job.request.gpu_count);
+            excluded.extend(
+                self.workers
+                    .values()
+                    .filter(|w| !req.matches_probe(&w.probe))
                     .map(|w| w.worker_id),
             );
         }
@@ -553,6 +566,23 @@ impl SchedulerState {
                         now,
                     );
                     return None;
+                }
+                if cand.request.gpu_count > 0
+                    && let Some(ref exact_class) = cand.gpu_exact_class
+                {
+                    let req = crate::GpuClassRequirement::exact(
+                        exact_class.clone(),
+                        cand.request.gpu_count,
+                    );
+                    if !req.matches_probe(&worker.probe) {
+                        self.exclude_worker_for_job(
+                            cand.job_id,
+                            worker_id,
+                            ExclusionKind::InvalidSpec,
+                            now,
+                        );
+                        return None;
+                    }
                 }
                 Some((worker_id, worker.lease_term, Arc::clone(&worker.outbound)))
             });

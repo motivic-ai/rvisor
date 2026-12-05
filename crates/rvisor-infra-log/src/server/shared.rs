@@ -5,8 +5,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, ExitRecord, GroupFateSharing, JobCreateRequest, JobGroupSpec,
-    JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, ShardId, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, GpuClass, GroupFateSharing, JobCreateRequest,
+    JobGroupSpec, JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, ShardId,
+    WorkerId,
 };
 
 use super::SLOW_WAL_WRITE_BOUND;
@@ -35,6 +36,8 @@ pub(super) struct LogState {
     pub(super) log: ShardLog,
     pub(super) readiness: HashMap<u64, ReadinessEntry, FastBuildHasher>,
     pub(super) workers: HashMap<WorkerId, WorkerSummary, FastBuildHasher>,
+    pub(super) job_gpu_classes: HashMap<u64, GpuClass, FastBuildHasher>,
+    pub(super) snapshot_gpu_classes: HashMap<Digest, GpuClass, FastBuildHasher>,
     pub(super) shutdown: bool,
 }
 
@@ -402,6 +405,8 @@ impl SharedShardLog {
                     log,
                     readiness: HashMap::with_hasher(FastBuildHasher::new()),
                     workers: HashMap::with_hasher(FastBuildHasher::new()),
+                    job_gpu_classes: HashMap::with_hasher(FastBuildHasher::new()),
+                    snapshot_gpu_classes: HashMap::with_hasher(FastBuildHasher::new()),
                     shutdown: false,
                 }),
                 wal: Mutex::new(wal),

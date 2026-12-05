@@ -3,14 +3,14 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId,
-    TenantId, WireError, WorkerId,
+    BlobId, Digest, ExitRecord, GpuClass, JobCreateRequest, JobId, LeaderTerm, PlacementRecord,
+    ShardId, TenantId, WireError, WorkerId,
 };
 
 use super::listener::{LogClientIo, mtls_error_to_io};
 use super::{
     JobLocation, JobQueryStatus, JobReadyStatus, MAX_LONG_POLL_WAIT_MS, PendingCreatesBatch,
-    ReadyReport,
+    ReadyReport, WorkerNetworks,
 };
 use crate::log::{CreateOutcome, ExitOutcome, LiveJobRoot, PlacementOutcome, ShardCapabilities};
 use crate::mtls::{LogMtlsConnector, VerifiedLogPeer};
@@ -367,6 +367,77 @@ impl LogClient {
             }
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "query_job_location_reply",
+            ))),
+        }
+    }
+
+    /// Record the exact [`GpuClass`] of a live GPU job once ready on a worker (#1778).
+    pub fn record_job_gpu_class(
+        &mut self,
+        job_id: JobId,
+        gpu_class: GpuClass,
+    ) -> Result<(), RpcError> {
+        match Self::check_error_reply(
+            self.round_trip(&ControlMessage::RecordJobGpuClass { job_id, gpu_class })?,
+        )? {
+            ControlMessage::Ack => Ok(()),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "record_job_gpu_class_reply",
+            ))),
+        }
+    }
+
+    /// Record the exact [`GpuClass`] captured for a GPU snapshot manifest (#1778).
+    pub fn record_snapshot_gpu_class(
+        &mut self,
+        manifest: Digest,
+        gpu_class: GpuClass,
+    ) -> Result<(), RpcError> {
+        match Self::check_error_reply(self.round_trip(
+            &ControlMessage::RecordSnapshotGpuClass {
+                manifest,
+                gpu_class,
+            },
+        )?)? {
+            ControlMessage::Ack => Ok(()),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "record_snapshot_gpu_class_reply",
+            ))),
+        }
+    }
+
+    /// Query the exact [`GpuClass`] recorded for a GPU snapshot manifest (#1778).
+    pub fn query_snapshot_gpu_class(
+        &mut self,
+        manifest: Digest,
+    ) -> Result<Option<GpuClass>, RpcError> {
+        match Self::check_error_reply(
+            self.round_trip(&ControlMessage::QuerySnapshotGpuClass { manifest })?,
+        )? {
+            ControlMessage::QuerySnapshotGpuClassReply { gpu_class } => Ok(gpu_class),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "query_snapshot_gpu_class_reply",
+            ))),
+        }
+    }
+
+    /// Query all home network IDs and mesh IDs hosted by live placements on `worker_identity` (#2352).
+    pub fn query_worker_networks(
+        &mut self,
+        worker_identity: &str,
+    ) -> Result<WorkerNetworks, RpcError> {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::QueryWorkerNetworks {
+            worker_identity: worker_identity.to_owned(),
+        })?)? {
+            ControlMessage::QueryWorkerNetworksReply {
+                network_ids,
+                mesh_ids,
+            } => Ok(WorkerNetworks {
+                network_ids,
+                mesh_ids,
+            }),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "query_worker_networks_reply",
             ))),
         }
     }

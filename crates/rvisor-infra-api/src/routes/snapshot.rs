@@ -719,12 +719,28 @@ pub(super) fn map_log_create_error(msg: &str, _wants_json: bool) -> HttpResponse
     }
 }
 
+/// Warden control error code for GPU hardware/driver mismatch (`rvisor_warden_control::error_codes::GPU_HARDWARE_MISMATCH`).
+const GPU_HARDWARE_MISMATCH_CODE: i32 = -17;
+
 pub(super) fn spawn_failed_response(
     _wants_json: bool,
     job_id: JobId,
     code: i32,
     message: &str,
 ) -> HttpResponse {
+    if code == GPU_HARDWARE_MISMATCH_CODE {
+        let msg = if message.is_empty() {
+            "gpu_hardware_mismatch: host GPU hardware/driver does not match snapshot"
+        } else {
+            message
+        };
+        let mut obj = JsonObject::new();
+        obj.insert("error".into(), JsonValue::from("gpu_hardware_mismatch"));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+        obj.insert("code".into(), JsonValue::from(code));
+        obj.insert("message".into(), JsonValue::from(msg));
+        return HttpResponse::json(409, "Conflict", &JsonValue::Object(obj));
+    }
     let msg = if message.is_empty() {
         "sandbox failed to become ready"
     } else {

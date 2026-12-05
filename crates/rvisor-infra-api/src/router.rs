@@ -32,6 +32,7 @@ use rvisor_infra_log::rpc::{
 use rvisor_infra_log::{
     CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
     JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    WorkerNetworks,
 };
 use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
@@ -1306,6 +1307,15 @@ impl ShardHandle {
             ShardClientKind::Embedded(s) => Ok(s.list_workers()),
         }
     }
+
+    fn worker_networks(&self, worker_identity: &str) -> Result<WorkerNetworks, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.query_worker_networks(worker_identity))
+            }
+            ShardClientKind::Embedded(s) => Ok(s.query_worker_networks(worker_identity)),
+        }
+    }
 }
 
 /// Multi-shard request-log backend with deterministic routing, per-shard pooled
@@ -1724,6 +1734,29 @@ impl MultiShardBackend {
             }
         }
         Ok(by_id.into_values().collect())
+    }
+
+    /// Union of home networks and mesh memberships currently hosted by live placements on
+    /// `worker_identity` across all configured shards (#2352).
+    pub(crate) fn worker_networks(
+        &self,
+        worker_identity: &str,
+    ) -> Result<WorkerNetworks, BackendError> {
+        let mut network_ids = Vec::new();
+        let mut mesh_ids = Vec::new();
+        for handle in self.shards.values() {
+            let nets = handle.worker_networks(worker_identity)?;
+            network_ids.extend(nets.network_ids);
+            mesh_ids.extend(nets.mesh_ids);
+        }
+        network_ids.sort_unstable();
+        network_ids.dedup();
+        mesh_ids.sort_unstable();
+        mesh_ids.dedup();
+        Ok(WorkerNetworks {
+            network_ids,
+            mesh_ids,
+        })
     }
 
     /// Inspect batching and retry metrics for `shard_id`.

@@ -202,6 +202,7 @@ impl SchedulerServer {
                                 .then_some(snap.control_endpoint),
                         }),
                         batch_promote_at: None,
+                        gpu_exact_class: None,
                     },
                 );
             }

@@ -6,10 +6,31 @@ use std::time::Instant;
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{ReadyReport, stage_trace};
 use rvisor_protocol::{
-    AdmitDecision, CancelResponse, CancelStatus, DrainResponse, ExitReason, LeaderTerm, LeaseTerm,
-    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnReadyEvent, TerminateResponse, WorkerId,
-    WorkerMessage, format_worker_id,
+    AdmitDecision, CancelResponse, CancelStatus, DrainResponse, ExitReason, GpuClass, GpuKind,
+    HostProbe, LeaderTerm, LeaseTerm, ReadyOutcome, RefusalReason, SpawnAdmitReply,
+    SpawnReadyEvent, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
 };
+
+/// Warden control error code for GPU hardware/driver mismatch (`rvisor_warden_control::error_codes::GPU_HARDWARE_MISMATCH`).
+const GPU_HARDWARE_MISMATCH_CODE: i32 = -17;
+
+fn select_worker_gpu_class(
+    probe: &HostProbe,
+    gpu_kind: GpuKind,
+    gpu_count: u16,
+) -> Option<GpuClass> {
+    if gpu_count == 0 {
+        return None;
+    }
+    probe
+        .gpu_classes
+        .iter()
+        .find(|slot| {
+            slot.count >= gpu_count && (gpu_kind == GpuKind::ANY || gpu_kind.matches(&slot.model))
+        })
+        .or_else(|| probe.gpu_classes.first())
+        .map(|slot| slot.class.clone())
+}
 
 use crate::reservations::{ShardWatermark, WorkerTelemetryBatch};
 
@@ -123,7 +144,11 @@ pub(in crate::scheduler) fn handle_spawn_admit_reply(
                     active.admitted = true;
                 }
                 job.all_excluded_since = None;
-                job.excluded_workers.clear();
+                // Keep permanent InvalidSpec / GPU_HARDWARE_MISMATCH exclusions until Ready so a
+                // post-admission ReadyOutcome::Failed(-17) does not ping-pong back to an excluded
+                // worker.
+                job.excluded_workers
+                    .retain(|_, e| e.kind == ExclusionKind::InvalidSpec);
             }
             // No worker will start it: every live worker has refused its spec (a worker also
             // says `InvalidSpec` for a local read error), or the worker tombstoned the placement
@@ -296,11 +321,22 @@ pub(in crate::scheduler) fn handle_spawn_ready_event(
     lease_term: LeaseTerm,
     ev: SpawnReadyEvent,
 ) {
-    let (report, updated_summary) = {
+    let (report, updated_summary, ready_gpu_class): (
+        Option<ReadyReport>,
+        Option<WorkerSummary>,
+        Option<(rvisor_protocol::JobId, GpuClass)>,
+    ) = {
         let mut state = shared.lock_state();
         if state.shutdown {
             return;
         }
+        let others: Vec<WorkerId> = state
+            .workers
+            .keys()
+            .copied()
+            .filter(|&w| w != worker_id)
+            .collect();
+        let worker_gpu_probe = state.workers.get(&worker_id).map(|w| w.probe.clone());
         let Some(job) = state.jobs.get_mut(&ev.job_id) else {
             return;
         };
@@ -328,8 +364,11 @@ pub(in crate::scheduler) fn handle_spawn_ready_event(
                 }
                 job.all_excluded_since = None;
                 job.excluded_workers.clear();
+                let gpu_class = worker_gpu_probe.as_ref().and_then(|probe| {
+                    select_worker_gpu_class(probe, job.request.gpu_kind, job.request.gpu_count)
+                });
                 (
-                    ReadyReport {
+                    Some(ReadyReport {
                         job_id: ev.job_id,
                         attempt: ev.attempt,
                         epoch: ev.epoch,
@@ -337,11 +376,20 @@ pub(in crate::scheduler) fn handle_spawn_ready_event(
                         control_endpoint,
                         error_code: 0,
                         error_message: String::new(),
-                    },
+                    }),
                     None,
+                    gpu_class.map(|gc| (ev.job_id, gc)),
                 )
             }
             ReadyOutcome::Failed { code, message } => {
+                let can_retry_elsewhere = code == GPU_HARDWARE_MISMATCH_CODE
+                    && !job.exiting
+                    && !job.active_placement.as_ref().is_some_and(|a| a.ready)
+                    && others.iter().any(|w| {
+                        !job.excluded_workers
+                            .get(w)
+                            .is_some_and(|e| e.kind == ExclusionKind::InvalidSpec)
+                    });
                 let release_res = job.active_placement.as_mut().and_then(|active| {
                     if active.reserved {
                         active.reserved = false;
@@ -350,31 +398,56 @@ pub(in crate::scheduler) fn handle_spawn_ready_event(
                         None
                     }
                 });
-                let summary = release_res.and_then(|res_seq| {
-                    state.release_active_reservation(worker_id, res_seq, ev.job_id)
-                });
-                if summary.is_some() {
+                if can_retry_elsewhere {
+                    job.active_placement = None;
+                    job.phase = JobPhase::Pending;
+                    job.retry_after = None;
+                    state.exclude_worker_for_job(
+                        ev.job_id,
+                        worker_id,
+                        ExclusionKind::InvalidSpec,
+                        Instant::now(),
+                    );
+                    let summary = release_res.and_then(|res_seq| {
+                        state.release_active_reservation(worker_id, res_seq, ev.job_id)
+                    });
+                    state.enqueue_pending_front(ev.job_id);
                     shared.placement_cv.notify_all();
+                    shared.commit_cv.notify_all();
+                    (None, summary, None)
+                } else {
+                    let summary = release_res.and_then(|res_seq| {
+                        state.release_active_reservation(worker_id, res_seq, ev.job_id)
+                    });
+                    if summary.is_some() {
+                        shared.placement_cv.notify_all();
+                    }
+                    (
+                        Some(ReadyReport {
+                            job_id: ev.job_id,
+                            attempt: ev.attempt,
+                            epoch: ev.epoch,
+                            ready: false,
+                            control_endpoint: String::new(),
+                            error_code: code,
+                            error_message: message,
+                        }),
+                        summary,
+                        None,
+                    )
                 }
-                (
-                    ReadyReport {
-                        job_id: ev.job_id,
-                        attempt: ev.attempt,
-                        epoch: ev.epoch,
-                        ready: false,
-                        control_endpoint: String::new(),
-                        error_code: code,
-                        error_message: message,
-                    },
-                    summary,
-                )
             }
         }
     };
 
-    let (job_id, ready) = (report.job_id, report.ready);
-    if shared.log.report_ready(report).is_ok() && ready {
-        stage_trace::emit("ready_committed", job_id);
+    if let Some((job_id, gpu_class)) = ready_gpu_class {
+        let _ = shared.log.record_job_gpu_class(job_id, gpu_class);
+    }
+    if let Some(report) = report {
+        let (job_id, ready) = (report.job_id, report.ready);
+        if shared.log.report_ready(report).is_ok() && ready {
+            stage_trace::emit("ready_committed", job_id);
+        }
     }
     if let Some(summary) = updated_summary
         && !shared.is_shutdown()

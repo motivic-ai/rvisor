@@ -424,6 +424,7 @@ fn track_placement(
                 control_endpoint: None,
             }),
             batch_promote_at: None,
+            gpu_exact_class: None,
         },
     );
     request

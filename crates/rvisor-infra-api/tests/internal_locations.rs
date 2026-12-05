@@ -797,3 +797,186 @@ fn locations_route_sends_one_query_job_location_rpc_without_listing_workers() {
     stop.store(true, std::sync::atomic::Ordering::Release);
     let _ = srv.join();
 }
+
+#[test]
+fn worker_svid_mtls_location_lookup_is_scoped_to_shared_networks_and_meshes() {
+    use std::sync::Arc;
+
+    use rvisor_infra_api::IngressDirectory;
+    use rvisor_infra_api::mtls::ApiMtlsConfig;
+    use rvisor_infra_svid::{
+        DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_ROOT_TTL_SECS, MtlsTcpConnector, PeerPolicy,
+        RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
+        build_mtls_client_config, now_unix_secs,
+    };
+
+    const MESH_SHARED: u64 = MESH_ID_BIT | 700;
+    const MESH_OTHER: u64 = MESH_ID_BIT | 800;
+
+    let td = "rvisor.internal";
+    let region = "us-west";
+    let now = now_unix_secs();
+    let auth = TwoLoopAuthority::new(
+        td,
+        now - 60,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("bootstrap authority");
+    let bundle = auth.trust_bundle_store();
+
+    let api_id = SvidId::from_role(td, &SvidRole::api(region, "api-loc-1")).unwrap();
+    let api_leaf = auth.issue_leaf(&api_id, now - 60, 3600).unwrap();
+    let api_resolver = Arc::new(RotatingSvidStore::new(&api_leaf).unwrap());
+
+    let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_api_key(Some(ADMIN.to_owned()))
+        .with_ingress_signer_token(Some(SIGNER.to_owned()))
+        .with_ingress(IngressDirectory::new(DEFAULT_APPS_DOMAIN).unwrap())
+        .with_internal_mtls(
+            ApiMtlsConfig::new(td, api_resolver, bundle.clone()).with_region(region),
+        ),
+    )
+    .expect("start mTLS api");
+
+    register_as(&log, 11, "worker-a".to_owned(), "", "10.1.0.11:9001");
+    register_as(&log, 12, "worker-b".to_owned(), "", "10.1.0.12:9002");
+
+    // Job A on worker-a in MESH_SHARED; Job B_shared on worker-b in MESH_SHARED;
+    // Job B_unrelated on worker-b in MESH_OTHER (different tenant/mesh).
+    let job_a = create_for(&log, 100, 1, 0, [MESH_SHARED, 0, 0, 0]);
+    place(&log, job_a, 11, 1, job_a.private_network_id().unwrap());
+
+    let job_b_shared = create_for(&log, 100, 2, 0, [MESH_SHARED, 0, 0, 0]);
+    place(
+        &log,
+        job_b_shared,
+        12,
+        1,
+        job_b_shared.private_network_id().unwrap(),
+    );
+
+    let job_b_unrelated = create_for(&log, 200, 3, 0, [MESH_OTHER, 0, 0, 0]);
+    place(
+        &log,
+        job_b_unrelated,
+        12,
+        1,
+        job_b_unrelated.private_network_id().unwrap(),
+    );
+
+    let make_mtls_client = |role: SvidRole| -> MtlsTcpConnector {
+        let id = SvidId::from_role(td, &role).unwrap();
+        let leaf = auth.issue_leaf(&id, now - 60, 3600).unwrap();
+        let resolver = Arc::new(RotatingSvidStore::new(&leaf).unwrap());
+        let cfg = build_mtls_client_config(
+            resolver,
+            bundle.clone(),
+            PeerPolicy::roles_in_trust_domain(td, [SvidRoleKind::Api]),
+        )
+        .unwrap();
+        MtlsTcpConnector::new(cfg)
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_handshake_timeout(Duration::from_secs(5))
+    };
+
+    let mtls_get = |conn: &MtlsTcpConnector, path: &str, token: Option<&str>| -> (u16, String) {
+        let mut stream = conn
+            .connect(api.internal_addr(), td)
+            .expect("mTLS connect internal");
+        let auth_hdr = match token {
+            Some(t) => format!("Authorization: Bearer {t}\r\n"),
+            None => String::new(),
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Accept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = String::new();
+        let _ = stream.read_to_string(&mut raw);
+        let (head, body) = raw.split_once("\r\n\r\n").expect("http response");
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, body.to_owned())
+    };
+
+    let worker_a_conn = make_mtls_client(SvidRole::worker(region, "worker-a"));
+    let sched_conn = make_mtls_client(SvidRole::scheduler(region, "sched-1"));
+    let edge_conn = make_mtls_client(SvidRole::edge(region, "edge-1"));
+
+    // 1. Worker A can query job_b_shared (shares MESH_SHARED with job_a on worker-a) without bearer token.
+    let (status, body) = mtls_get(
+        &worker_a_conn,
+        &format!("/internal/v1/locations/{job_b_shared}"),
+        None,
+    );
+    assert_eq!(status, 200, "shared-mesh lookup must succeed: {body}");
+    assert!(body.contains(r#""worker_id":12"#), "{body}");
+    assert!(body.contains(r#""tunnel_addr":"10.1.0.12:9002""#), "{body}");
+
+    // 2. Worker A can query job_a hosted on itself without bearer token.
+    let (status, body) = mtls_get(
+        &worker_a_conn,
+        &format!("/internal/v1/locations/{job_a}"),
+        None,
+    );
+    assert_eq!(status, 200, "self-hosted lookup must succeed: {body}");
+    assert!(body.contains(r#""worker_id":11"#), "{body}");
+
+    // 3. Worker A gets 403 for unrelated tenant/mesh job on worker-b.
+    let (status, body) = mtls_get(
+        &worker_a_conn,
+        &format!("/internal/v1/locations/{job_b_unrelated}"),
+        None,
+    );
+    assert_eq!(status, 403, "unrelated job must be 403: {body}");
+
+    // 4. Worker A gets fail-closed 403 (not 404) for a nonexistent job ID.
+    let absent = JobId::new(0, 999_999);
+    let (status, body) = mtls_get(
+        &worker_a_conn,
+        &format!("/internal/v1/locations/{absent}"),
+        None,
+    );
+    assert_eq!(status, 403, "absent job must fail closed with 403: {body}");
+
+    // 5. Worker SVID without bearer token cannot access non-location internal endpoints.
+    let (status, body) = mtls_get(&worker_a_conn, "/internal/v1/ingress/version", None);
+    assert_eq!(
+        status, 401,
+        "non-location route must require bearer token: {body}"
+    );
+
+    // 6. Non-worker SVID role (Scheduler) without bearer token is rejected with 403.
+    let (status, body) = mtls_get(
+        &sched_conn,
+        &format!("/internal/v1/locations/{job_b_shared}"),
+        None,
+    );
+    assert_eq!(status, 403, "non-worker SVID role must be rejected: {body}");
+
+    // 7. Existing ingress signer token path continues working unchanged over mTLS.
+    let (status, body) = mtls_get(
+        &edge_conn,
+        &format!("/internal/v1/locations/{job_b_unrelated}"),
+        Some(SIGNER),
+    );
+    assert_eq!(
+        status, 200,
+        "signer token over mTLS must still work: {body}"
+    );
+    assert!(body.contains(r#""worker_id":12"#), "{body}");
+}

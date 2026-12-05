@@ -18,8 +18,8 @@ use rvisor_infra_log::{
     SlowWriteTimer,
 };
 use rvisor_protocol::{
-    BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
-    ShardId, WorkerId,
+    BlobId, Digest, ExitRecord, GpuClass, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    PlacementRecord, ShardId, WorkerId,
 };
 
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -532,6 +532,42 @@ impl LogHandle {
                 .with_client(&remote.ops_client, |c| c.report_ready(report.clone()))
                 .map_err(|e| e.to_string()),
         })
+    }
+
+    /// Record the exact [`GpuClass`] of a live GPU job once ready on a worker (#1778).
+    pub fn record_job_gpu_class(&self, job_id: JobId, gpu_class: GpuClass) -> Result<(), String> {
+        self.slow
+            .time("record_job_gpu_class", || match &self.inner {
+                LogHandleInner::Embedded(log) => {
+                    log.record_job_gpu_class(job_id, gpu_class);
+                    Ok(())
+                }
+                #[cfg(test)]
+                LogHandleInner::ShortPlacementBatch { inner, .. } => {
+                    inner.record_job_gpu_class(job_id, gpu_class);
+                    Ok(())
+                }
+                LogHandleInner::Remote(remote) => remote
+                    .with_client(&remote.ops_client, |c| {
+                        c.record_job_gpu_class(job_id, gpu_class.clone())
+                    })
+                    .map_err(|e| e.to_string()),
+            })
+    }
+
+    /// Query the exact [`GpuClass`] recorded for a GPU snapshot manifest (#1778).
+    pub fn query_snapshot_gpu_class(&self, manifest: Digest) -> Result<Option<GpuClass>, String> {
+        self.slow
+            .time("query_snapshot_gpu_class", || match &self.inner {
+                LogHandleInner::Embedded(log) => Ok(log.query_snapshot_gpu_class(&manifest)),
+                #[cfg(test)]
+                LogHandleInner::ShortPlacementBatch { inner, .. } => {
+                    Ok(inner.query_snapshot_gpu_class(&manifest))
+                }
+                LogHandleInner::Remote(remote) => remote
+                    .with_client(&remote.ops_client, |c| c.query_snapshot_gpu_class(manifest))
+                    .map_err(|e| e.to_string()),
+            })
     }
 
     /// Register or update a worker entry in the log's ephemeral worker directory.

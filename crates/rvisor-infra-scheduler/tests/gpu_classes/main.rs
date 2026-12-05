@@ -12,3 +12,4 @@ mod catalog_and_table;
 mod exact_class_hooks;
 mod harness;
 mod join_and_placement;
+mod snapshot_exact_class;

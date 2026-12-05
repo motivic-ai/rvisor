@@ -2301,11 +2301,25 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
         assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
     }
 
-    // Reserved bits 5..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    // Bit 5: allow_gpu_cross_driver_resume (default off, opt-in on).
+    assert!(!base.allow_gpu_cross_driver_resume());
+    for allow_cross_driver in [false, true] {
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.flags = base.with_allow_gpu_cross_driver_resume(allow_cross_driver);
+        let bytes = req.encode().unwrap();
+        let decoded = JobCreateRequest::decode(&bytes).unwrap();
+        assert_eq!(decoded, req);
+        assert_eq!(
+            decoded.flags.allow_gpu_cross_driver_resume(),
+            allow_cross_driver
+        );
+    }
+
+    // Reserved bits 6..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
     let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
         .encode()
         .unwrap();
-    for bit in (5u32..=7).chain(20u32..=31) {
+    for bit in (6u32..=7).chain(20u32..=31) {
         let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
         assert_eq!(
             bad_flags.validate(),

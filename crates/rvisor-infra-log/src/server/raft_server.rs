@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{Attempt, PlacementEpoch, WireError, WorkerId};
+use rvisor_protocol::{
+    Attempt, Digest, GpuClass, PlacementEpoch, WireError, WorkerId, format_worker_id,
+};
 
 use super::handler::{
     collect_pending_creates, effective_state_and_endpoint_with_readiness,
@@ -20,6 +22,8 @@ use crate::util::FastBuildHasher;
 struct ReplicatedEphemeralState {
     readiness: HashMap<u64, ReadinessEntry, FastBuildHasher>,
     workers: HashMap<WorkerId, WorkerSummary, FastBuildHasher>,
+    job_gpu_classes: HashMap<u64, GpuClass, FastBuildHasher>,
+    snapshot_gpu_classes: HashMap<Digest, GpuClass, FastBuildHasher>,
     shutdown: bool,
 }
 
@@ -48,6 +52,8 @@ impl ReplicatedLogService {
                 ephemeral: Mutex::new(ReplicatedEphemeralState {
                     readiness: HashMap::with_hasher(FastBuildHasher::new()),
                     workers: HashMap::with_hasher(FastBuildHasher::new()),
+                    job_gpu_classes: HashMap::with_hasher(FastBuildHasher::new()),
+                    snapshot_gpu_classes: HashMap::with_hasher(FastBuildHasher::new()),
                     shutdown: false,
                 }),
                 pending_cv: Condvar::new(),
@@ -551,14 +557,22 @@ impl ReplicatedLogService {
                 job_id,
                 manifest,
                 capture_incarnation,
-            } => ControlMessage::RecordManifestOwnerReply {
-                error: self
-                    .inner
-                    .replicated
-                    .record_manifest_owner(job_id, manifest, capture_incarnation)
-                    .err()
-                    .map(|e| self.format_raft_error(e)),
-            },
+            } => {
+                let res = self.inner.replicated.record_manifest_owner(
+                    job_id,
+                    manifest,
+                    capture_incarnation,
+                );
+                if res.is_ok() {
+                    let mut eph = self.lock_ephemeral();
+                    if let Some(gc) = eph.job_gpu_classes.get(&job_id.sequence).cloned() {
+                        eph.snapshot_gpu_classes.insert(manifest, gc);
+                    }
+                }
+                ControlMessage::RecordManifestOwnerReply {
+                    error: res.err().map(|e| self.format_raft_error(e)),
+                }
+            }
             ControlMessage::ManifestOwned {
                 tenant_id,
                 manifest,
@@ -628,6 +642,83 @@ impl ReplicatedLogService {
                     worker,
                 }
             }
+            ControlMessage::RecordJobGpuClass { job_id, gpu_class } => {
+                self.lock_ephemeral()
+                    .job_gpu_classes
+                    .insert(job_id.sequence, gpu_class);
+                ControlMessage::Ack
+            }
+            ControlMessage::RecordSnapshotGpuClass {
+                manifest,
+                gpu_class,
+            } => {
+                self.lock_ephemeral()
+                    .snapshot_gpu_classes
+                    .insert(manifest, gpu_class);
+                ControlMessage::Ack
+            }
+            ControlMessage::QuerySnapshotGpuClass { manifest } => {
+                let gpu_class = self
+                    .lock_ephemeral()
+                    .snapshot_gpu_classes
+                    .get(&manifest)
+                    .cloned();
+                ControlMessage::QuerySnapshotGpuClassReply { gpu_class }
+            }
+            ControlMessage::QueryWorkerNetworks { worker_identity } => {
+                let matching_workers: Vec<WorkerId> = self
+                    .lock_ephemeral()
+                    .workers
+                    .values()
+                    .filter(|w| {
+                        w.identity == worker_identity
+                            || format_worker_id(w.worker_id).as_str() == worker_identity
+                    })
+                    .map(|w| w.worker_id)
+                    .collect();
+                if matching_workers.is_empty() {
+                    ControlMessage::QueryWorkerNetworksReply {
+                        network_ids: Vec::new(),
+                        mesh_ids: Vec::new(),
+                    }
+                } else {
+                    match self.read_shard_log(move |log| {
+                        let mut network_ids = Vec::new();
+                        let mut mesh_ids = Vec::new();
+                        for entry in log.jobs() {
+                            let Some(placement) = entry.current_placement else {
+                                continue;
+                            };
+                            if !matching_workers.contains(&placement.worker_id) {
+                                continue;
+                            }
+                            if placement.network_id != 0 {
+                                network_ids.push(placement.network_id);
+                            }
+                            for &mid in &entry.create_request.mesh_ids {
+                                if mid != 0 {
+                                    mesh_ids.push(mid);
+                                }
+                            }
+                        }
+                        network_ids.sort_unstable();
+                        network_ids.dedup();
+                        mesh_ids.sort_unstable();
+                        mesh_ids.dedup();
+                        (network_ids, mesh_ids)
+                    }) {
+                        Ok((network_ids, mesh_ids)) => ControlMessage::QueryWorkerNetworksReply {
+                            network_ids,
+                            mesh_ids,
+                        },
+                        Err(err) => {
+                            return Ok(ControlMessage::Error {
+                                message: self.format_raft_error(err),
+                            });
+                        }
+                    }
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -644,6 +735,8 @@ impl ReplicatedLogService {
             | ControlMessage::ShardCapabilitiesReply { .. }
             | ControlMessage::RemoveManifestOwnerReply { .. }
             | ControlMessage::QueryJobLocationReply { .. }
+            | ControlMessage::QuerySnapshotGpuClassReply { .. }
+            | ControlMessage::QueryWorkerNetworksReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

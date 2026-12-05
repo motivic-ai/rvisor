@@ -339,12 +339,30 @@ fn server_template_variant_pools_isolation_and_ingress_lookup_wire_contract() {
     );
     assert_eq!(reg_parent.status, 201, "body={}", reg_parent.body);
 
+    let sb_70b = http_send(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/sandboxes",
+        r#"{"tenant_id":10,"wait":false}"#,
+    );
+    assert_eq!(sb_70b.status, 201, "body={}", sb_70b.body);
+    let sb_70b_id = sb_70b
+        .body
+        .split("\"job_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("created job_id")
+        .to_owned();
+
     let reg_70b_pool = http_send(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"llama70b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-llm--llama-70b","tenant_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g00000000000a","endpoint":"127.0.0.1:9101","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"llama70b.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-llm--llama-70b","tenant_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{sb_70b_id}","endpoint":"127.0.0.1:9101","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(reg_70b_pool.status, 201, "body={}", reg_70b_pool.body);
 

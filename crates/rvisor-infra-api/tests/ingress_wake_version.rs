@@ -13,14 +13,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, IngressDirectory, IngressWakeupError, IngressWakeupHandler,
-    IngressWakeupRequest, IngressWakeupResult, TenantQuotaMode, TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, BalancingPolicy, ExposureMode, IngressDirectory,
+    IngressTarget, IngressWakeupError, IngressWakeupHandler, IngressWakeupRequest,
+    IngressWakeupResult, ReplicaAddress, ReplicaEndpoint, ReplicaState, ServiceAuthMode,
+    TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{JobId, LeaderTerm};
 
 const ADMIN_KEY: &str = "wake-version-admin-key-01";
 const TENANT_ID: u64 = 10;
+
+fn create_test_sandbox(addr: SocketAddr, tenant_id: u64) -> String {
+    let resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/sandboxes",
+        &format!(r#"{{"tenant_id":{tenant_id},"wait":false}}"#),
+    );
+    assert_eq!(resp.status, 201, "create sandbox failed: {}", resp.body);
+    json_str(&resp.body, "job_id").expect("created sandbox job_id")
+}
 
 struct Resp {
     status: u16,
@@ -293,12 +307,15 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     );
     let blk_handle = thread::spawn(move || read_http_resp(blk_stream));
     wait_for_wake_demand(&api, "svc-blk", Duration::from_secs(5));
+    let blk_job_id = create_test_sandbox(addr, 10);
     let up = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000009","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{blk_job_id}","endpoint":"127.0.0.1:19001","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(up.status, 201, "body={}", up.body);
     let blk_ok = blk_handle.join().unwrap();
@@ -451,12 +468,16 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     assert_eq!(api2.wake_demand("svc-scale").unwrap().desired_replicas, 4);
 
     // Service that already has ready capacity -> 202 with version and changes nothing.
+    let warm_job1 = create_test_sandbox(addr2, 10);
+    let warm_job2 = create_test_sandbox(addr2, 10);
     let r_warm = http_req(
         addr2,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000001","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"job-000g000000000002","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{warm_job1}","endpoint":"127.0.0.1:18081","state":"ready"}},{{"job_id":"{warm_job2}","endpoint":"127.0.0.1:18082","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(r_warm.status, 201, "body={}", r_warm.body);
     let warm_ver = api2.ingress().directory_version();
@@ -793,12 +814,16 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         (resp, t0.elapsed())
     });
     wait_for_parked_waiters(&api, 1, Duration::from_secs(5));
+    let lp_job1 = create_test_sandbox(addr, 10);
+    let lp_job2 = create_test_sandbox(addr, 10);
     let bump = http_req(
         addr,
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{lp_job1}","endpoint":"127.0.0.1:19101","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
     let v2 = api.ingress().directory_version();
@@ -842,7 +867,9 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"job-0000000000000002","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{lp_job1}","endpoint":"127.0.0.1:19101","state":"ready"}},{{"job_id":"{lp_job2}","endpoint":"127.0.0.1:19102","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(bump2.status, 201, "body={}", bump2.body);
     let v3 = api.ingress().directory_version();
@@ -1361,12 +1388,15 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
     );
 
     // Epoch stays unchanged across a version bump on the same server.
+    let epoch_job = create_test_sandbox(addr, 10);
     let bump = http_req(
         addr,
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{{"job_id":"{epoch_job}","endpoint":"127.0.0.1:19201","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
 
@@ -1936,12 +1966,15 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     let wake_handle = thread::spawn(move || read_http_resp(wake_stream));
     wait_for_wake_demand(&api, "svc-multi-wake", Duration::from_secs(5));
 
+    let wake_job_b = create_test_sandbox(addr, 10);
     let write_b = http_req(
         addr,
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-0000000000000019","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{{"job_id":"{wake_job_b}","endpoint":"127.0.0.1:19401","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(write_b.status, 201, "body={}", write_b.body);
 
@@ -1982,12 +2015,15 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     );
     assert_eq!(empty_a.status, 201, "body={}", empty_a.body);
 
+    let wake_job_a = create_test_sandbox(addr, 10);
     let write_a = http_req(
         addr,
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-000000000000001a","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
+        &format!(
+            r#"{{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{{"job_id":"{wake_job_a}","endpoint":"127.0.0.1:19402","state":"ready"}}]}}}}"#
+        ),
     );
     assert_eq!(write_a.status, 201, "body={}", write_a.body);
 
@@ -2105,20 +2141,36 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     assert_eq!(lookup("b1.apps.rvisor.local").status, 404);
     assert_eq!(dir.directory_version(), v_before_a1);
 
-    // Case (a2): Admin writes a nonexistent replica on tenant 10's service;
+    // Case (a2): A vanished/nonexistent replica sits in tenant 10's service pool;
     // tenant 10 omits both fields. Response must match (a1) so existence is not revealed.
-    let seed_missing_rep = http_req(
-        addr,
-        Some(ADMIN_KEY),
-        "POST",
-        "/v1/ingress/routes",
-        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"job-00000000000009rf","port":19502,"state":"ready"}]}}"#,
-    );
-    assert_eq!(
-        seed_missing_rep.status, 201,
-        "body={}",
-        seed_missing_rep.body
-    );
+    // Seed directly into `dir` because admin HTTP writes now also enforce `status.found` (#2252).
+    let missing_job_id: JobId = "job-00000000000009rf"
+        .parse()
+        .expect("parse missing job_id");
+    dir.upsert_route(
+        10,
+        true,
+        "a2.apps.rvisor.local",
+        ExposureMode::SharedProxy,
+        IngressTarget::ReplicaPool {
+            service_id: "svc-missing-rep".to_owned(),
+            tenant_id: 10,
+            balancing_policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: false,
+            drain_timeout_ms: 5_000,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![ReplicaEndpoint {
+                job_id: missing_job_id,
+                address: ReplicaAddress::Port(19502),
+                state: ReplicaState::Ready,
+                reported_load_score: 0,
+            }],
+            auth_mode: ServiceAuthMode::Public,
+        },
+        None,
+    )
+    .expect("seed vanished replica directly in directory");
     let r_a2 = http_req(
         addr,
         Some(&key_a),
@@ -2196,12 +2248,15 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
     let addr = api.local_addr();
     let int_addr = api.internal_addr();
 
+    let typed_job = create_test_sandbox(addr, 10);
     let seed = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth":"public","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
+        &format!(
+            r#"{{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth":"public","replicas":[{{"job_id":"{typed_job}","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}}]}}}}"#
+        ),
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
     let v0 = dir.directory_version();
@@ -2381,12 +2436,15 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
     let addr = api.local_addr();
     let int_addr = api.internal_addr();
 
+    let reown_job = create_test_sandbox(addr, 10);
     let create_a = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth":"public","replicas":[{"job_id":"job-000000000000002d","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
+        &format!(
+            r#"{{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth":"public","replicas":[{{"job_id":"{reown_job}","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}}]}}}}"#
+        ),
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
 

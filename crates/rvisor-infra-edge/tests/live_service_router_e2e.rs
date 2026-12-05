@@ -864,6 +864,20 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         // Give the router's request time to enter ScaleFromZeroCoordinator and invoke
         // `POST /internal/v1/ingress/wakeup` on `rvisor-infra-api`.
         thread::sleep(Duration::from_millis(120));
+        let create_resp = api_http(
+            api_addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Authorization", scaler_admin_auth.as_str())],
+            &format!(r#"{{"tenant_id":{TENANT_ID},"wait":false}}"#),
+        );
+        assert_eq!(
+            create_resp.status, 201,
+            "create live replica sandbox: {}",
+            create_resp.body
+        );
+        let replica_job_id =
+            json_str(&create_resp.body, "job_id").expect("live replica sandbox job_id");
         let warm_gen = format!(
             r#"{{
                 "tenant_id": {TENANT_ID},
@@ -878,7 +892,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "job-000000000000001a", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "{replica_job_id}", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#
@@ -909,7 +923,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "job-000000000000001a", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "{replica_job_id}", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#
@@ -1185,6 +1199,20 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
     let scaler_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
         thread::sleep(Duration::from_millis(1_300));
+        let create_resp = api_http(
+            api_addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Authorization", scaler_auth.as_str())],
+            &format!(r#"{{"tenant_id":{tenant_id},"wait":false}}"#),
+        );
+        assert_eq!(
+            create_resp.status, 201,
+            "create live replica sandbox: {}",
+            create_resp.body
+        );
+        let replica_job_id =
+            json_str(&create_resp.body, "job_id").expect("live replica sandbox job_id");
         let warm_route = format!(
             r#"{{
                 "tenant_id": {tenant_id},
@@ -1199,7 +1227,7 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "job-0000000000000033", "endpoint": "{replica_addr}", "state": "ready" }}
+                        {{ "job_id": "{replica_job_id}", "endpoint": "{replica_addr}", "state": "ready" }}
                     ]
                 }}
             }}"#
