@@ -2,13 +2,13 @@
 //! `/internal/v1/secrets/resolve`.
 
 use crate::http::{HttpRequest, HttpResponse};
-use crate::routes::{ApiState, require_authenticated, resolve_tenant_context};
+use crate::routes::{ApiState, deleted_response, require_authenticated, resolve_tenant_context};
 use crate::tenancy::AuthIdentity;
 
 use super::json_codec::{
     bad_request, parse_create_secret_request, parse_internal_resolve_request,
-    parse_upsert_secret_request, resolved_secrets_to_json, secret_deleted_to_json,
-    secret_error_response, secret_list_to_json, secret_metadata_to_json, secret_not_found,
+    parse_upsert_secret_request, resolved_secrets_to_json, secret_error_response,
+    secret_list_to_json, secret_metadata_to_json, secret_not_found,
 };
 use super::model::validate_secret_name;
 
@@ -161,7 +161,7 @@ fn handle_delete_secret(
         return bad_request(&msg);
     }
     match state.secrets.delete(tenant_id, name) {
-        Ok(true) => HttpResponse::json(200, "OK", &secret_deleted_to_json(name)),
+        Ok(true) => deleted_response(name),
         Ok(false) => secret_not_found(name),
         Err(err) => secret_error_response(err),
     }

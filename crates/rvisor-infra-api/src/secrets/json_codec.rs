@@ -97,21 +97,21 @@ fn parse_secret_fields(
         None => SecretMountMode::Egress,
     };
 
-    let allow_hosts = match get_non_null(obj, "allow_hosts") {
+    let allow_hosts = match get_non_null(obj, "allowed_hosts") {
         Some(v) => {
             let Some(arr) = v.as_array() else {
-                return Err(bad_request("`allow_hosts` must be an array of strings"));
+                return Err(bad_request("`allowed_hosts` must be an array of strings"));
             };
             if arr.len() > MAX_SECRET_ALLOW_HOSTS {
                 return Err(bad_request(&format!(
-                    "`allow_hosts` count {} exceeds maximum {MAX_SECRET_ALLOW_HOSTS}",
+                    "`allowed_hosts` count {} exceeds maximum {MAX_SECRET_ALLOW_HOSTS}",
                     arr.len()
                 )));
             }
             let mut hosts = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(s) = item.as_str() else {
-                    return Err(bad_request("each `allow_hosts` entry must be a string"));
+                    return Err(bad_request("each `allowed_hosts` entry must be a string"));
                 };
                 hosts.push(s.to_owned());
             }
@@ -187,7 +187,7 @@ pub(super) fn secret_metadata_to_json(meta: &SecretMetadata) -> JsonValue {
         JsonValue::from(secret_mode_as_str(meta.mode)),
     );
     obj.insert(
-        "allow_hosts".into(),
+        "allowed_hosts".into(),
         JsonValue::Array(
             meta.allow_hosts
                 .iter()
@@ -202,31 +202,23 @@ pub(super) fn secret_metadata_to_json(meta: &SecretMetadata) -> JsonValue {
     obj.insert("inject_body".into(), JsonValue::from(meta.inject_body));
     obj.insert("version".into(), JsonValue::from(meta.version));
     obj.insert(
-        "created_at_unix_ms".into(),
+        "created_unix_ms".into(),
         JsonValue::from(meta.created_at_unix_ms),
     );
     obj.insert(
-        "updated_at_unix_ms".into(),
+        "updated_unix_ms".into(),
         JsonValue::from(meta.updated_at_unix_ms),
     );
     JsonValue::Object(obj)
 }
 
-/// Render `GET /v1/secrets` list response JSON: `{"secrets": [...]}`.
+/// Render `GET /v1/secrets` list response JSON: `{"items": [...]}`.
 pub(super) fn secret_list_to_json(items: &[SecretMetadata]) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert(
-        "secrets".into(),
+        "items".into(),
         JsonValue::Array(items.iter().map(secret_metadata_to_json).collect()),
     );
-    JsonValue::Object(obj)
-}
-
-/// Render `DELETE /v1/secrets/<name>` response JSON: `{"deleted": true, "name": "<name>"}`.
-pub(super) fn secret_deleted_to_json(name: &str) -> JsonValue {
-    let mut obj = JsonObject::new();
-    obj.insert("deleted".into(), JsonValue::from(true));
-    obj.insert("name".into(), JsonValue::from(name));
     JsonValue::Object(obj)
 }
 
@@ -241,7 +233,7 @@ pub(super) fn resolved_secrets_to_json(entries: &[ResolvedSecretEntry]) -> JsonV
             JsonValue::from(secret_mode_as_str(entry.mode)),
         );
         obj.insert(
-            "allow_hosts".into(),
+            "allowed_hosts".into(),
             JsonValue::Array(
                 entry
                     .allow_hosts
