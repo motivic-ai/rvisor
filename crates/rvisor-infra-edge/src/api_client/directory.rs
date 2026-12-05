@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, IngressDirectory, IngressResolveError, ReplicaHealth,
     ResolvedService, ServicePool, is_valid_acme_token, normalize_hostname,
 };
-use crate::service_router::VariantRoutingConfig;
+use crate::service_router::{VariantRoutingConfig, VariantRoutingSource};
 
 use super::codec::json;
 use super::config::ApiIngressDirectoryConfig;
@@ -109,6 +110,7 @@ struct DirectoryCacheState {
 /// the answers in flight when the API restarted, and each flip is counted.
 fn record_epoch_version(
     st: &mut DirectoryCacheState,
+    variant_routing_gen: &AtomicU64,
     epoch: u64,
     version: u64,
 ) -> Option<(u64, Vec<Arc<WatcherShared>>)> {
@@ -129,6 +131,10 @@ fn record_epoch_version(
             st.directory_version = version;
             st.applied_version_by_service.clear();
             st.by_host.clear();
+            if !st.variant_routing_by_service.is_empty() {
+                st.variant_routing_by_service.clear();
+                variant_routing_gen.fetch_add(1, Ordering::AcqRel);
+            }
             st.directory_restarts_observed += 1;
             let new_gen = st.directory_restarts_observed;
             let mut listeners = Vec::new();
@@ -160,6 +166,7 @@ pub struct ApiIngressDirectory {
     config: ApiIngressDirectoryConfig,
     client: HttpApiClient,
     state: RwLock<DirectoryCacheState>,
+    variant_routing_gen: AtomicU64,
 }
 
 impl ApiIngressDirectory {
@@ -181,6 +188,7 @@ impl ApiIngressDirectory {
                 directory_restarts_observed: 0,
                 restart_listeners: Vec::new(),
             }),
+            variant_routing_gen: AtomicU64::new(1),
         }
     }
 
@@ -230,7 +238,7 @@ impl ApiIngressDirectory {
     pub fn observe_directory_version(&self, epoch: u64, version: u64) -> bool {
         let restart = {
             let mut st = self.state.write().unwrap();
-            record_epoch_version(&mut st, epoch, version)
+            record_epoch_version(&mut st, &self.variant_routing_gen, epoch, version)
         };
         notify_directory_restart(restart)
     }
@@ -608,8 +616,12 @@ impl ApiIngressDirectory {
         let now_ms = current_unix_ms();
         let (resolved, restart) = {
             let mut st = self.state.write().unwrap();
-            let restart =
-                record_epoch_version(&mut st, lookup.directory_epoch, lookup.directory_version);
+            let restart = record_epoch_version(
+                &mut st,
+                &self.variant_routing_gen,
+                lookup.directory_epoch,
+                lookup.directory_version,
+            );
 
             let host_has_newer = st
                 .by_host
@@ -817,15 +829,18 @@ impl ApiIngressDirectory {
                             }
                             st.variant_routing_by_service
                                 .insert(service_id.clone(), vr_cfg);
-                        } else {
-                            st.variant_routing_by_service.remove(&service_id);
+                            self.variant_routing_gen.fetch_add(1, Ordering::AcqRel);
+                        } else if st.variant_routing_by_service.remove(&service_id).is_some() {
+                            self.variant_routing_gen.fetch_add(1, Ordering::AcqRel);
                         }
                     }
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);
                         st.single_job_services.insert(service_id.clone());
                         st.auto_resume_targets.remove(&service_id);
-                        st.variant_routing_by_service.remove(&service_id);
+                        if st.variant_routing_by_service.remove(&service_id).is_some() {
+                            self.variant_routing_gen.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
                 }
                 st.applied_version_by_service
@@ -890,7 +905,9 @@ impl ApiIngressDirectory {
     ) {
         let restart = {
             let mut st = self.state.write().unwrap();
-            let restart = stamp.and_then(|(epoch, ver)| record_epoch_version(&mut st, epoch, ver));
+            let restart = stamp.and_then(|(epoch, ver)| {
+                record_epoch_version(&mut st, &self.variant_routing_gen, epoch, ver)
+            });
             let stale = stamp.is_some_and(|(_, ver)| {
                 let host_has_newer = st
                     .by_host
@@ -1021,6 +1038,16 @@ impl IngressDirectory for ApiIngressDirectory {
             Some(key) => self.cached_resolution(&key),
             None => Some(Err(IngressResolveError::NotFound)),
         }
+    }
+}
+
+impl VariantRoutingSource for ApiIngressDirectory {
+    fn variant_routing_gen(&self) -> u64 {
+        self.variant_routing_gen.load(Ordering::Acquire)
+    }
+
+    fn variant_routing_for_service(&self, service_id: &str) -> Option<VariantRoutingConfig> {
+        ApiIngressDirectory::variant_routing_for_service(self, service_id)
     }
 }
 

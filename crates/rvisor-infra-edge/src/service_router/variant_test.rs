@@ -289,3 +289,78 @@ fn fallback_to_primary_pool_and_validation_errors() {
         );
     }
 }
+
+#[test]
+fn apply_config_preserves_counters_rejects_cross_tenant_and_disable_clears_state() {
+    let primary = make_pool("svc-primary", 42);
+    let llama = make_pool("svc-llm--llama-70b", 42);
+    let qwen = make_pool("svc-llm--qwen-32b", 42);
+    let mistral = make_pool("svc-llm--mistral-7b", 42);
+
+    let cfg_v1 = VariantRoutingConfig::new()
+        .with_rule(VariantRule::HeaderDispatch {
+            header_name: "X-Rvisor-Variant".to_owned(),
+        })
+        .with_variant("llama-70b", Arc::clone(&llama))
+        .with_variant("qwen-32b", Arc::clone(&qwen))
+        .with_default_variant("llama-70b");
+
+    let state = VariantRouterState::from_config(&cfg_v1, 42).expect("valid v1");
+    assert!(state.is_enabled());
+
+    // Record traffic + held count on llama-70b before hot-reloading.
+    let res = state
+        .resolve(&HeaderMap::new(), &"/v1/chat".parse().unwrap(), &primary)
+        .expect("default llama");
+    let counters = res.counters.expect("variant counters");
+    counters.total_requests.fetch_add(7, Ordering::Relaxed);
+    counters.held_requests.fetch_add(2, Ordering::AcqRel);
+
+    // Apply v2: keep llama-70b, remove qwen-32b, add mistral-7b, switch default.
+    let cfg_v2 = VariantRoutingConfig::new()
+        .with_rule(VariantRule::HeaderDispatch {
+            header_name: "X-Rvisor-Variant".to_owned(),
+        })
+        .with_variant("llama-70b", Arc::clone(&llama))
+        .with_variant("mistral-7b", Arc::clone(&mistral))
+        .with_default_variant("mistral-7b");
+    state.apply_config(&cfg_v2, 42).expect("valid v2");
+
+    // Existing llama-70b counters MUST be preserved across apply_config.
+    let llama_sig = state
+        .variant_signals("llama-70b")
+        .expect("llama signals present");
+    assert_eq!(llama_sig.total_requests, 7);
+    assert_eq!(llama_sig.held_requests, 2);
+
+    // Removed variant qwen-32b is gone; new variant mistral-7b is active with fresh counters.
+    assert!(state.variant_signals("qwen-32b").is_none());
+    let mistral_sig = state
+        .variant_signals("mistral-7b")
+        .expect("mistral signals present");
+    assert_eq!(mistral_sig.total_requests, 0);
+    assert_eq!(mistral_sig.held_requests, 0);
+
+    let res_v2 = state
+        .resolve(&HeaderMap::new(), &"/v1/chat".parse().unwrap(), &primary)
+        .expect("default mistral");
+    assert!(Arc::ptr_eq(&res_v2.pool, &mistral));
+
+    // Cross-tenant config MUST be rejected without corrupting existing table or counters.
+    let evil_pool = make_pool("svc-evil", 99);
+    let bad_cfg = VariantRoutingConfig::new().with_variant("evil", evil_pool);
+    assert!(state.apply_config(&bad_cfg, 42).is_err());
+    assert!(state.is_enabled());
+    assert_eq!(
+        state.variant_signals("llama-70b").unwrap().total_requests,
+        7
+    );
+    assert!(state.variant_signals("mistral-7b").is_some());
+    assert!(state.variant_signals("evil").is_none());
+
+    // disable() cleanly clears rules/variants and turns off variant routing.
+    state.disable();
+    assert!(!state.is_enabled());
+    assert!(state.all_variant_signals().is_empty());
+    assert!(state.all_pools().is_empty());
+}

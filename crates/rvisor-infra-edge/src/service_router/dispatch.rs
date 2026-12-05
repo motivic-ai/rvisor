@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{Request, Response, StatusCode, Version, header};
@@ -66,12 +66,47 @@ pub(super) struct RouterCore {
     pub(super) config: ServiceRouterConfig,
     pub(super) pool: Arc<ServicePool>,
     pub(super) variants: VariantRouterState,
+    pub(super) last_variant_gen: AtomicU64,
+    pub(super) variant_sync_lock: Mutex<bool>,
     pub(super) upstream: Arc<UpstreamPool>,
     pub(super) active: Arc<ActiveRegistry>,
     pub(super) counters: RouterCounters,
 }
 
 impl RouterCore {
+    pub(super) fn sync_variant_source(&self) {
+        let Some(ref source) = self.config.variant_source else {
+            return;
+        };
+        let cur_gen = source.variant_routing_gen();
+        if cur_gen == self.last_variant_gen.load(Ordering::Acquire) {
+            return;
+        }
+        let mut synced_from_source = self.variant_sync_lock.lock().unwrap();
+        let cur_gen = source.variant_routing_gen();
+        if cur_gen == self.last_variant_gen.load(Ordering::Acquire) {
+            return;
+        }
+        match source.variant_routing_for_service(&self.config.service_id) {
+            Some(cfg) => {
+                if self
+                    .variants
+                    .apply_config(&cfg, self.config.tenant_id)
+                    .is_ok()
+                {
+                    *synced_from_source = true;
+                }
+            }
+            None => {
+                if *synced_from_source || self.config.variant_routing.is_none() {
+                    self.variants.disable();
+                    *synced_from_source = false;
+                }
+            }
+        }
+        self.last_variant_gen.store(cur_gen, Ordering::Release);
+    }
+
     pub(super) fn all_unique_pools(&self) -> Vec<Arc<ServicePool>> {
         let mut pools = vec![Arc::clone(&self.pool)];
         for vp in self.variants.all_pools() {
@@ -198,7 +233,9 @@ impl RouterCore {
             req.headers_mut().remove(header::AUTHORIZATION);
         }
 
-        // 2. Variant selection (when configured) — AFTER auth, BEFORE pool acquisition or wakeup!
+        // 2. Sync live variant routing config (lock-free fast path when generation is unchanged)
+        //    and select target variant — AFTER auth, BEFORE pool acquisition or wakeup!
+        self.sync_variant_source();
         let (target_pool, variant_counters) = if self.variants.is_enabled() {
             match self.variants.resolve(req.headers(), req.uri(), &self.pool) {
                 Ok(resolved) => {

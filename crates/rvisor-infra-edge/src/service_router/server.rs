@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -100,10 +100,13 @@ impl ServiceRouter {
             config,
             pool,
             variants,
+            last_variant_gen: AtomicU64::new(0),
+            variant_sync_lock: Mutex::new(false),
             upstream: Arc::new(UpstreamPool::new(connect_timeout)),
             active: Arc::new(ActiveRegistry::new()),
             counters: RouterCounters::new(),
         });
+        core.sync_variant_source();
 
         let (ready_tx, ready_rx) = mpsc::channel::<io::Result<SocketAddr>>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<ShutdownCommand>();
@@ -201,11 +204,13 @@ impl ServiceRouter {
 
     /// Snapshot live observability counters for one named variant.
     pub fn variant_signals(&self, variant: &str) -> Option<VariantSignals> {
+        self.core.sync_variant_source();
         self.core.variants.variant_signals(variant)
     }
 
     /// Snapshot live observability counters for every configured variant, sorted by variant name.
     pub fn all_variant_signals(&self) -> Vec<VariantSignals> {
+        self.core.sync_variant_source();
         self.core.variants.all_variant_signals()
     }
 
@@ -239,6 +244,7 @@ impl ServiceRouter {
 
     /// Snapshot live autoscaler & operational signals.
     pub fn signals(&self) -> ServiceAutoscalerSignals {
+        self.core.sync_variant_source();
         let (p50, p99) = self.core.counters.queue_wait.percentiles_us();
         let pools = self.core.all_unique_pools();
         let in_flight_requests: u64 = pools.iter().map(|p| p.total_in_flight()).sum();
