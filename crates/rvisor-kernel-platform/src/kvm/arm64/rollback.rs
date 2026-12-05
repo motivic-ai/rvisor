@@ -380,7 +380,10 @@ pub(super) fn prepare_rollback(
 ///
 /// An error after pre-flight validation leaves the machine partly reset; the
 /// caller must tear it down rather than resuming.
-pub(super) fn rollback_state(m: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformError> {
+pub(super) fn restore_state_in_place(
+    m: &Machine<Arm64>,
+    state: &[u8],
+) -> Result<(), PlatformError> {
     let (mut guards, decoded) = lock_settled_for_rollback(m, state)?;
     let mut mpidr_attrs = Vec::with_capacity(guards.len());
     for guard in &guards {

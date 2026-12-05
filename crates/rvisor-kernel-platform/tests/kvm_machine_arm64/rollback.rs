@@ -5,7 +5,7 @@
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64BootState};
 use rvisor_kernel_platform::kvm::machine::{MachineMismatch, MachineRestoreError};
-use rvisor_kernel_platform::{GuestRam, MachineArch, SystemEvent, VmExit};
+use rvisor_kernel_platform::{GuestRam, Machine, MachineArch, SystemEvent, VmExit};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -13,6 +13,16 @@ use std::time::{Duration, Instant};
 
 use crate::asm_guests::*;
 use crate::helpers::*;
+
+fn rollback_in_place(machine: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformError> {
+    Arm64::prepare_rollback(machine, Arm64::machine_view(machine), state).map_err(
+        |err| match err {
+            MachineRestoreError::Platform(e) => e,
+            MachineRestoreError::Mismatch(_) => PlatformError::InvalidArgument,
+        },
+    )?;
+    Arm64::restore_state_in_place(machine, state)
+}
 
 fn install_irq_vectors(ram: &GuestRam, vbar_off: u64) {
     let irq_handler = asm_bytes(
@@ -106,10 +116,11 @@ fn machine_arm64_rollback_replays_gprs_and_sysreg_in_place() {
 
             if round < 2 {
                 note(format!(
-                    "round {round}: prepare_rollback + rollback in place"
+                    "round {round}: prepare_rollback + restore_state_in_place"
                 ));
                 assert_eq!(Arm64::prepare_rollback(&machine, &view, &state), Ok(()));
-                Arm64::rollback(&machine, &state).expect("Arm64::rollback");
+                Arm64::restore_state_in_place(&machine, &state)
+                    .expect("Arm64::restore_state_in_place");
             }
         }
 
@@ -184,7 +195,7 @@ fn machine_arm64_rollback_clears_post_snapshot_spi_and_preserves_irqfd() {
             "rollback directly from live pending S1 to clean S0 (W1C must clear undelivered SPI)"
                 .into(),
         );
-        Arm64::rollback(&machine, &state_before_pulse).expect("rollback live S1 -> S0");
+        rollback_in_place(&machine, &state_before_pulse).expect("rollback live S1 -> S0");
         assert_eq!(
             machine.vcpus[0]
                 .run()
@@ -242,7 +253,7 @@ fn machine_arm64_rollback_clears_post_snapshot_spi_and_preserves_irqfd() {
         assert_eq!(machine.vcpus[0].settle(), Ok(None));
 
         note("rollback in place to S1 and verify saved pending SPI replays".into());
-        Arm64::rollback(&machine, &state_with_pending_spi).expect("rollback to S1");
+        rollback_in_place(&machine, &state_with_pending_spi).expect("rollback to S1");
         match machine.vcpus[0].run().expect("run spi irq replay from S1") {
             VmExit::Mmio {
                 addr: MMIO_A,
@@ -321,7 +332,7 @@ fn machine_arm64_rollback_replays_asserted_virtual_timer_in_place() {
             );
             assert_eq!(machine.vcpus[0].settle(), Ok(None));
             if round == 0 {
-                Arm64::rollback(&machine, &state).expect("rollback timer state");
+                rollback_in_place(&machine, &state).expect("rollback timer state");
             }
         }
 
@@ -401,7 +412,7 @@ fn machine_arm64_rollback_smp_resets_secondary_mp_state_to_stopped() {
             "rollback in place to S0: secondary must return to STOPPED so CPU_ON succeeds again"
                 .into(),
         );
-        Arm64::rollback(&machine, &state_before_cpu_on).expect("rollback to S0");
+        rollback_in_place(&machine, &state_before_cpu_on).expect("rollback to S0");
         assert_eq!(
             machine.vcpus[0]
                 .run()
@@ -469,7 +480,7 @@ fn machine_arm64_rollback_refuses_unsettled_and_mismatched_without_mutating() {
             ))
         );
         assert_eq!(
-            Arm64::rollback(&machine, &state_initial),
+            Arm64::restore_state_in_place(&machine, &state_initial),
             Err(PlatformError::InvalidArgument)
         );
 
@@ -486,7 +497,7 @@ fn machine_arm64_rollback_refuses_unsettled_and_mismatched_without_mutating() {
             }))
         ));
         assert_eq!(
-            Arm64::rollback(&machine, &state_initial[..state_initial.len() - 4]),
+            Arm64::restore_state_in_place(&machine, &state_initial[..state_initial.len() - 4]),
             Err(PlatformError::InvalidArgument)
         );
 
