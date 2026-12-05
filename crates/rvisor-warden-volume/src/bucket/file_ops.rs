@@ -147,7 +147,7 @@ fn read_pinned_range(
     let mut filled = 0usize;
     let mut cur_off = offset;
     while filled < buf.len() && cur_off < total_size {
-        let want = (buf.len() - filled) as u64;
+        let want = ((buf.len() - filled) as u64).min(total_size - cur_off);
         state.counters.range_reads.fetch_add(1, Ordering::AcqRel);
         let resolved = state
             .backend
@@ -163,7 +163,7 @@ fn read_pinned_range(
             break;
         }
         let avail = (resolved.present_len - delta).min((buf.len() - filled) as u64) as usize;
-        let n = read_file_at(&resolved.file, delta, &mut buf[filled..filled + avail])
+        let n = read_file_at(&resolved.file, cur_off, &mut buf[filled..filled + avail])
             .map_err(|_| Errno::EIO)?;
         if n == 0 {
             break;

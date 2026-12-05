@@ -211,3 +211,24 @@ fn memory_backend_unversioned_etag_pin_detects_overwrite() {
     assert!(matches!(err, BucketError::ContentChanged { .. }));
     assert_eq!(err.to_errno(), Errno::EIO);
 }
+
+#[test]
+fn memory_backend_resolve_range_writes_at_sparse_present_offset() {
+    use super::backend::read_file_at;
+
+    let backend = MemoryBucketBackend::new(true);
+    let data: Vec<u8> = (0u8..64).collect();
+    let pin = backend.put_bytes("sparse.bin", data.clone());
+
+    let resolved = backend
+        .resolve_range(1, "sparse.bin", &pin, 20, 16)
+        .expect("resolve non-zero range");
+    assert_eq!(resolved.present_offset, 20);
+    assert_eq!(resolved.present_len, 16);
+    assert_eq!(resolved.total_len, 64);
+
+    let mut slice = [0u8; 16];
+    let n = read_file_at(&resolved.file, 20, &mut slice).expect("read at present_offset");
+    assert_eq!(n, 16);
+    assert_eq!(&slice, &data[20..36]);
+}
