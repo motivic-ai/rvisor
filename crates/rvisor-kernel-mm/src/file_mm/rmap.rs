@@ -327,6 +327,7 @@ impl<P: Platform> MmManager<P> {
         unmapped_len: u64,
         unmapped_file_offset: u64,
         is_shared: bool,
+        prot: Prot,
     ) -> Option<PendingRmapUnpin> {
         let Ok(fc_slot) = self.get_fc_slot(fc) else {
             return None;
@@ -340,6 +341,7 @@ impl<P: Platform> MmManager<P> {
             unmapped_len,
             unmapped_file_offset,
             is_shared,
+            prot,
         );
         let unpin_page_start = unpin_entry.file_page_start;
         let rmap_len = {
@@ -386,6 +388,7 @@ impl<P: Platform> MmManager<P> {
             unmapped_len,
             unmapped_file_offset,
             updated_vma.flags.is_shared(),
+            updated_vma.prot,
         );
         let unpin_page_start = unpin_entry.file_page_start;
         let rmap_len = {
@@ -405,6 +408,7 @@ impl<P: Platform> MmManager<P> {
                     updated_vma.len(),
                     updated_vma.file_offset,
                     updated_vma.flags.is_shared(),
+                    updated_vma.prot,
                 ),
             );
             st.rmap.insert(unpin_entry);
@@ -443,6 +447,7 @@ impl<P: Platform> MmManager<P> {
             unmapped_len,
             unmapped_file_offset,
             left_vma.flags.is_shared(),
+            left_vma.prot,
         );
         let unpin_page_start = unpin_entry.file_page_start;
         let rmap_len = {
@@ -462,6 +467,7 @@ impl<P: Platform> MmManager<P> {
                     left_vma.len(),
                     left_vma.file_offset,
                     left_vma.flags.is_shared(),
+                    left_vma.prot,
                 ),
             );
             st.rmap.insert(RmapEntry::new(
@@ -471,6 +477,7 @@ impl<P: Platform> MmManager<P> {
                 right_vma.len(),
                 right_vma.file_offset,
                 right_vma.flags.is_shared(),
+                right_vma.prot,
             ));
             st.rmap.insert(unpin_entry);
             st.rmap.len()
@@ -560,6 +567,7 @@ impl<P: Platform> MmManager<P> {
                     left_vma.len(),
                     left_vma.file_offset,
                     left_vma.flags.is_shared(),
+                    left_vma.prot,
                 ),
             );
             st.rmap.insert(RmapEntry::new(
@@ -569,9 +577,44 @@ impl<P: Platform> MmManager<P> {
                 right_vma.len(),
                 right_vma.file_offset,
                 right_vma.flags.is_shared(),
+                right_vma.prot,
             ));
             st.rmap.len()
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+    }
+
+    pub(crate) fn rmap_update_prot_under_mapping_lock(
+        &self,
+        fc: Handle<FileContent>,
+        as_handle: Handle<AddressSpace>,
+        entry: VmaEntry,
+    ) {
+        let Ok(fc_slot) = self.get_fc_slot(fc) else {
+            return;
+        };
+        let Some(_fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
+            return;
+        };
+        let mut st = fc_slot
+            .state
+            .try_write()
+            .expect("fc_lock guarantees exclusivity");
+        if st.destroyed {
+            return;
+        }
+        let file_page_start = entry.file_offset / PAGE_SIZE_U64;
+        st.rmap.update(
+            file_page_start,
+            RmapEntry::new(
+                as_handle,
+                entry.handle,
+                entry.start,
+                entry.len(),
+                entry.file_offset,
+                entry.flags.is_shared(),
+                entry.prot,
+            ),
+        );
     }
 }

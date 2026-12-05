@@ -23,6 +23,7 @@ use core::sync::atomic::AtomicBool;
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
+use rvisor_kernel_core::Prot;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Mapping};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_table::Handle;
@@ -141,6 +142,10 @@ pub struct RmapEntry {
     pub file_page_end: u64,
     /// `true` for `MAP_SHARED`, `false` for `MAP_PRIVATE`.
     pub is_shared: bool,
+    /// VMA protection bits (tracked so `write_file` / `truncate_file` detect overlapping
+    /// `Prot::EXEC` mappings and force COW copy-up + `Platform::unmap` rather than mutating
+    /// live executable frames in place).
+    pub prot: Prot,
 }
 
 impl RmapEntry {
@@ -152,6 +157,7 @@ impl RmapEntry {
         guest_len: u64,
         file_offset: u64,
         is_shared: bool,
+        prot: Prot,
     ) -> Self {
         let file_page_start = file_offset / PAGE_SIZE_U64;
         let page_count = guest_len / PAGE_SIZE_U64;
@@ -163,6 +169,7 @@ impl RmapEntry {
             file_page_start,
             file_page_end: file_page_start + page_count,
             is_shared,
+            prot,
         }
     }
 
@@ -649,6 +656,19 @@ impl ReverseMap {
             }
         }
         out
+    }
+
+    /// Returns `true` if any entry overlapping `[q_start, q_end)` has [`Prot::EXEC`] set.
+    pub(crate) fn has_exec_overlapping(&self, q_start: u64, q_end: u64) -> bool {
+        if self.entries.is_empty() || q_start >= q_end {
+            return false;
+        }
+        let hi = self.entries.partition_point(|e| e.file_page_start < q_end);
+        let lo_bound = q_start.saturating_sub(self.max_span_pages);
+        let lo = self.entries[..hi].partition_point(|e| e.file_page_start < lo_bound);
+        self.entries[lo..hi]
+            .iter()
+            .any(|e| e.file_page_end > q_start && e.prot.exec())
     }
 
     /// Collect all `MAP_SHARED` entries currently registered on this file.

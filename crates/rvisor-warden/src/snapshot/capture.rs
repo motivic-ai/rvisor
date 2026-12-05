@@ -219,6 +219,11 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                             "sandbox address space released before STW".into(),
                         ));
                     }
+                    // Verify with the platform that no guest code is still executing in
+                    // any live address space before volume/image/memory capture.
+                    for &(_, as_h) in &spaces {
+                        mm.quiesce_address_space(as_h)?;
+                    }
                     if quiesce_volumes {
                         recall_pause = self.fs_guard.pause_volume_recalls()?;
                         let kernel_opt = self.kernel.upgrade();

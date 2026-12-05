@@ -86,9 +86,12 @@ impl Host for WardenUnitHost {
     fn write_console(&self, _: &[u8]) {}
 }
 
+type QuiesceHook = Box<dyn Fn(SpaceId) -> Result<(), PlatformError> + Send + Sync>;
+
 #[derive(Default)]
 struct DummyPlatform {
     on_kick: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    on_quiesce: std::sync::OnceLock<QuiesceHook>,
 }
 impl Platform for DummyPlatform {
     fn caps(&self) -> PlatformCaps {
@@ -128,6 +131,13 @@ impl Platform for DummyPlatform {
     }
     fn run(&self, _: VcpuId, _: SpaceId, _: &mut Regs) -> Result<Exit, PlatformError> {
         Ok(Exit::Syscall)
+    }
+    fn quiesce(&self, space: SpaceId) -> Result<(), PlatformError> {
+        if let Some(cb) = self.on_quiesce.get() {
+            cb(space)
+        } else {
+            Ok(())
+        }
     }
     fn get_fp_state(&self, _: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
         out.fill(0);
@@ -1020,13 +1030,19 @@ fn with_parked_live_snapshot_state<F>(f: F)
 where
     F: FnOnce(&LiveSnapshotState<DummyPlatform>, &Arc<ExtentPool>),
 {
+    with_parked_live_snapshot_state_with_platform(Arc::new(DummyPlatform::default()), f);
+}
+
+fn with_parked_live_snapshot_state_with_platform<F>(plat: Arc<DummyPlatform>, f: F)
+where
+    F: FnOnce(&LiveSnapshotState<DummyPlatform>, &Arc<ExtentPool>),
+{
     use crate::fs_mount::{SandboxFs, WeakMmHost};
 
     crate::runtime::ensure_host_initialized();
     let q = QuiescenceDomain::new();
     let ts = TableSet::new(Arc::clone(&q));
     let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
-    let plat = Arc::new(DummyPlatform::default());
     let pool = Arc::new(ExtentPool::new());
     let mm = Arc::new(
         MmManager::new(
@@ -1384,4 +1400,64 @@ fn cancellable_blob_store_rejects_writes_after_cancel_without_partial_blobs() {
     assert_eq!(listed[0].0, seed_id);
     assert!(inner.head(&put_id).unwrap().is_none());
     assert_eq!(store.get(&seed_id).unwrap(), b"pre-cancel-seed");
+}
+
+#[test]
+fn snapshot_live_calls_platform_quiesce_under_stw_and_aborts_cleanly_on_error() {
+    let plat = Arc::new(DummyPlatform::default());
+    let fail_quiesce = Arc::new(AtomicBool::new(true));
+    let quiesced_spaces = Arc::new(Mutex::new(Vec::<SpaceId>::new()));
+
+    let fail_cb = Arc::clone(&fail_quiesce);
+    let spaces_cb = Arc::clone(&quiesced_spaces);
+    let _ = plat.on_quiesce.set(Box::new(move |space| {
+        spaces_cb.lock().unwrap().push(space);
+        if fail_cb.load(Ordering::Acquire) {
+            Err(PlatformError::Backend(11))
+        } else {
+            Ok(())
+        }
+    }));
+
+    with_parked_live_snapshot_state_with_platform(plat, |state, _pool| {
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+
+        // 1. Failing quiesce aborts Phase 1 cleanly before memory capture without leaving STW stuck.
+        let opts1 = CaptureOptions::durable_full(JobId::new(92, 1), HostArch::Arm64);
+        let err = state
+            .snapshot_live(&store, opts1)
+            .expect_err("failed Platform::quiesce must abort snapshot capture");
+        assert!(
+            matches!(err, WardenError::Snapshot(_)),
+            "expected WardenError::Snapshot from quiesce failure, got {err:?}"
+        );
+        assert_eq!(
+            quiesced_spaces.lock().unwrap().as_slice(),
+            &[SpaceId(1)],
+            "quiesce must be called with the live address space's SpaceId"
+        );
+        assert_eq!(
+            state.lineage().last_manifest,
+            None,
+            "failed quiesce must not advance snapshot lineage"
+        );
+        assert!(
+            store.list(None).unwrap().is_empty(),
+            "failed quiesce must not write any blobs to the store"
+        );
+
+        // 2. Subsequent snapshot succeeds once quiesce returns Ok(()), proving STW resumed cleanly.
+        fail_quiesce.store(false, Ordering::Release);
+        quiesced_spaces.lock().unwrap().clear();
+        let opts2 = CaptureOptions::durable_full(JobId::new(92, 2), HostArch::Arm64);
+        let committed = state
+            .snapshot_live(&store, opts2)
+            .expect("snapshot must succeed after quiesce succeeds");
+        assert_eq!(
+            quiesced_spaces.lock().unwrap().as_slice(),
+            &[SpaceId(1)],
+            "quiesce must be invoked on successful STW capture"
+        );
+        assert_eq!(state.lineage().last_manifest, Some(committed.manifest_id));
+    });
 }

@@ -552,6 +552,7 @@ impl<P: Platform> MmManager<P> {
                         entry.len(),
                         entry.file_offset,
                         entry.flags.is_shared(),
+                        entry.prot,
                     )
                 {
                     pending_unpins.push(unpin);
@@ -577,6 +578,11 @@ impl<P: Platform> MmManager<P> {
     }
 
     /// Split boundary VMAs as needed and update `prot` to `new_prot` across `[start, end)`.
+    ///
+    /// Returns file-backed `(file_content, vma_handle)` pairs whose `Prot::EXEC` bit is being
+    /// cleared so the caller can defer dropping `EXEC` in `rmap` until after `Platform::protect`
+    /// succeeds (ensuring concurrent `write_file`/`truncate_file` never mutate a still-installed
+    /// executable page in place).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn protect_vmas_locked(
         &self,
@@ -587,7 +593,7 @@ impl<P: Platform> MmManager<P> {
         start: u64,
         end: u64,
         new_prot: Prot,
-    ) -> Result<(), MmError> {
+    ) -> Result<Vec<(Handle<FileContent>, Handle<Mapping>)>, MmError> {
         {
             let idx = slot
                 .vma_index
@@ -615,15 +621,26 @@ impl<P: Platform> MmManager<P> {
         self.split_vma_at_boundary(thread, as_handle, map_w, slot, start)?;
         self.split_vma_at_boundary(thread, as_handle, map_w, slot, end)?;
 
-        // Update prot on every VMA strictly within `[start, end)`.
-        let targets: Vec<VmaEntry> = {
+        // Update prot on every VMA strictly within `[start, end)`, tracking whether any
+        // file-backed VMA is dropping `Prot::EXEC`.
+        let (targets, old_exec_handles): (Vec<VmaEntry>, Vec<Handle<Mapping>>) = {
             let mut idx = slot
                 .vma_index
                 .try_write()
                 .expect("mapping_lock guarantees exclusivity");
-            idx.set_prot_in_range(start, end, new_prot)
+            let prev_exec = if !new_prot.exec() {
+                idx.entries()[idx.overlapping_range(start, end)]
+                    .iter()
+                    .filter(|v| v.is_file_backed() && v.prot.exec())
+                    .map(|v| v.handle)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (idx.set_prot_in_range(start, end, new_prot), prev_exec)
         };
 
+        let mut deferred_exec_drop = Vec::new();
         for entry in targets {
             *self.mapping_row.write(
                 map_w,
@@ -631,8 +648,15 @@ impl<P: Platform> MmManager<P> {
                 &self.mapping_table,
                 entry.handle,
             ) = entry.to_row();
+            if entry.is_file_backed() {
+                if old_exec_handles.contains(&entry.handle) {
+                    deferred_exec_drop.push((entry.file_content, entry.handle));
+                } else {
+                    self.rmap_update_prot_under_mapping_lock(entry.file_content, as_handle, entry);
+                }
+            }
         }
-        Ok(())
+        Ok(deferred_exec_drop)
     }
 
     /// If an existing VMA strictly contains `boundary` (`vma.start < boundary < vma.end`),

@@ -178,7 +178,15 @@ impl<P: Platform> MmManager<P> {
                 if let Err(e) = self.rmap_insert_under_mapping_lock(
                     file_content,
                     &fc_slot,
-                    RmapEntry::new(as_handle, vma_h, start, end - start, file_offset, is_shared),
+                    RmapEntry::new(
+                        as_handle,
+                        vma_h,
+                        start,
+                        end - start,
+                        file_offset,
+                        is_shared,
+                        prot,
+                    ),
                 ) {
                     self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
                     return Err(e);
@@ -238,7 +246,15 @@ impl<P: Platform> MmManager<P> {
             if let Err(e) = self.rmap_insert_under_mapping_lock(
                 file_content,
                 &fc_slot,
-                RmapEntry::new(as_handle, vma_h, start, end - start, file_offset, is_shared),
+                RmapEntry::new(
+                    as_handle,
+                    vma_h,
+                    start,
+                    end - start,
+                    file_offset,
+                    is_shared,
+                    prot,
+                ),
             ) {
                 self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
                 if had_overlap {
@@ -330,6 +346,7 @@ impl<P: Platform> MmManager<P> {
                 aligned_len,
                 file_offset,
                 is_shared,
+                prot,
             ),
         ) {
             self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);

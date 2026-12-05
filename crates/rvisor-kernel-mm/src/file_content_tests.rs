@@ -71,7 +71,7 @@ fn reverse_map_insert_update_remove_and_overlap_queries() {
     let v2 = Handle::from_raw_parts(20, 1);
     let v3 = Handle::from_raw_parts(30, 1);
 
-    let e1 = RmapEntry::new(as1, v1, 0x1000_0000, 4 * PAGE_SIZE_U64, 0, true);
+    let e1 = RmapEntry::new(as1, v1, 0x1000_0000, 4 * PAGE_SIZE_U64, 0, true, Prot::READ);
     let e2 = RmapEntry::new(
         as2,
         v2,
@@ -79,6 +79,7 @@ fn reverse_map_insert_update_remove_and_overlap_queries() {
         6 * PAGE_SIZE_U64,
         2 * PAGE_SIZE_U64,
         true,
+        Prot::READ.union(Prot::EXEC),
     );
     let e3 = RmapEntry::new(
         as1,
@@ -87,6 +88,7 @@ fn reverse_map_insert_update_remove_and_overlap_queries() {
         2 * PAGE_SIZE_U64,
         10 * PAGE_SIZE_U64,
         false,
+        Prot::READ.union(Prot::WRITE),
     );
     rmap.insert(e2);
     rmap.insert(e3);
@@ -109,6 +111,12 @@ fn reverse_map_insert_update_remove_and_overlap_queries() {
     let trunc = rmap.overlapping(8, u64::MAX);
     assert_eq!(trunc, vec![e3]);
 
+    // Exec-overlap queries: e2 [2..8) has EXEC, e1 [0..4) and e3 [10..12) do not.
+    assert!(!rmap.has_exec_overlapping(0, 2));
+    assert!(rmap.has_exec_overlapping(1, 3));
+    assert!(rmap.has_exec_overlapping(3, 4));
+    assert!(!rmap.has_exec_overlapping(8, 12));
+
     // Update e2 (left trim from file page 2 -> 4, len 4 pages).
     let e2_trimmed = RmapEntry::new(
         as2,
@@ -117,10 +125,13 @@ fn reverse_map_insert_update_remove_and_overlap_queries() {
         4 * PAGE_SIZE_U64,
         4 * PAGE_SIZE_U64,
         true,
+        Prot::READ.union(Prot::EXEC),
     );
     assert!(rmap.update(2, e2_trimmed));
     assert_eq!(rmap.overlapping(3, 4), vec![e1]);
     assert_eq!(rmap.overlapping(4, 5), vec![e2_trimmed]);
+    assert!(!rmap.has_exec_overlapping(3, 4));
+    assert!(rmap.has_exec_overlapping(4, 5));
 
     assert!(rmap.remove(0, as1, v1));
     assert!(rmap.remove(4, as2, v2));
