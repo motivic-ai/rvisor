@@ -300,6 +300,28 @@ fn map_op_error(
     }
 }
 
+/// Returns `true` for CUDA driver `CUresult` codes that `cuCheckpointProcessGetState`
+/// returns when a target PID has exited or never initialized a CUDA context (e.g. a
+/// process that only opened `/dev/nvidiactl`).
+#[cfg(target_os = "linux")]
+const fn is_benign_no_cuda_context_cu_result(code: i32) -> bool {
+    // 1 = CUDA_ERROR_INVALID_VALUE, 3 = CUDA_ERROR_NOT_INITIALIZED,
+    // 304 = CUDA_ERROR_OPERATING_SYSTEM, 500 = CUDA_ERROR_NOT_FOUND,
+    // 801 = CUDA_ERROR_NOT_SUPPORTED.
+    matches!(code, 1 | 3 | 304 | 500 | 801)
+}
+
+fn is_benign_no_cuda_context_cli_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such process")
+        || lower.contains("not initialized")
+        || lower.contains("not supported")
+        || lower.contains("invalid value")
+        || lower.contains("operating system")
+        || lower.contains("no cuda")
+}
+
 #[cfg(target_os = "linux")]
 impl CudaCheckpointDriver for LibcudaCheckpointDriver {
     fn uses_job_file_ipc(&self) -> bool {
@@ -389,11 +411,21 @@ impl CudaCheckpointDriver for LibcudaCheckpointDriver {
     }
 
     fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
-        match self.get_state(tgid)? {
-            CuCheckpointState::Locked => self.unlock_process(tgid),
-            CuCheckpointState::Running
-            | CuCheckpointState::Checkpointed
-            | CuCheckpointState::Failed => Ok(()),
+        let pid = tgid_to_pid(tgid)?;
+        match self.inner.get_state(pid) {
+            Ok(CuCheckpointState::Locked) => self.unlock_process(tgid),
+            Ok(
+                CuCheckpointState::Running
+                | CuCheckpointState::Checkpointed
+                | CuCheckpointState::Failed,
+            ) => Ok(()),
+            Err(CudaCheckpointError::NotSupported) => Ok(()),
+            Err(CudaCheckpointError::DriverError { code, .. })
+                if is_benign_no_cuda_context_cu_result(code) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(map_op_error(tgid, err, "running")),
         }
     }
 }
@@ -597,11 +629,25 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
     }
 
     fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
-        match self.get_state(tgid)? {
-            CuCheckpointState::Locked => self.unlock_process(tgid),
-            CuCheckpointState::Running
-            | CuCheckpointState::Checkpointed
-            | CuCheckpointState::Failed => Ok(()),
+        let _ = tgid_to_pid(tgid)?;
+        let args = build_get_state_args(tgid);
+        match self.run_cli(&args) {
+            Ok(stdout) => {
+                let state = parse_checkpoint_state(&stdout)
+                    .map_err(|reason| CudaDriverError::OperationFailed { tgid, reason })?;
+                match state {
+                    CuCheckpointState::Locked => self.unlock_process(tgid),
+                    CuCheckpointState::Running
+                    | CuCheckpointState::Checkpointed
+                    | CuCheckpointState::Failed => Ok(()),
+                }
+            }
+            Err(CliFailure::NonZero { ref detail })
+                if is_benign_no_cuda_context_cli_detail(detail) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.into_op_error(tgid, &self.binary_path, &args)),
         }
     }
 }
@@ -626,7 +672,10 @@ mod remote {
         CUDA_ERROR_TIMEOUT, CuCheckpointState,
     };
 
-    use super::{duration_to_timeout_ms, remapping_to_uuid_pairs, tgid_to_pid};
+    use super::{
+        duration_to_timeout_ms, is_benign_no_cuda_context_cu_result, remapping_to_uuid_pairs,
+        tgid_to_pid,
+    };
     use crate::snapshot::{
         CheckpointArtifact, CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError,
         CustomStorageSink, DeviceRemapping, SandboxProcessControl,
@@ -873,6 +922,25 @@ mod remote {
             }
         }
 
+        fn get_state_for_teardown(
+            &self,
+            tgid: u32,
+        ) -> Result<Option<CuCheckpointState>, CudaDriverError> {
+            match self.call_checked(tgid, RequestKind::GetState, self.timeouts.get_state, false)? {
+                ResponseBody::State(state) => Ok(Some(state)),
+                ResponseBody::NotSupported { .. } => Ok(None),
+                ResponseBody::CudaError { code, .. }
+                    if is_benign_no_cuda_context_cu_result(code) =>
+                {
+                    Ok(None)
+                }
+                other => {
+                    self.map_response_body(tgid, other, "running", false)?;
+                    Err(make_error(tgid, false, "unexpected response body".into()))
+                }
+            }
+        }
+
         fn lock_live(
             &self,
             tgid: u32,
@@ -909,12 +977,11 @@ mod remote {
             }
         }
 
-        fn call(
+        fn call_checked(
             &self,
             tgid: u32,
             kind: RequestKind,
             budget: Duration,
-            expected_state: &'static str,
             is_lock: bool,
         ) -> Result<ResponseBody, CudaDriverError> {
             let mut guard = self.lock_live(tgid, is_lock)?;
@@ -977,18 +1044,42 @@ mod remote {
                 ));
             }
 
-            match resp.body {
+            if let ResponseBody::MalformedRequest { detail } = &resp.body {
+                return Err(poison(
+                    &mut guard,
+                    format_detail("remote malformed request", detail),
+                ));
+            }
+            if let ResponseBody::UnsupportedVersion { detail } = &resp.body {
+                return Err(poison(
+                    &mut guard,
+                    format_detail("remote unsupported version", detail),
+                ));
+            }
+            Ok(resp.body)
+        }
+
+        fn map_response_body(
+            &self,
+            tgid: u32,
+            body: ResponseBody,
+            expected_state: &'static str,
+            is_lock: bool,
+        ) -> Result<ResponseBody, CudaDriverError> {
+            match body {
                 ResponseBody::UnsupportedOp { detail } => Err(make_error(
                     tgid,
                     is_lock,
                     format_detail("remote unsupported op", &detail),
                 )),
-                ResponseBody::MalformedRequest { detail } => Err(poison(
-                    &mut guard,
+                ResponseBody::MalformedRequest { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
                     format_detail("remote malformed request", &detail),
                 )),
-                ResponseBody::UnsupportedVersion { detail } => Err(poison(
-                    &mut guard,
+                ResponseBody::UnsupportedVersion { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
                     format_detail("remote unsupported version", &detail),
                 )),
                 ResponseBody::LockTimeout { .. } => Err(CudaDriverError::LockTimeout { tgid }),
@@ -1026,6 +1117,18 @@ mod remote {
                 | ResponseBody::State(_)
                 | ResponseBody::RestoreThreadId(_)) => Ok(body),
             }
+        }
+
+        fn call(
+            &self,
+            tgid: u32,
+            kind: RequestKind,
+            budget: Duration,
+            expected_state: &'static str,
+            is_lock: bool,
+        ) -> Result<ResponseBody, CudaDriverError> {
+            let body = self.call_checked(tgid, kind, budget, is_lock)?;
+            self.map_response_body(tgid, body, expected_state, is_lock)
         }
     }
 
@@ -1131,11 +1234,14 @@ mod remote {
         }
 
         fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
-            match self.get_state(tgid)? {
-                CuCheckpointState::Locked => self.unlock_process(tgid),
-                CuCheckpointState::Running
-                | CuCheckpointState::Checkpointed
-                | CuCheckpointState::Failed => Ok(()),
+            match self.get_state_for_teardown(tgid)? {
+                Some(CuCheckpointState::Locked) => self.unlock_process(tgid),
+                Some(
+                    CuCheckpointState::Running
+                    | CuCheckpointState::Checkpointed
+                    | CuCheckpointState::Failed,
+                )
+                | None => Ok(()),
             }
         }
     }

@@ -373,7 +373,8 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
     assert_eq!(c1.unallocated_capacity_units, 4);
     assert_eq!(c1.total_remaining_units, 6);
 
-    // Requesting 2 units packs onto Card 1 (fewest free units: 2 < 4), preserving whole Card 0.
+    // Requesting 2 units (aggregate JobGroup packing) packs onto Card 1 (fewest free units: 2 < 4),
+    // preserving whole Card 0.
     let pick2 = inv
         .select_mig_card(MigPlacementRequest {
             requested_units: 2,
@@ -381,12 +382,28 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: false,
         })
         .unwrap()
         .unwrap();
     assert_eq!(pick2.host_minor, 1);
     assert!(pick2.packed_on_existing_sliced_card);
     assert_eq!(pick2.available_units_before, 2);
+
+    // Requiring a single 2g slice (`require_single_fitting_slice: true`) MUST NOT pick Card 1 or
+    // Card 2 (which only hold 1g.10gb slices); when `allow_slicing_whole_card` is false, returns None.
+    assert_eq!(
+        inv.select_mig_card(MigPlacementRequest {
+            requested_units: 2,
+            exclusive_gpu: false,
+            sensitive: false,
+            allow_dynamic_slice_creation: false,
+            allow_slicing_whole_card: false,
+            require_single_fitting_slice: true,
+        })
+        .unwrap(),
+        None
+    );
 
     // Requesting 3 units skips Card 1 (only 2 free configured) and packs onto Card 2 (4 free).
     let pick3 = inv
@@ -396,6 +413,7 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: false,
         })
         .unwrap()
         .unwrap();
@@ -410,6 +428,7 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: true,
         })
         .unwrap()
         .unwrap();
@@ -424,6 +443,7 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: true,
         }),
         Err(MigBudgetError::ExclusiveOrSensitiveRequiresWholeCard)
     ));
@@ -434,6 +454,7 @@ fn mig_inventory_and_packing_prefer_tightest_sliced_card_and_preserve_whole_gpus
             sensitive: true,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: true,
         }),
         Err(MigBudgetError::ExclusiveOrSensitiveRequiresWholeCard)
     ));
@@ -486,6 +507,7 @@ fn mig_inventory_fails_closed_when_slice_profile_missing_or_duplicate_gi() {
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: false,
+            require_single_fitting_slice: true,
         })
         .unwrap(),
         None

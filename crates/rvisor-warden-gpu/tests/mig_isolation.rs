@@ -1103,7 +1103,8 @@ fn mig_inventory_integrates_with_scrub_occupancy_packing_and_proportional_budget
     assert_eq!(card1.max_mig_units, Some(7));
     assert!(!card1.whole_card_occupied);
 
-    // Packing 2 units lands on already-sliced GPU 0, preserving whole GPU 1 for exclusive/sensitive!
+    // Packing a 2g single sandbox lands on already-sliced GPU 0 (which has a free 2g.20gb slice),
+    // preserving whole GPU 1 for exclusive/sensitive!
     let decision = mig_inv
         .select_mig_card(MigPlacementRequest {
             requested_units: 2,
@@ -1111,6 +1112,7 @@ fn mig_inventory_integrates_with_scrub_occupancy_packing_and_proportional_budget
             sensitive: false,
             allow_dynamic_slice_creation: false,
             allow_slicing_whole_card: true,
+            require_single_fitting_slice: true,
         })
         .unwrap()
         .unwrap();

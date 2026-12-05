@@ -163,14 +163,40 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             return Err(PassthroughError::Fenced);
         }
 
-        // 1. Release all OS-descriptor transient broker mappings & GuestPins first.
+        // 1. Close every open guest GPU descriptor on the broker FIRST so the host
+        //    NVIDIA driver releases all RM clients, contexts, VRAM allocations, UVM
+        //    state, and `os_lock_user_pages` DMA pins BEFORE any transient broker
+        //    mapping or `GuestPin` is dropped (preventing any DMA use-after-free).
+        let open_fds = self.passthrough.open_fds();
+        let mut closed_fds = 0usize;
+        let mut close_error: Option<PassthroughError> = None;
+        for fd in open_fds {
+            match self.passthrough.close_fd(fd.guest_fd) {
+                Ok(_) => closed_fds += 1,
+                Err(PassthroughError::UnknownGuestFd(_)) => {}
+                Err(err) => {
+                    if close_error.is_none() {
+                        close_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = close_error {
+            // Fail closed: if any broker FD failed to close, the host driver may still
+            // hold live DMA (`os_lock_user_pages`) against OS-descriptor mirrors, so we
+            // MUST NOT unmap transient broker mirrors or drop `GuestPin`s yet.
+            return Err(err);
+        }
+
+        // 2. Now that all host driver FDs are closed and DMA has ceased, release any
+        //    OS-descriptor transient broker mappings and `GuestPin`s.
         let taken_os_desc = {
             let mut guard = self.os_desc.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
         let released_os_desc_mappings = taken_os_desc.pins.len();
         let mut released_os_desc_pins = 0usize;
-        let mut first_error: Option<PassthroughError> = None;
+        let mut unmap_error: Option<PassthroughError> = None;
         for (primary_pin, os_pin) in taken_os_desc.pins {
             self.with_pinned_extents_mut_inner(|t| {
                 if t.unpin(primary_pin).is_ok() {
@@ -183,27 +209,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 }
             });
             if let Err(err) = self.passthrough.broker().unmap_transient(os_pin.mapping)
-                && first_error.is_none()
+                && unmap_error.is_none()
             {
-                first_error = Some(err);
+                unmap_error = Some(err);
             }
             drop(os_pin.pins);
-        }
-
-        // 2. Close every open guest GPU descriptor on the broker so the host driver
-        //    frees all RM clients, contexts, VRAM allocations, and UVM state.
-        let open_fds = self.passthrough.open_fds();
-        let mut closed_fds = 0usize;
-        for fd in open_fds {
-            match self.passthrough.close_fd(fd.guest_fd) {
-                Ok(_) => closed_fds += 1,
-                Err(PassthroughError::UnknownGuestFd(_)) => {}
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
         }
 
         // 3. Clear all remaining proxy tracking state cleanly (lock order preserved).
@@ -237,7 +247,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             count
         };
 
-        if let Some(err) = first_error {
+        if let Some(err) = unmap_error {
             return Err(err);
         }
 

@@ -1,11 +1,14 @@
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_core::{ExtentRun, GuestRange, Prot, RegionId};
 
+use crate::nvidia::os_desc::OsDescPin;
 use crate::nvidia::{GpuUuid, HostGpuConfig, NvidiaProxy};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, CapabilityMask, PassthroughError, TransientMapId, TransientMapping,
+    BrokerFdId, BrokerTransport, CapabilityMask, GuestPin, PassthroughError, TransientMapId,
+    TransientMapping,
 };
 use crate::pinned::{AddressSpaceId, ExtentMemoryOps, PinnedError};
 
@@ -15,6 +18,7 @@ struct MockBroker {
     open_fds: Mutex<Vec<BrokerFdId>>,
     closed_fds: Mutex<Vec<BrokerFdId>>,
     unmapped_transients: Mutex<Vec<TransientMapId>>,
+    events: Arc<Mutex<Vec<String>>>,
     fail_close_fd: Mutex<Option<i32>>,
 }
 
@@ -50,6 +54,10 @@ impl BrokerTransport for MockBroker {
         }
         self.open_fds.lock().unwrap().retain(|&f| f != broker_fd);
         self.closed_fds.lock().unwrap().push(broker_fd);
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close_fd:{}", broker_fd.0));
         Ok(())
     }
 
@@ -85,6 +93,10 @@ impl BrokerTransport for MockBroker {
 
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {
         self.unmapped_transients.lock().unwrap().push(id);
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("unmap_transient:{}", id.0));
         Ok(())
     }
 
@@ -343,4 +355,132 @@ fn reset_for_in_place_rollback_refuses_when_fenced_or_close_fails() {
         proxy.reset_for_in_place_rollback(),
         Err(PassthroughError::Fenced)
     ));
+}
+
+#[test]
+fn reset_for_in_place_rollback_preserves_os_desc_pins_when_broker_close_fails() {
+    let proxy = NvidiaProxy::new(
+        MockBroker::default(),
+        vec![sample_gpu()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+    let _gpu = proxy.open_gpu(0, 0).unwrap();
+    let events = proxy.passthrough().broker().events.clone();
+
+    let extent = ExtentRun {
+        region: RegionId(7),
+        offset: 0,
+        len: 4096,
+    };
+    let pin = proxy.with_pinned_extents_mut_inner(|t| {
+        t.pin_range(
+            ctl.broker_fd,
+            AddressSpaceId(1),
+            GuestRange::new(0x40000, 4096),
+            extent,
+            Some((0xC100, 0x10)),
+            &mut ExclusiveOps,
+        )
+        .unwrap()
+    });
+    let drop_events = events.clone();
+    let guest_pin = GuestPin::new(extent, AddressSpaceId(1), move || {
+        drop_events.lock().unwrap().push("drop_guest_pin".into());
+    });
+    {
+        let mut d = proxy.os_desc.lock().unwrap();
+        d.owners.insert((0xC100, 0x10), pin.id);
+        d.pins.insert(
+            pin.id,
+            OsDescPin {
+                mapping: TransientMapId(42),
+                extra_pin_ids: Vec::new(),
+                pins: vec![guest_pin],
+                owners: BTreeSet::from([(0xC100, 0x10)]),
+            },
+        );
+    }
+
+    // If closing a broker FD fails, OS-descriptor mappings and GuestPins MUST NOT be dropped.
+    *proxy.passthrough().broker().fail_close_fd.lock().unwrap() = Some(5);
+    assert!(matches!(
+        proxy.reset_for_in_place_rollback(),
+        Err(PassthroughError::BrokerErrno {
+            op: "close_fd",
+            errno: 5
+        })
+    ));
+    assert_eq!(proxy.os_descriptor_mappings(), 1);
+    assert!(
+        proxy
+            .passthrough()
+            .broker()
+            .unmapped_transients
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn reset_for_in_place_rollback_closes_broker_fds_before_unmapping_os_desc_and_dropping_pins() {
+    let proxy = NvidiaProxy::new(
+        MockBroker::default(),
+        vec![sample_gpu()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+    let gpu = proxy.open_gpu(0, 0).unwrap();
+    let events = proxy.passthrough().broker().events.clone();
+
+    let extent = ExtentRun {
+        region: RegionId(7),
+        offset: 0,
+        len: 4096,
+    };
+    let pin = proxy.with_pinned_extents_mut_inner(|t| {
+        t.pin_range(
+            ctl.broker_fd,
+            AddressSpaceId(1),
+            GuestRange::new(0x40000, 4096),
+            extent,
+            Some((0xC100, 0x10)),
+            &mut ExclusiveOps,
+        )
+        .unwrap()
+    });
+    let drop_events = events.clone();
+    let guest_pin = GuestPin::new(extent, AddressSpaceId(1), move || {
+        drop_events.lock().unwrap().push("drop_guest_pin".into());
+    });
+    {
+        let mut d = proxy.os_desc.lock().unwrap();
+        d.owners.insert((0xC100, 0x10), pin.id);
+        d.pins.insert(
+            pin.id,
+            OsDescPin {
+                mapping: TransientMapId(42),
+                extra_pin_ids: Vec::new(),
+                pins: vec![guest_pin],
+                owners: BTreeSet::from([(0xC100, 0x10)]),
+            },
+        );
+    }
+
+    // ALL broker FDs close strictly BEFORE unmap_transient & GuestPin drop.
+    let report = proxy.reset_for_in_place_rollback().unwrap();
+    assert_eq!(report.closed_fds, 2);
+    assert_eq!(report.released_os_desc_mappings, 1);
+    assert_eq!(report.released_pinned_extents, 1);
+    assert!(!proxy.has_active_cuda_context());
+
+    let log = events.lock().unwrap().clone();
+    assert_eq!(log.len(), 4);
+    assert!(log[0].starts_with("close_fd:"));
+    assert!(log[1].starts_with("close_fd:"));
+    assert_eq!(log[2], "unmap_transient:42");
+    assert_eq!(log[3], "drop_guest_pin");
+    assert_ne!(ctl.guest_fd, gpu.guest_fd);
 }

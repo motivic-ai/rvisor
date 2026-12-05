@@ -281,6 +281,11 @@ pub struct MigPlacementRequest {
     /// When `true`, allows partitioning an unoccupied whole MIG-capable card only
     /// when no already-sliced card can satisfy `requested_units`.
     pub allow_slicing_whole_card: bool,
+    /// When `true` (and `allow_dynamic_slice_creation == false`), requires at least
+    /// one individual unoccupied configured slice with `slice.units >= requested_units`
+    /// (single-sandbox placement) rather than matching aggregate free units across
+    /// multiple smaller slices (pooled `same_host` `JobGroup` placement).
+    pub require_single_fitting_slice: bool,
 }
 
 /// Placement choice returned by [`select_mig_card_for_units`].
@@ -328,6 +333,14 @@ pub fn select_mig_card_for_units(
             let avail = if req.allow_dynamic_slice_creation {
                 card.total_remaining_units
             } else {
+                if req.require_single_fitting_slice
+                    && !card
+                        .slices
+                        .iter()
+                        .any(|s| !s.occupied && s.units >= req.requested_units)
+                {
+                    return None;
+                }
                 card.free_configured_units
             };
             (avail >= req.requested_units).then_some((avail, card.host_minor))

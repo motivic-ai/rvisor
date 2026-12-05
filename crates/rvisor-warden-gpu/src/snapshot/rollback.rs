@@ -94,10 +94,8 @@ impl GpuSnapshotOrchestrator {
             RollbackTarget::NonGpu => None,
         };
 
-        // 2. Discover active CUDA processes, arm gate, drain in-flight operations, stop world.
-        let live_tgids: Vec<u32> = Self::discover_cuda_processes(proxy, process_ctrl)
-            .into_iter()
-            .collect();
+        // 2. Arm gate, drain in-flight mutators & ioctls, then stop the world
+        //    BEFORE discovering active CUDA processes so opens/exits cannot race.
         let was_gate_open = proxy.gate().state() == GateState::Open;
         if was_gate_open {
             proxy.arm_gate_after_locks(true)?;
@@ -131,7 +129,11 @@ impl GpuSnapshotOrchestrator {
 
         // Point of no return: any failure from here onward leaves the world stopped
         // and the proxy gate armed (fail-closed).
-        // 3. Tear down active CUDA driver checkpoint state and reset proxy/broker FDs.
+        // 3. Discover live CUDA processes while stopped, tear down active checkpoint
+        //    state, and reset proxy/broker FDs.
+        let live_tgids: Vec<u32> = Self::discover_cuda_processes(proxy, process_ctrl)
+            .into_iter()
+            .collect();
         for &tgid in &live_tgids {
             driver.teardown_process(tgid)?;
         }
@@ -144,6 +146,12 @@ impl GpuSnapshotOrchestrator {
         // 4. Restore target GPU snapshot OR finish clean non-GPU reset.
         match validated_target {
             None => {
+                if proxy.has_active_cuda_context() {
+                    let summary = proxy.active_cuda_context_summary();
+                    return Err(SnapshotError::ProcessControl(format!(
+                        "GPU state remained active after in-place non-GPU rollback reset ({summary})"
+                    )));
+                }
                 process_ctrl.set_spill_window(None);
                 if proxy.passthrough().in_flight_tracker().is_fenced() {
                     return Err(SnapshotError::Fenced);
