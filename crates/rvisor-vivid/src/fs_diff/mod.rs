@@ -552,26 +552,41 @@ pub fn compute_upper_disk_diff<L: LowerImageLookup + ?Sized>(
 
     let (patch, patch_truncated) = if opts.include_patch {
         let mut builder = PatchBuilder::new(opts.max_patch_bytes, opts.max_file_bytes);
+        let max_file_bytes_u64 = opts.max_file_bytes as u64;
 
-        // Collect all regular-file patch candidates in deterministic sorted path order.
-        let mut patch_paths: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+        // Collect all regular-file patch candidates with known sizes in sorted path order
+        // so oversized files are skipped BEFORE allocating/reading file payloads.
+        let mut patch_paths: BTreeMap<&str, (bool, u64, bool, u64)> = BTreeMap::new();
         for e in &added {
             if e.kind == FsDiffFileKind::Regular {
-                patch_paths.insert(e.path.as_str(), (false, true));
+                patch_paths.insert(e.path.as_str(), (false, 0, true, e.size));
             }
         }
         for e in &modified {
             if e.kind == FsDiffFileKind::Regular {
-                patch_paths.insert(e.path.as_str(), (true, true));
+                patch_paths.insert(
+                    e.path.as_str(),
+                    (true, e.old_size.unwrap_or(0), true, e.size),
+                );
             }
         }
         for e in &deleted {
             if e.kind == FsDiffFileKind::Regular {
-                patch_paths.insert(e.path.as_str(), (true, false));
+                patch_paths.insert(
+                    e.path.as_str(),
+                    (true, e.old_size.unwrap_or(e.size), false, 0),
+                );
             }
         }
 
-        for (path, (has_old, has_new)) in patch_paths {
+        for (path, (has_old, old_size, has_new, new_size)) in patch_paths {
+            if builder.is_full() {
+                break;
+            }
+            if old_size > max_file_bytes_u64 || new_size > max_file_bytes_u64 {
+                builder.push_oversized_note(path);
+                continue;
+            }
             let old_bytes = if has_old {
                 lower.read_file_bytes(path)?
             } else {

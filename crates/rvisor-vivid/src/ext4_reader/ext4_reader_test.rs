@@ -397,3 +397,86 @@ fn ext4_reader_applies_journal_overlay_to_disk_block_without_mutating_file() {
     // Underlying raw block on disk was never mutated!
     assert_ne!(reader.read_raw_block(target_fs_blk).unwrap(), sentinel);
 }
+
+#[test]
+fn crafted_ext4_superblock_inode_size_and_gdt_overflow_are_rejected() {
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. inode_size > block_size must fail at open time instead of panicking in read_inode.
+    let bad_ino_path = dir.path().join("bad_inode_size.ext4");
+    build_root_upper(2 * 1024 * 1024, &bad_ino_path).expect("build_root_upper");
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_ino_path)
+            .expect("open rw");
+        // s_inode_size at superblock offset 0x58 -> 8192 (> 4096 block_size).
+        file.write_all_at(&8192u16.to_le_bytes(), super::EXT4_SUPER_OFFSET + 0x58)
+            .unwrap();
+    }
+    let err = Ext4Reader::open(&bad_ino_path).unwrap_err();
+    assert!(err.contains("inode_size"), "unexpected error: {err}");
+
+    // 2. Huge s_blocks_count requiring GDT blocks past EOF must fail before allocating GDT.
+    let bad_gdt_path = dir.path().join("bad_gdt.ext4");
+    build_root_upper(2 * 1024 * 1024, &bad_gdt_path).expect("build_root_upper");
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_gdt_path)
+            .expect("open rw");
+        // Set s_blocks_count_hi (0x150) to 0x0010_0000 so GDT overflows the 2 MiB file.
+        file.write_all_at(
+            &0x0010_0000u32.to_le_bytes(),
+            super::EXT4_SUPER_OFFSET + 0x150,
+        )
+        .unwrap();
+    }
+    let err = Ext4Reader::open(&bad_gdt_path).unwrap_err();
+    assert!(err.contains("GDT"), "unexpected error: {err}");
+}
+
+#[test]
+fn crafted_ext4_directory_cycle_is_rejected_without_stack_overflow() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("cycle.ext4");
+    build_root_upper(2 * 1024 * 1024, &path).expect("build_root_upper");
+
+    let reader = Ext4Reader::open(&path).expect("open");
+    let upper_ino = reader.lookup_path("/upper").unwrap().unwrap();
+    let upper_inode = reader.read_inode(upper_ino).unwrap();
+    let upper_blocks = reader.resolve_all_block_map(&upper_inode).unwrap();
+    let dir_phys = upper_blocks[&0].expect("upper dir physical block");
+    drop(reader);
+
+    // Append a forged child dirent named "loop" inside `/upper` pointing back to `upper_ino`.
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open rw");
+        let mut blk = vec![0u8; 4096];
+        file.read_exact_at(&mut blk, dir_phys * 4096).unwrap();
+        // Entry 0 is "." (rec_len = 12), entry 1 is ".." (fills rest of block up to csum tail).
+        let dot_len = u16::from_le_bytes([blk[4], blk[5]]) as usize;
+        let dotdot_len = u16::from_le_bytes([blk[dot_len + 4], blk[dot_len + 5]]) as usize;
+        assert!(dotdot_len >= 32);
+        // Shrink ".." to 12 bytes and place "loop" -> upper_ino right after it.
+        blk[dot_len + 4..dot_len + 6].copy_from_slice(&12u16.to_le_bytes());
+        let loop_off = dot_len + 12;
+        let rem_len = (dotdot_len - 12) as u16;
+        blk[loop_off..loop_off + 4].copy_from_slice(&upper_ino.to_le_bytes());
+        blk[loop_off + 4..loop_off + 6].copy_from_slice(&rem_len.to_le_bytes());
+        blk[loop_off + 6] = 4; // name_len = 4
+        blk[loop_off + 7] = 2; // FT_DIR
+        blk[loop_off + 8..loop_off + 12].copy_from_slice(b"loop");
+        file.write_all_at(&blk, dir_phys * 4096).unwrap();
+    }
+
+    let reader = Ext4Reader::open(&path).expect("reopen");
+    let err = reader.walk_upper().unwrap_err();
+    assert!(err.contains("cycle"), "unexpected error: {err}");
+}

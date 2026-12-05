@@ -6,13 +6,14 @@
 
 pub mod journal;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const MAX_DIR_DEPTH: usize = 256;
 
 const EXT4_ROOT_INO: u32 = 2;
 const EXT4_JOURNAL_INO: u32 = 8;
@@ -181,6 +182,7 @@ struct LeafExtent {
 }
 
 /// Read-only ext4 disk image reader with optional JBD2 journal overlay.
+#[derive(Debug)]
 pub struct Ext4Reader {
     file: File,
     file_len: u64,
@@ -240,6 +242,7 @@ impl Ext4Reader {
     }
 
     fn load_group_inode_tables(&self) -> Result<Vec<u64>, String> {
+        let total_file_blocks = self.file_len / self.sb.block_size as u64;
         let groups = self
             .sb
             .blocks_count
@@ -252,6 +255,14 @@ impl Ext4Reader {
             .checked_mul(self.sb.desc_size)
             .ok_or_else(|| "ext4 GDT size overflow".to_string())?;
         let gdt_blocks = gdt_bytes.div_ceil(self.sb.block_size);
+        let gdt_end = gdt_start_block
+            .checked_add(gdt_blocks as u64)
+            .ok_or_else(|| "ext4 GDT block range overflow".to_string())?;
+        if gdt_end > total_file_blocks {
+            return Err(format!(
+                "ext4 GDT range {gdt_start_block}..{gdt_end} exceeds image blocks ({total_file_blocks})"
+            ));
+        }
 
         let mut gdt = Vec::with_capacity(gdt_blocks * self.sb.block_size);
         for i in 0..gdt_blocks {
@@ -470,6 +481,11 @@ impl Ext4Reader {
             return Ok((p2 != 0).then_some(u64::from(p2)));
         }
         let lb = lb - dbl_cap;
+        if lb / dbl_cap >= ptrs_per_block {
+            return Err(format!(
+                "ext4 legacy logical block {lblock} exceeds triple-indirect capacity"
+            ));
+        }
         let tind = le_u32(&inode.i_block, 14 * 4);
         if tind == 0 {
             return Ok(None);
@@ -494,20 +510,37 @@ impl Ext4Reader {
         &self,
         inode: &Ext4Inode,
     ) -> Result<HashMap<u32, Option<u64>>, String> {
+        let total_file_blocks = self.file_len / self.sb.block_size as u64;
         let mut map = HashMap::new();
         if (inode.flags & EXT4_EXTENTS_FL) != 0 {
             for ext in self.collect_extents(inode)? {
                 for i in 0..ext.len {
+                    let logical = ext
+                        .logical
+                        .checked_add(i)
+                        .ok_or_else(|| "ext4 extent logical block overflow".to_string())?;
                     let phys = if ext.unwritten {
                         None
                     } else {
-                        Some(ext.physical + u64::from(i))
+                        Some(
+                            ext.physical
+                                .checked_add(u64::from(i))
+                                .ok_or_else(|| "ext4 extent physical block overflow".to_string())?,
+                        )
                     };
-                    map.insert(ext.logical + i, phys);
+                    map.insert(logical, phys);
                 }
             }
         } else {
-            let nblocks = inode.size.div_ceil(self.sb.block_size as u64) as u32;
+            let nblocks_u64 = inode.size.div_ceil(self.sb.block_size as u64);
+            if nblocks_u64 > total_file_blocks {
+                return Err(format!(
+                    "ext4 legacy inode {} block count ({nblocks_u64}) exceeds image blocks ({total_file_blocks})",
+                    inode.ino
+                ));
+            }
+            let nblocks = u32::try_from(nblocks_u64)
+                .map_err(|_| "ext4 legacy inode block count overflow".to_string())?;
             for lb in 0..nblocks {
                 if let Some(p) = self.resolve_legacy_block(inode, lb)? {
                     map.insert(lb, Some(p));
@@ -731,7 +764,9 @@ impl Ext4Reader {
         }
 
         let mut results = Vec::new();
-        self.walk_dir_recursive(&upper_inode, "", &mut results)?;
+        let mut ancestors = HashSet::new();
+        ancestors.insert(upper_inode.ino);
+        self.walk_dir_recursive(&upper_inode, "", 0, &mut ancestors, &mut results)?;
         Ok(results)
     }
 
@@ -739,8 +774,15 @@ impl Ext4Reader {
         &self,
         dir_inode: &Ext4Inode,
         prefix: &str,
+        depth: usize,
+        ancestors: &mut HashSet<u32>,
         out: &mut Vec<UpperEntry>,
     ) -> Result<(), String> {
+        if depth >= MAX_DIR_DEPTH {
+            return Err(format!(
+                "ext4 directory depth exceeds limit ({MAX_DIR_DEPTH}) at {prefix}"
+            ));
+        }
         let mut entries = self.read_dir(dir_inode)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -762,7 +804,15 @@ impl Ext4Reader {
                 is_opaque,
             });
             if let Some(sub) = dir_for_recurse {
-                self.walk_dir_recursive(&sub, &child_path, out)?;
+                if !ancestors.insert(sub.ino) {
+                    return Err(format!(
+                        "ext4 directory cycle detected at {child_path} (inode {})",
+                        sub.ino
+                    ));
+                }
+                let res = self.walk_dir_recursive(&sub, &child_path, depth + 1, ancestors, out);
+                ancestors.remove(&sub.ino);
+                res?;
             }
         }
         Ok(())
@@ -806,6 +856,11 @@ fn parse_superblock(buf: &[u8; 1024]) -> Result<Ext4Superblock, String> {
     } else {
         usize::from(le_u16(buf, 0x58)).max(128)
     };
+    if inode_size > block_size {
+        return Err(format!(
+            "invalid ext4 superblock: inode_size ({inode_size}) exceeds block_size ({block_size})"
+        ));
+    }
     let feature_compat = le_u32(buf, 0x5C);
     let feature_incompat = le_u32(buf, 0x60);
     let is_64bit = (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
@@ -814,6 +869,11 @@ fn parse_superblock(buf: &[u8; 1024]) -> Result<Ext4Superblock, String> {
     } else {
         32
     };
+    if desc_size > block_size {
+        return Err(format!(
+            "invalid ext4 superblock: desc_size ({desc_size}) exceeds block_size ({block_size})"
+        ));
+    }
     let blocks_hi = if is_64bit {
         u64::from(le_u32(buf, 0x150))
     } else {

@@ -21,13 +21,29 @@ impl PatchBuilder {
         }
     }
 
+    pub(crate) fn is_full(&self) -> bool {
+        self.truncated && self.buf.len() >= self.max_patch_bytes
+    }
+
+    pub(crate) fn push_oversized_note(&mut self, path: &str) {
+        if self.is_full() {
+            return;
+        }
+        self.truncated = true;
+        let note = format!(
+            "# skipped {path}: size exceeds max_file_bytes ({})\n",
+            self.max_file_bytes
+        );
+        self.append_bounded(&note);
+    }
+
     pub(crate) fn push_file_diff(
         &mut self,
         path: &str,
         old_bytes: Option<&[u8]>,
         new_bytes: Option<&[u8]>,
     ) {
-        if self.truncated && self.buf.len() >= self.max_patch_bytes {
+        if self.is_full() {
             return;
         }
         let rel = path.trim_start_matches('/');
@@ -35,12 +51,7 @@ impl PatchBuilder {
         let new_len = new_bytes.map_or(0, <[u8]>::len);
 
         if old_len > self.max_file_bytes || new_len > self.max_file_bytes {
-            self.truncated = true;
-            let note = format!(
-                "# skipped {path}: size exceeds max_file_bytes ({})\n",
-                self.max_file_bytes
-            );
-            self.append_bounded(&note);
+            self.push_oversized_note(path);
             return;
         }
 

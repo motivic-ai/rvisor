@@ -279,3 +279,63 @@ fn diff_is_strictly_o_dirty_inodes_on_large_lower_image() {
     // Only 4 upper entries (/usr, /usr/share, /usr/share/f_0001.txt, /added.txt), never 300!
     assert_eq!(counting.lookups.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn oversized_files_are_skipped_before_reading_bytes() {
+    struct PanicOnOversizedRead<'a, L: LowerImageLookup> {
+        inner: &'a L,
+        forbid_path: &'static str,
+    }
+    impl<L: LowerImageLookup> LowerImageLookup for PanicOnOversizedRead<'_, L> {
+        fn lookup(&self, path: &str) -> Result<Option<LowerEntryMeta>, String> {
+            self.inner.lookup(path)
+        }
+        fn read_file_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            assert_ne!(
+                path, self.forbid_path,
+                "read_file_bytes must not be called for oversized file {path}"
+            );
+            self.inner.read_file_bytes(path)
+        }
+        fn list_subtree(&self, dir_path: &str) -> Result<Vec<(String, LowerEntryMeta)>, String> {
+            self.inner.list_subtree(dir_path)
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = MemoryStore::new();
+    let mut base = ImageOverlay::new();
+    base.write_file("/big.txt", vec![b'A'; 4096]).unwrap();
+    base.write_file("/small.txt", b"old\n".to_vec()).unwrap();
+    let base_id = apply_overlay_to_image(&store, None, &base, &IngestOptions::default())
+        .unwrap()
+        .image_id;
+
+    let dmeta = OverlayNodeMeta::default_dir();
+    let mut upper = ImageOverlay::new();
+    upper.mkdir("/upper", dmeta).unwrap();
+    upper
+        .write_file("/upper/big.txt", vec![b'B'; 4096])
+        .unwrap();
+    upper
+        .write_file("/upper/small.txt", b"new\n".to_vec())
+        .unwrap();
+    let upper_disk = make_ext4_upper_image(&dir, "upper_oversized.ext4", &upper, &[]);
+
+    let rvim = RvimLower::load(&store, &base_id).unwrap();
+    let guarded = PanicOnOversizedRead {
+        inner: &rvim,
+        forbid_path: "/big.txt",
+    };
+    let opts = FsDiffOptions {
+        include_patch: true,
+        max_file_bytes: 512,
+        ..FsDiffOptions::default()
+    };
+    let diff = compute_upper_disk_diff(&guarded, &upper_disk, &opts).unwrap();
+    assert!(diff.patch_truncated);
+    let patch = diff.patch.as_deref().unwrap();
+    assert!(patch.contains("# skipped /big.txt: size exceeds max_file_bytes (512)"));
+    assert!(patch.contains("-old"));
+    assert!(patch.contains("+new"));
+}
