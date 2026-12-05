@@ -24,6 +24,7 @@ pub mod cron;
 mod cursor;
 pub mod directory;
 mod exec;
+mod exec_handle;
 mod function_store;
 pub mod functions;
 mod http;
@@ -1189,7 +1190,7 @@ impl ApiServer {
                                     let _slot = ClientSlotGuard {
                                         active_clients: client_slots,
                                     };
-                                    if let Some((upgrade, stream, buffered)) =
+                                    if let Some((handoff, stream, buffered)) =
                                         http::serve_connection(
                                             stream,
                                             &client_stop,
@@ -1206,7 +1207,23 @@ impl ApiServer {
                                             },
                                         )
                                     {
-                                        console::relay(*upgrade, stream, buffered, &client_state);
+                                        match handoff {
+                                            http::ConnectionHandoff::Console(upgrade) => {
+                                                console::relay(
+                                                    *upgrade,
+                                                    stream,
+                                                    buffered,
+                                                    &client_state,
+                                                );
+                                            }
+                                            http::ConnectionHandoff::ExecStream(relay) => {
+                                                exec_handle::relay_stream(
+                                                    *relay,
+                                                    stream,
+                                                    &client_stop,
+                                                );
+                                            }
+                                        }
                                     }
                                 });
                             if spawn_res.is_err() {

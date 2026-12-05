@@ -91,7 +91,8 @@ pub use worker::{
     MaintenanceNoticeStatus, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerMessage,
+    TerminateResponse, TerminateStatus, WorkerExecHandleOp, WorkerExecHandleRequest,
+    WorkerExecHandleResponse, WorkerExecHandleResult, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 

@@ -17,6 +17,7 @@ use crate::mtls::WorkerMtlsListener;
 use crate::wire::{FrameWriter, SharedMtlsReader, SharedMtlsStream, read_worker_frame};
 
 use super::exec;
+use super::exec_handle;
 use super::exit_outbox::handle_exit_ack;
 use super::lifecycle::{
     handle_cancel_request, handle_console_attach, handle_console_read, handle_drain_request,
@@ -266,13 +267,17 @@ pub(super) fn run_connection_loop(
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
                     | WorkerMessage::ExecRequest(_)
+                    | WorkerMessage::ExecHandleRequest(_)
                     | WorkerMessage::MaintenanceNoticeRequest(_)
             )
         {
             continue;
         }
         let exec_authorized = is_inbound_peer
-            && matches!(msg, WorkerMessage::ExecRequest(_))
+            && matches!(
+                msg,
+                WorkerMessage::ExecRequest(_) | WorkerMessage::ExecHandleRequest(_)
+            )
             && shared.inbound_peer_authorized(peer, peer_addr, &msg);
         match msg {
             WorkerMessage::ExecRequest(req) if is_inbound_peer => {
@@ -285,6 +290,15 @@ pub(super) fn run_connection_loop(
                     rvisor_protocol::PROTOCOL_VERSION,
                     &WorkerMessage::ExecResponse(response),
                     hdr.correlation_id,
+                );
+            }
+            WorkerMessage::ExecHandleRequest(req) if is_inbound_peer => {
+                return exec_handle::handle(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    req,
+                    exec_authorized,
                 );
             }
             WorkerMessage::SpawnBatch(batch) => {

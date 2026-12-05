@@ -1,6 +1,7 @@
 //! Fixed-layout, versioned worker API messages (`join`, `spawn` with its two
 //! per-item answers, `cancel`, `terminate`, `drain`, and `exit` reporting).
 
+use crate::exec::MAX_EXEC_OUTPUT_BYTES;
 use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
     TenantId, WorkerId,
@@ -8,6 +9,10 @@ use crate::ids::{
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::{ExitRecord, JobRuntime, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
 use crate::warden::WardenMaintenanceNotice;
+use crate::warden_exec_handle::{
+    MAX_EXEC_ERROR_LEN, WardenExecOutputSlice, WardenExecStart, WardenExecStatus,
+    WardenExecStreamEvent,
+};
 use crate::{
     FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
@@ -753,6 +758,65 @@ pub struct MaintenanceNoticeResponse {
     pub status: MaintenanceNoticeStatus,
 }
 
+/// Operation dispatched through [`WorkerExecHandleRequest`] (`#2894`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerExecHandleOp {
+    /// Start a managed streaming/background guest exec session.
+    Start(WardenExecStart),
+    /// Poll the current state and buffered output counters of a managed exec session.
+    Poll { exec_id: u64 },
+    /// Read a bounded slice of buffered stdout/stderr from a managed exec session.
+    Output {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    },
+    /// Send a POSIX signal (`1..=64`) to a running managed exec session.
+    Kill { exec_id: u64, signo: i32 },
+    /// Subscribe to live output and completion events for a managed exec session.
+    Subscribe {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    },
+}
+
+/// Request from the API front to a worker's `--listen` port for a managed exec handle (`#2894`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerExecHandleRequest {
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub op: WorkerExecHandleOp,
+    /// [`crate::peer_auth`] MAC over this request; zeros when the sender has no peer key.
+    pub auth: PeerAuth,
+}
+
+/// Outcome carried by [`WorkerExecHandleResponse`] (`#2894`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerExecHandleResult {
+    Started {
+        exec_id: u64,
+        pid: u32,
+    },
+    Status(WardenExecStatus),
+    Output(WardenExecOutputSlice),
+    KillAck,
+    /// Subscription accepted; followed by [`WorkerMessage::ExecStreamEvent`] frames until `Done`.
+    Subscribed,
+    Error {
+        code: i32,
+        message: String,
+    },
+}
+
+/// Worker reply to [`WorkerExecHandleRequest`] (`#2894`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerExecHandleResponse {
+    pub job_id: JobId,
+    pub result: WorkerExecHandleResult,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -798,6 +862,12 @@ pub enum WorkerMessage {
     MaintenanceNoticeRequest(MaintenanceNoticeRequest),
     /// Worker reply to [`Self::MaintenanceNoticeRequest`] (`#2903`).
     MaintenanceNoticeResponse(MaintenanceNoticeResponse),
+    /// Managed streaming/background exec handle request (`#2894`).
+    ExecHandleRequest(WorkerExecHandleRequest),
+    /// Worker reply to [`Self::ExecHandleRequest`] (`#2894`).
+    ExecHandleResponse(WorkerExecHandleResponse),
+    /// Live streaming event following [`WorkerExecHandleResult::Subscribed`] (`#2894`).
+    ExecStreamEvent(WardenExecStreamEvent),
 }
 
 impl WorkerMessage {
@@ -805,6 +875,9 @@ impl WorkerMessage {
     const MSG_EXEC_RESP: u16 = 26;
     const MSG_MAINTENANCE_NOTICE_REQ: u16 = 27;
     const MSG_MAINTENANCE_NOTICE_RESP: u16 = 28;
+    const MSG_EXEC_HANDLE_REQ: u16 = 35;
+    const MSG_EXEC_HANDLE_RESP: u16 = 36;
+    const MSG_EXEC_STREAM_EVENT: u16 = 37;
     const MSG_JOIN_REQ: u16 = 1;
     const MSG_JOIN_RESP: u16 = 2;
     const MSG_SPAWN_BATCH: u16 = 3;
@@ -1164,6 +1237,94 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 payload.push(m.status as u8);
                 Self::MSG_MAINTENANCE_NOTICE_RESP
+            }
+            Self::ExecHandleRequest(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                match &m.op {
+                    WorkerExecHandleOp::Start(start) => {
+                        payload.push(0);
+                        start.encode(&mut payload)?;
+                    }
+                    WorkerExecHandleOp::Poll { exec_id } => {
+                        payload.push(1);
+                        put_u64(&mut payload, *exec_id);
+                    }
+                    WorkerExecHandleOp::Output {
+                        exec_id,
+                        stdout_offset,
+                        stderr_offset,
+                        max_bytes,
+                    } => {
+                        if *max_bytes as usize > MAX_EXEC_OUTPUT_BYTES {
+                            return Err(WireError::InvalidField("worker_exec_handle.max_bytes"));
+                        }
+                        payload.push(2);
+                        put_u64(&mut payload, *exec_id);
+                        put_u64(&mut payload, *stdout_offset);
+                        put_u64(&mut payload, *stderr_offset);
+                        put_u32(&mut payload, *max_bytes);
+                    }
+                    WorkerExecHandleOp::Kill { exec_id, signo } => {
+                        if !(1..=64).contains(signo) {
+                            return Err(WireError::InvalidField("worker_exec_handle.signo"));
+                        }
+                        payload.push(3);
+                        put_u64(&mut payload, *exec_id);
+                        payload.extend_from_slice(&signo.to_le_bytes());
+                    }
+                    WorkerExecHandleOp::Subscribe {
+                        exec_id,
+                        stdout_offset,
+                        stderr_offset,
+                    } => {
+                        payload.push(4);
+                        put_u64(&mut payload, *exec_id);
+                        put_u64(&mut payload, *stdout_offset);
+                        put_u64(&mut payload, *stderr_offset);
+                    }
+                }
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_EXEC_HANDLE_REQ
+            }
+            Self::ExecHandleResponse(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                match &m.result {
+                    WorkerExecHandleResult::Started { exec_id, pid } => {
+                        payload.push(0);
+                        put_u64(&mut payload, *exec_id);
+                        put_u32(&mut payload, *pid);
+                    }
+                    WorkerExecHandleResult::Status(status) => {
+                        payload.push(1);
+                        status.encode(&mut payload)?;
+                    }
+                    WorkerExecHandleResult::Output(slice) => {
+                        payload.push(2);
+                        slice.encode(&mut payload)?;
+                    }
+                    WorkerExecHandleResult::KillAck => {
+                        payload.push(3);
+                    }
+                    WorkerExecHandleResult::Subscribed => {
+                        payload.push(4);
+                    }
+                    WorkerExecHandleResult::Error { code, message } => {
+                        if message.len() > MAX_EXEC_ERROR_LEN {
+                            return Err(WireError::InvalidField(
+                                "worker_exec_handle_result.message",
+                            ));
+                        }
+                        payload.push(5);
+                        payload.extend_from_slice(&code.to_le_bytes());
+                        put_str(&mut payload, message)?;
+                    }
+                }
+                Self::MSG_EXEC_HANDLE_RESP
+            }
+            Self::ExecStreamEvent(event) => {
+                event.encode(&mut payload)?;
+                Self::MSG_EXEC_STREAM_EVENT
             }
         };
 
@@ -1763,6 +1924,95 @@ impl WorkerMessage {
                     }
                 };
                 Self::MaintenanceNoticeResponse(MaintenanceNoticeResponse { job_id, status })
+            }
+            Self::MSG_EXEC_HANDLE_REQ => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let op = match cur.get_u8()? {
+                    0 => WorkerExecHandleOp::Start(WardenExecStart::decode(&mut cur)?),
+                    1 => WorkerExecHandleOp::Poll {
+                        exec_id: cur.get_u64()?,
+                    },
+                    2 => {
+                        let exec_id = cur.get_u64()?;
+                        let stdout_offset = cur.get_u64()?;
+                        let stderr_offset = cur.get_u64()?;
+                        let max_bytes = cur.get_u32()?;
+                        if max_bytes as usize > MAX_EXEC_OUTPUT_BYTES {
+                            return Err(WireError::InvalidField("worker_exec_handle.max_bytes"));
+                        }
+                        WorkerExecHandleOp::Output {
+                            exec_id,
+                            stdout_offset,
+                            stderr_offset,
+                            max_bytes,
+                        }
+                    }
+                    3 => {
+                        let exec_id = cur.get_u64()?;
+                        let signo = i32::from_le_bytes(cur.get_array::<4>()?);
+                        if !(1..=64).contains(&signo) {
+                            return Err(WireError::InvalidField("worker_exec_handle.signo"));
+                        }
+                        WorkerExecHandleOp::Kill { exec_id, signo }
+                    }
+                    4 => WorkerExecHandleOp::Subscribe {
+                        exec_id: cur.get_u64()?,
+                        stdout_offset: cur.get_u64()?,
+                        stderr_offset: cur.get_u64()?,
+                    },
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "worker_exec_handle.op",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                let auth = cur.get_array::<PEER_AUTH_LEN>()?;
+                Self::ExecHandleRequest(WorkerExecHandleRequest {
+                    job_id,
+                    epoch,
+                    op,
+                    auth,
+                })
+            }
+            Self::MSG_EXEC_HANDLE_RESP => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let result = match cur.get_u8()? {
+                    0 => WorkerExecHandleResult::Started {
+                        exec_id: cur.get_u64()?,
+                        pid: cur.get_u32()?,
+                    },
+                    1 => WorkerExecHandleResult::Status(WardenExecStatus::decode(&mut cur)?),
+                    2 => WorkerExecHandleResult::Output(WardenExecOutputSlice::decode(&mut cur)?),
+                    3 => WorkerExecHandleResult::KillAck,
+                    4 => WorkerExecHandleResult::Subscribed,
+                    5 => {
+                        let code = i32::from_le_bytes(cur.get_array::<4>()?);
+                        let len = cur.get_u16()? as usize;
+                        if len > MAX_EXEC_ERROR_LEN {
+                            return Err(WireError::InvalidField(
+                                "worker_exec_handle_result.message",
+                            ));
+                        }
+                        let message = std::str::from_utf8(cur.get_slice(len)?)
+                            .map(ToOwned::to_owned)
+                            .map_err(|_| {
+                                WireError::InvalidField("worker_exec_handle_result.message")
+                            })?;
+                        WorkerExecHandleResult::Error { code, message }
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "worker_exec_handle_result",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                Self::ExecHandleResponse(WorkerExecHandleResponse { job_id, result })
+            }
+            Self::MSG_EXEC_STREAM_EVENT => {
+                Self::ExecStreamEvent(WardenExecStreamEvent::decode(&mut cur)?)
             }
             v => {
                 return Err(WireError::InvalidDiscriminant {

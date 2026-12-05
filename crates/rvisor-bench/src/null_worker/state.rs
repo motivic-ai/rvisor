@@ -375,6 +375,18 @@ impl NullWorkerState {
                     },
                 }),
             }),
+            WorkerMessage::ExecHandleRequest(req) => out.push(OutboundFrame {
+                correlation_id: hdr.correlation_id,
+                message: WorkerMessage::ExecHandleResponse(
+                    rvisor_protocol::WorkerExecHandleResponse {
+                        job_id: req.job_id,
+                        result: rvisor_protocol::WorkerExecHandleResult::Error {
+                            code: -95, // EOPNOTSUPP
+                            message: "null worker has no guest runtime".into(),
+                        },
+                    },
+                ),
+            }),
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
@@ -416,7 +428,9 @@ impl NullWorkerState {
             | WorkerMessage::AuthenticatedTerminateRequest(_)
             | WorkerMessage::AuthenticatedSnapshotRequest(_)
             | WorkerMessage::MaintenanceNoticeRequest(_)
-            | WorkerMessage::MaintenanceNoticeResponse(_) => {}
+            | WorkerMessage::MaintenanceNoticeResponse(_)
+            | WorkerMessage::ExecHandleResponse(_)
+            | WorkerMessage::ExecStreamEvent(_) => {}
         }
     }
 

@@ -41,7 +41,6 @@ impl JsonNumber {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match *self {
             Self::Int(v) => Some(v),
@@ -81,7 +80,6 @@ impl JsonValue {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Number(n) => n.as_i64(),

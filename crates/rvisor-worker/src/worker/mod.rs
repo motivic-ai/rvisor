@@ -6,6 +6,7 @@
 
 mod console_cache;
 mod exec;
+mod exec_handle;
 mod exit_outbox;
 mod gpu_reconcile;
 mod inbound;
