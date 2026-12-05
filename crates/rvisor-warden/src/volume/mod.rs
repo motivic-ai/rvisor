@@ -32,13 +32,11 @@ use rvisor_warden_volume::{
 use crate::error::WardenError;
 use crate::pager_session::WardenPagerBlobStore;
 
-use self::relay::{PagerVolumeBridge, ReconnectAwareRelay};
-use self::validation::prepare_mountpoint_no_symlinks;
-
 pub(crate) use self::relay::connect_volume_pager;
+use self::relay::{PagerVolumeBridge, ReconnectAwareRelay};
 pub(crate) use self::validation::{
-    check_volume_mounts_match, validate_volume_mount_path, validate_volume_mount_specs,
-    volume_mount_paths_overlap,
+    check_volume_mounts_match, prepare_mountpoint_no_symlinks, validate_volume_mount_path,
+    validate_volume_mount_specs, volume_mount_paths_overlap,
 };
 
 /// Interval between `poll_and_handle_recalls(true)` passes on the per-sandbox recall thread.

@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Mutex;
@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ExternalListPage, ExternalObjectMeta,
+    ExternalPin,
+};
 use rvisor_protocol::JobId;
 use rvisor_worker_pager::{
     ErrorCode, PagerBlobStore, PagerClient, PagerError, PrefetchRange, ResolvedRange,
@@ -586,6 +589,69 @@ impl WardenPagerBlobStore {
         self.call_with_reconnect_locked(&mut client, |c| {
             c.put_fd(BlobClass::Data, temp_file.as_fd(), 0, data.len() as u64)
         })
+    }
+
+    /// Issue a reconnect-aware `HeadExternal` RPC on a worker-authorized external bucket object.
+    pub fn head_external(
+        &self,
+        grant_id: u32,
+        key: &str,
+    ) -> Result<ExternalObjectMeta, PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| c.head_external(grant_id, key))
+    }
+
+    /// Issue a reconnect-aware `ListExternal` RPC on a worker-authorized external bucket prefix.
+    pub fn list_external(
+        &self,
+        grant_id: u32,
+        prefix: &str,
+        delimiter: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<ExternalListPage, PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.list_external(grant_id, prefix, delimiter, continuation_token, max_keys)
+        })
+    }
+
+    /// Issue a reconnect-aware `ResolveExternal` RPC to fetch a content-pinned byte range of an
+    /// external bucket object into a read-only cache file descriptor.
+    pub fn resolve_external(
+        &self,
+        grant_id: u32,
+        key: &str,
+        pin: ExternalPin,
+        offset: u64,
+        len: u64,
+    ) -> Result<ResolvedRange, PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.resolve_external(grant_id, key, pin.clone(), offset, len)
+        })
+    }
+
+    /// Issue a reconnect-aware `PutExternal` RPC uploading `[offset, offset + len)` from `fd`
+    /// (passed via `SCM_RIGHTS`) into a writable external bucket grant.
+    pub fn put_external_fd(
+        &self,
+        grant_id: u32,
+        key: &str,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: u64,
+    ) -> Result<ExternalPin, PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.put_external_fd(grant_id, key, fd, offset, len)
+        })
+    }
+
+    /// Issue a reconnect-aware `DeleteExternal` RPC on a writable external bucket grant.
+    pub fn delete_external(&self, grant_id: u32, key: &str) -> Result<(), PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| c.delete_external(grant_id, key))
     }
 
     /// Unpin `blob_id` at the pager daemon and evict any locally cached open FD for it.

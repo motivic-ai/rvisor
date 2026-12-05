@@ -995,6 +995,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
+        buckets: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1118,6 +1119,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
+        buckets: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1232,6 +1234,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
+            buckets: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1332,6 +1335,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
+            buckets: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1409,6 +1413,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
+            buckets: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1624,6 +1629,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
+        buckets: vec![],
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {
@@ -1723,6 +1729,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: vec![],
+            buckets: vec![],
         };
         let server_thread = thread::spawn(move || {
             run_control_socket_with_fs_launcher(&args, move |boot, fs| {
@@ -1872,6 +1879,7 @@ fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_so
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
+        buckets: vec![],
     };
     let err = run_control_socket_with_launcher(&args, |_| {
         panic!("launcher must not be called when --export-root parent is a regular file")

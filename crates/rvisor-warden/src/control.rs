@@ -767,10 +767,10 @@ fn start_sandbox_from_manifest(
     }
     crate::volume::check_volume_mounts_match(&manifest.volume_mounts, &args.volumes)
         .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
-    let volume_pager = if !manifest.volume_mounts.is_empty() {
+    let volume_pager = if !manifest.volume_mounts.is_empty() || !args.buckets.is_empty() {
         let Some(ref socket) = args.pager_socket else {
             return Err(WardenError::Volume(
-                "--volume requires --pager-socket".into(),
+                "--volume/--bucket requires --pager-socket".into(),
             ));
         };
         Some(connect_volume_pager(req.job_id, socket)?)
@@ -809,6 +809,7 @@ fn start_sandbox_from_manifest(
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         gpus: args.gpus.clone(),
         volume_mounts: args.volumes.clone(),
+        bucket_mounts: args.buckets.clone(),
         volume_pager,
         volume_placement_epoch: req.epoch,
         defer_restore_event: gpu_remapping.is_some(),
@@ -967,6 +968,12 @@ where
                 .into(),
         ));
     }
+    if options.export_root && !args.buckets.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `--bucket`"
+                .into(),
+        ));
+    }
     if options.export_root && !options.volume_mounts.is_empty() {
         return Err(WardenError::Cli(
             "the cold-boot spec asks for a root export, which cannot be combined with `volume_mounts`"
@@ -992,12 +999,16 @@ where
     } else {
         args.volumes.clone()
     };
-    let volume_pager = if volume_mounts.is_empty() {
+    if !args.buckets.is_empty() {
+        crate::bucket::validate_bucket_mount_specs(&args.buckets, &volume_mounts)
+            .map_err(WardenError::Cli)?;
+    }
+    let volume_pager = if volume_mounts.is_empty() && args.buckets.is_empty() {
         None
     } else {
         Some(pager.ok_or_else(|| {
             WardenError::Volume(
-                "cold-boot spec `volume_mounts` requires `--pager-socket <path>`".into(),
+                "mounting shared volumes or cloud buckets requires `--pager-socket <path>`".into(),
             )
         })?)
     };
@@ -1011,6 +1022,7 @@ where
         cwd: options.cwd,
         user: options.user,
         volume_mounts,
+        bucket_mounts: args.buckets.clone(),
         volume_pager,
         volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
@@ -2859,6 +2871,7 @@ mod tests {
             export_root_from_job_dir: false,
             export_blob_dir: None,
             volumes: Vec::new(),
+            buckets: Vec::new(),
         };
         (args, spec_blob)
     }

@@ -22,6 +22,7 @@ use rvisor_warden_data::{
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs};
 
+use crate::bucket::MountedBuckets;
 use crate::cgroup::{
     HostCgroupBridge, cgroup_config_from_host_snapshot, sync_host_snapshot_into_controller,
 };
@@ -118,6 +119,7 @@ impl SandboxFs {
             cgroup_controller: None,
             host_cgroup_bridge: None,
             volumes: None,
+            buckets: None,
             live: true,
         };
 
@@ -204,8 +206,9 @@ impl SandboxFs {
                 .map_err(fs_err("install /run/rvisor/data"))?;
             sandbox.data_file = Some(data_file);
         }
+        let shared_pager = config.volume_pager;
         if !config.volume_mounts.is_empty() {
-            let pager = config.volume_pager.ok_or_else(|| {
+            let pager = shared_pager.clone().ok_or_else(|| {
                 WardenError::Volume(
                     "mounting shared volumes requires a connected pager session".into(),
                 )
@@ -220,6 +223,22 @@ impl SandboxFs {
                 pager,
             )?;
             sandbox.volumes = Some(mounted);
+        }
+        if !config.bucket_mounts.is_empty() {
+            let pager = shared_pager.ok_or_else(|| {
+                WardenError::Volume(
+                    "mounting cloud buckets requires a connected pager session".into(),
+                )
+            })?;
+            let mounted = MountedBuckets::mount_all(
+                &sandbox.vfs,
+                thread,
+                sandbox.fs_ctx,
+                &config.bucket_mounts,
+                &config.volume_mounts,
+                pager,
+            )?;
+            sandbox.buckets = Some(mounted);
         }
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
@@ -753,6 +772,7 @@ impl SandboxFs {
             tty_pty_id: self.tty.as_ref().and_then(TtyConsole::pty_id),
             tty_quiesce: self.tty.as_ref().map(TtyConsole::snapshot_quiesce),
             has_volumes: self.volumes.is_some(),
+            has_buckets: self.buckets.is_some(),
             volumes: self.volumes.as_ref().map(|v| Arc::downgrade(&v.shared())),
             root_is_tmpfs: self.extent_root.is_none(),
             image: self
@@ -856,6 +876,9 @@ impl SandboxFs {
             .volumes
             .take()
             .and_then(|volumes| volumes.sync_and_unmount(&self.vfs, thread));
+        if let Some(mut buckets) = self.buckets.take() {
+            buckets.unmount_all(&self.vfs, thread);
+        }
         if let Some(Err(errno)) = self.extent_root.as_ref().map(|efs| efs.unmount(thread)) {
             eprintln!("rvisor-warden: ExtentFs root unmount left mapped file contents: {errno:?}");
         }

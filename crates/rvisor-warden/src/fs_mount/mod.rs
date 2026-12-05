@@ -42,6 +42,7 @@ use rvisor_warden_gpu::chardev::DeviceRegistry;
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
 
+use crate::bucket::{MountedBuckets, WardenBucketMountSpec};
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::pager_session::WardenPagerBlobStore;
@@ -323,7 +324,9 @@ pub struct SandboxFsConfig {
     pub user: Option<String>,
     /// Shared volumes mounted over the sandbox's pager session on cold boot (`--volume`).
     pub volume_mounts: Vec<VolumeMountSpec>,
-    /// Pager session shared with image blob reads for volume RPC relay and extent I/O.
+    /// Cloud buckets mounted over the sandbox's pager session (`--bucket`).
+    pub bucket_mounts: Vec<WardenBucketMountSpec>,
+    /// Pager session shared with image blob reads for volume RPC relay, extent I/O, and external bucket RPCs.
     pub volume_pager: Option<Arc<WardenPagerBlobStore>>,
     /// Placement epoch passed to `SharedVolumeMount` when mounting `volume_mounts`.
     pub volume_placement_epoch: PlacementEpoch,
@@ -355,6 +358,7 @@ impl Default for SandboxFsConfig {
             cwd: None,
             user: None,
             volume_mounts: Vec::new(),
+            bucket_mounts: Vec::new(),
             volume_pager: None,
             volume_placement_epoch: PlacementEpoch(1),
             defer_restore_event: false,
@@ -443,6 +447,7 @@ pub struct SandboxFs {
     cgroup_controller: Option<Arc<CgroupController>>,
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     volumes: Option<MountedVolumes>,
+    buckets: Option<MountedBuckets>,
     live: bool,
 }
 
