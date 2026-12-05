@@ -14,6 +14,7 @@ use crate::cgroup::{CgroupSeriesFds, CgroupSeriesSample};
 use crate::exposure::{SnapshotTask, is_not_checkpointable_error, warden_snapshot_timeout};
 use crate::hooks::SnapshotCommitEvent;
 use crate::imds::{ImdsClient, ImdsConfig, RebalanceNotice, ReclaimNotice};
+use crate::pager_hook::PagerLifecycleHook;
 use crate::supervisor::SandboxControl;
 use crate::telemetry::remaining_ms;
 use crate::wire::FrameWriter;
@@ -487,5 +488,25 @@ fn run_pass(
                 shared.set_job_checkpointable(job_id, false);
             }
         }
+    }
+}
+
+pub(super) fn run_pager_monitor(shared: Arc<WorkerShared>, pager_hook: Arc<PagerLifecycleHook>) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    loop {
+        {
+            let flag = shared.shutdown_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if *flag || shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let (guard, _) = shared
+                .shutdown_cv
+                .wait_timeout(flag, POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard || shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        let _ = pager_hook.check_and_resync_if_restarted();
     }
 }

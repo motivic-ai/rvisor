@@ -93,6 +93,7 @@ fn stop_whose_warden_ended_while_the_commit_is_published(
         peer_key_file: None,
         cgroup_root: None,
         pager_admin_sock: None,
+        pager_sock: None,
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,

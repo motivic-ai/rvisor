@@ -357,6 +357,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         socket_path: sock_path,
         exit_journal_path,
         blob_dir: shared.blob_dir.clone(),
+        pager_sock: None,
         runtime: JobRuntime::Rvisor,
         warden_bin: shared.warden_bin.clone(),
         inherit_warden_stdout: false,

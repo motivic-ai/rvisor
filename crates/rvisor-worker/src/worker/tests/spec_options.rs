@@ -232,6 +232,7 @@ pub(super) fn make_spec_options_launch(
         socket_path,
         exit_journal_path,
         blob_dir: shared.blob_dir.clone(),
+        pager_sock: None,
         runtime,
         warden_bin: shared.warden_bin.clone(),
         inherit_warden_stdout: false,
@@ -592,6 +593,7 @@ fn warden_spawn_and_pool_pass_net_policy_enforced_only_with_net() {
             socket_dir: sock_dir,
             inherit_stdout: false,
             nic_socket,
+            pager_sock: None,
         })
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

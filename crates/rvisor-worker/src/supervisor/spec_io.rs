@@ -114,18 +114,26 @@ pub(super) fn read_cold_boot_options(
     Ok(spec.options)
 }
 
-/// Extract the job's optional network policy bytes from its spec blob, if the spawn names one.
-pub(super) fn load_job_net_policy(
+/// Cold-boot spec options extracted by the worker prior to launching a warden.
+#[derive(Default)]
+pub(super) struct JobSpecOptions {
+    pub(super) net_policy: Option<Vec<u8>>,
+    pub(super) volume_allowlist: Vec<u64>,
+}
+
+/// Extract the job's optional network policy bytes and unique sorted shared-volume
+/// allowlist from its spec blob, if the spawn names one.
+pub(super) fn load_job_spec_options(
     blob_dir: &Path,
     source: SpawnSource,
     has_net: bool,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<JobSpecOptions, String> {
     let spec_blob = match source {
         SpawnSource::ColdBoot { spec } => spec,
         SpawnSource::Manifest { spec, .. } if !spec.is_zero() => spec,
         SpawnSource::Manifest { .. }
         | SpawnSource::Bare { .. }
-        | SpawnSource::ImageBuild { .. } => return Ok(None),
+        | SpawnSource::ImageBuild { .. } => return Ok(JobSpecOptions::default()),
     };
     match read_cold_boot_options(blob_dir, spec_blob) {
         Ok(options) => {
@@ -135,13 +143,20 @@ pub(super) fn load_job_net_policy(
                         .into(),
                 );
             }
-            Ok(options.net_policy)
+            let mut volume_allowlist: Vec<u64> =
+                options.volume_mounts.iter().map(|m| m.volume_id).collect();
+            volume_allowlist.sort_unstable();
+            volume_allowlist.dedup();
+            Ok(JobSpecOptions {
+                net_policy: options.net_policy,
+                volume_allowlist,
+            })
         }
         Err(SpecReadError::Missing(msg)) => {
             if has_net {
                 Err(msg)
             } else {
-                Ok(None)
+                Ok(JobSpecOptions::default())
             }
         }
         Err(SpecReadError::Other(msg)) => Err(msg),

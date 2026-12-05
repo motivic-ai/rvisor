@@ -505,6 +505,7 @@ pub(super) fn admit_fresh_item(
         job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
+        pager_sock: shared.pager_sock.clone(),
         correlation_id,
         reply_writer: Arc::clone(writer),
         control,

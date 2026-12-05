@@ -33,6 +33,7 @@ use crate::journal::JournalData;
 use crate::journal::{ActiveSandboxRecord, JournalStore};
 use crate::live_upgrade::{HandoverEnvelope, HandoverJobRecord};
 use crate::net::WorkerNet;
+use crate::pager_hook::PagerLifecycleHook;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::WardenPool;
 use crate::supervisor::SandboxControl;
@@ -47,6 +48,7 @@ use super::{WardenDataConfig, sandbox_paths};
 pub struct WorkerShared {
     pub(super) blob_dir: PathBuf,
     pub(super) warden_bin: PathBuf,
+    pub(super) pager_sock: Option<PathBuf>,
     pub(super) inherit_warden_stdout: bool,
     pub(super) consoles: Option<Arc<ConsoleHub>>,
     pub(super) peer_key: Option<PeerKey>,
@@ -62,6 +64,7 @@ pub struct WorkerShared {
     pub(super) spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     pub(super) snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     pub(super) cgroup_hook: Option<Arc<CgroupV2Hook>>,
+    pub(super) pager_hook: Option<Arc<PagerLifecycleHook>>,
     pub(super) job_series: JobSeriesStore,
     pub(super) job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     pub(super) gpu_broker: Option<Arc<GpuBrokerManager>>,
@@ -147,6 +150,18 @@ impl WorkerShared {
     /// The console thread, absent when wardens inherit the worker's stdout.
     pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
         self.consoles.as_ref()
+    }
+
+    pub(crate) fn stage_job_volume_allowlist(&self, job_id: JobId, allowlist: Vec<u64>) {
+        if let Some(ref hook) = self.pager_hook {
+            hook.set_job_volume_allowlist(job_id, allowlist);
+        }
+    }
+
+    pub(crate) fn clear_job_volume_allowlist(&self, job_id: JobId) {
+        if let Some(ref hook) = self.pager_hook {
+            hook.clear_job_volume_allowlist(job_id);
+        }
     }
 
     pub(crate) fn run_after_spawn_hooks(&self, ctx: &JobSpawnContext) -> io::Result<()> {

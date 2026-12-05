@@ -99,6 +99,10 @@ pub struct WorkerConfig {
     /// `JobRuntime::Rvisor` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
     /// unregistering it on `on_exit_committed`.
     pub pager_admin_sock: Option<PathBuf>,
+    /// Optional pager sandbox Unix socket (`--pager-socket`). When `Some`,
+    /// `rvisor-worker` passes `--pager-socket <path>` to every spawned
+    /// `JobRuntime::Rvisor` warden (including pre-started pool wardens).
+    pub pager_sock: Option<PathBuf>,
     /// Optional host Unix socket (`--data-socket <path>`) forwarded into each
     /// `JobRuntime::Rvisor` sandbox's `/run/rvisor/data` with per-tenant
     /// `--data-namespace`. Mutually exclusive with `data_worker_socket`.
@@ -188,6 +192,7 @@ impl fmt::Debug for WorkerConfig {
             .field("peer_key_file", &self.peer_key_file)
             .field("cgroup_root", &self.cgroup_root)
             .field("pager_admin_sock", &self.pager_admin_sock)
+            .field("pager_sock", &self.pager_sock)
             .field("data_socket", &self.data_socket)
             .field("data_worker_socket", &self.data_worker_socket)
             .field("data_namespace_prefix", &self.data_namespace_prefix)
@@ -251,6 +256,7 @@ impl PartialEq for WorkerConfig {
             && self.peer_key_file == other.peer_key_file
             && self.cgroup_root == other.cgroup_root
             && self.pager_admin_sock == other.pager_admin_sock
+            && self.pager_sock == other.pager_sock
             && self.data_socket == other.data_socket
             && self.data_worker_socket == other.data_worker_socket
             && self.data_namespace_prefix == other.data_namespace_prefix
@@ -313,6 +319,12 @@ impl WorkerConfig {
     /// Configure the worker-only pager admin Unix socket (`--pager-admin-sock`).
     pub fn with_pager_admin_sock(mut self, path: impl Into<PathBuf>) -> Self {
         self.pager_admin_sock = Some(path.into());
+        self
+    }
+
+    /// Configure the pager sandbox Unix socket (`--pager-socket`).
+    pub fn with_pager_sock(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pager_sock = Some(path.into());
         self
     }
 

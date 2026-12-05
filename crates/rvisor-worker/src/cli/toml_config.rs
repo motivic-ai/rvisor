@@ -52,6 +52,8 @@ pub struct TomlWorkerOverrides {
     pub journal_dir: Option<PathBuf>,
     pub warden_bin: Option<PathBuf>,
     pub drain_sock: Option<PathBuf>,
+    pub pager_admin_sock: Option<PathBuf>,
+    pub pager_sock: Option<PathBuf>,
     pub identity: Option<String>,
     pub trust_domain: Option<String>,
 }
@@ -281,6 +283,13 @@ fn apply_worker(
         }
         "drain_sock" => {
             worker.drain_sock = Some(PathBuf::from(parse_nonempty_string(val_raw, key, line_no)?));
+        }
+        "pager_admin_sock" => {
+            worker.pager_admin_sock =
+                Some(PathBuf::from(parse_nonempty_string(val_raw, key, line_no)?));
+        }
+        "pager_sock" => {
+            worker.pager_sock = Some(PathBuf::from(parse_nonempty_string(val_raw, key, line_no)?));
         }
         "identity" => worker.identity = Some(parse_nonempty_string(val_raw, key, line_no)?),
         "trust_domain" => {

@@ -186,6 +186,7 @@ pub(super) fn make_test_shared(
     Arc::new(WorkerShared {
         blob_dir,
         warden_bin: PathBuf::from("/nonexistent/warden"),
+        pager_sock: None,
         inherit_warden_stdout: false,
         consoles: None,
         peer_key: None,
@@ -200,6 +201,7 @@ pub(super) fn make_test_shared(
         spec_validator: None,
         snapshot_committed_hook,
         cgroup_hook: None,
+        pager_hook: None,
         job_series: JobSeriesStore::new(false),
         job_lifecycle_hooks: Vec::new(),
         gpu_broker: None,

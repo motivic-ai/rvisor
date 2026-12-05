@@ -194,6 +194,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         peer_key_file: None,
         cgroup_root: None,
         pager_admin_sock: None,
+        pager_sock: None,
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,

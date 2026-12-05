@@ -104,6 +104,7 @@ impl Personality {
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
                    --pager-admin-socket <path>     Worker-only pager admin Unix socket for job registration\n\
+                   --pager-socket <path>         Pager sandbox Unix socket forwarded to spawned rvisor-warden processes\n\
                    --data-socket <path>          Forward sandbox /run/rvisor/data to rvisor-infra-data Unix socket\n\
                    --data-worker-socket <path>   Connect sandbox /run/rvisor/data to local worker-data relay socket\n\
                    --data-namespace-prefix <str> Per-tenant --data-namespace prefix (default: tenant)\n\

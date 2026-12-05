@@ -45,6 +45,8 @@ pub struct WardenPoolConfig {
     pub inherit_stdout: bool,
     /// Start pooled wardens with `--nic-socket`, so a job's NIC can be handed over at start.
     pub nic_socket: bool,
+    /// Optional pager sandbox Unix socket forwarded via `--pager-socket <path>`.
+    pub pager_sock: Option<PathBuf>,
 }
 
 /// One pre-started idle warden already bound and connected on its control socket.
@@ -187,6 +189,7 @@ impl WardenPool {
                 socket_dir: PathBuf::new(),
                 inherit_stdout: false,
                 nic_socket: false,
+                pager_sock: None,
             },
             consoles: None,
             incarnation_nonce: 0,
@@ -457,11 +460,15 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
     let _ = fs::remove_file(&socket_path);
     let _ = fs::remove_file(&exit_journal_path);
 
-    let mut child = Command::new(&shared.config.warden_bin)
-        .args(crate::net::warden_nic_args(
-            shared.config.nic_socket,
-            &socket_path,
-        ))
+    let mut cmd = Command::new(&shared.config.warden_bin);
+    cmd.args(crate::net::warden_nic_args(
+        shared.config.nic_socket,
+        &socket_path,
+    ));
+    if let Some(ref pager_sock) = shared.config.pager_sock {
+        cmd.arg("--pager-socket").arg(pager_sock);
+    }
+    let mut child = cmd
         .arg("--control-socket")
         .arg(&socket_path)
         .arg("--blob-dir")

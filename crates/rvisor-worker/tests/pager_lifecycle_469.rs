@@ -14,15 +14,19 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, MemoryStore, hash_data, hex_encode};
+use rvisor_blob::mock_s3::MockS3Server;
+use rvisor_blob::{
+    BlobStore, BucketMountGrant, ColdBootOptions, ColdBootSpec, LocalDirStore, MemoryStore,
+    S3Credentials, VolumeMountSpec, hash_data, hash_index, hex_encode,
+};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WorkerMessage,
+    SpawnMode, SpawnSource, TenantId, TerminateRequest, WardenControlMessage, WorkerMessage,
 };
 use rvisor_worker::{JobLifecycleHook, JobSpawnContext, PagerLifecycleHook};
-use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, PagerError};
+use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, PagerError, VolumeRelayBackend};
 
 fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -139,6 +143,10 @@ fn pager_fake_warden_helper() {
     let ring_sock = std::env::var("RVISOR_PAGER469_RING_SOCK").ok();
     let blob_hex = std::env::var("RVISOR_PAGER469_BLOB_HEX").ok();
     let start_marker = std::env::var("RVISOR_PAGER469_START_MARKER").ok();
+    let allowed_vols = std::env::var("RVISOR_PAGER469_ALLOWED_VOLS").ok();
+    let denied_vol = std::env::var("RVISOR_PAGER469_DENIED_VOL")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
 
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("bind fake warden socket");
@@ -177,6 +185,42 @@ fn pager_fake_warden_helper() {
                             1,
                         );
                         return;
+                    }
+                }
+                if let Some(ref vols) = allowed_vols {
+                    for (idx, raw) in vols.split(',').filter(|s| !s.is_empty()).enumerate() {
+                        let vid: u64 = raw.parse().expect("valid allowed volume id");
+                        if let Err(err) = client.volume_relay_call(vid, idx as u64 + 1, b"ping") {
+                            send_warden_msg(
+                                &mut stream,
+                                &WardenControlMessage::Error {
+                                    code: 52,
+                                    message: format!(
+                                        "allowed volume {vid} relay call failed: {err}"
+                                    ),
+                                },
+                                1,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if let Some(denied) = denied_vol {
+                    match client.volume_relay_call(denied, 999, b"denied") {
+                        Err(PagerError::Unauthorized(_)) => {}
+                        other => {
+                            send_warden_msg(
+                                &mut stream,
+                                &WardenControlMessage::Error {
+                                    code: 53,
+                                    message: format!(
+                                        "expected Unauthorized for denied volume {denied}, got {other:?}"
+                                    ),
+                                },
+                                1,
+                            );
+                            return;
+                        }
                     }
                 }
                 _pager_client = Some(client);
@@ -746,4 +790,489 @@ fn worker_cli_pager_admin_sock_unreachable_fails_closed_before_start() {
 
     drop(cp_stream);
     worker.wait_exit_with_timeout(Duration::from_secs(5));
+}
+
+struct EchoVolumeRelayBackend;
+
+impl VolumeRelayBackend for EchoVolumeRelayBackend {
+    fn forward(
+        &self,
+        _job_id: JobId,
+        tenant_id: TenantId,
+        epoch: PlacementEpoch,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, PagerError> {
+        Ok(format!(
+            "ok:tenant={tenant_id}:epoch={}:vol={volume_id}:seq={seq}:{}",
+            epoch.0,
+            String::from_utf8_lossy(payload)
+        )
+        .into_bytes())
+    }
+}
+
+fn write_pager_socket_capturing_warden(
+    dir: &Path,
+    start_marker: &Path,
+    pager_sock_marker: &Path,
+    allowed_vols: &str,
+    denied_vol: u64,
+) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    let script_path = dir.join("pager469-vol-warden.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         SOCK=\"\"\n\
+         PAGER_SOCK=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --control-socket) SOCK=\"$2\"; shift 2 ;;\n\
+             --pager-socket) PAGER_SOCK=\"$2\"; shift 2 ;;\n\
+             --blob-dir|--exit-journal) shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         printf '%s' \"$PAGER_SOCK\" > \"{}\"\n\
+         export RVISOR_PAGER469_WARDEN_SOCKET=\"$SOCK\"\n\
+         export RVISOR_PAGER469_RING_SOCK=\"$PAGER_SOCK\"\n\
+         export RVISOR_PAGER469_START_MARKER=\"{}\"\n\
+         export RVISOR_PAGER469_ALLOWED_VOLS=\"{allowed_vols}\"\n\
+         export RVISOR_PAGER469_DENIED_VOL=\"{denied_vol}\"\n\
+         exec \"{}\" --exact pager_fake_warden_helper --nocapture\n",
+        pager_sock_marker.display(),
+        start_marker.display(),
+        exe.display()
+    );
+    fs::write(&script_path, script).expect("write pager-socket launcher");
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod launcher");
+    script_path
+}
+
+fn wait_for_path(path: &Path, exists: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() == exists {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    path.exists() == exists
+}
+
+#[test]
+fn worker_cli_pager_socket_and_volume_allowlist_end_to_end() {
+    let tmp = new_temp_dir("rvisor-worker-pager-vol-e2e");
+    let cache_dir = tmp.path().join("pager-cache");
+    let admin_sock = tmp.path().join("pager-admin.sock");
+    let ring_sock = tmp.path().join("pager-ring.sock");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("journal");
+    let start_marker = tmp.path().join("warden-started.marker");
+    let pager_sock_marker = tmp.path().join("warden-pager-sock.marker");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    // Seed a real ColdBootSpec blob with volume_mounts [42, 7, 42] (unsorted + duplicate).
+    let local_store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");
+    let image_id = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x11; 32],
+    );
+    let cold_spec = ColdBootSpec {
+        image: image_id,
+        argv: vec!["/bin/true".into()],
+        env: Vec::new(),
+        tty: false,
+        options: ColdBootOptions {
+            volume_mounts: vec![
+                VolumeMountSpec {
+                    volume_id: 42,
+                    path: "/mnt/a".into(),
+                    read_only: false,
+                },
+                VolumeMountSpec {
+                    volume_id: 7,
+                    path: "/mnt/b".into(),
+                    read_only: true,
+                },
+                VolumeMountSpec {
+                    volume_id: 42,
+                    path: "/mnt/c".into(),
+                    read_only: true,
+                },
+            ],
+            ..ColdBootOptions::default()
+        },
+    };
+    let spec_bytes = cold_spec.encode().expect("encode ColdBootSpec");
+    let spec_id = hash_index(&spec_bytes);
+    local_store.put(&spec_id, &spec_bytes).expect("put spec");
+
+    let daemon = PagerDaemon::new(PagerConfig::new(&cache_dir), Arc::new(MemoryStore::new()))
+        .expect("start PagerDaemon")
+        .with_volume_relay(Arc::new(EchoVolumeRelayBackend));
+    daemon
+        .bind_admin_unix(&admin_sock)
+        .expect("bind admin socket");
+    daemon.bind_unix(&ring_sock).expect("bind ring socket");
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind fake control plane");
+    let cp_addr = cp_listener.local_addr().unwrap();
+
+    let warden_bin = write_pager_socket_capturing_warden(
+        tmp.path(),
+        &start_marker,
+        &pager_sock_marker,
+        "7,42",
+        999,
+    );
+
+    let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
+    let child = Command::new(worker_bin)
+        .args([
+            "--control-plane",
+            &cp_addr.to_string(),
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--journal-dir",
+            journal_dir.to_str().unwrap(),
+            "--warden-bin",
+            warden_bin.to_str().unwrap(),
+            "--pager-admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--pager-socket",
+            ring_sock.to_str().unwrap(),
+            "--identity",
+            "pager-vol-e2e-worker",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker");
+    let mut worker = ChildGuard::new(child);
+
+    let mut cp_stream = accept_and_join(&cp_listener);
+
+    let job_id = JobId::new(5, 77);
+    let mut item = make_spawn_item(job_id, 888, 3);
+    item.source = SpawnSource::ColdBoot { spec: spec_id };
+
+    send_worker_msg(
+        &mut cp_stream,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        }),
+        30,
+    );
+
+    let outcome = wait_for_admit_and_ready(&mut cp_stream, job_id);
+    assert!(
+        matches!(outcome, ReadyOutcome::Ready { .. }),
+        "expected Ready after --pager-socket + volume allowlist checks, got {outcome:?}"
+    );
+    let captured_sock = fs::read_to_string(&pager_sock_marker).expect("read pager_sock_marker");
+    assert_eq!(
+        captured_sock,
+        ring_sock.to_string_lossy(),
+        "rvisor-worker must pass --pager-socket <path> to spawned rvisor-warden"
+    );
+
+    send_worker_msg(
+        &mut cp_stream,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch: PlacementEpoch(3),
+            grace_ms: 2_000,
+        }),
+        31,
+    );
+    let _ = wait_for_exit_report_and_ack(&mut cp_stream, job_id);
+
+    drop(cp_stream);
+    worker.wait_exit_with_timeout(Duration::from_secs(5));
+    daemon.shutdown();
+}
+
+#[test]
+fn pager_restart_with_hold_sandbox_socket_replays_live_registrations_and_sends_ready() {
+    let tmp = new_temp_dir("rvisor-pager-hold-restart");
+    let cache_dir = tmp.path().join("pager-cache");
+    let blob_dir = tmp.path().join("blobs");
+    let admin_sock = tmp.path().join("pager-admin.sock");
+    let ring_sock = tmp.path().join("pager-ring.sock");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let mock_s3 =
+        MockS3Server::start_with_bucket("restart-bucket", false).expect("start mock S3 server");
+    mock_s3.set_require_auth(true);
+    mock_s3.add_credentials(S3Credentials::new("AKIA_RESTART", "SECRET_RESTART"));
+    mock_s3
+        .put_raw_object("restart-bucket", "init/a.txt", b"initial-grant".to_vec())
+        .expect("seed init/a.txt");
+    mock_s3
+        .put_raw_object("restart-bucket", "live/b.txt", b"live-grant".to_vec())
+        .expect("seed live/b.txt");
+
+    let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
+    let spawn_held_pager = || {
+        let child = Command::new(worker_bin)
+            .args([
+                "--personality",
+                "pager",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--blob-dir",
+                blob_dir.to_str().unwrap(),
+                "--socket",
+                ring_sock.to_str().unwrap(),
+                "--admin-socket",
+                admin_sock.to_str().unwrap(),
+                "--hold-sandbox-socket",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn held pager");
+        assert!(
+            wait_for_path(&admin_sock, true, Duration::from_secs(5)),
+            "pager admin socket did not appear"
+        );
+        ChildGuard::new(child)
+    };
+
+    // 1. Start pager #1 with --hold-sandbox-socket; ring_sock must stay absent until READY.
+    let pager1 = spawn_held_pager();
+    assert!(
+        !ring_sock.exists(),
+        "held sandbox socket must not be bound before READY"
+    );
+
+    let hook = PagerLifecycleHook::new(&admin_sock);
+    let job_id = JobId::new(7, 1541);
+    let tenant_id = 42u64;
+    let init_grant = BucketMountGrant {
+        tenant_id,
+        grant_id: 1,
+        bucket: "restart-bucket".into(),
+        prefix: "init/".into(),
+        endpoint: mock_s3.endpoint(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("AKIA_RESTART", "SECRET_RESTART"),
+        read_only: true,
+    };
+    hook.set_job_bucket_grants(job_id, vec![init_grant]);
+    hook.set_job_volume_allowlist(job_id, vec![101, 202]);
+
+    let ctx = JobSpawnContext {
+        job_id,
+        tenant_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(4),
+        pid: std::process::id(),
+        uid: current_uid(),
+        cpu_millis: 500,
+        memory_mib: 128,
+        runtime: JobRuntime::Rvisor,
+        is_prestarted_pool: false,
+    };
+    hook.after_spawn(&ctx)
+        .expect("after_spawn must register sandbox and send READY");
+    assert!(
+        wait_for_path(&ring_sock, true, Duration::from_secs(5)),
+        "held sandbox socket must bind after READY"
+    );
+
+    // Attach a live bucket grant so we verify it is also preserved across pager restart.
+    let live_grant = BucketMountGrant {
+        tenant_id,
+        grant_id: 2,
+        bucket: "restart-bucket".into(),
+        prefix: "live/".into(),
+        endpoint: mock_s3.endpoint(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("AKIA_RESTART", "SECRET_RESTART"),
+        read_only: true,
+    };
+    hook.add_live_bucket_grant(job_id, &live_grant)
+        .expect("add_live_bucket_grant must succeed");
+
+    // 2. Kill pager #1 (SIGKILL leaves stale socket paths on disk) and start pager #2
+    //    with --hold-sandbox-socket.
+    drop(pager1);
+    let _ = fs::remove_file(&admin_sock);
+    let _ = fs::remove_file(&ring_sock);
+    let mut pager2 = spawn_held_pager();
+    assert!(
+        !ring_sock.exists(),
+        "restarted pager must hold sandbox socket until worker replays and sends READY"
+    );
+
+    // 3. resync_after_restart replays live registration (SO_PEERCRED, volume_allowlist,
+    //    both staged + live bucket grants) and sends READY.
+    let replayed = hook
+        .resync_after_restart()
+        .expect("resync_after_restart must succeed");
+    assert_eq!(replayed, 1);
+    assert!(
+        wait_for_path(&ring_sock, true, Duration::from_secs(5)),
+        "restarted pager must bind sandbox socket after resync_after_restart sends READY"
+    );
+
+    // 4. Verify live sandbox can reconnect on pager #2 with matching SO_PEERCRED and both
+    //    its initial + dynamically attached bucket grants intact.
+    let mut client = PagerClient::connect_unix(job_id, &ring_sock)
+        .expect("replayed SO_PEERCRED registration must allow connect_unix after pager restart");
+    let h1 = client
+        .head_external(1, "init/a.txt")
+        .expect("replayed initial bucket grant must succeed after restart");
+    assert_eq!(h1.size, b"initial-grant".len() as u64);
+    let h2 = client
+        .head_external(2, "live/b.txt")
+        .expect("replayed live bucket grant must succeed after restart");
+    assert_eq!(h2.size, b"live-grant".len() as u64);
+
+    // Clean teardown.
+    hook.on_exit_committed(job_id, 1, PlacementEpoch(4));
+    drop(client);
+    pager2.wait_exit_with_timeout(Duration::from_millis(50));
+}
+
+#[test]
+fn worker_background_pager_monitor_resyncs_restarted_held_pager_without_new_spawns() {
+    let tmp = new_temp_dir("rvisor-worker-pager-monitor");
+    let cache_dir = tmp.path().join("pager-cache");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("journal");
+    let admin_sock = tmp.path().join("pager-admin.sock");
+    let ring_sock = tmp.path().join("pager-ring.sock");
+    let start_marker = tmp.path().join("warden-started.marker");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let worker_bin = env!("CARGO_BIN_EXE_rvisor-worker");
+    let spawn_held_pager = || {
+        let child = Command::new(worker_bin)
+            .args([
+                "--personality",
+                "pager",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--blob-dir",
+                blob_dir.to_str().unwrap(),
+                "--socket",
+                ring_sock.to_str().unwrap(),
+                "--admin-socket",
+                admin_sock.to_str().unwrap(),
+                "--hold-sandbox-socket",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn held pager");
+        assert!(
+            wait_for_path(&admin_sock, true, Duration::from_secs(5)),
+            "pager admin socket did not appear"
+        );
+        ChildGuard::new(child)
+    };
+
+    let pager1 = spawn_held_pager();
+    assert!(!ring_sock.exists(), "pager1 must hold sandbox socket");
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind fake control plane");
+    let cp_addr = cp_listener.local_addr().unwrap();
+    let warden_bin = write_warden_launcher(tmp.path(), Some(&ring_sock), None, &start_marker);
+
+    let child = Command::new(worker_bin)
+        .args([
+            "--control-plane",
+            &cp_addr.to_string(),
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--journal-dir",
+            journal_dir.to_str().unwrap(),
+            "--warden-bin",
+            warden_bin.to_str().unwrap(),
+            "--pager-admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--pager-socket",
+            ring_sock.to_str().unwrap(),
+            "--identity",
+            "pager-monitor-worker",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker");
+    let mut worker = ChildGuard::new(child);
+
+    let mut cp_stream = accept_and_join(&cp_listener);
+
+    // Worker startup recovery sends initial READY, unblocking pager1's held sandbox socket.
+    assert!(
+        wait_for_path(&ring_sock, true, Duration::from_secs(5)),
+        "worker startup must send initial READY to unblock held pager1"
+    );
+
+    // Spawn a live sandbox so worker has an active registration.
+    let job_id = JobId::new(8, 200);
+    let item = make_spawn_item(job_id, 333, 1);
+    send_worker_msg(
+        &mut cp_stream,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        }),
+        40,
+    );
+    let outcome = wait_for_admit_and_ready(&mut cp_stream, job_id);
+    assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
+
+    // Restart the pager with --hold-sandbox-socket while NO new sandbox spawns.
+    drop(pager1);
+    let _ = fs::remove_file(&admin_sock);
+    let _ = fs::remove_file(&ring_sock);
+    let mut pager2 = spawn_held_pager();
+
+    // Background pager-monitor must detect the restart, replay live registrations, and send READY.
+    assert!(
+        wait_for_path(&ring_sock, true, Duration::from_secs(5)),
+        "worker background pager monitor must detect restarted held pager and send READY"
+    );
+
+    // Clean shutdown.
+    send_worker_msg(
+        &mut cp_stream,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch: PlacementEpoch(1),
+            grace_ms: 2_000,
+        }),
+        41,
+    );
+    let _ = wait_for_exit_report_and_ack(&mut cp_stream, job_id);
+    drop(cp_stream);
+    worker.wait_exit_with_timeout(Duration::from_secs(5));
+    pager2.wait_exit_with_timeout(Duration::from_millis(50));
 }

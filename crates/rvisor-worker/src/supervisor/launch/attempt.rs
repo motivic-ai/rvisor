@@ -30,6 +30,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
     spec: &mut FreshLaunchSpec,
     runtime: JobRuntime,
     net_policy: Option<&[u8]>,
+    volume_allowlist: &[u64],
     gpu_warden_args: &[String],
     data_warden_args: &[String],
     start_deadline: Instant,
@@ -108,6 +109,11 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                             };
                         cmd.args(["--personality", personality, "--job-dir"])
                             .arg(dir);
+                    }
+                    if runtime == JobRuntime::Rvisor
+                        && let Some(ref pager_sock) = spec.pager_sock
+                    {
+                        cmd.arg("--pager-socket").arg(pager_sock);
                     }
                     cmd.args(net::warden_nic_args(
                         job_net(shared, spec).is_some(),
@@ -232,7 +238,11 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
         runtime,
         is_prestarted_pool,
     };
+    if !volume_allowlist.is_empty() {
+        shared.stage_job_volume_allowlist(spec.item.job_id, volume_allowlist.to_vec());
+    }
     if let Err(err) = shared.run_after_spawn_hooks(&spawn_ctx) {
+        shared.clear_job_volume_allowlist(spec.item.job_id);
         return LaunchAttemptOutcome::TerminalFailure {
             child: Some(child),
             code: -1,
