@@ -173,7 +173,7 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
             ("Content-Type", "application/json"),
         ],
         &format!(
-            r#"{{"name":"OPENAI_API_KEY","value":"{v1_plaintext}","mode":"egress","allow_hosts":["API.OpenAI.COM","*.openai.com"]}}"#
+            r#"{{"name":"OPENAI_API_KEY","value":"{v1_plaintext}","mode":"egress","allowed_hosts":["API.OpenAI.COM","*.openai.com"]}}"#
         ),
     );
     assert_eq!(create.status, 201, "create body={}", create.body);
@@ -194,7 +194,16 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
     );
     assert!(create.body.contains("\"version\":1"), "{}", create.body);
     assert!(
-        create.body.contains("\"api.openai.com\""),
+        create
+            .body
+            .contains("\"allowed_hosts\":[\"api.openai.com\",\"*.openai.com\"]"),
+        "{}",
+        create.body
+    );
+    assert!(
+        create.body.contains("\"created_unix_ms\":")
+            && create.body.contains("\"updated_unix_ms\":")
+            && !create.body.contains("\"created_at_unix_ms\""),
         "{}",
         create.body
     );
@@ -208,7 +217,7 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"name":"OPENAI_API_KEY","value":"other","mode":"egress","allow_hosts":["api.openai.com"]}"#,
+        r#"{"name":"OPENAI_API_KEY","value":"other","mode":"egress","allowed_hosts":["api.openai.com"]}"#,
     );
     assert_eq!(dup.status, 409, "dup body={}", dup.body);
 
@@ -234,6 +243,7 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
         "",
     );
     assert_eq!(list_a.status, 200, "list_a body={}", list_a.body);
+    assert!(list_a.body.contains("\"items\":["), "{}", list_a.body);
     assert!(list_a.body.contains("OPENAI_API_KEY"));
     assert!(!list_a.body.contains(v1_plaintext));
     assert!(!list_a.body.contains("\"value\""));
@@ -269,7 +279,7 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
             ("Content-Type", "application/json"),
         ],
         &format!(
-            r#"{{"value":"{v2_plaintext}","mode":"egress","allow_hosts":["api.openai.com"],"inject_headers":true,"inject_body":true}}"#
+            r#"{{"value":"{v2_plaintext}","mode":"egress","allowed_hosts":["api.openai.com"],"inject_headers":true,"inject_body":true}}"#
         ),
     );
     assert_eq!(
@@ -405,7 +415,7 @@ fn public_crud_tenant_isolation_and_internal_resolve_listener_boundary() {
     );
     assert_eq!(del_a.status, 200, "del_a body={}", del_a.body);
     assert!(del_a.body.contains("\"deleted\":true"));
-    assert!(del_a.body.contains("\"name\":\"OPENAI_API_KEY\""));
+    assert!(del_a.body.contains("\"id\":\"OPENAI_API_KEY\""));
 
     let get_after_del = http_send(
         pub_addr,

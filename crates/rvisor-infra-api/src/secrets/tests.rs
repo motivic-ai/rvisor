@@ -1,9 +1,7 @@
 use rvisor_common::id::{ID_PREFIX_SECRET, validate_opaque_id};
 use rvisor_infra_data::SecretRecord;
 
-use super::json_codec::{
-    resolved_secrets_to_json, secret_deleted_to_json, secret_list_to_json, secret_metadata_to_json,
-};
+use super::json_codec::{resolved_secrets_to_json, secret_list_to_json, secret_metadata_to_json};
 use super::model::{
     CreateOrUpdateSecretRequest, ResolvedSecretEntry, SecretMetadata, SecretMountMode,
     parse_secret_mode, secret_mode_as_str, validate_allow_host, validate_secret_name,
@@ -212,17 +210,18 @@ fn debug_and_public_json_never_leak_secret_plaintext() {
     let meta_json = secret_metadata_to_json(&meta).to_json_string();
     assert!(!meta_json.contains(secret_plaintext));
     assert!(!meta_json.contains("\"value\""));
+    assert!(meta_json.contains("\"allowed_hosts\":"));
+    assert!(meta_json.contains("\"created_unix_ms\":"));
+    assert!(meta_json.contains("\"updated_unix_ms\":"));
 
     let list_json = secret_list_to_json(&[meta]).to_json_string();
     assert!(!list_json.contains(secret_plaintext));
     assert!(!list_json.contains("\"value\""));
-
-    let del_json = secret_deleted_to_json("OPENAI_API_KEY").to_json_string();
-    assert!(del_json.contains("\"deleted\":true"));
-    assert!(del_json.contains("\"name\":\"OPENAI_API_KEY\""));
+    assert!(list_json.contains("\"items\":["));
 
     let internal_json = resolved_secrets_to_json(&[resolved]).to_json_string();
     assert!(internal_json.contains(secret_plaintext));
+    assert!(internal_json.contains("\"allowed_hosts\":"));
 }
 
 #[test]
