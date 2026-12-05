@@ -244,8 +244,17 @@ impl<P: Platform> MmManager<P> {
                             .subrange(rel_start, touched_pages)
                             .map_err(MmError::from)?;
 
-                        let needs_cow =
-                            ext.cow_on_write || (rmap_empty && self.pool.is_shared(sub_slice));
+                        let has_exec_rmap = !rmap_empty && {
+                            let st = fc_slot
+                                .state
+                                .try_read()
+                                .expect("fc_lock guarantees exclusivity");
+                            st.rmap
+                                .has_exec_overlapping(file_page, file_page + (touched_pages as u64))
+                        };
+                        let needs_cow = ext.cow_on_write
+                            || has_exec_rmap
+                            || (rmap_empty && self.pool.is_shared(sub_slice));
 
                         if !needs_cow {
                             // Writable in-place extent: copy directly (marks R2 dirty!).
@@ -593,19 +602,23 @@ impl<P: Platform> MmManager<P> {
         tail_off: usize,
     ) -> (Vec<ExtentSlice>, Option<MmError>) {
         debug_assert!(tail_off > 0 && tail_off < PAGE_SIZE);
-        let (page_opt, rmap_empty) = {
+        let (page_opt, rmap_empty, has_exec_rmap) = {
             let st = fc_slot
                 .state
                 .try_read()
                 .expect("fc_lock guarantees exclusivity");
-            (st.extents.find_page_slice(tail_page), st.rmap.is_empty())
+            (
+                st.extents.find_page_slice(tail_page),
+                st.rmap.is_empty(),
+                st.rmap.has_exec_overlapping(tail_page, tail_page + 1),
+            )
         };
         let Some((page_slice, cow)) = page_opt else {
             return (Vec::new(), None);
         };
 
         let zero_len = PAGE_SIZE - tail_off;
-        let needs_cow = cow || (rmap_empty && self.pool.is_shared(page_slice));
+        let needs_cow = cow || has_exec_rmap || (rmap_empty && self.pool.is_shared(page_slice));
         if !needs_cow {
             if self
                 .pool

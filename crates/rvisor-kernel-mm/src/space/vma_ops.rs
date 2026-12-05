@@ -552,6 +552,7 @@ impl<P: Platform> MmManager<P> {
                         entry.len(),
                         entry.file_offset,
                         entry.flags.is_shared(),
+                        entry.prot,
                     )
                 {
                     pending_unpins.push(unpin);
@@ -577,6 +578,11 @@ impl<P: Platform> MmManager<P> {
     }
 
     /// Split boundary VMAs as needed and update `prot` to `new_prot` across `[start, end)`.
+    ///
+    /// Returns `true` when `!new_prot.exec()` and at least one file-backed VMA was updated so
+    /// the caller defers updating `rmap` until after `active_lock.write` + `Platform::protect`
+    /// succeed (preventing a concurrent `mprotect` or VMA split from clearing `Prot::EXEC` in
+    /// `rmap` while an executable platform PTE is still live).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn protect_vmas_locked(
         &self,
@@ -587,7 +593,7 @@ impl<P: Platform> MmManager<P> {
         start: u64,
         end: u64,
         new_prot: Prot,
-    ) -> Result<(), MmError> {
+    ) -> Result<bool, MmError> {
         {
             let idx = slot
                 .vma_index
@@ -624,6 +630,7 @@ impl<P: Platform> MmManager<P> {
             idx.set_prot_in_range(start, end, new_prot)
         };
 
+        let mut defer_rmap_downgrade = false;
         for entry in targets {
             *self.mapping_row.write(
                 map_w,
@@ -631,8 +638,15 @@ impl<P: Platform> MmManager<P> {
                 &self.mapping_table,
                 entry.handle,
             ) = entry.to_row();
+            if entry.is_file_backed() {
+                if new_prot.exec() {
+                    self.rmap_update_prot_under_mapping_lock(entry.file_content, as_handle, entry);
+                } else {
+                    defer_rmap_downgrade = true;
+                }
+            }
         }
-        Ok(())
+        Ok(defer_rmap_downgrade)
     }
 
     /// If an existing VMA strictly contains `boundary` (`vma.start < boundary < vma.end`),

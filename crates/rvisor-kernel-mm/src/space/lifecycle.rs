@@ -21,6 +21,16 @@ impl<P: Platform> MmManager<P> {
         Ok(slot.platform_space)
     }
 
+    /// Verify with the underlying [`Platform`] that no guest code in `as_handle` is still
+    /// executing on host CPUs (e.g. after all vCPU threads have parked at a stop-the-world
+    /// safe point, before snapshot memory capture).
+    ///
+    /// Holds no internal `MmManager` locks across [`Platform::quiesce`].
+    pub fn quiesce_address_space(&self, as_handle: Handle<AddressSpace>) -> Result<(), MmError> {
+        let space_id = self.platform_space(as_handle)?;
+        self.platform.quiesce(space_id).map_err(MmError::from)
+    }
+
     /// Current shared-ownership reference count of `as_handle`, or `None` if stale.
     pub fn refcount(&self, as_handle: Handle<AddressSpace>) -> Option<u32> {
         self.refcount
@@ -303,6 +313,7 @@ impl<P: Platform> MmManager<P> {
                         entry.len(),
                         entry.file_offset,
                         entry.flags.is_shared(),
+                        entry.prot,
                     )
                 {
                     pending_unpins.push(unpin);

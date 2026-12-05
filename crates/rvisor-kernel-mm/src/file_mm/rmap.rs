@@ -13,6 +13,16 @@ use crate::file_content::{FileContentSlot, PendingRmapUnpin, RmapEntry};
 use crate::space::{MmManager, PAGE_SIZE_U64};
 use crate::vma::VmaEntry;
 
+/// Preserve `Prot::EXEC` from an existing reverse-map entry across VMA splits/trims/unpins
+/// so a concurrent `mprotect` dropping `EXEC` cannot lose its `EXEC` mark before `Platform::protect` completes.
+#[inline]
+const fn preserve_exec(existing: Option<Prot>, prot: Prot) -> Prot {
+    match existing {
+        Some(prev) if prev.exec() => prot.union(Prot::EXEC),
+        _ => prot,
+    }
+}
+
 impl<P: Platform> MmManager<P> {
     // =========================================================================
     // Snapshot write-protection helpers
@@ -327,22 +337,14 @@ impl<P: Platform> MmManager<P> {
         unmapped_len: u64,
         unmapped_file_offset: u64,
         is_shared: bool,
+        prot: Prot,
     ) -> Option<PendingRmapUnpin> {
         let Ok(fc_slot) = self.get_fc_slot(fc) else {
             return None;
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let unpin_entry = RmapEntry::new(
-            as_handle,
-            token_handle,
-            unmapped_va_start,
-            unmapped_len,
-            unmapped_file_offset,
-            is_shared,
-        );
-        let unpin_page_start = unpin_entry.file_page_start;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -350,9 +352,22 @@ impl<P: Platform> MmManager<P> {
             if st.destroyed {
                 return None;
             }
-            st.rmap.remove(old_file_page_start, as_handle, vma_handle);
+            let prev = st
+                .rmap
+                .remove_returning(old_file_page_start, as_handle, vma_handle);
+            let effective_prot = preserve_exec(prev.map(|e| e.prot), prot);
+            let unpin_entry = RmapEntry::new(
+                as_handle,
+                token_handle,
+                unmapped_va_start,
+                unmapped_len,
+                unmapped_file_offset,
+                is_shared,
+                effective_prot,
+            );
+            let unpin_page_start = unpin_entry.file_page_start;
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
@@ -379,16 +394,7 @@ impl<P: Platform> MmManager<P> {
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let unpin_entry = RmapEntry::new(
-            as_handle,
-            token_handle,
-            unmapped_va_start,
-            unmapped_len,
-            unmapped_file_offset,
-            updated_vma.flags.is_shared(),
-        );
-        let unpin_page_start = unpin_entry.file_page_start;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -396,19 +402,31 @@ impl<P: Platform> MmManager<P> {
             if st.destroyed {
                 return None;
             }
-            st.rmap.update(
-                old_file_page_start,
-                RmapEntry::new(
-                    as_handle,
-                    updated_vma.handle,
-                    updated_vma.start,
-                    updated_vma.len(),
-                    updated_vma.file_offset,
-                    updated_vma.flags.is_shared(),
-                ),
+            let prev = st
+                .rmap
+                .remove_returning(old_file_page_start, as_handle, updated_vma.handle);
+            let effective_prot = preserve_exec(prev.map(|e| e.prot), updated_vma.prot);
+            let unpin_entry = RmapEntry::new(
+                as_handle,
+                token_handle,
+                unmapped_va_start,
+                unmapped_len,
+                unmapped_file_offset,
+                updated_vma.flags.is_shared(),
+                effective_prot,
             );
+            let unpin_page_start = unpin_entry.file_page_start;
+            st.rmap.insert(RmapEntry::new(
+                as_handle,
+                updated_vma.handle,
+                updated_vma.start,
+                updated_vma.len(),
+                updated_vma.file_offset,
+                updated_vma.flags.is_shared(),
+                effective_prot,
+            ));
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
@@ -436,16 +454,7 @@ impl<P: Platform> MmManager<P> {
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let unpin_entry = RmapEntry::new(
-            as_handle,
-            token_handle,
-            unmapped_va_start,
-            unmapped_len,
-            unmapped_file_offset,
-            left_vma.flags.is_shared(),
-        );
-        let unpin_page_start = unpin_entry.file_page_start;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -453,17 +462,29 @@ impl<P: Platform> MmManager<P> {
             if st.destroyed {
                 return None;
             }
-            st.rmap.update(
-                old_file_page_start,
-                RmapEntry::new(
-                    as_handle,
-                    left_vma.handle,
-                    left_vma.start,
-                    left_vma.len(),
-                    left_vma.file_offset,
-                    left_vma.flags.is_shared(),
-                ),
+            let prev = st
+                .rmap
+                .remove_returning(old_file_page_start, as_handle, left_vma.handle);
+            let effective_prot = preserve_exec(prev.map(|e| e.prot), left_vma.prot);
+            let unpin_entry = RmapEntry::new(
+                as_handle,
+                token_handle,
+                unmapped_va_start,
+                unmapped_len,
+                unmapped_file_offset,
+                left_vma.flags.is_shared(),
+                effective_prot,
             );
+            let unpin_page_start = unpin_entry.file_page_start;
+            st.rmap.insert(RmapEntry::new(
+                as_handle,
+                left_vma.handle,
+                left_vma.start,
+                left_vma.len(),
+                left_vma.file_offset,
+                left_vma.flags.is_shared(),
+                effective_prot,
+            ));
             st.rmap.insert(RmapEntry::new(
                 as_handle,
                 right_vma.handle,
@@ -471,9 +492,10 @@ impl<P: Platform> MmManager<P> {
                 right_vma.len(),
                 right_vma.file_offset,
                 right_vma.flags.is_shared(),
+                effective_prot,
             ));
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
@@ -551,17 +573,19 @@ impl<P: Platform> MmManager<P> {
             if st.destroyed {
                 return;
             }
-            st.rmap.update(
-                old_file_page_start,
-                RmapEntry::new(
-                    as_handle,
-                    left_vma.handle,
-                    left_vma.start,
-                    left_vma.len(),
-                    left_vma.file_offset,
-                    left_vma.flags.is_shared(),
-                ),
-            );
+            let prev = st
+                .rmap
+                .remove_returning(old_file_page_start, as_handle, left_vma.handle);
+            let effective_prot = preserve_exec(prev.map(|e| e.prot), left_vma.prot);
+            st.rmap.insert(RmapEntry::new(
+                as_handle,
+                left_vma.handle,
+                left_vma.start,
+                left_vma.len(),
+                left_vma.file_offset,
+                left_vma.flags.is_shared(),
+                effective_prot,
+            ));
             st.rmap.insert(RmapEntry::new(
                 as_handle,
                 right_vma.handle,
@@ -569,9 +593,44 @@ impl<P: Platform> MmManager<P> {
                 right_vma.len(),
                 right_vma.file_offset,
                 right_vma.flags.is_shared(),
+                effective_prot,
             ));
             st.rmap.len()
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+    }
+
+    pub(crate) fn rmap_update_prot_under_mapping_lock(
+        &self,
+        fc: Handle<FileContent>,
+        as_handle: Handle<AddressSpace>,
+        entry: VmaEntry,
+    ) {
+        let Ok(fc_slot) = self.get_fc_slot(fc) else {
+            return;
+        };
+        let Some(_fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
+            return;
+        };
+        let mut st = fc_slot
+            .state
+            .try_write()
+            .expect("fc_lock guarantees exclusivity");
+        if st.destroyed {
+            return;
+        }
+        let file_page_start = entry.file_offset / PAGE_SIZE_U64;
+        st.rmap.update(
+            file_page_start,
+            RmapEntry::new(
+                as_handle,
+                entry.handle,
+                entry.start,
+                entry.len(),
+                entry.file_offset,
+                entry.flags.is_shared(),
+                entry.prot,
+            ),
+        );
     }
 }

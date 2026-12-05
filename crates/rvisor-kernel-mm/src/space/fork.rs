@@ -531,6 +531,7 @@ impl<P: Platform> MmManager<P> {
                             fvma.len(),
                             fvma.file_offset,
                             fvma.flags.is_shared(),
+                            fvma.prot,
                         ));
                         let min_valid = sampled_trunc_seqs
                             .get(&fvma.file_content)

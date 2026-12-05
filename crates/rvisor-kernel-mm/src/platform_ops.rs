@@ -150,4 +150,9 @@ impl<P: Platform> PlatformOps<P> {
     pub(crate) fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         self.note(space, self.inner.unmap(space, at))
     }
+
+    #[inline]
+    pub(crate) fn quiesce(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.inner.quiesce(space)
+    }
 }

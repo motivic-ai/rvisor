@@ -44,7 +44,8 @@ impl<P: Platform> MmManager<P> {
             .write(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
 
-        self.protect_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end, new_prot)?;
+        let defer_rmap_downgrade =
+            self.protect_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end, new_prot)?;
         map_w.write(&self.mapping_meta).mapping_seq =
             map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
 
@@ -134,6 +135,38 @@ impl<P: Platform> MmManager<P> {
         meta.backed_pages = backed;
         meta.installed_pages = installed;
         meta.active_seq = meta.active_seq.wrapping_add(1);
+        drop(active_w);
+
+        if refused.is_none()
+            && defer_rmap_downgrade
+            && let Some(_map_r) = self.mapping_lock.read(&self.as_table, as_handle)
+        {
+            // Barrier against any in-flight `mprotect` that already lock-coupled
+            // `map_w -> active_w` and is still running `Platform::protect`. Lock order
+            // stays strictly `AddressSpaceMapping (40) -> AddressSpaceActive (100)`,
+            // drop `100`, then `40 -> FileContent (50)`.
+            let Some(active_r) = self.active_lock.read(&self.as_table, as_handle) else {
+                return Ok(());
+            };
+            drop(active_r);
+            // Re-scan every file-backed VMA currently overlapping `[start, end)` so any
+            // VMA split while `Platform::protect` was in flight also clears `Prot::EXEC`,
+            // while skipping VMAs concurrently re-upgraded to `Prot::EXEC`.
+            let to_update: Vec<VmaEntry> = {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees reader safety");
+                idx.entries()[idx.overlapping_range(start, end)]
+                    .iter()
+                    .filter(|v| v.is_file_backed() && !v.prot.exec())
+                    .copied()
+                    .collect()
+            };
+            for vma in to_update {
+                self.rmap_update_prot_under_mapping_lock(vma.file_content, as_handle, vma);
+            }
+        }
         refused.map_or(Ok(()), |err| Err(MmError::from(err)))
     }
 
