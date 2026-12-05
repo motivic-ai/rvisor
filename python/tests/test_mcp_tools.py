@@ -14,7 +14,9 @@ from rvisor.mcp import McpConfig, RvisorMcpServer
 from rvisor.transport import RawHttpResponse
 from rvisor.types import (
     ExecResult,
+    ExitReason,
     JobRuntime,
+    SandboxExit,
     SandboxInfo,
     SandboxList,
     Snapshot,
@@ -45,6 +47,7 @@ class _MockRvisorClient:
         }
         self.snapshot_409_when_no_gpu = False
         self.exec_stdout_override: str | None = None
+        self.exit_override: SandboxExit | None = None
 
     def close(self) -> None:
         return
@@ -74,7 +77,12 @@ class _MockRvisorClient:
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
         self.calls.append(("get_sandbox", job_id))
-        return SandboxInfo(job_id=job_id, state="running", image="ubuntu-slim:latest")
+        return SandboxInfo(
+            job_id=job_id,
+            state="exited" if self.exit_override is not None else "running",
+            image="ubuntu-slim:latest",
+            exit=self.exit_override,
+        )
 
     def terminate_sandbox(self, job_id: str, *, grace: float | None = None, grace_ms: int | None = None) -> TerminateResponse:
         self.calls.append(("terminate_sandbox", {"job_id": job_id, "grace": grace, "grace_ms": grace_ms}))
@@ -322,6 +330,15 @@ class _MockRvisorClient:
                 {
                     "changes": [{"path": "/app/hello.txt", "kind": "modified"}],
                     "include_patch": qs.get("include_patch", ["false"])[0] == "true",
+                }
+            )
+        if method == "POST" and parsed.path == "/v1/sandboxes":
+            assert json_body is not None
+            return _json_resp(
+                {
+                    "job_id": "job-00000000000000bb",
+                    "state": "running",
+                    "image": json_body.get("image"),
                 }
             )
         if method == "POST" and parsed.path.endswith("/rollback"):
@@ -572,6 +589,41 @@ class TestMcpTools(unittest.TestCase):
         pressed = self._call_json("desktop_press", {"sandbox_id": jid, "key": "Return"})
         self.assertTrue(pressed["ok"])
         self.assertEqual(pressed["key"], "Return")
+
+    def test_exited_sandbox_info_and_meshes_create_regression(self) -> None:
+        # Blocker 1 regression: real SandboxExit has reason/exit_code/exited_at_unix_ms/exit_count (no .signal).
+        self.client.exit_override = SandboxExit(
+            reason=ExitReason.EXITED,
+            exit_code=42,
+            exited_at_unix_ms=1733400000000,
+            exit_count=2,
+        )
+        got = self._call_json("sandbox_get", {"sandbox_id": "job-00000000000000aa"})
+        self.assertEqual(got["state"], "exited")
+        self.assertEqual(
+            got["exit"],
+            {
+                "reason": "exited",
+                "exit_code": 42,
+                "exited_at_unix_ms": 1733400000000,
+                "exit_count": 2,
+            },
+        )
+        self.client.exit_override = None
+
+        # Blocker 2 regression: Sandbox.create does not accept meshes, so sandbox_create must route via POST /v1/sandboxes.
+        created = self._call_json(
+            "sandbox_create",
+            {"image": "ubuntu-slim:latest", "meshes": ["mesh-alpha", "mesh-beta"]},
+        )
+        self.assertEqual(created["sandbox_id"], "job-00000000000000bb")
+        post_calls = [
+            payload
+            for kind, payload in self.client.calls
+            if kind == "_request" and payload["method"] == "POST" and payload["path"] == "/v1/sandboxes"
+        ]
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(post_calls[0]["json_body"]["meshes"], ["mesh-alpha", "mesh-beta"])
 
 
 if __name__ == "__main__":

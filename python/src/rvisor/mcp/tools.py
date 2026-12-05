@@ -126,10 +126,12 @@ def _sandbox_info_dict(info: SandboxInfo) -> dict[str, Any]:
     if info.last_snapshot is not None:
         out["last_snapshot"] = info.last_snapshot
     if info.exit is not None:
+        reason = info.exit.reason
         out["exit"] = {
+            "reason": reason.value if hasattr(reason, "value") else str(reason),
             "exit_code": info.exit.exit_code,
-            "signal": info.exit.signal,
-            "reason": info.exit.reason,
+            "exited_at_unix_ms": info.exit.exited_at_unix_ms,
+            "exit_count": info.exit.exit_count,
         }
     return out
 
@@ -243,7 +245,7 @@ def _handle_sandbox_create(client: Client, config: McpConfig, args: dict[str, An
             "missing required argument: image (or configure --default-image)",
         )
 
-    if meshes is not None and not _callable_accepts_kwarg(client.create_sandbox, "meshes"):
+    if meshes is not None and not _callable_accepts_kwarg(Sandbox.create, "meshes"):
         body: dict[str, Any] = {"image": image, "tier": "on-demand", "wait": True}
         if runtime is not None:
             body["runtime"] = runtime
