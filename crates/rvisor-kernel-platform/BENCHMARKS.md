@@ -4,6 +4,74 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Arm64 `SeccompTrapPlatform::protect_batch` (`CMD_MPROTECT_BATCH`, #1483)
+
+Compares looped per-range `Platform::protect` against batched `Platform::protect_batch` (`CMD_MPROTECT_BATCH`) on arm64 `SeccompTrapPlatform` (`spin_ns = 50_000`, `adaptive = true`, `stub_pool_size = 0`) across 1–256 distinct 4 KiB pages alternating `Prot::READ` and `Prot::READ | Prot::WRITE`.
+
+### Environment
+
+- **Host hardware:** Apple Silicon (arm64), macOS
+- **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile), Linux `6.12.54-linuxkit` aarch64, 4 KiB host pages
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimised)
+- **Measured commit:** `cc751c4a2` (same code as pre-rebase measurement)
+
+Not measured here: bare-metal arm64 Linux and end-to-end `fork()` wall time with `rvisor-kernel-mm` wired to `protect_batch`.
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench protect_batch
+```
+
+### Three-Run Summary (`PROTECT_BATCH_MAX = 64` vs `128`, median of 3 back-to-back runs' p50 µs with min–max)
+
+| Ranges | Looped `protect` p50 µs | `protect_batch` (`MAX = 128`) p50 µs | `protect_batch` (`MAX = 64`) p50 µs | `MAX = 64` Speedup |
+|---:|---:|---:|---:|---:|
+| 1 | 0.79 (0.79–0.88) | 0.75 (0.67–0.75) | **0.75** (0.75–0.75) | 1.06× (1.06–1.17×) |
+| 8 | 5.54 (5.00–5.62) | 3.08 (2.92–3.08) | **3.04** (2.88–3.25) | **1.74×** (1.73–1.82×) |
+| 32 | 21.33 (19.54–21.92) | 11.04 (11.00–11.08) | **11.00** (10.67–11.42) | **1.92×** (1.83–1.94×) |
+| 64 | 42.54 (40.92–43.29) | 21.54 (21.50–21.67) | **21.54** (21.54–22.08) | **1.96×** (1.90–1.97×) |
+| 128 | 84.83 (81.79–87.75) | 69.00 (66.83–74.25) | **42.88** (42.71–44.83) | **1.96×** (1.91–1.99×) |
+| 256 | 170.50 (170.08–170.67) | 138.04 (133.54–146.00) | **85.96** (84.75–86.00) | **1.99×** (1.98–2.01×) |
+
+### Raw Output (`PROTECT_BATCH_MAX = 64`, 3 Back-to-Back Runs)
+
+```text
+Run 1:
+ranges      loop_p50_us    loop_p95_us   batch_p50_us   batch_p95_us    speedup
+1                  0.79           2.50           0.75           1.12      1.06x
+8                  5.62           8.96           3.25           3.67      1.73x
+32                21.92          26.67          11.42          13.67      1.92x
+64                43.29          50.96          22.08          24.12      1.96x
+128               87.75          95.50          44.83          55.00      1.96x
+256              170.67         192.54          85.96          95.12      1.99x
+
+Run 2:
+ranges      loop_p50_us    loop_p95_us   batch_p50_us   batch_p95_us    speedup
+1                  0.88           1.38           0.75           1.04      1.17x
+8                  5.54           6.96           3.04           4.00      1.82x
+32                21.33          26.88          11.00          14.21      1.94x
+64                42.54          50.17          21.54          25.08      1.97x
+128               84.83          96.46          42.71          48.54      1.99x
+256              170.50         186.04          84.75          92.50      2.01x
+
+Run 3:
+ranges      loop_p50_us    loop_p95_us   batch_p50_us   batch_p95_us    speedup
+1                  0.79           1.29           0.75           0.96      1.06x
+8                  5.00           5.92           2.88           3.75      1.74x
+32                19.54          23.58          10.67          12.42      1.83x
+64                40.92          44.75          21.54          22.46      1.90x
+128               81.79          88.12          42.88          45.46      1.91x
+256              170.08         181.54          86.00          96.96      1.98x
+```
+
+### Decision
+
+**Set `PROTECT_BATCH_MAX = 64` (1,536 bytes in stub-RO `MmReqPage` at `+0x200`).**
+At 128 entries per RPC, the MM thread's 128 `mprotect` syscalls (~43 µs + RPC overhead) cross the default 50 µs `spin_ns` budget, causing `wait_for_mm_reply` to sleep on `FUTEX_WAIT` and trigger `SpinBackoff::miss()` (degrading 128-range latency from ~43 µs to 66.8–74.3 µs, only 1.12–1.25× speedup). Capping each RPC at 64 entries (~21.5 µs, well inside the 50 µs spin window) eliminates the spin-miss penalty and sustains a consistent **1.73–2.01× speedup** across 8–256 ranges with non-overlapping spreads.
+
+---
+
 ## Arm64 Selective 2 MiB Hugepages (`MADV_HUGEPAGE` / `MADV_COLLAPSE`, #2885)
 
 Evaluates opt-in 2 MiB hugepages on large known-dense `PrivateAnon` and `SharedMemfd` slabs while keeping `MADV_NOHUGEPAGE` / 4 KiB granularity as the default for sparse VMAs and read-only `PrivateFile` CoW backings.
