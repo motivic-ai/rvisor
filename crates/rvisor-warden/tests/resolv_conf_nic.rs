@@ -176,9 +176,14 @@ fn empty_root_writes_resolv_conf_only_when_nic_attached() {
     );
 
     let with = build_fs(RootSource::Empty, true);
-    assert_eq!(
-        read_vfs_file(&with, b"/etc/resolv.conf").expect("read /etc/resolv.conf"),
-        DEFAULT_NIC_RESOLV_CONF
+    let content = read_vfs_file(&with, b"/etc/resolv.conf").expect("read /etc/resolv.conf");
+    assert_eq!(content, DEFAULT_NIC_RESOLV_CONF);
+    assert!(
+        content
+            .split(|&b| b == b'\n')
+            .any(|line| line == b"search rvisor.internal"),
+        "resolv.conf must include `search rvisor.internal`: {:?}",
+        String::from_utf8_lossy(&content),
     );
     let thread = with.vfs().quiescence().register();
     let stat = with
