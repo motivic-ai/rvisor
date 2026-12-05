@@ -656,7 +656,7 @@ fn inbound_listen_peer_cannot_spawn_cold_boot_or_bare_jobs() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            items: vec![bare, cold],
+            items: vec![bare.clone(), cold.clone()],
         }),
         41,
     );
