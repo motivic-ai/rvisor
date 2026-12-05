@@ -124,7 +124,7 @@ fn registration_initializes_activity_and_unregister_marks_handle() {
     sw.unregister_sandbox(id).expect("unregister");
     assert!(!handle.is_registered());
     assert_eq!(sw.sandbox_activity(id), None);
-    assert_eq!(sw.sandbox_activity_handle(id), None);
+    assert!(sw.sandbox_activity_handle(id).is_none());
     assert_eq!(sw.sandbox_last_active_ms(id), None);
     assert_eq!(sw.sandbox_idle_ms(id), None);
 }
