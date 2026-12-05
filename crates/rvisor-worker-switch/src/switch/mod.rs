@@ -22,6 +22,7 @@ use crate::nic::NicFrame;
 use crate::policy::EgressBlock;
 use crate::tunnel::{NonceGenerator, TunnelReplayTable, TunnelTransport};
 
+mod activity;
 mod clock;
 mod config;
 mod lifecycle;
@@ -35,6 +36,7 @@ mod upgrade_hooks;
 #[cfg(test)]
 mod tests;
 
+pub use activity::{SandboxActivity, SandboxActivityHandle};
 pub use clock::{ManualClock, MonotonicClock, SystemMonotonicClock};
 pub use config::{
     CaptureEgressSink, DEFAULT_LOCATION_HOLD_BYTES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_BYTES_TOTAL,
@@ -195,6 +197,7 @@ impl Switch {
             sb.rx_limiter.refund(bytes, 1);
             return Err(ReturnError::Full(frame));
         }
+        sb.activity.record_rx(now, 1);
         st.stats.egress_return_frames += 1;
         Ok(())
     }

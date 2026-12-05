@@ -124,8 +124,8 @@ pub use switch::{
     DEFAULT_LOCATION_HOLD_FRAMES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_FRAMES_TOTAL,
     DEFAULT_LOCATION_HOLD_MS, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
     ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
-    MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
-    SwitchStats, SystemMonotonicClock,
+    MoveOutSummary, ReturnError, SandboxActivity, SandboxActivityHandle, SandboxRegistration,
+    Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,

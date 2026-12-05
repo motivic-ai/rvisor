@@ -3302,3 +3302,85 @@ mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unk
 ```
 
 </details>
+
+
+---
+
+## Wave 3A D3a (#2891): Per-Sandbox Dataplane Activity Telemetry (`SandboxActivityHandle` vs Mutex Snapshot)
+
+### Environment & Reproduction
+
+- **Commit**: `24aa03035`
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-worker-switch --bench activity_telemetry_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (32 vCPUs), 78 GiB RAM
+- **Repetitions**: 3 consecutive trials inside the same invocation (20,000 x 1,500 B UDP frames and 2,000 x 64 KiB GSO frames per trial; 1,000 snapshot reads per trial)
+
+### Summary (3 Trials, Median + Min–Max Spread)
+
+#### 1. Local Forwarding Packet-Path Throughput Under Concurrent Heartbeat Polling
+
+| Registered Sandboxes | Concurrent Heartbeat Mode | 1,500 B UDP Throughput (Median) | 1,500 B UDP Latency (Min–Max) | 64 KiB GSO Throughput (Median) | 64 KiB GSO Latency (Min–Max) |
+|---:|---|---:|---|---:|---|
+| 100 | Baseline (no poller, inline activity updates) | **4,938.7 kpps** | `202.5 ns/f` (`198.2–277.5`) | **185.86 Gbps** | `2,820.8 ns/f` (`2,522.0–2,845.4`) |
+| 100 | Lock-free `SandboxActivityHandle` (tight loop) | **1,816.6 kpps** | `550.5 ns/f` (`446.2–630.1`) | **181.93 Gbps** | `2,881.9 ns/f` (`2,684.8–3,047.7`) |
+| 100 | Mutex `Switch::sandbox_activity_snapshot()` | **250.1 kpps** | `3,998.0 ns/f` (`3,137.7–4,655.4`) | **138.20 Gbps** | `3,793.7 ns/f` (`3,723.1–4,250.0`) |
+| 1,000 | Baseline (no poller, inline activity updates) | **1,870.3 kpps** | `534.7 ns/f` (`534.3–538.7`) | **174.76 Gbps** | `3,000.0 ns/f` (`2,949.6–3,201.6`) |
+| 1,000 | Lock-free `SandboxActivityHandle` (tight loop) | **1,810.7 kpps** | `552.3 ns/f` (`549.1–613.4`) | **208.49 Gbps** | `2,514.7 ns/f` (`2,476.0–3,062.0`) |
+| 1,000 | Mutex `Switch::sandbox_activity_snapshot()` | **66.5 kpps** | `15,041.9 ns/f` (`13,782.2–20,488.2`) | **0.78 Gbps** | `671,530.3 ns/f` (`589,754.6–715,848.8`) |
+
+#### 2. Heartbeat Snapshot Read Latency (`3 trials x 1,000 reads`)
+
+| Scale & Load | Lock-Free `Vec<SandboxActivityHandle>` | Mutex `sandbox_activity_snapshot()` | Speedup |
+|---|---:|---:|---:|
+| 100 sandboxes (quiet) | **0.07 us/read** (`0.07–0.07`) | `0.88 us/read` (`0.86–0.89`) | **12.5x** |
+| 100 sandboxes (active forwarding) | **0.08 us/read** (`0.07–0.08`) | `1.40 us/read` (`1.30–1.41`) | **18.2x** |
+| 1,000 sandboxes (quiet) | **0.66 us/read** (`0.66–0.66`) | `13.41 us/read` (`13.29–13.87`) | **20.2x** |
+| 1,000 sandboxes (active forwarding) | **0.67 us/read** (`0.66–0.74`) | `32.60 us/read` (`32.21–34.75`) | **48.9x** |
+
+### Decision Guided by These Numbers
+
+1. **Use lock-free `SandboxActivityHandle` for `rvisor-worker` heartbeats:** Acquiring `Switch::sandbox_activity_handle(job_id)` once on sandbox registration and reading atomics directly avoids taking `Switch::state` on every heartbeat. Even under worst-case tight-loop background polling at 1,000 sandboxes, lock-free handles sustain **1,810.7 kpps** (96.8% of baseline) and **208.49 Gbps** GSO, whereas polling `sandbox_activity_snapshot()` under the dataplane mutex collapses throughput by **27x** on 1,500 B UDP (`66.5 kpps`) and **224x** on 64 KiB GSO (`0.78 Gbps`), and reads **48.9x slower** (`32.60 us` vs `0.67 us`).
+2. **Guard monotonic `last_active_ms` updates with a relaxed load check:** Checking `last_active_ms.load(Relaxed) < now_ms` before `fetch_max(now_ms, Relaxed)` avoids redundant atomic RMW writes for multiple packets arriving within the same millisecond while remaining sound across concurrent dataplane and `deliver_egress_return` threads.
+
+### What Was Not Measured Here
+
+- Multi-socket NUMA systems and arm64 Linux cache-coherency behavior (128-byte cache lines).
+- Full `rvisor-worker` RPC heartbeat serialization overhead (measures switch dataplane + activity read boundary only).
+
+### Raw Output
+
+```text
+=== rvisor-worker-switch Activity Telemetry & Contention Benchmark ===
+
+--- Bench 1: Local Forwarding Packet-Path Throughput & Latency (3 trials) ---
+  [ 100 sb] baseline (no poller)         (bg polls: 0)
+    1500B UDP (20k):    202.5 ns/frame [198.2..277.5] |  4938.7 kpps [3603.6..5046.6]
+    64KiB GSO (2k):    2820.8 ns/frame [2522.0..2845.4] |  185.86 Gbps [184.26..207.89]
+  [ 100 sb] concurrent lock-free handles (bg polls: 472726)
+    1500B UDP (20k):    550.5 ns/frame [446.2..630.1] |  1816.6 kpps [1587.0..2241.3]
+    64KiB GSO (2k):    2881.9 ns/frame [2684.8..3047.7] |  181.93 Gbps [172.03..195.28]
+  [ 100 sb] concurrent mutex snapshot    (bg polls: 138933)
+    1500B UDP (20k):   3998.0 ns/frame [3137.7..4655.4] |   250.1 kpps [214.8..318.7]
+    64KiB GSO (2k):    3793.7 ns/frame [3723.1..4250.0] |  138.20 Gbps [123.36..140.82]
+  [1000 sb] baseline (no poller)         (bg polls: 0)
+    1500B UDP (20k):    534.7 ns/frame [534.3..538.7] |  1870.3 kpps [1856.3..1871.7]
+    64KiB GSO (2k):    3000.0 ns/frame [2949.6..3201.6] |  174.76 Gbps [163.76..177.75]
+  [1000 sb] concurrent lock-free handles (bg polls: 68347)
+    1500B UDP (20k):    552.3 ns/frame [549.1..613.4] |  1810.7 kpps [1630.2..1821.2]
+    64KiB GSO (2k):    2514.7 ns/frame [2476.0..3062.0] |  208.49 Gbps [171.22..211.75]
+  [1000 sb] concurrent mutex snapshot    (bg polls: 156883)
+    1500B UDP (20k):  15041.9 ns/frame [13782.2..20488.2] |    66.5 kpps [48.8..72.6]
+    64KiB GSO (2k):   671530.3 ns/frame [589754.6..715848.8] |    0.78 Gbps [0.73..0.89]
+
+--- Bench 2: Heartbeat Snapshot Read Latency (3 trials x 1,000 reads) ---
+  [ 100 sb | quiet ] lock-free handles:   0.07 us/read [0.07..0.07] | mutex snapshot:   0.88 us/read [0.86..0.89] (speedup: 12.5x, fwd: 0)
+  [ 100 sb | active] lock-free handles:   0.08 us/read [0.07..0.08] | mutex snapshot:   1.40 us/read [1.30..1.41] (speedup: 18.2x, fwd: 1408)
+  [1000 sb | quiet ] lock-free handles:   0.66 us/read [0.66..0.66] | mutex snapshot:  13.41 us/read [13.29..13.87] (speedup: 20.2x, fwd: 0)
+  [1000 sb | active] lock-free handles:   0.67 us/read [0.66..0.74] | mutex snapshot:  32.60 us/read [32.21..34.75] (speedup: 48.9x, fwd: 7584)
+```

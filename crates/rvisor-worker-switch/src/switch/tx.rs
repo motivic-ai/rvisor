@@ -125,6 +125,7 @@ impl Switch {
                 st.stats.rate_limited_drops += 1;
                 return;
             }
+            sb.activity.record_tx(now, 1);
             (sb.registration_gen, sb.tenant_id, sb.network_id, sb.ipv6)
         };
 
@@ -457,6 +458,7 @@ impl Switch {
                         st.stats.rate_limited_drops += 1;
                         RouteDecision::DropSilent
                     } else {
+                        dst.activity.record_rx(now, 1);
                         let dst_nic = Arc::clone(&dst.nic);
                         finish_held(&mut st, &mut held);
                         st.stats.local_forwarded_frames += 1;
