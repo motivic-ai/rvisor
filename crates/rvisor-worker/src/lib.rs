@@ -125,7 +125,8 @@ pub use probe::{
 };
 pub use supervisor::MAX_COLD_BOOT_SPEC_BYTES;
 pub use telemetry::{
-    TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
+    JobActivityTracker, TelemetrySnapshotInput, WatermarkTracker, WorkerLocality,
+    build_telemetry_batch,
 };
 pub use worker::{
     DEFAULT_DATA_NAMESPACE_PREFIX, JoinTrace, MAX_DATA_NAMESPACE_PREFIX_LEN, ReclaimDrainReport,

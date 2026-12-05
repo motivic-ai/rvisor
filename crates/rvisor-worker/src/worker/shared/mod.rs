@@ -504,8 +504,37 @@ impl WorkerShared {
         state.draining || self.drain_control.is_draining()
     }
 
+    /// Record authoritative dataplane activity (exec, managed exec, FS proxy) for `job_id`.
+    pub(super) fn record_job_activity(&self, job_id: JobId) {
+        let now_ms = crate::journal::now_unix_ms();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.job_activity.record_activity(job_id, now_ms);
+    }
+
     pub(super) fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let net_frames = self
+            .net
+            .as_ref()
+            .map(|n| n.sample_port_frame_totals())
+            .unwrap_or_default();
+        let now_ms = crate::journal::now_unix_ms();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (job_id, total_frames) in net_frames {
+            state
+                .job_activity
+                .observe_network_frames(job_id, total_frames, now_ms);
+        }
+        let console_updates: Vec<(JobId, u64)> = state
+            .sandboxes
+            .iter()
+            .filter_map(|(&job_id, entry)| {
+                let ts = entry.console.as_ref()?.last_activity_unix_ms();
+                (ts > 0).then_some((job_id, ts))
+            })
+            .collect();
+        for (job_id, ts) in console_updates {
+            state.job_activity.record_activity(job_id, ts);
+        }
         build_telemetry_batch(&TelemetrySnapshotInput {
             worker_id: state.worker_id,
             lease_term: state.lease_term,
@@ -523,6 +552,7 @@ impl WorkerShared {
             exposure_bytes: state.exposure.total_exposure_bytes(),
             drain_rate_bps: state.exposure.drain_rate_bps(),
             watermarks: &state.watermarks,
+            job_activity: &state.job_activity,
             now,
         })
     }

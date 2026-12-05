@@ -286,7 +286,11 @@ pub(super) fn run_at(
             return failure(-16, "too many recent sandbox execs");
         }
     }
-    execute(shared, req, placement, path, control).unwrap_or_else(|err| err)
+    let job_id = req.job_id;
+    shared.record_job_activity(job_id);
+    let result = execute(shared, req, placement, path, control).unwrap_or_else(|err| err);
+    shared.record_job_activity(job_id);
+    result
 }
 
 fn execute(

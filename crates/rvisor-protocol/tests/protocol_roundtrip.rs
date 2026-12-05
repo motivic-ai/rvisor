@@ -1314,6 +1314,16 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
                     last_applied_sequence: 55_432,
                 },
             ],
+            job_activity: vec![
+                rvisor_protocol::JobActivitySample {
+                    job_id: JobId::new(0, 1001),
+                    last_active_ms: 1_900_000_005_000,
+                },
+                rvisor_protocol::JobActivitySample {
+                    job_id: JobId::new(7, 55_432),
+                    last_active_ms: 1_900_000_009_123,
+                },
+            ],
         }),
         WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
             worker_id: 42,

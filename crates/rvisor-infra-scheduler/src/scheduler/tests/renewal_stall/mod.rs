@@ -176,6 +176,7 @@ fn telemetry(join: &JoinResponse, watermarks: usize) -> WorkerMessage {
         exposure_bytes: 0,
         drain_rate_bps: 0,
         watermarks: vec![watermark; watermarks],
+        job_activity: Vec::new(),
     })
 }
 

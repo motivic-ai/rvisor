@@ -27,6 +27,7 @@ pub use config::{
     UnsupportedJobKind, validate_schedulable_kind,
 };
 pub use server::SchedulerServer;
+pub use shared::JobActivitySink;
 
 #[cfg(test)]
 #[allow(unused_imports)]

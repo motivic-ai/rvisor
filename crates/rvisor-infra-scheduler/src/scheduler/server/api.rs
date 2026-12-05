@@ -246,7 +246,49 @@ impl SchedulerServer {
     /// `NoCapacity` exclusions when capacity frees up (`Issue #521`), and reconciling
     /// stale prior-term placements when a rejoined worker reports zero active jobs (`Issue #520`).
     pub fn apply_telemetry(&self, batch: WorkerTelemetryBatch) -> TelemetryReconcileOutcome {
-        apply_telemetry_internal(&self.shared, batch, 0, None)
+        apply_telemetry_internal(&self.shared, batch, 0, None, &[])
+    }
+
+    /// Apply a worker telemetry batch along with its per-job dataplane activity samples.
+    pub fn apply_telemetry_with_activity(
+        &self,
+        batch: WorkerTelemetryBatch,
+        job_activity: &[rvisor_protocol::JobActivitySample],
+    ) -> TelemetryReconcileOutcome {
+        apply_telemetry_internal(&self.shared, batch, 0, None, job_activity)
+    }
+
+    /// Return the latest worker-reported dataplane `last_active_ms` for `job_id`, if any.
+    pub fn job_last_active_ms(&self, job_id: JobId) -> Option<u64> {
+        let state = self.shared.lock_state();
+        state.job_last_active_ms.get(&job_id).copied()
+    }
+
+    /// Snapshot all tracked live-job dataplane `last_active_ms` samples sorted by [`JobId`].
+    pub fn snapshot_job_activity(&self) -> Vec<rvisor_protocol::JobActivitySample> {
+        let state = self.shared.lock_state();
+        let mut out: Vec<rvisor_protocol::JobActivitySample> = state
+            .job_last_active_ms
+            .iter()
+            .map(
+                |(&job_id, &last_active_ms)| rvisor_protocol::JobActivitySample {
+                    job_id,
+                    last_active_ms,
+                },
+            )
+            .collect();
+        out.sort_by_key(|s| s.job_id);
+        out
+    }
+
+    /// Install or clear a telemetry activity hook invoked outside the scheduler lock whenever
+    /// accepted worker telemetry advances a live job's dataplane `last_active_ms`.
+    pub fn set_job_activity_sink(&self, sink: Option<super::super::shared::JobActivitySink>) {
+        *self
+            .shared
+            .job_activity_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     /// Reconcile a live worker's reported active `(job_id, epoch)` set against this

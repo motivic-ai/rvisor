@@ -15,6 +15,7 @@ use super::INGRESS_VERSION_PATH;
 use super::handlers::{
     handle_internal_alias_lookup, handle_internal_cert_fetch, handle_internal_ingress_sign,
     handle_internal_ingress_version, handle_internal_ingress_wakeup,
+    handle_internal_sandbox_activity, handle_internal_scoped_sandbox_resume,
 };
 
 /// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch`, `/sign`,
@@ -101,6 +102,20 @@ pub(crate) fn dispatch_internal_admin(
         return crate::billing::dispatch_internal_billing(req, state);
     }
 
+    if req.path == "/v1/internal/sandboxes/activity" {
+        if req.method != "POST" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use POST",
+            )
+            .with_header("Allow", "POST");
+        }
+        return handle_internal_sandbox_activity(req, state);
+    }
+
     HttpResponse::error(
         true,
         404,
@@ -127,6 +142,26 @@ pub(crate) fn dispatch_scoped_ingress_wakeup(
         .with_header("Allow", "POST");
     }
     handle_internal_ingress_wakeup(req, state, Some(scope))
+}
+
+/// Dispatch `POST /internal/v1/sandboxes/<job_id>/resume` for an authenticated scoped router token.
+pub(crate) fn dispatch_scoped_sandbox_resume(
+    id_str: &str,
+    req: &HttpRequest,
+    scope: &RouterTokenScope,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use POST",
+        )
+        .with_header("Allow", "POST");
+    }
+    handle_internal_scoped_sandbox_resume(id_str, req, scope, state)
 }
 
 enum InternalSignerAuth {

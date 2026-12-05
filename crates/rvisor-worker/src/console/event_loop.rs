@@ -535,6 +535,7 @@ impl EventLoop {
                         Ok(0) => break,
                         Ok(n) => {
                             chan.queue.drain(..n);
+                            chan.console.touch_activity();
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                         Err(err) if err.kind() == ErrorKind::Interrupted => {}
@@ -619,6 +620,9 @@ fn apply_frames(session: &mut Session, chan: &mut Chan) -> bool {
                     break;
                 }
                 chan.queue.extend(payload);
+                if !payload.is_empty() {
+                    chan.console.touch_activity();
+                }
             }
             CONSOLE_STDIN_EOF => chan.stdin_eof = true,
             CONSOLE_RESIZE if len == 4 => {

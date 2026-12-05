@@ -202,6 +202,7 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // incarnation's exit cleared `state.jobs`, release any reserved
                         // capacity from the overwritten placement so it never leaks.
                         if let Some(prev) = state.jobs.remove(&item.job_id) {
+                            state.job_last_active_ms.remove(&item.job_id);
                             if let Some(active) = prev.active_placement
                                 && active.reserved
                                 && let Some(s) = state.release_active_reservation(

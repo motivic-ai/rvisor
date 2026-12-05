@@ -405,4 +405,15 @@ Pre-preparing the standby egress uplink (`DeferredEgressReturn` + `prepare_uplin
 - Bare-metal Linux arm64 handover latency (covered on the integration train).
 - Active heavy packet forwarding across live KVM/warden guests during cutover (this benchmark exercises real `WorkerNet` / `StandbyWorkerNet` `SharedMemNicPort` rings and two-phase socket handover without external guest traffic load).
 
+---
 
+## Dataplane Idle Telemetry (`dataplane_idle_telemetry`, Wave 3B D3 / `#2891` + `#3119`)
+
+Measures `TelemetryBatch` build, wire encode, and wire decode latency across `0`, `64`, `512`, and `2,048` active jobs (comparing empty vs populated `job_activity` in the same run), plus `JobActivityTracker::observe_network_frames` throughput.
+
+- **Command:** `cargo bench -p rvisor-worker --bench dataplane_idle_telemetry`
+- **Status:** Pending Linux x86-64 release run (raw numbers to be recorded by the control lead on Linux x86-64 before merge).
+
+```text
+<pending Linux x86-64 raw output>
+```

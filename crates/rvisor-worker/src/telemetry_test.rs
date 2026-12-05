@@ -44,6 +44,10 @@ fn build_telemetry_batch_computes_free_capacity_and_monotonic_deadlines() {
     watermarks.record_applied(JobId::new(3, 42));
     watermarks.record_applied(JobId::new(1, 9));
 
+    let mut activity = JobActivityTracker::new();
+    activity.register(JobId::new(1, 9), 1_700_000_001_000);
+    activity.register(JobId::new(3, 42), 1_700_000_002_500);
+
     let now = Instant::now();
     let batch = build_telemetry_batch(&TelemetrySnapshotInput {
         worker_id: 17,
@@ -66,6 +70,7 @@ fn build_telemetry_batch_computes_free_capacity_and_monotonic_deadlines() {
         exposure_bytes: 512 * 1024 * 1024,
         drain_rate_bps: 200 * 1024 * 1024,
         watermarks: &watermarks,
+        job_activity: &activity,
         now,
     });
 
@@ -96,5 +101,61 @@ fn build_telemetry_batch_computes_free_capacity_and_monotonic_deadlines() {
                 last_applied_sequence: 42,
             },
         ]
+    );
+    assert_eq!(
+        batch.job_activity,
+        vec![
+            JobActivitySample {
+                job_id: JobId::new(1, 9),
+                last_active_ms: 1_700_000_001_000,
+            },
+            JobActivitySample {
+                job_id: JobId::new(3, 42),
+                last_active_ms: 1_700_000_002_500,
+            },
+        ]
+    );
+}
+
+#[test]
+fn job_activity_tracker_is_monotonic_and_detects_network_deltas() {
+    let mut tracker = JobActivityTracker::new();
+    let j1 = JobId::new(0, 10);
+    let j2 = JobId::new(0, 20);
+    assert!(tracker.is_empty());
+
+    // Unregistered jobs are ignored.
+    tracker.record_activity(j1, 5_000);
+    assert!(!tracker.observe_network_frames(j1, 10, 5_000));
+    assert_eq!(tracker.get(j1), None);
+
+    tracker.register(j1, 1_000);
+    tracker.register(j2, 1_000);
+    assert_eq!(tracker.len(), 2);
+
+    // Zero initial frames does not advance timestamp.
+    assert!(!tracker.observe_network_frames(j1, 0, 2_000));
+    assert_eq!(tracker.get(j1), Some(1_000));
+
+    // Frame increase advances timestamp; flat count does not.
+    assert!(tracker.observe_network_frames(j1, 4, 2_500));
+    assert_eq!(tracker.get(j1), Some(2_500));
+    assert!(!tracker.observe_network_frames(j1, 4, 3_000));
+    assert_eq!(tracker.get(j1), Some(2_500));
+
+    // Monotonicity: older timestamps never regress last_active_ms.
+    tracker.record_activity(j1, 2_000);
+    assert_eq!(tracker.get(j1), Some(2_500));
+    tracker.record_activity(j1, 4_000);
+    assert_eq!(tracker.get(j1), Some(4_000));
+
+    // Unregister removes the job from snapshots.
+    tracker.unregister(j2);
+    assert_eq!(
+        tracker.snapshot(),
+        vec![JobActivitySample {
+            job_id: j1,
+            last_active_ms: 4_000,
+        }]
     );
 }

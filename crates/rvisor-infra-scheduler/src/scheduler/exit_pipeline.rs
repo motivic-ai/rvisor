@@ -311,6 +311,7 @@ pub(super) fn finish_exit(
                 });
 
                 if should_remove && let Some(removed) = state.jobs.remove(&rec.job_id) {
+                    state.job_last_active_ms.remove(&rec.job_id);
                     if let Some(active) = removed.active_placement
                         && active.reserved
                     {
@@ -344,6 +345,7 @@ pub(super) fn finish_exit(
                         == Some((rec.worker_id, rec.attempt, rec.epoch))
                 });
                 if matches && let Some(removed) = state.jobs.remove(&rec.job_id) {
+                    state.job_last_active_ms.remove(&rec.job_id);
                     shared.commit_cv.notify_all();
                     let summary = removed.active_placement.and_then(|a| {
                         a.reserved
@@ -406,6 +408,7 @@ pub(super) fn finish_exit(
                             == Some((rec.worker_id, rec.attempt, rec.epoch)))
                 });
                 if evict_exiting && let Some(removed) = state.jobs.remove(&rec.job_id) {
+                    state.job_last_active_ms.remove(&rec.job_id);
                     shared.commit_cv.notify_all();
                     let summary = removed.active_placement.and_then(|a| {
                         a.reserved

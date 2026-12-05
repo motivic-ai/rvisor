@@ -563,6 +563,30 @@ impl IngressDirectory {
         })
     }
 
+    /// Whether a routable route of `tenant_id` for `service_id` is either owned by `job_id`
+    /// (single-sandbox job tunnel, including while paused with zero active replicas) or lists
+    /// `job_id` as a replica of its pool.
+    pub(crate) fn service_owns_or_lists_job(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+        job_id: JobId,
+    ) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.service_hosts.get(service_id).is_some_and(|hosts| {
+            hosts.iter().filter_map(|h| guard.routes.get(h)).any(|r| {
+                r.tenant_id == tenant_id
+                    && is_route_routable(r, &guard)
+                    && (r.owner_job_id == Some(job_id)
+                        || matches!(
+                            &r.target,
+                            IngressTarget::ReplicaPool { replicas, .. }
+                                if replicas.iter().any(|rep| rep.job_id == job_id)
+                        ))
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upsert_route_replacing_inner(
         &self,

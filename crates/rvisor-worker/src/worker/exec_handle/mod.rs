@@ -100,7 +100,8 @@ pub(super) fn handle(
         Err(err) => return send_response(writer, correlation_id, job_id, err),
     };
 
-    match req.op {
+    shared.record_job_activity(job_id);
+    let out = match req.op {
         WorkerExecHandleOp::Subscribe {
             exec_id,
             stdout_offset,
@@ -120,7 +121,9 @@ pub(super) fn handle(
             let result = bridge::run_unary(shared, placement, path, control, op);
             send_response(writer, correlation_id, job_id, result)
         }
-    }
+    };
+    shared.record_job_activity(job_id);
+    out
 }
 
 pub(super) fn send_response(

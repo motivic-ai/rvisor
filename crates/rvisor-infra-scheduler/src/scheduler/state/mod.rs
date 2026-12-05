@@ -50,6 +50,8 @@ pub(super) struct SchedulerState {
     pub(super) placement_seed: u64,
     pub(super) identity_to_worker_id: HashMap<String, WorkerId>,
     pub(super) jobs: HashMap<JobId, TrackedJob>,
+    /// Latest worker-reported authoritative dataplane `last_active_ms` per live job.
+    pub(super) job_last_active_ms: HashMap<JobId, u64>,
     pub(super) refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
     pub(super) refused_job_order: VecDeque<JobId>,
     pub(super) pending_queue: VecDeque<JobId>,
@@ -94,6 +96,7 @@ impl SchedulerState {
             placement_seed: 0,
             identity_to_worker_id: HashMap::new(),
             jobs: HashMap::new(),
+            job_last_active_ms: HashMap::new(),
             refused_jobs: HashMap::new(),
             refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),

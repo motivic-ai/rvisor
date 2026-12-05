@@ -704,3 +704,15 @@ http_get workers= 4000  iters=1000  GET /v1/internal/locations/<job_id>=  5577.4
 ### Decision
 
 **Adopted single-round-trip `QueryJobLocation` for `GET /v1/internal/locations/<job_id>`.** The gap cleanly exceeds trial-to-trial spread at every fleet size: replacing `Ping` + `QueryJob` + `ListWorkers` (3 RPCs, O(W log W) clone/sort/wire scan) with `QueryJobLocation` (1 RPC returning `shard_id`, `create_request`, `placement`, and O(1) `workers.get(&placement.worker_id)`) improves log read throughput by **2.84–3.06×** at 10 workers and **12.35–12.72×** at 4,000 workers (cutting p50 from ~1.05 ms to ~82 µs), and holds end-to-end HTTP `GET /v1/internal/locations/<job_id>` flat at **171–186 µs p50** (**5.2k–5.6k req/s**) across a 400× increase in registered workers while eliminating the `MAX_CONTROL_FRAME_PAYLOAD` ceiling on large worker fleets. Not measured here: multi-node Raft `ReadIndex`, cross-host network RTT, and mTLS framing overhead.
+
+
+## Idle Auto-Pause & Scoped Router-Token Resume (`idle_pause_resume`, Wave 3B D3 / `#2891` + `#3119`)
+
+Measures `IdleActivityTracker::observe_dataplane_activity`, `observe_dataplane_activity_batch`, and `claim_due_pauses` latency across `100`, `1,000`, and `5,000` sandboxes, plus end-to-end internal `POST /internal/v1/sandboxes/<job_id>/resume?wait=false` with scoped `RouterToken` auth and immediate ready-push `directory_version` wake latency.
+
+- **Command:** `cargo bench -p rvisor-infra-api --bench idle_pause_resume`
+- **Status:** Pending Linux x86-64 release run (raw numbers to be recorded by the control lead on Linux x86-64 before merge).
+
+```text
+<pending Linux x86-64 raw output>
+```

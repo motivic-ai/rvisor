@@ -20,6 +20,7 @@ fn send_telemetry(stream: &mut TcpStream, join: &JoinResponse, corr: u64, draini
             exposure_bytes: 0,
             drain_rate_bps: 0,
             watermarks: Vec::new(),
+            job_activity: Vec::new(),
         }),
         corr,
     )

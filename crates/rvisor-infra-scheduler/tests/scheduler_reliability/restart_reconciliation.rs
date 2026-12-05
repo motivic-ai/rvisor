@@ -203,6 +203,7 @@ fn issue_520_worker_rejoin_with_lost_journal_reconciles_stranded_placement() {
             exposure_bytes: 0,
             drain_rate_bps: 0,
             watermarks: Vec::new(),
+            job_activity: Vec::new(),
         }),
         3,
     );

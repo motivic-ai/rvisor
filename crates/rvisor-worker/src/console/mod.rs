@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -59,6 +59,7 @@ struct ConsoleInner {
 pub struct Console {
     inner: Mutex<ConsoleInner>,
     drained: Condvar,
+    last_activity_ms: AtomicU64,
 }
 
 impl Console {
@@ -105,7 +106,21 @@ impl Console {
         }
     }
 
+    /// Most recent Unix-millisecond timestamp when console stdin or stdout traffic occurred
+    /// (`0` if no console I/O has been observed yet).
+    pub fn last_activity_unix_ms(&self) -> u64 {
+        self.last_activity_ms.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn touch_activity(&self) {
+        self.last_activity_ms
+            .fetch_max(crate::journal::now_unix_ms(), Ordering::Release);
+    }
+
     fn push(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.touch_activity();
+        }
         let mut inner = self.lock();
         if inner.eof || inner.exit.is_some() {
             return;

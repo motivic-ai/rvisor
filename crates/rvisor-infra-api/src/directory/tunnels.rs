@@ -389,6 +389,15 @@ impl IngressDirectory {
         guard.job_tunnels.keys().copied().collect()
     }
 
+    /// Returns `true` if `job_id` currently owns at least one tunnel route.
+    pub(crate) fn has_job_tunnels(&self, job_id: JobId) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .job_tunnels
+            .get(&job_id)
+            .is_some_and(|ports| !ports.is_empty())
+    }
+
     /// Reconcile the member list of every tunnel owned by `job_id`.
     ///
     /// `has_live_placement` is `true` when the job is live with a placement and `false`

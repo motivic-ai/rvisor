@@ -481,8 +481,9 @@ pub(super) fn admit_fresh_item(
     }
 
     // Placement is durably admitted and accounted locally: advance per-shard
-    // placement watermark and register initial exposure bytes.
+    // placement watermark and register initial exposure bytes and dataplane activity.
     state.watermarks.record_applied(item.job_id);
+    state.job_activity.register(item.job_id, now_unix_ms());
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);

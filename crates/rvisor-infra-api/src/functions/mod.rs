@@ -23,5 +23,5 @@ pub(crate) use model::{DEFAULT_MAX_REPLICAS, DEFAULT_TARGET_CONCURRENCY};
 pub(crate) use model::{
     FunctionPoolEntry, StoredRevision, TrackedReplica, validate_optional_snapshot_id,
 };
-pub(crate) use scale::handle_internal_scale_function;
+pub(crate) use scale::{handle_internal_scale_function, scale_function_pool_for_wakeup};
 pub use store::{FunctionPoolStore, function_id, function_queue_name};

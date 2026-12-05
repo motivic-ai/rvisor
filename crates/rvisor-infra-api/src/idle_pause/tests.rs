@@ -186,3 +186,55 @@ fn auto_resume_only_policy_is_never_claimed_for_pause() {
     tracker.unregister(job);
     assert_eq!(tracker.policy_for(job), None);
 }
+
+#[test]
+fn observe_dataplane_activity_prevents_idle_pause_and_is_monotonic() {
+    let tracker = Arc::new(IdleActivityTracker::new());
+    let active_job = JobId::new(0, 10);
+    let idle_job = JobId::new(0, 11);
+    let policy = IdlePausePolicy::new_unchecked(5_000, true, true);
+    tracker.register(active_job, 1, policy, 10_000);
+    tracker.register(idle_job, 1, policy, 10_000);
+
+    // Worker telemetry reports dataplane network/console/exec/FS activity on `active_job`.
+    tracker.observe_dataplane_activity(active_job, 14_000);
+    // Older/zero samples never regress `last_activity_ms`.
+    tracker.observe_dataplane_activity(active_job, 12_000);
+    tracker.observe_dataplane_activity(active_job, 0);
+    assert_eq!(tracker.last_activity_ms(active_job), Some(14_000));
+
+    // At t=15_000, only `idle_job` is eligible; `active_job` is kept alive by dataplane activity.
+    assert_eq!(tracker.claim_due_pauses(15_000), vec![(idle_job, 1, 0)]);
+    tracker.finish_pause_attempt(idle_job, 0, true, 15_050);
+
+    // Late dataplane telemetry for an already-paused job must NOT unpause it.
+    tracker.observe_dataplane_activity(idle_job, 15_100);
+    assert_eq!(tracker.claim_due_pauses(25_000), vec![(active_job, 1, 0)]);
+}
+
+#[test]
+fn observe_dataplane_activity_batch_and_sink_advance_tracked_jobs() {
+    let tracker = Arc::new(IdleActivityTracker::new());
+    let j1 = JobId::new(0, 21);
+    let j2 = JobId::new(0, 22);
+    let policy = IdlePausePolicy::new_unchecked(2_000, true, true);
+    tracker.register(j1, 7, policy, 1_000);
+    tracker.register(j2, 7, policy, 1_000);
+
+    let sink = tracker.as_activity_sink();
+    sink(&[
+        rvisor_protocol::JobActivitySample {
+            job_id: j1,
+            last_active_ms: 2_500,
+        },
+        rvisor_protocol::JobActivitySample {
+            job_id: JobId::new(0, 999), // untracked, ignored
+            last_active_ms: 9_999,
+        },
+    ]);
+
+    assert_eq!(tracker.last_activity_ms(j1), Some(2_500));
+    assert_eq!(tracker.last_activity_ms(j2), Some(1_000));
+    // At t=3_500 only j2 is idle; j1 has fresh dataplane activity from 2_500.
+    assert_eq!(tracker.claim_due_pauses(3_500), vec![(j2, 7, 0)]);
+}

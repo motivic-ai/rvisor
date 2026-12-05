@@ -86,14 +86,14 @@ pub use worker::{
     AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReport, FrameHeader,
-    HostArch, HostCapabilities, HostProbe, JobLimits, JoinRequest, JoinResponse, LeaseRenewRequest,
-    LeaseRenewResponse, MaintenanceNoticeRequest, MaintenanceNoticeResponse,
-    MaintenanceNoticeStatus, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
-    SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerExecHandleOp, WorkerExecHandleRequest,
-    WorkerExecHandleResponse, WorkerExecHandleResult, WorkerFsOutcome, WorkerFsRequest,
-    WorkerFsResponse, WorkerMessage,
+    HostArch, HostCapabilities, HostProbe, JobActivitySample, JobLimits, JoinRequest, JoinResponse,
+    LeaseRenewRequest, LeaseRenewResponse, MAX_TELEMETRY_JOB_ACTIVITY, MaintenanceNoticeRequest,
+    MaintenanceNoticeResponse, MaintenanceNoticeStatus, ReadyOutcome, RefusalReason,
+    ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerExecHandleOp,
+    WorkerExecHandleRequest, WorkerExecHandleResponse, WorkerExecHandleResult, WorkerFsOutcome,
+    WorkerFsRequest, WorkerFsResponse, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 

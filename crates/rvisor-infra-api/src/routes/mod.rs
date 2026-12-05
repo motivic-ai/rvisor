@@ -56,10 +56,10 @@ pub(crate) use auth::{
 };
 pub(crate) use create_fork::{
     RESUME_MISSING_SNAPSHOT_MSG, RoutedCreateError, compose_error_response,
-    ensure_batch_tier_enabled, is_resume_missing_manifest_error, request_id_conflict,
-    served_job_policy, spec_store_unavailable, submit_routed_create,
+    ensure_batch_tier_enabled, handle_resume, is_resume_missing_manifest_error,
+    request_id_conflict, served_job_policy, spec_store_unavailable, submit_routed_create,
 };
-use create_fork::{handle_clone_snapshot, handle_create_sandbox, handle_fork, handle_resume};
+use create_fork::{handle_clone_snapshot, handle_create_sandbox, handle_fork};
 pub(crate) use create_parse::{
     batch_start_deadline, create_deadline, get_non_null, parse_json_u32, validate_sandbox_create,
 };
@@ -194,6 +194,12 @@ pub(crate) struct ApiState {
     pub(crate) idle_tracker: std::sync::Arc<crate::idle_pause::IdleActivityTracker>,
     /// Validated per-sandbox cloud bucket mount descriptors surfaced on `GET /v1/sandboxes/<id>`.
     pub(crate) bucket_mounts: crate::bucket_mounts::BucketMountRegistry,
+    /// Weak self-reference installed once in `ApiServer::start` for immediate background
+    /// resume-ready tunnel push threads without introducing an `Arc` cycle.
+    pub(crate) self_weak: std::sync::OnceLock<std::sync::Weak<ApiState>>,
+    /// Deduplication set of jobs currently awaiting `Ready` for an immediate tunnel push.
+    pub(crate) resume_ready_in_flight:
+        std::sync::Mutex<std::collections::HashSet<rvisor_protocol::JobId>>,
 }
 
 impl ApiState {
@@ -520,6 +526,15 @@ fn dispatch_internal_listener_inner(
         return ingress::dispatch_scoped_ingress_lookup(&rewritten, &scope, state);
     }
 
+    // 3B. Scoped router-token internal sandbox resume (`/internal/v1/sandboxes/<job_id>/resume`).
+    if let Some(sandbox_rest) = rest.strip_prefix("sandboxes/")
+        && let Some((id_str, "resume")) = sandbox_rest.split_once('/')
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return internal::dispatch_scoped_sandbox_resume(id_str, req, &scope, state);
+    }
+
     // Authenticate caller for all remaining `/internal/v1/*` routes.
     let auth = match authenticate_request(req, state, true) {
         Ok(id) => id,
@@ -527,7 +542,8 @@ fn dispatch_internal_listener_inner(
     };
 
     // 4. Direct `/v1/internal/*` admin routes: aliases, locations, triggers/cron,
-    //    ingress/wakeup, services/<id>/router-tokens, functions, functions/scale, workflows.
+    //    ingress/wakeup, services/<id>/router-tokens, functions, functions/scale, workflows,
+    //    sandboxes/activity.
     if rest == "aliases"
         || rest == "triggers/cron"
         || rest == "ingress/wakeup"
@@ -537,6 +553,7 @@ fn dispatch_internal_listener_inner(
         || rest == "secrets/resolve"
         || rest == "billing/credits"
         || rest == "billing/debits"
+        || rest == "sandboxes/activity"
         || rest.starts_with("locations/")
         || rest.starts_with("services/")
     {

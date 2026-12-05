@@ -66,3 +66,7 @@ harness = false
 [[bench]]
 name = "job_series"
 harness = false
+
+[[bench]]
+name = "dataplane_idle_telemetry"
+harness = false

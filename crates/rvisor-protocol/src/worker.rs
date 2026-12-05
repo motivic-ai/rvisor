@@ -485,6 +485,18 @@ pub struct ShardWatermark {
     pub last_applied_sequence: u64,
 }
 
+/// Maximum number of per-job activity samples carried in a single [`TelemetryBatch`].
+pub const MAX_TELEMETRY_JOB_ACTIVITY: usize = 16_384;
+
+/// Authoritative per-job dataplane last-activity timestamp reported in [`TelemetryBatch`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct JobActivitySample {
+    pub job_id: JobId,
+    /// Wall-clock Unix timestamp in milliseconds of the most recent dataplane activity
+    /// (network, console I/O, exec, or filesystem proxy) observed by the worker for `job_id`.
+    pub last_active_ms: u64,
+}
+
 /// Periodic batched worker capacity, locality, spot exposure, and watermark telemetry.
 ///
 /// **Draining authority:** `draining` and `drain_deadline_ms` here are the worker's
@@ -517,6 +529,8 @@ pub struct TelemetryBatch {
     pub exposure_bytes: u64,
     pub drain_rate_bps: u64,
     pub watermarks: Vec<ShardWatermark>,
+    /// Authoritative per-job dataplane last-activity timestamps for active jobs on this worker.
+    pub job_activity: Vec<JobActivitySample>,
 }
 
 /// Request from a worker to renew its monotonic lease and authoritatively report draining.
@@ -1175,6 +1189,16 @@ impl WorkerMessage {
                 for wm in &m.watermarks {
                     put_u16(&mut payload, wm.shard_id);
                     put_u64(&mut payload, wm.last_applied_sequence);
+                }
+                if m.job_activity.len() > MAX_TELEMETRY_JOB_ACTIVITY {
+                    return Err(WireError::InvalidField("telemetry_batch.job_activity.len"));
+                }
+                let activity_count = u32::try_from(m.job_activity.len())
+                    .map_err(|_| WireError::InvalidField("telemetry_batch.job_activity.len"))?;
+                put_u32(&mut payload, activity_count);
+                for sample in &m.job_activity {
+                    payload.extend_from_slice(&sample.job_id.to_le_bytes());
+                    put_u64(&mut payload, sample.last_active_ms);
                 }
                 Self::MSG_TELEMETRY_BATCH
             }
@@ -1838,6 +1862,26 @@ impl WorkerMessage {
                         last_applied_sequence,
                     });
                 }
+                let activity_count = cur.get_u32()? as usize;
+                if activity_count > MAX_TELEMETRY_JOB_ACTIVITY {
+                    return Err(WireError::InvalidField("telemetry_batch.job_activity.len"));
+                }
+                let needed_bytes = activity_count.saturating_mul(18);
+                if cur.remaining() < needed_bytes {
+                    return Err(WireError::BufferTooShort {
+                        expected: needed_bytes,
+                        actual: cur.remaining(),
+                    });
+                }
+                let mut job_activity = Vec::with_capacity(activity_count);
+                for _ in 0..activity_count {
+                    let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                    let last_active_ms = cur.get_u64()?;
+                    job_activity.push(JobActivitySample {
+                        job_id,
+                        last_active_ms,
+                    });
+                }
                 Self::TelemetryBatch(TelemetryBatch {
                     worker_id,
                     lease_term,
@@ -1855,6 +1899,7 @@ impl WorkerMessage {
                     exposure_bytes,
                     drain_rate_bps,
                     watermarks,
+                    job_activity,
                 })
             }
             Self::MSG_LEASE_RENEW_REQ => Self::LeaseRenewRequest(LeaseRenewRequest {
