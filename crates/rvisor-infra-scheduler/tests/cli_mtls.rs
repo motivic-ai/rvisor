@@ -474,7 +474,7 @@ fn cli_mtls_remote_log_worker_placement_authz_and_sighup_rotation() {
     let spawn_item = match read_msg(&mut worker_stream) {
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.items.len(), 1);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch, got {other:?}"),
     };

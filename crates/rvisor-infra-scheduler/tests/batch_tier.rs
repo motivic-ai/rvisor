@@ -103,12 +103,12 @@ fn wait_spawns(
     }
     job_ids
         .iter()
-        .map(|j| *seen.iter().find(|(i, _)| i.job_id == *j).unwrap())
+        .map(|j| seen.iter().find(|(i, _)| i.job_id == *j).unwrap().clone())
         .collect()
 }
 
 fn wait_spawn(stream: &mut TcpStream, job_id: JobId, timeout: Duration) -> (SpawnItem, u64) {
-    wait_spawns(stream, &[job_id], timeout)[0]
+    wait_spawns(stream, &[job_id], timeout).remove(0)
 }
 
 fn probe(reclaimable: bool) -> HostProbe {
@@ -265,7 +265,7 @@ fn batch_waits_on_a_busy_fleet_while_later_jobs_place_past_it_and_starts_when_ro
     let big_a = create(&log, 1, JobTier::OnDemand, 1500, 0);
     let big_b = create(&log, 2, JobTier::OnDemand, 1500, 0);
     let bigs = wait_spawns(&mut w, &[big_a, big_b], Duration::from_secs(3));
-    let (item_a, item_b) = (bigs[0].0, bigs[1].0);
+    let (item_a, item_b) = (bigs[0].0.clone(), bigs[1].0.clone());
 
     let start_deadline = now_unix_ms() + 60_000;
     let batch = create(&log, 3, JobTier::Batch, 1000, start_deadline);

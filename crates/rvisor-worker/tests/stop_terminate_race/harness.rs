@@ -232,6 +232,7 @@ pub(crate) fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id
             deadline_unix_ms: now_unix_ms() + 60_000,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         }],
     };
     write_worker_msg(cp_stream, &WorkerMessage::SpawnBatch(batch), 10);

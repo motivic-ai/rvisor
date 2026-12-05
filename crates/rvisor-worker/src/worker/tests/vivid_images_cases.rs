@@ -19,13 +19,13 @@ fn vivid_image_builds_once_while_a_different_image_can_start() {
     let (other, different) = w.image(b"two");
     let (a, b, c) = (item(1, source), item(2, source), item(3, different));
     let lock = hold_build(&tmp, image);
-    let ad = w.start(a);
-    let bd = w.start(b);
-    let cd = w.start(c);
-    w.ready(&[c]);
+    let ad = w.start(a.clone());
+    let bd = w.start(b.clone());
+    let cd = w.start(c.clone());
+    w.ready(std::slice::from_ref(&c));
     assert!(!cached(&tmp, image).exists());
     drop(lock);
-    w.ready(&[a, b]);
+    w.ready(&[a.clone(), b.clone()]);
     let inode = cached(&tmp, image).metadata().unwrap().ino();
     for dir in [ad, bd] {
         assert_eq!(dir.join("lower.erofs").metadata().unwrap().ino(), inode);
@@ -56,7 +56,7 @@ fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
         if link {
             std::os::unix::fs::symlink(&held, &dir).unwrap();
         }
-        w.start(job);
+        w.start(job.clone());
         let reply = w.reply();
         let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
             outcome: ReadyOutcome::Failed { message, .. },
@@ -115,8 +115,8 @@ fn vivid_job_answers_an_exec_through_its_monitor() {
     let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
     let (_, source) = w.image(b"app");
     let job = item(1, source);
-    w.start(job);
-    w.ready(&[job]);
+    w.start(job.clone());
+    w.ready(std::slice::from_ref(&job));
     let request = |id: u8| WorkerExecRequest {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
@@ -171,7 +171,7 @@ fn vivid_image_build_counts_against_start_deadline() {
         .find_map(|seq| {
             let mut job = item(seq, source);
             job.deadline_unix_ms = now_unix_ms() + 500;
-            w.try_start(job).map(|dir| (job, dir))
+            w.try_start(job.clone()).map(|dir| (job, dir))
         })
         .expect("an item admitted before its deadline");
     // The supervisor has made the directory, so the build is what it does next.
@@ -206,8 +206,8 @@ fn vivid_image_requires_all_four_prerequisites_only_for_an_image() {
         w.failed(&dir, why);
         assert!(!cached(&tmp, image).exists());
         let plain = item(2, VIVID_COLD_BOOT);
-        let dir = w.start(plain);
-        w.ready(&[plain]);
+        let dir = w.start(plain.clone());
+        w.ready(std::slice::from_ref(&plain));
         assert_args(&w, plain, &dir, None, &["--kernel=test"]);
         assert!(!dir.join("upper.ext4").exists());
         assert!(!dir.join("lower.erofs").exists());
@@ -265,8 +265,8 @@ fn vivid_zero_spec_launch_forwards_operator_words() {
             };
             let mut w = Worker::new(&tmp, cfg.vivid.unwrap(), IMAGES);
             let job = item(1, VIVID_COLD_BOOT);
-            let dir = w.start(job);
-            w.ready(&[job]);
+            let dir = w.start(job.clone());
+            w.ready(std::slice::from_ref(&job));
             assert_args(&w, job, &dir, None, words);
         }
     }
@@ -316,8 +316,8 @@ fn vivid_image_unusable_cache_fails_at_job_start() {
     );
     fs::remove_file(cache).unwrap();
     let next = item(2, source);
-    w.start(next);
-    w.ready(&[next]);
+    w.start(next.clone());
+    w.ready(std::slice::from_ref(&next));
 }
 
 #[test]
@@ -327,8 +327,8 @@ fn vivid_image_restart_reuses_lower_and_restores_read_only_mode() {
     let mut w = Worker::new(&tmp, cfg.clone(), IMAGES);
     let (image, source) = w.image(b"app");
     let first = item(1, source);
-    w.start(first);
-    w.ready(&[first]);
+    w.start(first.clone());
+    w.ready(std::slice::from_ref(&first));
     let cache = cached(&tmp, image);
     let before = File::open(&cache).unwrap();
     assert!(w.store.delete(&image, None).unwrap());
@@ -336,8 +336,8 @@ fn vivid_image_restart_reuses_lower_and_restores_read_only_mode() {
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o644)).unwrap();
     let mut w = Worker::new(&tmp, cfg, IMAGES);
     let job = item(2, source);
-    let dir = w.start(job);
-    w.ready(&[job]);
+    let dir = w.start(job.clone());
+    w.ready(std::slice::from_ref(&job));
     for path in [cache, dir.join("lower.erofs")] {
         let meta = path.symlink_metadata().unwrap();
         assert_eq!(meta.ino(), before.metadata().unwrap().ino());
@@ -367,8 +367,8 @@ fn vivid_image_cache_symlink_is_rebuilt_without_touching_its_target() {
         };
         std::os::unix::fs::symlink(target, &cache).unwrap();
         let job = item(1, source);
-        let dir = w.start(job);
-        w.ready(&[job]);
+        let dir = w.start(job.clone());
+        w.ready(std::slice::from_ref(&job));
         let lower = dir.join("lower.erofs");
         assert!(lower.symlink_metadata().unwrap().is_file());
         assert_eq!(

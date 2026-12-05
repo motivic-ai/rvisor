@@ -4,6 +4,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +19,9 @@ use crate::cgroup::{CgroupPolicy, CgroupV2Hook, detect_delegated_cgroup_root};
 use crate::cli::WorkerConfig;
 use crate::exposure::{ExposureConfig, ExposureTracker};
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
-use crate::hooks::{CommandGpuScrubber, GpuCleanupHook, JobLifecycleHook, ScrubThread};
+use crate::hooks::{
+    CommandGpuScrubber, EgressSecretProxyHook, GpuCleanupHook, JobLifecycleHook, ScrubThread,
+};
 use crate::journal::{CompletedOutcome, ExitOutboxRecord, JournalData, now_unix_ms};
 use crate::pager_hook::PagerLifecycleHook;
 use crate::supervisor::{ReattachedWarden, RecoveryOutcome, probe_and_reattach_with_version};
@@ -26,6 +29,7 @@ use crate::telemetry::WatermarkTracker;
 use crate::worker::gpu_reconcile::{open_host_gpu_cleanup, reconcile_gpu_jobs};
 use crate::worker::shared::resolve_exit_result;
 use crate::worker::state::{ActiveSandboxEntry, ExitOutboxKey, RequestOutcome, WorkerState};
+use rvisor_worker_switch::egress_proxy::{DEFAULT_EGRESS_PROXY_GATEWAY_IP, EgressProxyAdminClient};
 
 pub(super) struct RecoveredJournalState {
     pub(super) highest_leader_term: LeaderTerm,
@@ -49,6 +53,7 @@ pub(super) type LifecycleHooksBundle = (
     Vec<Arc<dyn JobLifecycleHook>>,
     Option<Arc<CgroupV2Hook>>,
     Option<Arc<PagerLifecycleHook>>,
+    Option<Arc<EgressSecretProxyHook>>,
 );
 
 pub(super) fn init_job_lifecycle_hooks(
@@ -85,7 +90,28 @@ pub(super) fn init_job_lifecycle_hooks(
         job_lifecycle_hooks.push(Arc::clone(&hook) as Arc<dyn JobLifecycleHook>);
         pager_hook = Some(hook);
     }
-    Ok((job_lifecycle_hooks, cgroup_hook, pager_hook))
+    let mut egress_secret_hook: Option<Arc<EgressSecretProxyHook>> = None;
+    if let Some(ref admin_sock) = config.egress_proxy_admin_socket {
+        let client = EgressProxyAdminClient::connect(admin_sock);
+        let gateway_addr = config
+            .egress_proxy_gateway_addr
+            .or_else(|| client.health().ok().map(|h| h.gateway_addr))
+            .unwrap_or_else(|| SocketAddr::new(DEFAULT_EGRESS_PROXY_GATEWAY_IP, 3128));
+        let ca_stage_root = config.journal_dir.join("egress-ca");
+        let hook = Arc::new(EgressSecretProxyHook::with_switch_admin(
+            client,
+            gateway_addr,
+            ca_stage_root,
+        ));
+        job_lifecycle_hooks.push(Arc::clone(&hook) as Arc<dyn JobLifecycleHook>);
+        egress_secret_hook = Some(hook);
+    }
+    Ok((
+        job_lifecycle_hooks,
+        cgroup_hook,
+        pager_hook,
+        egress_secret_hook,
+    ))
 }
 
 pub(super) fn recover_journal_state(

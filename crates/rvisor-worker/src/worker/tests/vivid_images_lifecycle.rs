@@ -97,9 +97,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images_lifecycle::vivid_image_m
 
     /// The job's directory, or `None` for an item the worker refused.
     pub(super) fn try_start(&mut self, item: SpawnItem) -> Option<PathBuf> {
-        let (_, journal) = self
-            .shared
-            .sandbox_paths(item.job_id, item.attempt, item.epoch);
+        let job_id = item.job_id;
+        let (_, journal) = self.shared.sandbox_paths(job_id, item.attempt, item.epoch);
         let thread = process_single_spawn_item(
             &self.shared,
             &self.writer,
@@ -110,7 +109,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images_lifecycle::vivid_image_m
         )
         .unwrap();
         assert!(
-            matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
+            matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
         );
         self.supervisors.push(thread?);
         Some(bare::job_dir(&journal))
@@ -340,14 +339,14 @@ fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
     let (image, source) = w.image(b"first");
     let cache = cached(&tmp, image);
     let a = item(1, source);
-    let ad = w.start(a);
-    w.ready(&[a]);
+    let ad = w.start(a.clone());
+    w.ready(std::slice::from_ref(&a));
     let before = cache.metadata().unwrap();
     w.store.delete(&image, None).unwrap();
     let b = item(2, source);
-    let bd = w.start(b);
-    w.ready(&[b]);
-    for (job, dir) in [(a, &ad), (b, &bd)] {
+    let bd = w.start(b.clone());
+    w.ready(std::slice::from_ref(&b));
+    for (job, dir) in [(a.clone(), &ad), (b.clone(), &bd)] {
         assert_args(&w, job, dir, cfg.initrd.as_deref(), &operator);
         let lower = dir.join("lower.erofs").metadata().unwrap();
         assert_eq!(lower.ino(), before.ino());

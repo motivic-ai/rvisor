@@ -138,6 +138,9 @@ impl Personality {
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
+                   --egress-proxy-admin-socket <path> Switch-hosted egress proxy admin Unix socket for Option B secrets\n\
+                   --egress-proxy-gateway-addr <ip:port> Sandbox-visible gateway ip:port for egress proxy (requires --egress-proxy-admin-socket)\n\
+                   --secrets-seal-key-file <path> 32-byte hex key file used to unseal SpawnItem::sealed_secrets\n\
                    --tls-cert <pem>              PEM leaf (+ intermediate) X.509-SVID certificate chain\n\
                    --tls-key <pem>               PEM PKCS#8 Ed25519 private key matching --tls-cert\n\
                    --tls-trust-bundle <pem>      PEM SPIFFE trust-anchor bundle\n\

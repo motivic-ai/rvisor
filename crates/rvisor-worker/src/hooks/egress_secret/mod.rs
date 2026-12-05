@@ -4,6 +4,7 @@
 mod ca_stage;
 mod env;
 mod hook;
+mod sealed;
 
 #[cfg(test)]
 mod tests;
@@ -14,4 +15,8 @@ pub use env::{
     EgressSecretMode, PreparedSandboxSecrets, build_guest_proxy_env, prepare_sandbox_secrets,
     validate_env_name,
 };
-pub use hook::{EgressSecretProxyHook, PreparedSandboxEgress};
+pub use hook::{EgressProxyBackend, EgressSecretProxyHook, PreparedSandboxEgress};
+pub use sealed::{
+    SealedSpawnSecretsError, bundle_to_bindings, decode_injection_scope,
+    prepare_sealed_spawn_secrets, validate_sealed_spawn_secrets,
+};

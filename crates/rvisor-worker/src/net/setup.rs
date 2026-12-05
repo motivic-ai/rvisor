@@ -480,6 +480,55 @@ impl MonotonicClock for WorkerClock {
     }
 }
 
+/// Parsed endpoints advertised on `rvisor-worker-switch`'s stdout ready line.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SwitchReadyInfo {
+    pub worker_id: Option<WorkerId>,
+    pub region_id: Option<u16>,
+    pub tunnel_addr: Option<SocketAddr>,
+    pub egress_proxy_addr: Option<SocketAddr>,
+    pub egress_proxy_admin_socket: Option<PathBuf>,
+}
+
+/// Parse a `rvisor-worker-switch ready ...` stdout line into [`SwitchReadyInfo`],
+/// extracting optional `egress_proxy=<ip:port>` and `egress_proxy_admin=<path>` tokens.
+pub fn parse_switch_ready_line(line: &str) -> Result<SwitchReadyInfo, String> {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("rvisor-worker-switch ready") else {
+        return Err("missing `rvisor-worker-switch ready` prefix".to_owned());
+    };
+    let mut info = SwitchReadyInfo::default();
+    for token in rest.split_whitespace() {
+        if let Some(v) = token.strip_prefix("worker_id=") {
+            info.worker_id = Some(
+                v.parse::<WorkerId>()
+                    .map_err(|e| format!("invalid switch ready worker_id `{v}`: {e}"))?,
+            );
+        } else if let Some(v) = token.strip_prefix("region_id=") {
+            info.region_id = Some(
+                v.parse::<u16>()
+                    .map_err(|e| format!("invalid switch ready region_id `{v}`: {e}"))?,
+            );
+        } else if let Some(v) = token.strip_prefix("tunnel=") {
+            info.tunnel_addr = Some(
+                v.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid switch ready tunnel `{v}`: {e}"))?,
+            );
+        } else if let Some(v) = token.strip_prefix("egress_proxy=") {
+            info.egress_proxy_addr = Some(
+                v.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid switch ready egress_proxy `{v}`: {e}"))?,
+            );
+        } else if let Some(v) = token.strip_prefix("egress_proxy_admin=") {
+            if v.is_empty() {
+                return Err("switch ready egress_proxy_admin path must not be empty".to_owned());
+            }
+            info.egress_proxy_admin_socket = Some(PathBuf::from(v));
+        }
+    }
+    Ok(info)
+}
+
 /// No resolver for names outside `rvisor.internal` until egress exists.
 struct NoUpstream;
 

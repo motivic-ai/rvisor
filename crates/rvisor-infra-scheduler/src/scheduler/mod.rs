@@ -234,6 +234,7 @@ pub fn build_spawn_item(
         tenant_id: req.tenant_id,
         environment_id: req.environment_id,
         mesh_ids: req.mesh_ids,
+        sealed_secrets: Vec::new(),
     })
 }
 

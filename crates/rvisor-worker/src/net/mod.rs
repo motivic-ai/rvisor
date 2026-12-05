@@ -28,7 +28,10 @@ use setup::{
     attach_uplink_if_configured, build_directories, build_egress_blocks, build_switch_config,
     build_upstream_dns, load_net_api_configs, prepare_uplink_if_configured,
 };
-pub use setup::{EgressUplinkMode, NetConfig, nic_socket_path, warden_nic_args};
+pub use setup::{
+    EgressUplinkMode, NetConfig, SwitchReadyInfo, nic_socket_path, parse_switch_ready_line,
+    warden_nic_args,
+};
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fixed local IPv4 address assigned to every sandbox's `eth0` (`rvisor-kernel-net::DEFAULT_LOCAL_IPV4`).

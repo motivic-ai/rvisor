@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_infra_svid::{SEALED_SECRETS_KEY_LEN, read_secrets_seal_key_file};
 use rvisor_protocol::PROTOCOL_VERSION;
 
 use crate::cli::WorkerConfig;
@@ -78,6 +79,19 @@ pub(super) fn run_with(
         .as_deref()
         .map(PeerKey::read)
         .transpose()?;
+    if config.egress_proxy_gateway_addr.is_some() && config.egress_proxy_admin_socket.is_none() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--egress-proxy-gateway-addr requires --egress-proxy-admin-socket",
+        ));
+    }
+    let secrets_seal_key = config
+        .secrets_seal_key_file
+        .as_deref()
+        .map(|p| {
+            read_secrets_seal_key_file(p).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+        })
+        .transpose()?;
 
     // Bind `--listen` once for the worker's lifetime so its port stays stable across
     // control-plane reconnects and `--tls-*` / `--upgrade-handover-sock` fail closed
@@ -141,6 +155,7 @@ pub(super) fn run_with(
             bound_addr,
             bind_us,
             peer_key.clone(),
+            secrets_seal_key,
             mtls_runtime.as_ref(),
             #[cfg(unix)]
             handover_endpoint.as_ref(),
@@ -198,6 +213,7 @@ fn run_session(
     bound_addr: SocketAddr,
     bind_us: u64,
     peer_key: Option<PeerKey>,
+    secrets_seal_key: Option<[u8; SEALED_SECRETS_KEY_LEN]>,
     mtls_runtime: Option<&runtime_io::WorkerMtlsRuntime>,
     #[cfg(unix)] handover_endpoint: Option<&runtime_io::UpgradeHandoverEndpoint>,
     drain_control: Arc<DrainControl>,
@@ -214,7 +230,8 @@ fn run_session(
     // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
     let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
-    let (job_lifecycle_hooks, cgroup_hook, pager_hook) = init_job_lifecycle_hooks(&mut config)?;
+    let (job_lifecycle_hooks, cgroup_hook, pager_hook, egress_secret_hook) =
+        init_job_lifecycle_hooks(&mut config)?;
     fs::create_dir_all(&config.blob_dir)?;
     let loaded = journal.load()?;
     let recovered = recover_journal_state(loaded, &config);
@@ -396,6 +413,8 @@ fn run_session(
         job_series: JobSeriesStore::new(cgroup_hook.is_some()),
         cgroup_hook,
         pager_hook,
+        egress_secret_hook,
+        secrets_seal_key,
         job_lifecycle_hooks,
         gpu_broker,
         hooks,

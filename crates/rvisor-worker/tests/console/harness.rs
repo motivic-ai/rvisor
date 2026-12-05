@@ -466,6 +466,7 @@ impl Worker {
             tenant_id: 1,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         };
         send_msg(
             &mut self.cp,

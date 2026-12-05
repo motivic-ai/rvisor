@@ -77,12 +77,15 @@ pub use gpu_broker::{
     is_broker_alive, resolve_nvidia_driver_profile,
 };
 pub use hooks::{
-    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook,
-    GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
-    JobLifecycleHook, JobSpawnContext, MAX_SPEC_ENVELOPE_REFS, PersistedGpuScrubAdapter,
-    ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial, SnapshotCommitEvent, SnapshotCommittedHook,
-    SpecValidatorHook, TlsKeyId, TlsSignError, TlsSignRateLimit, TlsSignatureScheme,
-    TlsSignerBackend, TlsSignerHook, WorkerHooks, is_image_build_spec_envelope,
+    BlobSpecValidator, DefaultGpuCleanupAdapter, EgressProxyBackend, EgressSecretBinding,
+    EgressSecretHookError, EgressSecretMode, EgressSecretProxyHook, GpuBrokerCleaner,
+    GpuCleanupHook, GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter, GpuSlotState,
+    IMAGE_BUILD_SPEC_MAGIC, JobLifecycleHook, JobSpawnContext, MAX_SPEC_ENVELOPE_REFS,
+    PersistedGpuScrubAdapter, PreparedSandboxEgress, PreparedSandboxSecrets,
+    ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial, SealedSpawnSecretsError,
+    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
+    TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
+    is_image_build_spec_envelope, prepare_sealed_spawn_secrets, validate_sealed_spawn_secrets,
     validate_tls13_server_verify_payload,
 };
 pub use image_build::{
@@ -115,7 +118,7 @@ pub use live_upgrade::{
 };
 pub use net::{
     BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyNetPrepareFault, StandbyWorkerNet,
-    WorkerNet,
+    SwitchReadyInfo, WorkerNet, parse_switch_ready_line,
 };
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};

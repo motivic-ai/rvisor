@@ -114,6 +114,9 @@ fn stop_whose_warden_ended_while_the_commit_is_published(
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
     let (mut cp_stream, listen_addr, lease_term) = accept_join(&cp_listener);

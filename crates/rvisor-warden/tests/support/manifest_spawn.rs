@@ -303,6 +303,7 @@ pub fn item(
         tenant_id: 0,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 
@@ -357,5 +358,8 @@ pub fn worker_config(
         gpu_scrub_adapter: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     }
 }

@@ -347,6 +347,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         deadline_unix_ms: now_unix_ms() + 30_000,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     let spec = FreshLaunchSpec {
         item,

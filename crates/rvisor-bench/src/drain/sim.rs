@@ -97,6 +97,7 @@ pub(super) fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, Stri
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         });
     }
 

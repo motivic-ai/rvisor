@@ -50,6 +50,7 @@ pub(super) fn sample_item(req_byte: u8, seq: u64, attempt: u32, cpu: u32, mem: u
         tenant_id: 0,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 

@@ -21,10 +21,12 @@ mod gpu_scrub_cmd_tests;
 mod gpu_scrub_tests;
 
 pub use egress_secret::{
-    CaStageDir, DEFAULT_GUEST_CA_BUNDLE_PATH, DEFAULT_NO_PROXY, EgressSecretBinding,
-    EgressSecretHookError, EgressSecretMode, EgressSecretProxyHook, PreparedSandboxEgress,
-    PreparedSandboxSecrets, build_guest_proxy_env, prepare_sandbox_secrets, remove_sandbox_ca,
-    stage_sandbox_ca, validate_env_name,
+    CaStageDir, DEFAULT_GUEST_CA_BUNDLE_PATH, DEFAULT_NO_PROXY, EgressProxyBackend,
+    EgressSecretBinding, EgressSecretHookError, EgressSecretMode, EgressSecretProxyHook,
+    PreparedSandboxEgress, PreparedSandboxSecrets, SealedSpawnSecretsError, build_guest_proxy_env,
+    bundle_to_bindings, decode_injection_scope, prepare_sandbox_secrets,
+    prepare_sealed_spawn_secrets, remove_sandbox_ca, stage_sandbox_ca, validate_env_name,
+    validate_sealed_spawn_secrets,
 };
 pub use gpu_cleanup::{
     DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport,

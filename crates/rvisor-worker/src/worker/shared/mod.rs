@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use rvisor_infra_svid::SvidRoleKind;
+use rvisor_infra_svid::{SEALED_SECRETS_KEY_LEN, SvidRoleKind};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, HashAlgorithm, JobId, JobRuntime,
     PROTOCOL_VERSION, PlacementEpoch, SpawnItem, TenantId, WorkerMessage,
@@ -25,7 +25,8 @@ use crate::drain_control::DrainControl;
 use crate::exposure::SnapshotBackend;
 use crate::gpu_broker::GpuBrokerManager;
 use crate::hooks::{
-    JobLifecycleHook, JobSpawnContext, SnapshotCommittedHook, SpecValidatorHook, WorkerHooks,
+    EgressSecretProxyHook, JobLifecycleHook, JobSpawnContext, SnapshotCommittedHook,
+    SpecValidatorHook, WorkerHooks,
 };
 use crate::job_series::{JobSeriesStore, SeriesRead};
 #[cfg(test)]
@@ -65,6 +66,8 @@ pub struct WorkerShared {
     pub(super) snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     pub(super) cgroup_hook: Option<Arc<CgroupV2Hook>>,
     pub(super) pager_hook: Option<Arc<PagerLifecycleHook>>,
+    pub(super) egress_secret_hook: Option<Arc<EgressSecretProxyHook>>,
+    pub(super) secrets_seal_key: Option<[u8; SEALED_SECRETS_KEY_LEN]>,
     pub(super) job_series: JobSeriesStore,
     pub(super) job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     pub(super) gpu_broker: Option<Arc<GpuBrokerManager>>,
@@ -150,6 +153,14 @@ impl WorkerShared {
     /// The console thread, absent when wardens inherit the worker's stdout.
     pub(crate) fn consoles(&self) -> Option<&Arc<ConsoleHub>> {
         self.consoles.as_ref()
+    }
+
+    pub(crate) fn secrets_seal_key(&self) -> Option<&[u8; SEALED_SECRETS_KEY_LEN]> {
+        self.secrets_seal_key.as_ref()
+    }
+
+    pub(crate) fn egress_secret_hook(&self) -> Option<&EgressSecretProxyHook> {
+        self.egress_secret_hook.as_deref()
     }
 
     pub(crate) fn stage_job_volume_allowlist(&self, job_id: JobId, allowlist: Vec<u64>) {

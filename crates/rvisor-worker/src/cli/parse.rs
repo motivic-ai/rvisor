@@ -146,6 +146,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     let mut upgrade_handover_sock: Option<PathBuf> = None;
     let mut drain_sock: Option<PathBuf> =
         toml_cfg.as_ref().and_then(|t| t.worker.drain_sock.clone());
+    let mut egress_proxy_admin_socket: Option<PathBuf> = None;
+    let mut egress_proxy_gateway_addr: Option<SocketAddr> = None;
+    let mut secrets_seal_key_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -477,6 +480,29 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
                 }
                 drain_sock = Some(PathBuf::from(raw));
             }
+            "--egress-proxy-admin-socket" => {
+                let raw = next_val(flag)?;
+                if raw.is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                egress_proxy_admin_socket = Some(PathBuf::from(raw));
+            }
+            "--egress-proxy-gateway-addr" => {
+                let raw = next_val(flag)?;
+                let addr = parse_validated_net_addr(
+                    flag,
+                    &raw,
+                    "need a unicast gateway IP and nonzero port",
+                )?;
+                egress_proxy_gateway_addr = Some(addr);
+            }
+            "--secrets-seal-key-file" => {
+                let raw = next_val(flag)?;
+                if raw.is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                secrets_seal_key_file = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unknown option `{other}` (run with --help)")),
         }
         i += 1;
@@ -536,6 +562,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
 
     if gpu_scrub_timeout_ms.is_some() && gpu_scrub_command.is_none() {
         return Err("--gpu-scrub-timeout-ms requires --gpu-scrub-command".into());
+    }
+    if egress_proxy_gateway_addr.is_some() && egress_proxy_admin_socket.is_none() {
+        return Err("--egress-proxy-gateway-addr requires --egress-proxy-admin-socket".into());
     }
 
     if toml_has_svid_paths && tls_trust_domain.is_none() {
@@ -611,6 +640,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         tls,
         upgrade_handover_sock,
         drain_sock,
+        egress_proxy_admin_socket,
+        egress_proxy_gateway_addr,
+        secrets_seal_key_file,
         drain_control: None,
         spec_validator: None,
         snapshot_committed_hook: None,

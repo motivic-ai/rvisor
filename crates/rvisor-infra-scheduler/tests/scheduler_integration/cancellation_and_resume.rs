@@ -47,7 +47,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
         .job_id;
 
     let item_running = match read_frame(&mut wa) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on A, got {other:?}"),
     };
 
@@ -96,7 +96,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
         .expect("create job_cancel")
         .job_id;
     let item_cancel = match read_frame(&mut wb) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on B, got {other:?}"),
     };
     assert_eq!(item_cancel.job_id, job_cancel);
@@ -129,7 +129,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
     assert_eq!(outcome2, CancelPlacementOutcome::CancelledAndRequeued);
 
     let replaced = match read_frame(&mut wa) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected re-placed SpawnBatch on A, got {other:?}"),
     };
     assert_eq!(replaced.job_id, job_cancel);
@@ -157,7 +157,7 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
         .expect("create job_expire")
         .job_id;
     let first_item = match read_frame(&mut silent_a) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on silent-a, got {other:?}"),
     };
 
@@ -207,7 +207,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         .expect("create")
         .job_id;
     let first = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(first.mode, SpawnMode::Clone);
@@ -342,7 +342,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
     let resumed = match read_frame(&mut w2) {
         WorkerMessage::SpawnBatch(b) => {
             assert_eq!(b.lease_term, w2_join.lease_term);
-            b.items[0]
+            b.items[0].clone()
         }
         other => panic!("expected resumed SpawnBatch on w2, got {other:?}"),
     };
@@ -391,7 +391,7 @@ fn refused_after_admitted_or_ready_is_ignored_no_double_placement() {
         .expect("create")
         .job_id;
     let item = match read_frame(&mut wa) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on A, got {other:?}"),
     };
 
@@ -495,7 +495,7 @@ fn concurrent_cancel_placement_calls_do_not_clobber_each_other() {
         .expect("create")
         .job_id;
     let item = match read_frame(&mut wa) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on A, got {other:?}"),
     };
 
@@ -577,7 +577,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
         .job_id;
 
     let mut current_item = match read_frame(&mut w_stream) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected initial SpawnBatch, got {other:?}"),
     };
 
@@ -654,7 +654,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
         current_item = match read_frame(&mut w_stream) {
             WorkerMessage::SpawnBatch(b) => {
                 assert_eq!(b.items.len(), 1);
-                b.items[0]
+                b.items[0].clone()
             }
             other => panic!("round {round}: expected resumed SpawnBatch, got {other:?}"),
         };

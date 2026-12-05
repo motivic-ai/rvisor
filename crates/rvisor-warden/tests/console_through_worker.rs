@@ -213,6 +213,9 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         gpu_scrub_adapter: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
@@ -278,6 +281,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                 tenant_id: 0,
                 environment_id: 0,
                 mesh_ids: [0; 4],
+                sealed_secrets: Vec::new(),
             }],
         }),
         7,

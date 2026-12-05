@@ -203,6 +203,8 @@ pub(super) fn make_test_shared(
         snapshot_committed_hook,
         cgroup_hook: None,
         pager_hook: None,
+        egress_secret_hook: None,
+        secrets_seal_key: None,
         job_series: JobSeriesStore::new(false),
         job_lifecycle_hooks: Vec::new(),
         gpu_broker: None,
@@ -279,6 +281,7 @@ pub(super) fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
         tenant_id: 7,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 

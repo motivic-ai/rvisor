@@ -596,6 +596,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         tenant_id: 0,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -657,6 +658,7 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
         tenant_id: 7,
         environment_id: 3,
         mesh_ids: [MESH_ID_BIT | 0x10, 0, 0, 0],
+        sealed_secrets: Vec::new(),
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -809,6 +811,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
         tenant_id: 0x0123_4567_89AB_CDEF,
         environment_id: 0x1122_3344,
         mesh_ids,
+        sealed_secrets: Vec::new(),
     };
     let batch = |tenant_id, environment_id, mesh_ids| {
         WorkerMessage::SpawnBatch(SpawnBatch {
@@ -820,7 +823,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
                 tenant_id,
                 environment_id,
                 mesh_ids,
-                ..item
+                ..item.clone()
             }],
         })
     };
@@ -828,8 +831,8 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
     let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
-    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes before the GPU request.
-    let tail = &v5[v5.len() - 62..v5.len() - 18];
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes before the GPU request + 4-byte sealed_secrets length.
+    let tail = &v5[v5.len() - 66..v5.len() - 22];
     assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
     assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
     for (i, m) in mesh_ids.iter().enumerate() {
@@ -869,7 +872,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             Err(WireError::InvalidField(_))
         ));
         let mut mutated = v5.clone();
-        let mesh_start = mutated.len() - 50;
+        let mesh_start = mutated.len() - 54;
         for (i, m) in bad_meshes.iter().enumerate() {
             mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
         }
@@ -944,6 +947,7 @@ fn worker_and_warden_messages_roundtrip() {
                     tenant_id: 0x0123_4567_89AB_CDEF,
                     environment_id: 5,
                     mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
+                    sealed_secrets: Vec::new(),
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -966,6 +970,7 @@ fn worker_and_warden_messages_roundtrip() {
                     tenant_id: 0,
                     environment_id: 0,
                     mesh_ids: [0; 4],
+                    sealed_secrets: Vec::new(),
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -987,6 +992,7 @@ fn worker_and_warden_messages_roundtrip() {
                     tenant_id: 9,
                     environment_id: 0,
                     mesh_ids: [0; 4],
+                    sealed_secrets: Vec::new(),
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -1008,6 +1014,7 @@ fn worker_and_warden_messages_roundtrip() {
                     tenant_id: 9,
                     environment_id: 0,
                     mesh_ids: [0; 4],
+                    sealed_secrets: Vec::new(),
                 },
             ],
         }),
@@ -3117,11 +3124,12 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
         tenant_id: 0,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     let msg = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(3),
         lease_term: LeaseTerm(4),
-        items: vec![item],
+        items: vec![item.clone()],
     });
     let frame = msg.encode_frame(77).unwrap();
     let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
@@ -3138,9 +3146,9 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
     });
     assert!(bad_msg.encode_frame(78).is_err());
 
-    // Corrupted wire bytes (last 18 bytes of the 1-item batch are gpu_count[2] + gpu_kind[16])
+    // Corrupted wire bytes (gpu_count[2] + gpu_kind[16] followed by 4-byte sealed_secrets length)
     // must fail on decode: uppercase, non-zero trailing byte, non-graphic byte, and zero count.
-    let gpu_base = frame.len() - 18;
+    let gpu_base = frame.len() - 22;
     for (rel, byte) in [(2, b'L'), (7, b'x'), (2, 0xff)] {
         let mut bad = frame.clone();
         bad[gpu_base + rel] = byte;
@@ -3149,6 +3157,66 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
     let mut bad_zero = frame;
     bad_zero[gpu_base..gpu_base + 2].fill(0);
     assert!(WorkerMessage::decode_frame(&bad_zero).is_err());
+}
+
+#[test]
+fn spawn_item_sealed_secrets_roundtrip_bounds_and_debug_redaction() {
+    use rvisor_protocol::MAX_SEALED_SECRETS_BYTES;
+
+    let secret_bytes = b"AEAD-CIPHERTEXT-DO-NOT-PRINT-12345".to_vec();
+    let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
+        request_id: [11; 16],
+        job_id: JobId::new(4, 21),
+        attempt: Attempt(2),
+        epoch: PlacementEpoch(5),
+        source: SpawnSource::ColdBoot {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xAA; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 999,
+        tenant_id: 42,
+        environment_id: 1,
+        mesh_ids: [0; 4],
+        sealed_secrets: secret_bytes.clone(),
+    };
+
+    let dbg = format!("{item:?}");
+    assert!(
+        dbg.contains(&format!("sealed_secrets_len: {}", secret_bytes.len())),
+        "expected sealed_secrets_len in Debug output: {dbg}"
+    );
+    assert!(
+        !dbg.contains("DO-NOT-PRINT"),
+        "SpawnItem Debug must never print raw sealed_secrets bytes: {dbg}"
+    );
+
+    let msg = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item.clone()],
+    });
+    let frame = msg.encode_frame(1).expect("encode sealed_secrets");
+    let (_, decoded) = WorkerMessage::decode_frame(&frame).expect("decode sealed_secrets");
+    assert_eq!(decoded, msg);
+
+    let mut oversized = item;
+    oversized.sealed_secrets = vec![0xAB; MAX_SEALED_SECRETS_BYTES + 1];
+    let bad_msg = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![oversized],
+    });
+    assert_eq!(
+        bad_msg.encode_frame(2),
+        Err(WireError::InvalidField("spawn_item.sealed_secrets"))
+    );
 }
 
 #[test]

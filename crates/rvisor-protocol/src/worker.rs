@@ -272,8 +272,13 @@ pub struct JobLimits {
     pub memory_mib: u32,
 }
 
+/// Maximum byte length of [`SpawnItem::sealed_secrets`] (64 KiB).
+pub const MAX_SEALED_SECRETS_BYTES: usize = 64 * 1024;
+
 /// Single job launch item inside a [`SpawnBatch`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+///
+/// [`std::fmt::Debug`] always redacts [`Self::sealed_secrets`] to its byte length.
+#[derive(Clone, Eq, PartialEq)]
 pub struct SpawnItem {
     /// Number of GPU slots to give this job, from its create record.
     pub gpu_count: u16,
@@ -302,6 +307,31 @@ pub struct SpawnItem {
     pub environment_id: u32,
     /// Mesh memberships (`JobCreateRequest::mesh_ids`) in canonical form.
     pub mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
+    /// Option B AEAD-sealed spawn secrets bundle bound to `(job_id, tenant_id, attempt, epoch)`.
+    /// Empty when the job carries no secrets (zero-tax path). Bounded to [`MAX_SEALED_SECRETS_BYTES`].
+    pub sealed_secrets: Vec<u8>,
+}
+
+impl core::fmt::Debug for SpawnItem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpawnItem")
+            .field("gpu_count", &self.gpu_count)
+            .field("gpu_kind", &self.gpu_kind)
+            .field("request_id", &self.request_id)
+            .field("job_id", &self.job_id)
+            .field("attempt", &self.attempt)
+            .field("epoch", &self.epoch)
+            .field("source", &self.source)
+            .field("mode", &self.mode)
+            .field("runtime", &self.runtime)
+            .field("limits", &self.limits)
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field("tenant_id", &self.tenant_id)
+            .field("environment_id", &self.environment_id)
+            .field("mesh_ids", &self.mesh_ids)
+            .field("sealed_secrets_len", &self.sealed_secrets.len())
+            .finish()
+    }
 }
 
 /// Batched spawn push from a shard leader to a worker.
@@ -1065,6 +1095,11 @@ impl WorkerMessage {
                     item.gpu_kind.validate(item.gpu_count)?;
                     put_u16(&mut payload, item.gpu_count);
                     payload.extend_from_slice(&item.gpu_kind.0);
+                    if item.sealed_secrets.len() > MAX_SEALED_SECRETS_BYTES {
+                        return Err(WireError::InvalidField("spawn_item.sealed_secrets"));
+                    }
+                    put_u32(&mut payload, item.sealed_secrets.len() as u32);
+                    payload.extend_from_slice(&item.sealed_secrets);
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -1653,6 +1688,11 @@ impl WorkerMessage {
                     let gpu_count = cur.get_u16()?;
                     let gpu_kind = crate::GpuKind(cur.get_array()?);
                     gpu_kind.validate(gpu_count)?;
+                    let sealed_len = cur.get_u32()? as usize;
+                    if sealed_len > MAX_SEALED_SECRETS_BYTES {
+                        return Err(WireError::InvalidField("spawn_item.sealed_secrets"));
+                    }
+                    let sealed_secrets = cur.get_slice(sealed_len)?.to_vec();
                     items.push(SpawnItem {
                         gpu_count,
                         gpu_kind,
@@ -1668,6 +1708,7 @@ impl WorkerMessage {
                         tenant_id,
                         environment_id,
                         mesh_ids,
+                        sealed_secrets,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {

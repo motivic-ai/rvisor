@@ -1,3 +1,4 @@
+use super::SecretStoreHandle;
 use rvisor_common::id::{ID_PREFIX_SECRET, validate_opaque_id};
 use rvisor_infra_data::SecretRecord;
 
@@ -289,4 +290,108 @@ fn in_memory_store_crud_isolation_and_limits() {
     assert!(store.delete(10, "B_KEY").expect("delete"));
     assert!(!store.delete(10, "B_KEY").expect("delete again"));
     assert!(store.get_metadata(20, "B_KEY").expect("get t20").is_some());
+}
+
+#[test]
+fn seal_secrets_for_spawn_enforces_tenant_isolation_aad_binding_and_redaction() {
+    use rvisor_infra_svid::{
+        SEALED_SCOPE_HEADERS, SEALED_SECRETS_KEY_LEN, SpawnSecretsAad, unseal_spawn_secrets,
+    };
+    use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+    let handle = SecretStoreHandle::in_memory();
+    let seal_key = [0x42u8; SEALED_SECRETS_KEY_LEN];
+    let job_id = JobId::new(2, 77);
+    let attempt = Attempt(1);
+    let epoch = PlacementEpoch(3);
+
+    // Empty secret names list takes the zero-tax path.
+    let empty = handle
+        .seal_secrets_for_spawn(&seal_key, job_id, 10, attempt, epoch, &[])
+        .expect("empty names returns empty vec");
+    assert!(empty.is_empty());
+
+    let db_secret = "postgres://admin:top-secret-db-pass@db.internal/prod";
+    let api_secret = "sk-live-secret-egress-token-998877";
+    handle
+        .create(10, &sample_env_req("DATABASE_URL", db_secret), 1_000)
+        .expect("create env secret");
+    handle
+        .create(10, &sample_egress_req("OPENAI_API_KEY", api_secret), 1_100)
+        .expect("create egress secret");
+    handle
+        .create(
+            20,
+            &sample_env_req("OTHER_TENANT_KEY", "tenant-20-private"),
+            1_200,
+        )
+        .expect("create tenant 20 secret");
+
+    // Tenant 10 cannot seal tenant 20's secret.
+    let cross_tenant_err = handle
+        .seal_secrets_for_spawn(
+            &seal_key,
+            job_id,
+            10,
+            attempt,
+            epoch,
+            &["OTHER_TENANT_KEY".to_owned()],
+        )
+        .expect_err("cross-tenant seal must fail");
+    assert!(matches!(cross_tenant_err, SecretStoreError::NotFound(_)));
+    assert!(!cross_tenant_err.to_string().contains("tenant-20-private"));
+
+    // Tenant 10 seals both DirectEnv (`env`) and ProxyInjected (`egress`) secrets.
+    let sealed = handle
+        .seal_secrets_for_spawn(
+            &seal_key,
+            job_id,
+            10,
+            attempt,
+            epoch,
+            &["DATABASE_URL".to_owned(), "OPENAI_API_KEY".to_owned()],
+        )
+        .expect("seal for tenant 10");
+    assert!(!sealed.is_empty());
+    let raw_str = String::from_utf8_lossy(&sealed);
+    assert!(!raw_str.contains(db_secret));
+    assert!(!raw_str.contains(api_secret));
+
+    // Unseal with matching AAD recovers split env_secrets and egress_secrets.
+    let good_aad = SpawnSecretsAad {
+        job_id,
+        tenant_id: 10,
+        attempt,
+        epoch,
+    };
+    let bundle = unseal_spawn_secrets(&seal_key, &good_aad, &sealed).expect("unseal");
+    assert_eq!(
+        bundle.env_secrets,
+        vec![("DATABASE_URL".to_owned(), db_secret.to_owned())]
+    );
+    assert_eq!(bundle.egress_secrets.len(), 1);
+    assert_eq!(bundle.egress_secrets[0].env_name, "OPENAI_API_KEY");
+    assert_eq!(bundle.egress_secrets[0].value, api_secret);
+    assert_eq!(
+        bundle.egress_secrets[0].allow_hosts,
+        vec!["api.openai.com", "*.anthropic.com"]
+    );
+    assert_eq!(bundle.egress_secrets[0].scope, SEALED_SCOPE_HEADERS);
+
+    // Debug representation never leaks secret values.
+    let dbg = format!("{bundle:?}");
+    assert!(!dbg.contains(db_secret));
+    assert!(!dbg.contains(api_secret));
+
+    // Wrong tenant / job / attempt / epoch AAD fails closed.
+    let wrong_tenant = SpawnSecretsAad {
+        tenant_id: 20,
+        ..good_aad
+    };
+    assert!(unseal_spawn_secrets(&seal_key, &wrong_tenant, &sealed).is_err());
+    let wrong_epoch = SpawnSecretsAad {
+        epoch: PlacementEpoch(4),
+        ..good_aad
+    };
+    assert!(unseal_spawn_secrets(&seal_key, &wrong_epoch, &sealed).is_err());
 }

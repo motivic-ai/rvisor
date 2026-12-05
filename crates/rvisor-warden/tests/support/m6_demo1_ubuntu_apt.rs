@@ -644,6 +644,7 @@ impl ControlPlane {
             tenant_id: 1,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -741,6 +742,9 @@ impl Worker {
             gpu_scrub_adapter: None,
             gpu_scrub_command: None,
             gpu_scrub_timeout_ms: 60_000,
+            egress_proxy_admin_socket: None,
+            egress_proxy_gateway_addr: None,
+            secrets_seal_key_file: None,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);

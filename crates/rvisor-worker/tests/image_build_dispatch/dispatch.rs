@@ -24,7 +24,7 @@ fn run_free_build_succeeds_with_receipt_in_shared_store() {
     let mut conn = stack.join(1, 30_000, 2_000);
 
     let item = make_image_build_item(1, spec_id);
-    let outcome = spawn_and_wait_ready(&mut conn, 1, 10, item);
+    let outcome = spawn_and_wait_ready(&mut conn, 1, 10, &item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
 
     let (corr, report) = read_exit_report(&mut conn, item.job_id);
@@ -97,7 +97,7 @@ fn missing_or_non_build_spec_exits_failed_with_zero_result() {
 
     for (seq, spec) in [(1, missing_spec_id), (2, cold_spec_id)] {
         let item = make_image_build_item(seq, spec);
-        let outcome = spawn_and_wait_ready(&mut conn, 1, 20 + seq, item);
+        let outcome = spawn_and_wait_ready(&mut conn, 1, 20 + seq, &item);
         assert!(
             matches!(outcome, ReadyOutcome::Ready { .. }),
             "seq={seq}: {outcome:?}"
@@ -126,7 +126,7 @@ fn terminate_mid_build_yields_killed_with_zero_result_and_supervisor_exits() {
     let mut conn = stack.join(1, 30_000, 2_000);
 
     let item = make_image_build_item(1, spec_id);
-    let outcome = spawn_and_wait_ready(&mut conn, 1, 30, item);
+    let outcome = spawn_and_wait_ready(&mut conn, 1, 30, &item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
 
     // Snapshots are refused for image builds while running.
@@ -224,8 +224,9 @@ fn sandbox_job_exit_report_carries_zero_result() {
         tenant_id: 1,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
-    let outcome = spawn_and_wait_ready(&mut conn, 1, 50, item);
+    let outcome = spawn_and_wait_ready(&mut conn, 1, 50, &item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
 
     let (corr, report) = read_exit_report(&mut conn, item.job_id);

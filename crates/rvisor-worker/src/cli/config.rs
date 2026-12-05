@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -142,6 +143,15 @@ pub struct WorkerConfig {
     /// Optional local admin Unix domain socket (`--drain-sock`, mode `0600`) for
     /// runtime graceful drain / uncordon commands.
     pub drain_sock: Option<PathBuf>,
+    /// Optional switch-hosted egress proxy Unix-socket admin endpoint
+    /// (`--egress-proxy-admin-socket <path>`) for Option B proxy-injected secrets.
+    pub egress_proxy_admin_socket: Option<PathBuf>,
+    /// Optional sandbox-visible gateway `ip:port` advertised in `HTTP_PROXY`/`HTTPS_PROXY`
+    /// (`--egress-proxy-gateway-addr <ip:port>`). Requires `egress_proxy_admin_socket`.
+    pub egress_proxy_gateway_addr: Option<SocketAddr>,
+    /// Optional 32-byte hex sealing key file (`--secrets-seal-key-file <path>`) used to
+    /// unseal `SpawnItem::sealed_secrets`.
+    pub secrets_seal_key_file: Option<PathBuf>,
     /// Optional shared [`DrainControl`] state handle (overrides creating a fresh
     /// controller in `worker::run`, useful for programmatic embedding and tests).
     pub drain_control: Option<Arc<DrainControl>>,
@@ -207,6 +217,9 @@ impl fmt::Debug for WorkerConfig {
             .field("tls", &self.tls)
             .field("upgrade_handover_sock", &self.upgrade_handover_sock)
             .field("drain_sock", &self.drain_sock)
+            .field("egress_proxy_admin_socket", &self.egress_proxy_admin_socket)
+            .field("egress_proxy_gateway_addr", &self.egress_proxy_gateway_addr)
+            .field("secrets_seal_key_file", &self.secrets_seal_key_file)
             .field("drain_control", &self.drain_control)
             .field(
                 "spec_validator",
@@ -271,6 +284,9 @@ impl PartialEq for WorkerConfig {
             && self.tls == other.tls
             && self.upgrade_handover_sock == other.upgrade_handover_sock
             && self.drain_sock == other.drain_sock
+            && self.egress_proxy_admin_socket == other.egress_proxy_admin_socket
+            && self.egress_proxy_gateway_addr == other.egress_proxy_gateway_addr
+            && self.secrets_seal_key_file == other.secrets_seal_key_file
             && opt_arc_ptr_eq(&self.drain_control, &other.drain_control)
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
@@ -380,6 +396,25 @@ impl WorkerConfig {
     /// Configure the local admin drain/uncordon Unix domain socket (`--drain-sock`).
     pub fn with_drain_sock(mut self, path: impl Into<PathBuf>) -> Self {
         self.drain_sock = Some(path.into());
+        self
+    }
+
+    /// Configure the switch-hosted egress proxy admin Unix socket (`--egress-proxy-admin-socket`).
+    pub fn with_egress_proxy_admin_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.egress_proxy_admin_socket = Some(path.into());
+        self
+    }
+
+    /// Configure the sandbox-visible egress proxy gateway address (`--egress-proxy-gateway-addr`).
+    pub fn with_egress_proxy_gateway_addr(mut self, addr: SocketAddr) -> Self {
+        self.egress_proxy_gateway_addr = Some(addr);
+        self
+    }
+
+    /// Configure the AEAD sealing key file for `SpawnItem::sealed_secrets`
+    /// (`--secrets-seal-key-file`).
+    pub fn with_secrets_seal_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.secrets_seal_key_file = Some(path.into());
         self
     }
 

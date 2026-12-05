@@ -34,7 +34,7 @@ fn c4_live_atomic_swap_pack_spread_on_server_and_concurrent_threads() {
     req1.request_id = [0xA1; 16];
     let j1 = shared_log.append_create(None, req1, now).unwrap().job_id;
     let item1 = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected job 1 on W1, got {other:?}"),
     };
     assert_eq!(item1.job_id, j1);
@@ -47,7 +47,7 @@ fn c4_live_atomic_swap_pack_spread_on_server_and_concurrent_threads() {
     req2.request_id = [0xA2; 16];
     let j2 = shared_log.append_create(None, req2, now).unwrap().job_id;
     let item2 = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("under pack policy, job 2 must pack onto W1, got {other:?}"),
     };
     assert_eq!(item2.job_id, j2);
@@ -64,7 +64,7 @@ fn c4_live_atomic_swap_pack_spread_on_server_and_concurrent_threads() {
     req3.request_id = [0xA3; 16];
     let j3 = shared_log.append_create(None, req3, now).unwrap().job_id;
     let item3 = match read_frame(&mut w2) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("under spread policy, job 3 must spread onto W2, got {other:?}"),
     };
     assert_eq!(item3.job_id, j3);

@@ -38,7 +38,7 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             800,
         );
@@ -115,7 +115,7 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(2),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             804,
         );
@@ -185,7 +185,7 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             810,
         );
@@ -215,7 +215,7 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(2),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             811,
         );
@@ -357,7 +357,7 @@ fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            items: vec![short_item],
+            items: vec![short_item.clone()],
         }),
         962,
     );
@@ -420,7 +420,7 @@ fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            items: vec![short_item],
+            items: vec![short_item.clone()],
         }),
         965,
     );
