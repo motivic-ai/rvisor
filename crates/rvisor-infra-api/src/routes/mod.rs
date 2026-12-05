@@ -337,6 +337,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             if action.starts_with("exec/") {
                 return crate::exec_handle::dispatch(id_str, action, req, auth, state);
             }
+            if action == "fs" || action.starts_with("fs/") {
+                return crate::sandbox_fs::dispatch_sandbox_fs(id_str, action, req, auth, state);
+            }
             if action.contains('/') {
                 return HttpResponse::error(
                     true,

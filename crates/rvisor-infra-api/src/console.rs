@@ -150,6 +150,7 @@ pub(crate) enum WorkerOperation {
     Console,
     Exec { snapshot: bool },
     ExecHandle,
+    Fs,
 }
 
 pub(crate) fn locate_worker(
@@ -184,22 +185,27 @@ pub(crate) fn locate_worker(
             crate::routes::VIVID_NO_CHECKPOINT,
         ));
     }
-    if matches!(operation, WorkerOperation::ExecHandle)
+    if matches!(operation, WorkerOperation::ExecHandle | WorkerOperation::Fs)
         && status
             .create_request
             .is_some_and(|r| r.runtime == rvisor_protocol::JobRuntime::Bare)
     {
+        let msg = if matches!(operation, WorkerOperation::Fs) {
+            "filesystem operations require a sandbox"
+        } else {
+            "exec requires a sandbox, not a bare job"
+        };
         return Err(HttpResponse::error(
             wants_json,
             400,
             "Bad Request",
             "invalid_request",
-            "exec requires a sandbox, not a bare job",
+            msg,
         ));
     }
     let placement = if matches!(
         operation,
-        WorkerOperation::Exec { .. } | WorkerOperation::ExecHandle
+        WorkerOperation::Exec { .. } | WorkerOperation::ExecHandle | WorkerOperation::Fs
     ) {
         if status.exit.is_some() {
             return Err(error(

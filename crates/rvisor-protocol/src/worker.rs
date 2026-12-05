@@ -13,6 +13,7 @@ use crate::warden_exec_handle::{
     MAX_EXEC_ERROR_LEN, WardenExecOutputSlice, WardenExecStart, WardenExecStatus,
     WardenExecStreamEvent,
 };
+use crate::warden_fs::{MAX_FS_CHUNK_BYTES, WardenFsRequest, WardenFsResponse, WardenFsWatchEvent};
 use crate::{
     FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
@@ -817,6 +818,32 @@ pub struct WorkerExecHandleResponse {
     pub result: WorkerExecHandleResult,
 }
 
+/// Direct sandbox filesystem request forwarded from the API to a worker (`#2893`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerFsRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub request: WardenFsRequest,
+    /// [`crate::peer_auth`] MAC over this request; zeros when the sender has no peer key.
+    pub auth: PeerAuth,
+}
+
+/// Outcome carried by [`WorkerFsResponse`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerFsOutcome {
+    Response(WardenFsResponse),
+    Error { code: i32, message: String },
+}
+
+/// Worker reply to [`WorkerFsRequest`] (`#2893`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerFsResponse {
+    pub job_id: JobId,
+    pub outcome: WorkerFsOutcome,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -868,6 +895,28 @@ pub enum WorkerMessage {
     ExecHandleResponse(WorkerExecHandleResponse),
     /// Live streaming event following [`WorkerExecHandleResult::Subscribed`] (`#2894`).
     ExecStreamEvent(WardenExecStreamEvent),
+    /// Direct sandbox filesystem request (`#2893`).
+    FsRequest(WorkerFsRequest),
+    /// Direct sandbox filesystem response (`#2893`).
+    FsResponse(WorkerFsResponse),
+    /// Server-to-client data chunk for an open filesystem read stream (`#2893`).
+    FsDataChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        eof: bool,
+    },
+    /// Client-to-server data chunk for an open filesystem write stream (`#2893`).
+    FsWriteChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        finish: bool,
+    },
+    /// Server-to-client notification for an active filesystem watch (`#2893`).
+    FsWatchEvent(WardenFsWatchEvent),
+    /// Client-to-server close of an active filesystem watch (`#2893`).
+    FsWatchClose {
+        watch_id: u64,
+    },
 }
 
 impl WorkerMessage {
@@ -875,6 +924,12 @@ impl WorkerMessage {
     const MSG_EXEC_RESP: u16 = 26;
     const MSG_MAINTENANCE_NOTICE_REQ: u16 = 27;
     const MSG_MAINTENANCE_NOTICE_RESP: u16 = 28;
+    const MSG_FS_REQ: u16 = 29;
+    const MSG_FS_RESP: u16 = 30;
+    const MSG_FS_DATA_CHUNK: u16 = 31;
+    const MSG_FS_WRITE_CHUNK: u16 = 32;
+    const MSG_FS_WATCH_EVENT: u16 = 33;
+    const MSG_FS_WATCH_CLOSE: u16 = 34;
     const MSG_EXEC_HANDLE_REQ: u16 = 35;
     const MSG_EXEC_HANDLE_RESP: u16 = 36;
     const MSG_EXEC_STREAM_EVENT: u16 = 37;
@@ -1325,6 +1380,66 @@ impl WorkerMessage {
             Self::ExecStreamEvent(event) => {
                 event.encode(&mut payload)?;
                 Self::MSG_EXEC_STREAM_EVENT
+            }
+            Self::FsRequest(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                m.request.encode(&mut payload)?;
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_FS_REQ
+            }
+            Self::FsResponse(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                match &m.outcome {
+                    WorkerFsOutcome::Response(resp) => {
+                        payload.push(0);
+                        resp.encode(&mut payload)?;
+                    }
+                    WorkerFsOutcome::Error { code, message } => {
+                        payload.push(1);
+                        payload.extend_from_slice(&code.to_le_bytes());
+                        put_str(&mut payload, message)?;
+                    }
+                }
+                Self::MSG_FS_RESP
+            }
+            Self::FsDataChunk {
+                stream_id,
+                data,
+                eof,
+            } => {
+                if data.len() > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_data_chunk.data"));
+                }
+                put_u64(&mut payload, *stream_id);
+                put_u32(&mut payload, data.len() as u32);
+                payload.extend_from_slice(data);
+                payload.push(u8::from(*eof));
+                Self::MSG_FS_DATA_CHUNK
+            }
+            Self::FsWriteChunk {
+                stream_id,
+                data,
+                finish,
+            } => {
+                if data.len() > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_write_chunk.data"));
+                }
+                put_u64(&mut payload, *stream_id);
+                put_u32(&mut payload, data.len() as u32);
+                payload.extend_from_slice(data);
+                payload.push(u8::from(*finish));
+                Self::MSG_FS_WRITE_CHUNK
+            }
+            Self::FsWatchEvent(event) => {
+                event.encode(&mut payload)?;
+                Self::MSG_FS_WATCH_EVENT
+            }
+            Self::FsWatchClose { watch_id } => {
+                put_u64(&mut payload, *watch_id);
+                Self::MSG_FS_WATCH_CLOSE
             }
         };
 
@@ -2014,6 +2129,63 @@ impl WorkerMessage {
             Self::MSG_EXEC_STREAM_EVENT => {
                 Self::ExecStreamEvent(WardenExecStreamEvent::decode(&mut cur)?)
             }
+            Self::MSG_FS_REQ => Self::FsRequest(WorkerFsRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                request: WardenFsRequest::decode(&mut cur)?,
+                auth: cur.get_array::<PEER_AUTH_LEN>()?,
+            }),
+            Self::MSG_FS_RESP => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let outcome = match cur.get_u8()? {
+                    0 => WorkerFsOutcome::Response(WardenFsResponse::decode(&mut cur)?),
+                    1 => WorkerFsOutcome::Error {
+                        code: i32::from_le_bytes(cur.get_array::<4>()?),
+                        message: cur.get_str("worker_fs_response.message")?,
+                    },
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "worker_fs_response.outcome",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                Self::FsResponse(WorkerFsResponse { job_id, outcome })
+            }
+            Self::MSG_FS_DATA_CHUNK => {
+                let stream_id = cur.get_u64()?;
+                let len = cur.get_u32()? as usize;
+                if len > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_data_chunk.data"));
+                }
+                let data = cur.get_slice(len)?.to_vec();
+                let eof = cur.get_bool("fs_data_chunk.eof")?;
+                Self::FsDataChunk {
+                    stream_id,
+                    data,
+                    eof,
+                }
+            }
+            Self::MSG_FS_WRITE_CHUNK => {
+                let stream_id = cur.get_u64()?;
+                let len = cur.get_u32()? as usize;
+                if len > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_write_chunk.data"));
+                }
+                let data = cur.get_slice(len)?.to_vec();
+                let finish = cur.get_bool("fs_write_chunk.finish")?;
+                Self::FsWriteChunk {
+                    stream_id,
+                    data,
+                    finish,
+                }
+            }
+            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(WardenFsWatchEvent::decode(&mut cur)?),
+            Self::MSG_FS_WATCH_CLOSE => Self::FsWatchClose {
+                watch_id: cur.get_u64()?,
+            },
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",

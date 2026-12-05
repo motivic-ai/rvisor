@@ -384,6 +384,128 @@ pub(crate) fn read_exec_stream_event(
     }
 }
 
+/// Open a direct sandbox filesystem request on the worker at `listen_addr` and return
+/// the established stream, request correlation id, and initial [`rvisor_protocol::WorkerFsOutcome`].
+pub(crate) fn open_fs_request(
+    listen_addr: &str,
+    req: rvisor_protocol::WorkerFsRequest,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: &AtomicBool,
+) -> Result<(WorkerStream, u64, rvisor_protocol::WorkerFsOutcome), WorkerRpcError> {
+    let job_id = req.job_id;
+    let (stream, corr_id, response) = call_with_read_timeout_and_corr(
+        listen_addr,
+        WorkerMessage::FsRequest(req),
+        connect_timeout,
+        read_timeout,
+        key,
+        worker_mtls,
+        Some(stop),
+    )?;
+    match response {
+        WorkerMessage::FsResponse(r) if r.job_id == job_id => Ok((stream, corr_id, r.outcome)),
+        other => Err(unexpected_reply("FsRequest", job_id, &other)),
+    }
+}
+
+/// Write a single framed [`WorkerMessage`] onto an established [`WorkerStream`].
+pub(crate) fn write_worker_message(
+    stream: &mut WorkerStream,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+    write_timeout: Duration,
+) -> Result<(), WorkerRpcError> {
+    stream.tcp_ref().set_write_timeout(Some(write_timeout))?;
+    let frame = msg
+        .encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+        .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker message: {e}")))?;
+    write_all_retry(stream, &frame).map_err(|err| {
+        if is_reset(&err) {
+            WorkerRpcError::Refused
+        } else {
+            WorkerRpcError::Io(err)
+        }
+    })
+}
+
+/// Outcome of polling for the next framed [`WorkerMessage`] on a streaming
+/// [`WorkerStream`], distinguishing a clean pre-frame idle timeout (safe to
+/// resume polling) from a mid-frame I/O timeout (which terminates the stream).
+pub(crate) enum WorkerMessagePoll {
+    Frame(FrameHeader, Box<WorkerMessage>),
+    IdleTimeout,
+    Eof,
+}
+
+/// Poll for the next framed [`WorkerMessage`] on an established [`WorkerStream`].
+///
+/// Waits up to `idle_timeout` before the first byte of a frame arrives, returning
+/// [`WorkerMessagePoll::IdleTimeout`] only when zero bytes have been consumed so
+/// callers can safely check for downstream client disconnect and continue. Once
+/// byte 0 arrives, uses a fresh `frame_timeout` deadline for the remainder of the
+/// frame so mid-frame timeouts return `Err(WorkerRpcError::Io(...))` instead of
+/// desynchronizing RVSP framing.
+pub(crate) fn poll_next_worker_message(
+    stream: &mut WorkerStream,
+    idle_timeout: Duration,
+    frame_timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<WorkerMessagePoll, WorkerRpcError> {
+    let idle_deadline = Instant::now() + idle_timeout;
+    set_slice_timeout(stream, idle_deadline, Some(stop))?;
+    let mut first = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(WorkerRpcError::Shutdown);
+        }
+        match stream.read(&mut first) {
+            Ok(0) => return Ok(WorkerMessagePoll::Eof),
+            Ok(_) => break,
+            Err(e)
+                if e.kind() == ErrorKind::UnexpectedEof
+                    && matches!(stream, WorkerStream::Mtls(_)) =>
+            {
+                return Ok(WorkerMessagePoll::Eof);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(WorkerRpcError::Shutdown);
+                }
+                if Instant::now() >= idle_deadline {
+                    return Ok(WorkerMessagePoll::IdleTimeout);
+                }
+                set_slice_timeout(stream, idle_deadline, Some(stop))?;
+            }
+            Err(e) if is_reset(&e) => return Err(WorkerRpcError::Refused),
+            Err(e) => return Err(WorkerRpcError::Io(e)),
+        }
+    }
+    let frame_deadline = Instant::now() + frame_timeout;
+    let (hdr, msg) = read_worker_frame(stream, first[0], frame_deadline, Some(stop))?;
+    Ok(WorkerMessagePoll::Frame(hdr, Box::new(msg)))
+}
+
+/// Read the next framed [`WorkerMessage`] from an established [`WorkerStream`].
+/// Returns `Ok(None)` on clean EOF.
+pub(crate) fn read_next_worker_message(
+    stream: &mut WorkerStream,
+    read_timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Option<(FrameHeader, WorkerMessage)>, WorkerRpcError> {
+    match poll_next_worker_message(stream, read_timeout, read_timeout, stop)? {
+        WorkerMessagePoll::Frame(hdr, msg) => Ok(Some((hdr, *msg))),
+        WorkerMessagePoll::Eof => Ok(None),
+        WorkerMessagePoll::IdleTimeout => Err(WorkerRpcError::Io(io::Error::new(
+            ErrorKind::TimedOut,
+            "timed out waiting for worker message",
+        ))),
+    }
+}
+
 /// One request and its correlated reply on a fresh connection, which is returned too.
 fn call(
     listen_addr: &str,
@@ -413,13 +535,34 @@ fn set_slice_timeout(
 
 fn call_with_read_timeout(
     listen_addr: &str,
-    mut msg: WorkerMessage,
+    msg: WorkerMessage,
     timeout: Duration,
     read_timeout: Duration,
     key: Option<&hmac::Key>,
     worker_mtls: Option<&ApiMtlsConnector>,
     stop: Option<&AtomicBool>,
 ) -> Result<(WorkerStream, WorkerMessage), WorkerRpcError> {
+    let (stream, _, reply) = call_with_read_timeout_and_corr(
+        listen_addr,
+        msg,
+        timeout,
+        read_timeout,
+        key,
+        worker_mtls,
+        stop,
+    )?;
+    Ok((stream, reply))
+}
+
+fn call_with_read_timeout_and_corr(
+    listen_addr: &str,
+    mut msg: WorkerMessage,
+    timeout: Duration,
+    read_timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: Option<&AtomicBool>,
+) -> Result<(WorkerStream, u64, WorkerMessage), WorkerRpcError> {
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err(WorkerRpcError::Shutdown);
     }
@@ -479,7 +622,7 @@ fn call_with_read_timeout(
             hdr.correlation_id
         )));
     }
-    Ok((stream, reply))
+    Ok((stream, correlation_id, reply))
 }
 
 fn is_reset(err: &io::Error) -> bool {

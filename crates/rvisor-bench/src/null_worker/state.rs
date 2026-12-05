@@ -430,7 +430,13 @@ impl NullWorkerState {
             | WorkerMessage::MaintenanceNoticeRequest(_)
             | WorkerMessage::MaintenanceNoticeResponse(_)
             | WorkerMessage::ExecHandleResponse(_)
-            | WorkerMessage::ExecStreamEvent(_) => {}
+            | WorkerMessage::ExecStreamEvent(_)
+            | WorkerMessage::FsRequest(_)
+            | WorkerMessage::FsResponse(_)
+            | WorkerMessage::FsDataChunk { .. }
+            | WorkerMessage::FsWriteChunk { .. }
+            | WorkerMessage::FsWatchEvent(_)
+            | WorkerMessage::FsWatchClose { .. } => {}
         }
     }
 
