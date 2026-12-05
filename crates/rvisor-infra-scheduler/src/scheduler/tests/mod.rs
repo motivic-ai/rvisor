@@ -391,6 +391,7 @@ fn execute_dispatches_rolls_back_missing_tail_results() {
             WorkerEntry {
                 worker_id,
                 identity: "w1".into(),
+                spiffe_uri: String::new(),
                 listen_addr: addr.to_string(),
                 tunnel_addr: String::new(),
                 probe,

@@ -220,6 +220,7 @@ fn register_and_place_job(
         worker_id,
         identity: format!("worker-{worker_id}"),
         tunnel_addr: worker_tunnel_addr.to_string(),
+        spiffe_uri: String::new(),
         listen_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(1),

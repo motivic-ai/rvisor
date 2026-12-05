@@ -82,6 +82,7 @@ fn every_wrapped_write_is_timed_under_its_name() {
             let worker = WorkerSummary {
                 worker_id: 7,
                 identity: String::new(),
+                spiffe_uri: String::new(),
                 listen_addr: String::new(),
                 tunnel_addr: String::new(),
                 arch: HostArch::Arm64,

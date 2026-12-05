@@ -957,6 +957,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     shared_log.register_worker(WorkerSummary {
         worker_id: 77,
         identity: "worker-77".to_owned(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,
@@ -2428,6 +2429,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     shared_log.register_worker(WorkerSummary {
         worker_id: 88,
         identity: "worker-88".to_owned(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

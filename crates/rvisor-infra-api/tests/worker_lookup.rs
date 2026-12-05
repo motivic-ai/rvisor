@@ -35,6 +35,7 @@ fn register(log: &SharedShardLog, identity: &str, listen_addr: SocketAddr) {
     log.register_worker(WorkerSummary {
         worker_id: 1,
         identity: identity.into(),
+        spiffe_uri: String::new(),
         listen_addr: listen_addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

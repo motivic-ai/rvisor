@@ -521,6 +521,7 @@ fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
         .register_worker(WorkerSummary {
             worker_id: 42,
             identity: "w-42".into(),
+            spiffe_uri: String::new(),
             listen_addr: mock_worker.addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,
@@ -856,6 +857,7 @@ fn mtls_console_attach_bidirectional_relay_does_not_deadlock() {
     shared_log.register_worker(WorkerSummary {
         worker_id: 99,
         identity: "w-console".into(),
+        spiffe_uri: String::new(),
         listen_addr: mock_worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

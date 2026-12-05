@@ -59,6 +59,7 @@ fn make_worker(worker_id: WorkerId) -> WorkerSummary {
     WorkerSummary {
         worker_id,
         identity: format!("spiffe://rvisor.local/worker/w-{worker_id:05}"),
+        spiffe_uri: String::new(),
         listen_addr: format!("10.10.{hi}.{lo}:9000"),
         tunnel_addr: format!("10.10.{hi}.{lo}:7000"),
         arch: HostArch::X86_64,

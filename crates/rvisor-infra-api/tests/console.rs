@@ -342,6 +342,7 @@ impl Stack {
         log.register_worker(WorkerSummary {
             worker_id: 42,
             identity: "worker-42".into(),
+            spiffe_uri: String::new(),
             listen_addr: worker.addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,
@@ -802,6 +803,7 @@ fn kill_on_close_does_not_terminate_a_job_that_moved() {
     stack.log.register_worker(WorkerSummary {
         worker_id: 43,
         identity: "worker-43".into(),
+        spiffe_uri: String::new(),
         listen_addr: moved_worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

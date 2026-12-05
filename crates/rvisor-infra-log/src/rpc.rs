@@ -182,6 +182,9 @@ pub struct JobSummary {
 pub struct WorkerSummary {
     pub worker_id: WorkerId,
     pub identity: String,
+    /// Verified SPIFFE URI (`spiffe://<trust_domain>/...`) extracted from the worker's
+    /// mTLS X.509-SVID at scheduler join, or empty when the worker joined without mTLS.
+    pub spiffe_uri: String,
     pub listen_addr: String,
     pub tunnel_addr: String,
     pub arch: HostArch,
@@ -347,6 +350,7 @@ pub enum ControlMessage {
         shard_id: ShardId,
         found: bool,
         job_id: JobId,
+        incarnation: u64,
         create_request: Option<JobCreateRequest>,
         placement: Option<PlacementRecord>,
         worker: Option<WorkerSummary>,
@@ -829,11 +833,16 @@ impl ControlMessage {
                 shard_id,
                 found,
                 job_id,
+                incarnation,
                 create_request,
                 placement,
                 worker,
             } => {
-                if !*found && (create_request.is_some() || placement.is_some() || worker.is_some())
+                if !*found
+                    && (*incarnation != 0
+                        || create_request.is_some()
+                        || placement.is_some()
+                        || worker.is_some())
                 {
                     return Err(WireError::InvalidField("query_job_location_reply.found"));
                 }
@@ -855,6 +864,7 @@ impl ControlMessage {
                 put_u16(&mut payload, *shard_id);
                 payload.push(u8::from(*found));
                 payload.extend_from_slice(&job_id.to_le_bytes());
+                put_u64(&mut payload, *incarnation);
                 match create_request {
                     None => payload.push(0),
                     Some(req) => {
@@ -1426,6 +1436,7 @@ impl ControlMessage {
                 let shard_id = cur.get_u16()?;
                 let found = cur.get_bool("query_job_location_reply.found")?;
                 let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                let incarnation = cur.get_u64()?;
                 let create_request = match cur.get_u8()? {
                     0 => None,
                     1 => {
@@ -1462,7 +1473,12 @@ impl ControlMessage {
                         });
                     }
                 };
-                if !found && (create_request.is_some() || placement.is_some() || worker.is_some()) {
+                if !found
+                    && (incarnation != 0
+                        || create_request.is_some()
+                        || placement.is_some()
+                        || worker.is_some())
+                {
                     return Err(WireError::InvalidField("query_job_location_reply.found"));
                 }
                 if found && create_request.is_none() {
@@ -1484,6 +1500,7 @@ impl ControlMessage {
                     shard_id,
                     found,
                     job_id,
+                    incarnation,
                     create_request,
                     placement,
                     worker,
@@ -1621,6 +1638,7 @@ pub fn read_frame_after_magic<R: Read>(
 fn encode_worker_summary(payload: &mut Vec<u8>, w: &WorkerSummary) -> Result<(), WireError> {
     put_u64(payload, w.worker_id);
     put_str(payload, &w.identity)?;
+    put_str(payload, &w.spiffe_uri)?;
     put_str(payload, &w.listen_addr)?;
     put_str(payload, &w.tunnel_addr)?;
     payload.push(w.arch as u8);
@@ -1638,6 +1656,7 @@ fn encode_worker_summary(payload: &mut Vec<u8>, w: &WorkerSummary) -> Result<(),
 fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireError> {
     let worker_id = cur.get_u64()?;
     let identity = cur.get_str("worker_summary.identity")?;
+    let spiffe_uri = cur.get_str("worker_summary.spiffe_uri")?;
     let listen_addr = cur.get_str("worker_summary.listen_addr")?;
     let tunnel_addr = cur.get_str("worker_summary.tunnel_addr")?;
     let arch = match cur.get_u8()? {
@@ -1661,6 +1680,7 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
     Ok(WorkerSummary {
         worker_id,
         identity,
+        spiffe_uri,
         listen_addr,
         tunnel_addr,
         arch,

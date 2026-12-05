@@ -614,29 +614,34 @@ impl ReplicatedLogService {
                 },
             },
             ControlMessage::QueryJobLocation { job_id } => {
-                let (shard_id, found, create_request, placement) =
-                    match self.read_shard_log(move |log| {
+                let (shard_id, found, incarnation, create_request, placement) = match self
+                    .read_shard_log(move |log| {
                         let shard_id = log.shard_id();
                         match log.job(job_id) {
-                            Some(e) => {
-                                (shard_id, true, Some(e.create_request), e.current_placement)
-                            }
-                            None => (shard_id, false, None, None),
+                            Some(e) => (
+                                shard_id,
+                                true,
+                                e.incarnation,
+                                Some(e.create_request),
+                                e.current_placement,
+                            ),
+                            None => (shard_id, false, 0, None, None),
                         }
                     }) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            return Ok(ControlMessage::Error {
-                                message: self.format_raft_error(err),
-                            });
-                        }
-                    };
+                    Ok(res) => res,
+                    Err(err) => {
+                        return Ok(ControlMessage::Error {
+                            message: self.format_raft_error(err),
+                        });
+                    }
+                };
                 let worker = placement
                     .and_then(|p| self.lock_ephemeral().workers.get(&p.worker_id).cloned());
                 ControlMessage::QueryJobLocationReply {
                     shard_id,
                     found,
                     job_id,
+                    incarnation,
                     create_request,
                     placement,
                     worker,

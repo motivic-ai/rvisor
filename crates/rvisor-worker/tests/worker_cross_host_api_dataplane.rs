@@ -179,6 +179,7 @@ impl LiveApiFixture {
         self.log.register_worker(WorkerSummary {
             worker_id,
             identity: format!("worker-{worker_id}"),
+            spiffe_uri: String::new(),
             listen_addr: String::new(),
             tunnel_addr: tunnel_addr.to_string(),
             arch: HostArch::X86_64,

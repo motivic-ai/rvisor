@@ -260,6 +260,7 @@ impl Stack {
         log.register_worker(WorkerSummary {
             worker_id: WORKER,
             identity: "worker-42".into(),
+            spiffe_uri: String::new(),
             listen_addr: worker.addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,
@@ -2400,6 +2401,7 @@ impl InterceptingStack {
         log.register_worker(WorkerSummary {
             worker_id: WORKER,
             identity: "worker-42".into(),
+            spiffe_uri: String::new(),
             listen_addr: worker.addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,
@@ -3980,6 +3982,7 @@ fn fork_and_resume_inherit_parent_net_policy() {
     log.register_worker(WorkerSummary {
         worker_id: WORKER,
         identity: "worker-42".into(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

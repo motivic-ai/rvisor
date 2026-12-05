@@ -139,6 +139,7 @@ pub(super) fn handle_worker_connection(
     mut stream: WorkerIo,
     shared: Arc<SchedulerShared>,
     handshake_deadline: Instant,
+    peer_spiffe_uri: Option<String>,
 ) {
     // 1. First frame after `b"RVSP"` MUST be `WorkerMessage::JoinRequest` within handshake deadline.
     let Ok((hdr, WorkerMessage::JoinRequest(join_req))) = read_worker_frame_after_magic_deadline(
@@ -278,6 +279,7 @@ pub(super) fn handle_worker_connection(
             let entry = WorkerEntry {
                 worker_id,
                 identity: join_req.identity,
+                spiffe_uri: peer_spiffe_uri.unwrap_or_default(),
                 listen_addr: join_req.listen_addr,
                 tunnel_addr: join_req.tunnel_addr,
                 probe: join_req.probe,

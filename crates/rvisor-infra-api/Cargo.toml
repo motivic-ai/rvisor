@@ -49,5 +49,9 @@ harness = false
 name = "idle_pause_resume"
 harness = false
 
+[[bench]]
+name = "data_grant_issuance"
+harness = false
+
 [lints]
 workspace = true

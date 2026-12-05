@@ -145,6 +145,7 @@ impl TestStack {
         log.register_worker(WorkerSummary {
             worker_id: WORKER_ID,
             identity: "worker-idle-77".into(),
+            spiffe_uri: String::new(),
             listen_addr: worker.addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,

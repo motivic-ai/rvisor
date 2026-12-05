@@ -211,6 +211,7 @@ impl AdmissionHarness {
         log.register_worker(WorkerSummary {
             worker_id: 42,
             identity: "fn-admit-worker-42".into(),
+            spiffe_uri: String::new(),
             listen_addr: worker.addr.to_string(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(7),

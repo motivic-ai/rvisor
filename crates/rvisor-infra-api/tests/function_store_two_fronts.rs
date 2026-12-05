@@ -621,6 +621,7 @@ impl AutoMockWorker {
         log.register_worker(WorkerSummary {
             worker_id: WORKER_ID,
             identity: "two-fronts-worker".into(),
+            spiffe_uri: String::new(),
             listen_addr: addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,

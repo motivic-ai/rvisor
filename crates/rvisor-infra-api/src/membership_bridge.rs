@@ -198,6 +198,7 @@ impl MembershipWorkerView {
         WorkerSummary {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
+            spiffe_uri: String::new(),
             listen_addr: self.listen_addr.clone(),
             tunnel_addr: self.tunnel_addr.clone(),
             arch: self.arch,

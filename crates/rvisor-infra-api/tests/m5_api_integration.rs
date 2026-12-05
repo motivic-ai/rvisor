@@ -324,6 +324,7 @@ fn start_three_shards(
             shared.register_worker(WorkerSummary {
                 worker_id: 77,
                 identity: "worker-77".into(),
+                spiffe_uri: String::new(),
                 listen_addr: w_addr.to_string(),
                 tunnel_addr: String::new(),
                 arch: HostArch::X86_64,

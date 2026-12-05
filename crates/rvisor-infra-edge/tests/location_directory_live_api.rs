@@ -89,6 +89,7 @@ impl Fixture {
             worker_id,
             identity: format!("worker-{worker_id}"),
             tunnel_addr: addr.map(|a| a.to_string()).unwrap_or_default(),
+            spiffe_uri: String::new(),
             listen_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(1),

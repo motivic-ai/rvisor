@@ -92,6 +92,7 @@ pub(in crate::scheduler) type RpcWaiterKey = (WorkerId, LeaseTerm, u64);
 pub(in crate::scheduler) struct WorkerEntry {
     pub(in crate::scheduler) worker_id: WorkerId,
     pub(in crate::scheduler) identity: String,
+    pub(in crate::scheduler) spiffe_uri: String,
     pub(in crate::scheduler) listen_addr: String,
     pub(in crate::scheduler) tunnel_addr: String,
     pub(in crate::scheduler) probe: HostProbe,
@@ -134,6 +135,7 @@ impl WorkerEntry {
         WorkerSummary {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
+            spiffe_uri: self.spiffe_uri.clone(),
             listen_addr: self.listen_addr.clone(),
             tunnel_addr: self.tunnel_addr.clone(),
             arch: self.probe.arch,

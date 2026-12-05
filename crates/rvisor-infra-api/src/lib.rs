@@ -24,6 +24,7 @@ mod console;
 pub mod constraints;
 pub mod cron;
 mod cursor;
+pub mod data_grants;
 pub mod directory;
 mod exec;
 mod exec_handle;
@@ -75,6 +76,10 @@ pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
     MAX_TRIGGER_NAME_LEN, PlannedCronFiring,
+};
+pub use data_grants::{
+    DEFAULT_DATA_GRANT_TTL_MS, DataGrantIssueError, DataGrantIssueParams, IssuedDataGrant,
+    MAX_DATA_GRANT_TTL_MS, mint_job_data_grant_from_location,
 };
 pub use directory::{
     AcmeHttp01Challenge, AliasBinding, BalancingPolicy, CertificateKeySource, CertificateMaterial,
@@ -362,6 +367,16 @@ pub struct ApiConfig {
     pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
     /// TTL in milliseconds for issued direct-attach tickets.
     pub attach_ticket_ttl_ms: u64,
+    /// Optional Ed25519 data grant issuer for `POST /v1/sandboxes/<id>/data-grants` and
+    /// `POST /internal/v1/sandboxes/<id>/data-grants`.
+    /// When `None`, the endpoints return `501 Not Implemented`.
+    pub data_grant_issuer: Option<Arc<rvisor_infra_svid::DataGrantIssuer>>,
+    /// Default target data service audience embedded in issued [`rvisor_protocol::DataGrant`]s
+    /// (for example `"rvisor.local/data"`).
+    pub data_grant_audience: Option<String>,
+    /// Default TTL in milliseconds for issued [`rvisor_protocol::DataGrant`]s when omitted by
+    /// the caller (bounded by [`MAX_DATA_GRANT_TTL_MS`]).
+    pub data_grant_default_ttl_ms: u64,
     /// Maximum concurrently parked `GET /v1/internal/ingress/version` long-poll waiters
     /// (default [`DEFAULT_MAX_VERSION_WAITERS`], 64).
     ///
@@ -471,6 +486,12 @@ impl fmt::Debug for ApiConfig {
                 &self.attach_ticket_issuer.as_ref().map(|_| "<configured>"),
             )
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
+            .field(
+                "data_grant_issuer",
+                &self.data_grant_issuer.as_ref().map(|_| "<configured>"),
+            )
+            .field("data_grant_audience", &self.data_grant_audience)
+            .field("data_grant_default_ttl_ms", &self.data_grant_default_ttl_ms)
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .field("tunnel_watch_interval", &self.tunnel_watch_interval)
@@ -535,6 +556,9 @@ impl ApiConfig {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            data_grant_issuer: None,
+            data_grant_audience: None,
+            data_grant_default_ttl_ms: DEFAULT_DATA_GRANT_TTL_MS,
             tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
             tunnel_watch_budget: DEFAULT_TUNNEL_WATCH_BUDGET,
             tunnel_token_key: None,
@@ -874,6 +898,28 @@ impl ApiConfig {
         self.enrollment = Some(enrollment);
         self
     }
+
+    /// Enable job-scoped [`rvisor_protocol::DataGrant`] issuance with the given
+    /// [`rvisor_infra_svid::DataGrantIssuer`].
+    pub fn with_data_grant_issuer(
+        mut self,
+        issuer: Arc<rvisor_infra_svid::DataGrantIssuer>,
+    ) -> Self {
+        self.data_grant_issuer = Some(issuer);
+        self
+    }
+
+    /// Set the default target data service audience for issued [`rvisor_protocol::DataGrant`]s.
+    pub fn with_data_grant_audience(mut self, audience: impl Into<String>) -> Self {
+        self.data_grant_audience = Some(audience.into());
+        self
+    }
+
+    /// Override the default TTL (in milliseconds) for issued [`rvisor_protocol::DataGrant`]s.
+    pub fn with_data_grant_default_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.data_grant_default_ttl_ms = ttl_ms;
+        self
+    }
 }
 
 /// Compute the effective cap on parked `GET /v1/internal/ingress/version` waiters:
@@ -1066,6 +1112,9 @@ impl ApiServer {
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
+            data_grant_issuer: config.data_grant_issuer,
+            data_grant_audience: config.data_grant_audience,
+            data_grant_default_ttl_ms: config.data_grant_default_ttl_ms,
             admission_hold: config.admission_hold,
             admission_valid_ms: config.admission_valid_ms,
             admission_sample_stale: config.admission_sample_stale,

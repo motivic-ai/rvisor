@@ -145,6 +145,7 @@ fn register_as(
     log.register_worker(WorkerSummary {
         worker_id,
         identity,
+        spiffe_uri: String::new(),
         listen_addr: listen_addr.into(),
         tunnel_addr: tunnel_addr.into(),
         arch: HostArch::X86_64,

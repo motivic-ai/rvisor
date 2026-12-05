@@ -340,6 +340,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     log.register_worker(WorkerSummary {
         worker_id: 42,
         identity: "fn-actuator-e2e-worker".into(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

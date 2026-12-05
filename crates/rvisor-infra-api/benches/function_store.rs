@@ -311,6 +311,7 @@ impl BenchMockWorker {
         log.register_worker(WorkerSummary {
             worker_id: BENCH_WORKER_ID,
             identity: "bench-fn-store-worker".into(),
+            spiffe_uri: String::new(),
             listen_addr: addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,

@@ -186,6 +186,7 @@ impl SharedShardLog {
                     shard_id: loc.shard_id,
                     found: loc.found,
                     job_id: loc.job_id,
+                    incarnation: loc.incarnation,
                     create_request: loc.create_request,
                     placement: loc.placement,
                     worker: loc.worker,

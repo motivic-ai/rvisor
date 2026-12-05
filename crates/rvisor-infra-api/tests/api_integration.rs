@@ -608,6 +608,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     shared_log.register_worker(WorkerSummary {
         worker_id: 42,
         identity: "worker-42".into(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::Arm64,
@@ -883,6 +884,7 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
     shared_log.register_worker(WorkerSummary {
         worker_id: 9,
         identity: "worker-9".into(),
+        spiffe_uri: String::new(),
         listen_addr: worker.addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,
@@ -1369,6 +1371,7 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
     shared_log.register_worker(WorkerSummary {
         worker_id: 55,
         identity: "dead-worker".into(),
+        spiffe_uri: String::new(),
         listen_addr: dead_worker_addr.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::Arm64,

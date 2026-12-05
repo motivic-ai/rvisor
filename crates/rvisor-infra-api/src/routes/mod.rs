@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use rvisor_infra_svid::AttachTicketIssuer;
+use rvisor_infra_svid::{AttachTicketIssuer, DataGrantIssuer};
 use rvisor_protocol::{JobRuntime, PreemptionOutcome};
 
 use crate::backend::LogBackend;
@@ -179,6 +179,12 @@ pub(crate) struct ApiState {
     pub(crate) attach_ticket_ttl_ms: u64,
     /// Optional edge address advertised in issued attach tickets.
     pub(crate) attach_ticket_edge_addr: Option<String>,
+    /// Optional Ed25519 data grant issuer for job-scoped `DataGrant` issuance.
+    pub(crate) data_grant_issuer: Option<std::sync::Arc<DataGrantIssuer>>,
+    /// Default target data service audience for issued `DataGrant`s.
+    pub(crate) data_grant_audience: Option<String>,
+    /// Default TTL (in ms) for issued `DataGrant`s.
+    pub(crate) data_grant_default_ttl_ms: u64,
     /// Hold duration keeping a revision's desired count at least 1 after an admission.
     pub(crate) admission_hold: Duration,
     /// Warm admission validity window (`valid_for_ms`) returned when at least one replica is ready.
@@ -378,6 +384,12 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                         return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
                     handle_attach_ticket(id_str, req, auth, state)
+                }
+                "data-grants" => {
+                    if req.method != "POST" {
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
+                    }
+                    crate::data_grants::handle_issue_data_grant(id_str, req, auth, state)
                 }
                 "snapshot" => {
                     if req.method != "POST" {
@@ -605,12 +617,20 @@ fn dispatch_internal_listener_inner(
     }
 
     if let Some(sandbox_rest) = rest.strip_prefix("sandboxes/")
-        && let Some((id_str, "resume")) = sandbox_rest.split_once('/')
+        && let Some((id_str, action)) = sandbox_rest.split_once('/')
     {
-        if req.method != "POST" {
-            return HttpResponse::method_not_allowed(true, "POST", "use POST");
+        if action == "resume" {
+            if req.method != "POST" {
+                return HttpResponse::method_not_allowed(true, "POST", "use POST");
+            }
+            return handle_resume(id_str, req, auth, state);
         }
-        return handle_resume(id_str, req, auth, state);
+        if action == "data-grants" {
+            if req.method != "POST" {
+                return HttpResponse::method_not_allowed(true, "POST", "use POST");
+            }
+            return crate::data_grants::handle_issue_data_grant(id_str, req, auth, state);
+        }
     }
 
     if rest.starts_with("functions/") && (rest.ends_with("/status") || rest.contains("/revisions/"))

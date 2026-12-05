@@ -130,6 +130,7 @@ pub struct JobLocation {
     pub shard_id: ShardId,
     pub found: bool,
     pub job_id: JobId,
+    pub incarnation: u64,
     pub create_request: Option<JobCreateRequest>,
     pub placement: Option<PlacementRecord>,
     pub worker: Option<WorkerSummary>,

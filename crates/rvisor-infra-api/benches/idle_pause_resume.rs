@@ -153,6 +153,7 @@ fn bench_router_token_resume_ready_push() {
         identity: "bench-worker".into(),
         listen_addr: "127.0.0.1:1".into(),
         tunnel_addr: String::new(),
+        spiffe_uri: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(1),
         total_cpu_millis: 8000,

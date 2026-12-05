@@ -375,6 +375,7 @@ impl Stack {
         log.register_worker(WorkerSummary {
             worker_id: 11,
             identity: "bench".into(),
+            spiffe_uri: String::new(),
             listen_addr: listen.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,

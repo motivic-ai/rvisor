@@ -51,6 +51,7 @@ fn api_stack_on(w: &Worker, log: SharedShardLog, peer_key: Option<&[u8]>) -> Api
     log.register_worker(WorkerSummary {
         worker_id: WORKER_ID,
         identity: "w".into(),
+        spiffe_uri: String::new(),
         listen_addr: w.listen.to_string(),
         tunnel_addr: String::new(),
         arch: HostArch::X86_64,

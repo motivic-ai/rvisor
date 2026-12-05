@@ -151,7 +151,8 @@ pub(super) fn handle_accepted_stream_with_mtls(
         {
             return;
         }
-        handle_worker_connection(stream, shared, handshake_deadline);
+        let peer_spiffe_uri = verified_peer.map(|peer| peer.spiffe_uri);
+        handle_worker_connection(stream, shared, handshake_deadline, peer_spiffe_uri);
     } else if magic == CONTROL_FRAME_MAGIC
         && let Some(shared_log) = shared.log.embedded()
     {

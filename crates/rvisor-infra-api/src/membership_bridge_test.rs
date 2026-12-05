@@ -499,6 +499,7 @@ fn worker_listing_routes_surface_tunnel_addr_beside_endpoint() {
     log2.register_worker(WorkerSummary {
         worker_id: 1,
         identity: "w-sum-tunnel".into(),
+        spiffe_uri: String::new(),
         listen_addr: "127.0.0.1:42001".into(),
         tunnel_addr: "[fd00::7]:45000".into(),
         arch: HostArch::X86_64,
@@ -514,6 +515,7 @@ fn worker_listing_routes_surface_tunnel_addr_beside_endpoint() {
     log2.register_worker(WorkerSummary {
         worker_id: 2,
         identity: "w-sum-none".into(),
+        spiffe_uri: String::new(),
         listen_addr: "127.0.0.1:42002".into(),
         tunnel_addr: String::new(),
         arch: HostArch::Arm64,

@@ -371,6 +371,7 @@ impl InProcessWorker {
         log.register_worker(WorkerSummary {
             worker_id: WORKER_ID,
             identity: "in-proc-test-worker".into(),
+            spiffe_uri: String::new(),
             listen_addr: addr.to_string(),
             tunnel_addr: String::new(),
             arch: HostArch::X86_64,
@@ -594,6 +595,9 @@ pub(super) fn make_test_api_state_with_backend(
         attach_ticket_issuer: None,
         attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
         attach_ticket_edge_addr: None,
+        data_grant_issuer: None,
+        data_grant_audience: None,
+        data_grant_default_ttl_ms: crate::DEFAULT_DATA_GRANT_TTL_MS,
         admission_hold: ADMISSION_HOLD,
         admission_valid_ms: ADMISSION_VALID,
         admission_sample_stale: ADMISSION_SAMPLE_STALE,

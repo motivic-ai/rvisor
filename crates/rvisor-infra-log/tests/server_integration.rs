@@ -116,6 +116,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
     let worker1 = WorkerSummary {
         worker_id: 101,
         identity: "worker-1".into(),
+        spiffe_uri: "spiffe://rvisor.test/region/us-east/worker/worker-1".into(),
         listen_addr: "127.0.0.1:45001".into(),
         tunnel_addr: "10.0.0.1:45001".into(),
         arch: HostArch::X86_64,
@@ -131,6 +132,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
     let worker2 = WorkerSummary {
         worker_id: 102,
         identity: "worker-2".into(),
+        spiffe_uri: String::new(),
         listen_addr: "127.0.0.1:45002".into(),
         tunnel_addr: String::new(),
         arch: HostArch::Arm64,
@@ -878,6 +880,7 @@ fn query_job_location_returns_shard_placement_and_single_worker() {
     let target_worker = WorkerSummary {
         worker_id: 500,
         identity: "worker-500".into(),
+        spiffe_uri: "spiffe://rvisor.test/region/us-east/worker/worker-500".into(),
         listen_addr: "10.0.1.50:9000".into(),
         tunnel_addr: "10.0.1.50:7000".into(),
         arch: HostArch::X86_64,

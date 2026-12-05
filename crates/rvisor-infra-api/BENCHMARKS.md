@@ -730,3 +730,50 @@ router_token_resume_ready_push (n=20) | p50=972us p95=1020us mean=984us
 
 - Single-job dataplane activity ingestion stays flat at **30 ns p50** across 100–5,000 tracked sandboxes; batch ingestion scales linearly at ~9 ns/sandbox (**45.2 µs p50** for 5,000 sandboxes) and `claim_due(0)` sweeps 5,000 entries in **4.57 µs p50**.
 - End-to-end scoped router-token `POST /internal/v1/sandboxes/<job_id>/resume?wait=false` through log placement + `ReadyReport` + immediate ready-push `directory_version` notification completes in **972 µs p50** (**1,020 µs p95**, **984 µs mean**), eliminating periodic poll delay on auto-resume. Not measured here: real KVM/warden snapshot restore time and arm64 Linux (covered by the integration train).
+
+---
+
+## Job-Scoped `DataGrant` Issuance (`data_grant_issuance`, Wave 3B D10: `#2116`, `#1606`, `#3119`)
+
+Committed, reproducible `--release` benchmark measuring in a single invocation:
+
+1. `DataGrant` mint + Ed25519 sign + wire encode (`mint_job_data_grant_from_location`) and `DataGrantVerifier::verify` latency across `1`, `8`, and `64` object entries.
+2. End-to-end `QueryJobLocation` + worker SPIFFE URI resolution + `DataGrant` issuance latency (local vs cross-region audience) over both direct `LogClient` RPC and HTTP/1.1 keep-alive `POST /internal/v1/sandboxes/<job_id>/data-grants` at `10` and `1,000` registered workers.
+
+### Command
+
+```sh
+cargo bench -p rvisor-infra-api --bench data_grant_issuance
+```
+
+Benchmark source: [`benches/data_grant_issuance.rs`](benches/data_grant_issuance.rs).
+
+### Run — Linux x86-64 (`bf0b6a9fb`)
+
+- **Commit:** `bf0b6a9fb` (branch `contract/w3b-d10-data-grants`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` / optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+
+#### Raw Output
+
+```text
+=== rvisor-infra-api data_grant_issuance (Wave 3B D10: #2116, #1606, #3119) ===
+crypto_wire entries= 1 bytes= 215 iters=2000  mint+sign+encode= 32024.7 ops/s (p50= 27.00 us, p99= 54.56 us, mean= 31.23 us)  |  verify= 30826.9 ops/s (p50= 34.28 us, p99= 52.63 us, mean= 32.44 us)
+crypto_wire entries= 8 bytes= 285 iters=2000  mint+sign+encode= 35487.3 ops/s (p50= 26.91 us, p99= 54.20 us, mean= 28.18 us)  |  verify= 38834.4 ops/s (p50= 25.12 us, p99= 37.67 us, mean= 25.75 us)
+crypto_wire entries=64 bytes= 845 iters=2000  mint+sign+encode= 27442.1 ops/s (p50= 36.93 us, p99= 56.30 us, mean= 36.44 us)  |  verify= 28766.9 ops/s (p50= 34.05 us, p99= 52.50 us, mean= 34.76 us)
+rpc_lookup_issue workers=  10 aud=local        entries= 8 iters= 500  =  7026.4 ops/s (p50= 139.7 us, p99= 197.6 us, mean= 142.3 us)
+rpc_lookup_issue workers=  10 aud=cross_region entries= 8 iters= 500  =  7402.5 ops/s (p50= 133.7 us, p99= 188.1 us, mean= 135.1 us)
+http_post_grant  workers=  10 aud=local        entries= 8 iters= 500  =  4064.2 req/s (p50= 242.4 us, p99= 355.8 us, mean= 246.0 us)
+http_post_grant  workers=  10 aud=cross_region entries= 8 iters= 500  =  4464.4 req/s (p50= 238.2 us, p99= 424.4 us, mean= 224.0 us)
+rpc_lookup_issue workers=1000 aud=local        entries= 8 iters= 500  =  6536.8 ops/s (p50= 149.2 us, p99= 260.2 us, mean= 153.0 us)
+rpc_lookup_issue workers=1000 aud=cross_region entries= 8 iters= 500  =  7744.4 ops/s (p50= 121.9 us, p99= 219.0 us, mean= 129.1 us)
+http_post_grant  workers=1000 aud=local        entries= 8 iters= 500  =  4134.1 req/s (p50= 231.0 us, p99= 448.2 us, mean= 241.9 us)
+http_post_grant  workers=1000 aud=cross_region entries= 8 iters= 500  =  7509.1 req/s (p50= 107.8 us, p99= 357.2 us, mean= 133.2 us)
+```
+
+### Decision
+
+Persisting the verified mTLS worker `spiffe_uri` inside `WorkerSummary` at join and minting Ed25519-signed `DataGrant` tokens directly from `QueryJobLocation` keeps issuance strictly O(1) across fleet sizes (`10` -> `1,000` workers: `139.7 us` -> `149.2 us` p50 RPC, `242.4 us` -> `231.0 us` p50 HTTP) with zero regression between local and cross-region audiences (`133.7 us` / `121.9 us` p50 RPC, `238.2 us` / `107.8 us` p50 HTTP), while crypto mint+sign+encode (`26.91 us` p50) and verify (`25.12 us` p50) for 8-entry grants stay well under `40 us`. Kept the direct `QueryJobLocation` + persisted `spiffe_uri` design with no separate worker-directory hop.
+

@@ -341,5 +341,8 @@ pub(crate) fn worker_summary_to_json(w: &WorkerSummary) -> JsonValue {
     if !w.identity.is_empty() {
         obj.insert("identity".into(), JsonValue::from(w.identity.as_str()));
     }
+    if !w.spiffe_uri.is_empty() {
+        obj.insert("spiffe_uri".into(), JsonValue::from(w.spiffe_uri.as_str()));
+    }
     JsonValue::Object(obj)
 }
