@@ -483,6 +483,148 @@
         }
       }
     },
+    "/v1/snapshots": {
+      "get": {
+        "operationId": "list_named_snapshots",
+        "summary": "List tenant-scoped named snapshots",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedSnapshotListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/snapshots/{snapshot_id}": {
+      "get": {
+        "operationId": "get_named_snapshot",
+        "summary": "Get a named snapshot",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedSnapshot" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_named_snapshot",
+        "summary": "Create or update a named snapshot",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutNamedSnapshotRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedSnapshot" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_snapshot",
+        "summary": "Delete a snapshot or named snapshot",
+        "tags": ["snapshots"],
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/snapshots/{snapshot_id}/clone": {
       "post": {
         "operationId": "clone_snapshot",
@@ -516,39 +658,6 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Sandbox" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/snapshots/{snapshot_id}": {
-      "delete": {
-        "operationId": "delete_snapshot",
-        "summary": "Delete a snapshot",
-        "tags": ["snapshots"],
-        "parameters": [
-          {
-            "name": "snapshot_id",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
               }
             }
           },
@@ -1005,6 +1114,47 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/FunctionAdmissionResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}/init-snapshot": {
+      "post": {
+        "operationId": "set_function_init_snapshot",
+        "summary": "Configure or clear a function pool init snapshot",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SetInitSnapshotRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FunctionPool" }
               }
             }
           },
@@ -2372,6 +2522,183 @@
         }
       }
     },
+    "/v1/sandboxes/{job_id}/fs/file": {
+      "get": {
+        "operationId": "fs_read_file",
+        "summary": "Read raw file bytes from a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "fs_write_file",
+        "summary": "Write raw file bytes to a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "atomic",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "create_parents",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": { "type": "string", "format": "binary" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FsOpResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs/watch": {
+      "get": {
+        "operationId": "fs_watch",
+        "summary": "Stream NDJSON filesystem watch events from a sandbox",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/x-ndjson": {
+                "schema": { "$ref": "#/components/schemas/FsWatchEvent" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{job_id}/exec/start": {
       "post": {
         "operationId": "exec_start",
@@ -2542,6 +2869,57 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ExecKillResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/exec/{exec_id}/stream": {
+      "get": {
+        "operationId": "exec_stream",
+        "summary": "Stream NDJSON output and exit events from a managed exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "stdout_offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "stderr_offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/x-ndjson": {
+                "schema": { "$ref": "#/components/schemas/ExecStreamEvent" }
               }
             }
           },
@@ -2787,6 +3165,483 @@
           }
         }
       }
+    },
+    "/v1/images": {
+      "get": {
+        "operationId": "list_named_images",
+        "summary": "List tenant-scoped named images",
+        "tags": ["images"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedImageListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/images/{name}": {
+      "get": {
+        "operationId": "get_named_image",
+        "summary": "Get a named image",
+        "tags": ["images"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedImage" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_named_image",
+        "summary": "Create or update a named image",
+        "tags": ["images"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutNamedImageRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedImage" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_named_image",
+        "summary": "Delete a named image",
+        "tags": ["images"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/server-templates": {
+      "get": {
+        "operationId": "list_server_templates",
+        "summary": "List server templates",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ServerTemplateListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_server_template",
+        "summary": "Create a server template",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpsertServerTemplateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/server-templates/{name}": {
+      "get": {
+        "operationId": "get_server_template",
+        "summary": "Get a server template",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_server_template",
+        "summary": "Create or update a server template",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpsertServerTemplateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_server_template",
+        "summary": "Delete a server template",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/server-templates/{name}/pools": {
+      "get": {
+        "operationId": "list_variant_pools",
+        "summary": "List variant pools for a server template",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPoolListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/server-templates/{name}/pools/{variant}": {
+      "get": {
+        "operationId": "get_variant_pool",
+        "summary": "Get a variant pool",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_variant_pool",
+        "summary": "Create or update a variant pool",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpsertVariantPoolRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_variant_pool",
+        "summary": "Delete a variant pool",
+        "tags": ["server-templates"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2874,6 +3729,18 @@
       "BucketMountMode": {
         "type": "string",
         "enum": ["ro", "rw"]
+      },
+      "ExecStreamKind": {
+        "type": "string",
+        "enum": ["stdout", "stderr"]
+      },
+      "ExecStreamEventType": {
+        "type": "string",
+        "enum": ["chunk", "truncated", "done"]
+      },
+      "VariantRuleKind": {
+        "type": "string",
+        "enum": ["header_exact", "header_dispatch", "path_prefix"]
       },
       "ApiErrorEnvelope": {
         "type": "object",
@@ -3150,7 +4017,10 @@
           "max_replicas": { "type": "integer", "format": "int32" },
           "concurrency": { "type": "integer", "format": "int32" },
           "queue_name": { "type": "string" },
-          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "init_snapshot": { "type": "boolean" },
+          "init_snapshot_id": { "type": "string" },
+          "base_snapshot_id": { "type": "string" }
         }
       },
       "UpdateFunctionRequest": {
@@ -3164,7 +4034,10 @@
           "max_replicas": { "type": "integer", "format": "int32" },
           "concurrency": { "type": "integer", "format": "int32" },
           "queue_name": { "type": "string" },
-          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "init_snapshot": { "type": "boolean" },
+          "init_snapshot_id": { "type": "string" },
+          "base_snapshot_id": { "type": "string" }
         }
       },
       "RollbackFunctionRequest": {
@@ -3172,6 +4045,15 @@
         "required": ["revision"],
         "properties": {
           "revision": { "type": "integer", "format": "int64" }
+        }
+      },
+      "SetInitSnapshotRequest": {
+        "type": "object",
+        "properties": {
+          "init_snapshot_id": { "type": "string" },
+          "init_snapshot": { "type": "boolean" },
+          "base_snapshot_id": { "type": "string" },
+          "expected_revision": { "type": "integer", "format": "int64" }
         }
       },
       "FunctionPool": {
@@ -3189,6 +4071,9 @@
           "concurrency": { "type": "integer", "format": "int32" },
           "queue_name": { "type": "string" },
           "active_replicas": { "type": "integer", "format": "int32" },
+          "init_snapshot": { "type": "boolean" },
+          "init_snapshot_id": { "type": "string" },
+          "base_snapshot_id": { "type": "string" },
           "created_unix_ms": { "type": "integer", "format": "int64" },
           "updated_unix_ms": { "type": "integer", "format": "int64" }
         }
@@ -3709,6 +4594,23 @@
           "signal": { "type": "integer", "format": "int32" }
         }
       },
+      "ExecStreamEvent": {
+        "type": "object",
+        "required": ["type", "exec_id"],
+        "properties": {
+          "type": { "$ref": "#/components/schemas/ExecStreamEventType" },
+          "exec_id": { "type": "string" },
+          "stream": { "$ref": "#/components/schemas/ExecStreamKind" },
+          "offset": { "type": "integer", "format": "int64" },
+          "data": { "type": "string" },
+          "dropped_until": { "type": "integer", "format": "int64" },
+          "state": { "$ref": "#/components/schemas/ExecStateKind" },
+          "exit_code": { "type": "integer", "format": "int32" },
+          "signal": { "type": "integer", "format": "int32" },
+          "error_code": { "type": "integer", "format": "int32" },
+          "error_message": { "type": "string" }
+        }
+      },
       "SecretMount": {
         "type": "object",
         "required": ["name", "mode"],
@@ -3798,6 +4700,153 @@
         "required": ["items"],
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/BillingDebitEntry" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "PutNamedImageRequest": {
+        "type": "object",
+        "properties": {
+          "image_id": { "type": "string" },
+          "image_blob": { "type": "string" },
+          "description": { "type": "string" },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "NamedImage": {
+        "type": "object",
+        "required": ["name", "image_id", "labels", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "image_id": { "type": "string" },
+          "description": { "type": "string" },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "NamedImageListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/NamedImage" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "PutNamedSnapshotRequest": {
+        "type": "object",
+        "properties": {
+          "snapshot_id": { "type": "string" },
+          "manifest_blob": { "type": "string" },
+          "source_job_id": { "type": "string" },
+          "ttl_ms": { "type": "integer", "format": "int64" },
+          "expires_unix_ms": { "type": "integer", "format": "int64" },
+          "description": { "type": "string" },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "NamedSnapshot": {
+        "type": "object",
+        "required": ["name", "snapshot_id", "labels", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "source_job_id": { "type": "string" },
+          "description": { "type": "string" },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" },
+          "expires_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "NamedSnapshotListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/NamedSnapshot" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "VariantRule": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "kind": { "$ref": "#/components/schemas/VariantRuleKind" },
+          "header_name": { "type": "string" },
+          "value": { "type": "string" },
+          "prefix": { "type": "string" },
+          "strip_prefix": { "type": "boolean" },
+          "variant": { "type": "string" }
+        }
+      },
+      "VariantPool": {
+        "type": "object",
+        "required": ["variant", "template_name", "service_id", "init_snapshot", "env", "gpu_count", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "variant": { "type": "string" },
+          "template_name": { "type": "string" },
+          "service_id": { "type": "string" },
+          "init_snapshot": { "type": "boolean" },
+          "init_snapshot_id": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "gpu_kind": { "type": "string" },
+          "gpu_count": { "type": "integer", "format": "int32" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "UpsertVariantPoolRequest": {
+        "type": "object",
+        "properties": {
+          "variant": { "type": "string" },
+          "service_id": { "type": "string" },
+          "init_snapshot": { "type": "boolean" },
+          "init_snapshot_id": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "gpu_kind": { "type": "string" },
+          "gpu_count": { "type": "integer", "format": "int32" }
+        }
+      },
+      "VariantPoolListResponse": {
+        "type": "object",
+        "required": ["template_name", "items"],
+        "properties": {
+          "template_name": { "type": "string" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/VariantPool" } }
+        }
+      },
+      "ServerTemplate": {
+        "type": "object",
+        "required": ["name", "service_id", "init_snapshot", "variant_rules", "pools", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "service_id": { "type": "string" },
+          "base_image": { "type": "string" },
+          "base_snapshot_id": { "type": "string" },
+          "init_snapshot": { "type": "boolean" },
+          "default_variant": { "type": "string" },
+          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } },
+          "pools": { "type": "array", "items": { "$ref": "#/components/schemas/VariantPool" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "UpsertServerTemplateRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "service_id": { "type": "string" },
+          "base_image": { "type": "string" },
+          "base_snapshot_id": { "type": "string" },
+          "init_snapshot": { "type": "boolean" },
+          "default_variant": { "type": "string" },
+          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } }
+        }
+      },
+      "ServerTemplateListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ServerTemplate" } },
           "next_cursor": { "type": "string" }
         }
       }
