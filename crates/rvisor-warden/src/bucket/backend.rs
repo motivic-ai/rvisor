@@ -146,8 +146,13 @@ impl BucketBackend for PagerBucketBackend {
                 Err(err) => return Err(map_pager_error(err, key, Some(pin))),
             };
 
-        self.record_size(grant_id, key, pin, resolved.total_len);
-        convert_resolved_range(resolved, offset)
+        // Do NOT overwrite `known_sizes` from `resolved.total_len`: on a versioned bucket,
+        // `ExternalCache::resolve` returns a partial `total_len` (`offset + bytes.len()`) when
+        // reading a non-latest pinned `VersionId` after an external overwrite. Exact sizes come
+        // solely from `head_object`, `put_object_fd`, and the `OutOfBounds` `head_external`
+        // fallback above.
+        let known_total = self.lookup_size(grant_id, key, pin);
+        convert_resolved_range(resolved, offset, known_total)
     }
 
     fn put_object_fd(
@@ -187,13 +192,16 @@ impl BucketBackend for PagerBucketBackend {
 pub(crate) fn convert_resolved_range(
     resolved: ResolvedRange,
     requested_offset: u64,
+    known_total_len: Option<u64>,
 ) -> Result<ResolvedBucketRange, BucketError> {
+    let total_len =
+        known_total_len.map_or(resolved.total_len, |known| known.max(resolved.total_len));
     if resolved.present_len == 0 {
         return Ok(ResolvedBucketRange {
             file: resolved.file,
             present_offset: 0,
             present_len: 0,
-            total_len: resolved.total_len,
+            total_len,
         });
     }
     let present_end = resolved
@@ -210,7 +218,7 @@ pub(crate) fn convert_resolved_range(
         file: resolved.file,
         present_offset: 0,
         present_len: present_end,
-        total_len: resolved.total_len,
+        total_len,
     })
 }
 

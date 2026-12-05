@@ -216,7 +216,7 @@ fn pin_round_trips_between_external_and_bucket() {
 }
 
 #[test]
-fn convert_resolved_range_adjusts_nonzero_sparse_offset() {
+fn convert_resolved_range_adjusts_nonzero_sparse_offset_and_preserves_known_total() {
     let file = tempfile::tempfile().expect("tempfile");
     let resolved = ResolvedRange {
         file,
@@ -224,10 +224,25 @@ fn convert_resolved_range_adjusts_nonzero_sparse_offset() {
         present_len: 262_144,
         total_len: 1_000_000,
     };
-    let converted = convert_resolved_range(resolved, 300_000).expect("convert");
+    let converted = convert_resolved_range(resolved, 300_000, None).expect("convert");
     assert_eq!(converted.present_offset, 0);
     assert_eq!(converted.present_len, 524_288);
     assert_eq!(converted.total_len, 1_000_000);
+
+    // Non-latest pinned VersionId read where ExternalCache returns a partial
+    // `total_len = offset + len` (100) while head_object previously recorded 1000:
+    // total_len must stay 1000 so multi-chunk reads never hit premature EOF.
+    let file2 = tempfile::tempfile().expect("tempfile");
+    let partial = ResolvedRange {
+        file: file2,
+        present_offset: 0,
+        present_len: 100,
+        total_len: 100,
+    };
+    let converted2 = convert_resolved_range(partial, 0, Some(1_000)).expect("convert partial");
+    assert_eq!(converted2.present_offset, 0);
+    assert_eq!(converted2.present_len, 100);
+    assert_eq!(converted2.total_len, 1_000);
 }
 
 #[test]
