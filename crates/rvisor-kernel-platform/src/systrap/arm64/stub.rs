@@ -100,6 +100,13 @@ impl Slot {
 pub(super) struct SlotRun {
     /// Which vCPU's live FP state currently resides on this slot's signal frame.
     pub(super) fp_owner: Option<VcpuId>,
+    /// `true` iff this slot's signal frame is guaranteed to hold `FpState::default()`
+    /// (all-zero `v[0..32]`, `fpcr == 0`, `fpsr == 0`). Fresh slots start zeroed in
+    /// `.Lst_arm64_spawn_child`; cleared before `CMD_RESUME`.
+    pub(super) fp_is_zero: bool,
+    /// `true` iff guest code may have run on this slot since the last warden FP sync
+    /// (`CMD_GET_FP` / `CMD_SET_FP` / fresh clean spawn).
+    pub(super) fp_dirty_from_guest: bool,
     /// Last even `run_gen` published in this slot's `SlotRo` (0, 2, 4, ...).
     pub(super) run_gen: u64,
 }
@@ -695,6 +702,8 @@ impl StubProcess {
             kicked_at: AtomicU64::new(0),
             run: Mutex::new(SlotRun {
                 fp_owner: None,
+                fp_is_zero: true,
+                fp_dirty_from_guest: false,
                 run_gen: 0,
             }),
             notif_mu: Mutex::new(()),
@@ -841,6 +850,8 @@ impl StubProcess {
             kicked_at: AtomicU64::new(0),
             run: Mutex::new(SlotRun {
                 fp_owner: None,
+                fp_is_zero: true,
+                fp_dirty_from_guest: false,
                 run_gen: 0,
             }),
             notif_mu: Mutex::new(()),

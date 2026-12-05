@@ -185,6 +185,10 @@ pub struct SeccompTrapPlatform {
     pub(super) vcpus: ShardedMap<VcpuId, VcpuState>,
     #[cfg(test)]
     pub(super) destroy_fast_count: AtomicU64,
+    #[cfg(test)]
+    pub(super) fp_get_rpc_count: AtomicU64,
+    #[cfg(test)]
+    pub(super) fp_set_rpc_count: AtomicU64,
 }
 
 impl SeccompTrapPlatform {
@@ -237,6 +241,10 @@ impl SeccompTrapPlatform {
             vcpus: ShardedMap::new(),
             #[cfg(test)]
             destroy_fast_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fp_get_rpc_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fp_set_rpc_count: AtomicU64::new(0),
         })
     }
 
@@ -404,24 +412,38 @@ impl Platform for SeccompTrapPlatform {
             return Err(PlatformError::InvalidArgument);
         };
 
-        // Pull every vCPU's live FP state out of this stub's signal frames before killing.
-        // Skip once the stub is dead/reaped; otherwise `rpc_get_fp_locked` enforces
-        // `INTERNAL_RPC_TIMEOUT_NS` so a hostile guest can never wedge teardown.
+        // Pull every vCPU's live FP state out of this stub's signal frames before killing,
+        // skipping `CMD_GET_FP` when the slot's FP state is clean (no guest execution since
+        // last sync) or the owning vCPU already has dirty/overridden FP state or left this space.
         for slot in stub.all_slots() {
             let saved = {
                 let mut run = lock_or_kill(&slot.run, &stub);
                 let owner = run.fp_owner.take();
-                let can_pull = owner.is_some()
+                let needs_pull = owner.is_some_and(|vcpu_id| {
+                    run.fp_dirty_from_guest
+                        && self.get_vcpu(vcpu_id).is_ok_and(|vcpu| {
+                            !vcpu.fp_dirty.load(Ordering::Acquire)
+                                && vcpu.live_space.load(Ordering::Acquire) == space.0
+                        })
+                });
+                let can_pull = needs_pull
                     && stub.global_state().load(Ordering::Acquire) != STATE_STUB_DEAD
                     && !stub.poll_stub_exited();
                 let fp = if can_pull {
-                    stub.rpc_get_fp_locked(slot.index, &mut run).ok()
+                    #[cfg(test)]
+                    self.fp_get_rpc_count.fetch_add(1, Ordering::Relaxed);
+                    let pulled = stub.rpc_get_fp_locked(slot.index, &mut run).ok();
+                    if let Some(ref f) = pulled {
+                        run.fp_dirty_from_guest = false;
+                        run.fp_is_zero = *f == FpState::default();
+                    }
+                    pulled
                 } else {
                     None
                 };
-                owner.zip(fp)
+                owner.map(|id| (id, fp))
             };
-            if let Some((vcpu_id, fp)) = saved
+            if let Some((vcpu_id, fp_opt)) = saved
                 && let Ok(vcpu) = self.get_vcpu(vcpu_id)
             {
                 let mut vi = vcpu
@@ -429,7 +451,9 @@ impl Platform for SeccompTrapPlatform {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if vi.live == Some((space, slot.index)) {
-                    if !vi.fp_dirty_to_stub {
+                    if let Some(fp) = fp_opt
+                        && !vi.fp_dirty_to_stub
+                    {
                         vi.fp = fp;
                     }
                     vi.live = None;
@@ -677,15 +701,27 @@ impl Platform for SeccompTrapPlatform {
                 return Err(PlatformError::Backend(Errno::EBUSY.raw()));
             }
             if run.fp_owner == Some(vcpu) {
-                let live_fp = stub.rpc_get_fp_locked(index, &mut run)?;
-                let mut vi = vcpu_state
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !vi.fp_dirty_to_stub {
-                    vi.fp = live_fp;
+                if !run.fp_dirty_from_guest {
+                    vcpu_state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .fp
+                } else {
+                    #[cfg(test)]
+                    self.fp_get_rpc_count.fetch_add(1, Ordering::Relaxed);
+                    let live_fp = stub.rpc_get_fp_locked(index, &mut run)?;
+                    run.fp_dirty_from_guest = false;
+                    run.fp_is_zero = live_fp == FpState::default();
+                    let mut vi = vcpu_state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !vi.fp_dirty_to_stub {
+                        vi.fp = live_fp;
+                    }
+                    vi.fp
                 }
-                vi.fp
             } else {
                 vcpu_state
                     .inner
@@ -878,6 +914,7 @@ impl SeccompTrapPlatform {
             return Ok(());
         };
 
+        let mut need_clear_live = false;
         let pulled_opt = {
             let mut run = slot
                 .run
@@ -887,21 +924,33 @@ impl SeccompTrapPlatform {
                 return Err(PlatformError::Backend(Errno::EBUSY.raw()));
             }
             if run.fp_owner == Some(vcpu) {
-                let pulled = other_stub.rpc_get_fp_locked(index, &mut run)?;
-                run.fp_owner = None;
-                Some(pulled)
+                need_clear_live = true;
+                if !run.fp_dirty_from_guest {
+                    run.fp_owner = None;
+                    None
+                } else {
+                    #[cfg(test)]
+                    self.fp_get_rpc_count.fetch_add(1, Ordering::Relaxed);
+                    let pulled = other_stub.rpc_get_fp_locked(index, &mut run)?;
+                    run.fp_dirty_from_guest = false;
+                    run.fp_is_zero = pulled == FpState::default();
+                    run.fp_owner = None;
+                    Some(pulled)
+                }
             } else {
                 None
             }
         };
 
-        if let Some(pulled) = pulled_opt {
+        if need_clear_live {
             let mut vi = vcpu_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if vi.live == Some((other_space, index)) {
-                if !vi.fp_dirty_to_stub {
+                if let Some(pulled) = pulled_opt
+                    && !vi.fp_dirty_to_stub
+                {
                     vi.fp = pulled;
                 }
                 vi.live = None;
@@ -973,6 +1022,10 @@ impl SeccompTrapPlatform {
         }
         stub.slot_run_gen(slot.index)
             .store(odd_gen, Ordering::Release);
+
+        // Guest execution may modify FPSIMD registers; mark the slot dirty before `CMD_RESUME`.
+        run.fp_is_zero = false;
+        run.fp_dirty_from_guest = true;
 
         let hdr = stub.slot_hdr(slot.index);
         stub.write_resume_cmd(slot.index, regs);
@@ -1153,8 +1206,17 @@ impl SeccompTrapPlatform {
         }
 
         // A slot is rebound only after its previous vCPU had `destroy_vcpu` or `reset_vcpu`, so a
-        // foreign owner's state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
-        stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
+        // foreign owner's state is discarded. Fresh slots start with zeroed `fpsimd_context` in
+        // `.Lst_arm64_spawn_child` (`run.fp_is_zero == true`), so skip `CMD_SET_FP` when the
+        // target FP state is also clean zero (`FpState::default()`).
+        let target_is_zero = fp_to_load == FpState::default();
+        if !(run.fp_is_zero && target_is_zero) {
+            #[cfg(test)]
+            self.fp_set_rpc_count.fetch_add(1, Ordering::Relaxed);
+            stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
+            run.fp_is_zero = target_is_zero;
+            run.fp_dirty_from_guest = false;
+        }
         run.fp_owner = Some(vcpu);
         let mut vi = vcpu_state
             .inner

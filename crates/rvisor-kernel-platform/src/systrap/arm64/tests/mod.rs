@@ -8,6 +8,7 @@ use rvisor_kernel_abi::errno::Errno;
 use super::platform::SeccompTrapPlatform;
 use crate::sys;
 
+mod clean_fp;
 mod handover;
 mod pool;
 mod unit;

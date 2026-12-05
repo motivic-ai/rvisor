@@ -9,18 +9,14 @@
 //! Architecture-specific implementations live beside one another (`x86_64/`
 //! and `arm64/`) while sharing [`SeccompTrapConfig`] and `common`.
 //!
-//! ## Stub pool defaults (x86-64 vs arm64)
+//! ## Stub pool defaults (x86-64 and arm64)
 //!
 //! Both architectures implement the pre-booted stub pool (`stub_pool_size`,
 //! capped at [`SeccompTrapConfig::MAX_STUB_POOL_SIZE`] and overridable via
-//! `RVISOR_SYSTRAP_STUB_POOL=N`):
-//! - On x86-64, [`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE`] is `1`
-//!   (`BENCHMARKS.md`, "x86-64 `SeccompTrapPlatform` fresh-stub pool").
-//! - On arm64, [`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE`] is `0`
-//!   (`BENCHMARKS.md`, #1756 / #1757: arm64 `fork_cost` showed wall-time
-//!   savings at a CPU-time cost that is not worth enabling unconditionally by
-//!   default; callers can opt in via [`SeccompTrapConfig::with_stub_pool_size`]
-//!   or `RVISOR_SYSTRAP_STUB_POOL=N`).
+//! `RVISOR_SYSTRAP_STUB_POOL=N`), with [`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE`]
+//! set to `1` on both x86-64 and arm64 (`BENCHMARKS.md`, #1483 / #1757).
+//! Pass `RVISOR_SYSTRAP_STUB_POOL=0` or [`SeccompTrapConfig::with_stub_pool_size`]`(0)`
+//! to disable the pool and spawn no refill thread.
 
 #[cfg(all(
     target_os = "linux",
@@ -106,14 +102,9 @@ impl SeccompTrapConfig {
     /// Maximum number of pre-booted stubs kept in the systrap stub pool.
     pub const MAX_STUB_POOL_SIZE: usize = 8;
 
-    /// Default number of pre-booted stubs kept in the systrap stub pool (`1` on x86-64,
-    /// see `BENCHMARKS.md`, "x86-64 `SeccompTrapPlatform` fresh-stub pool"; `0` on arm64).
-    #[cfg(target_arch = "x86_64")]
+    /// Default number of pre-booted stubs kept in the systrap stub pool (`1` on both
+    /// x86-64 and arm64; see `BENCHMARKS.md`, #1483 / #1757).
     pub const DEFAULT_STUB_POOL_SIZE: usize = 1;
-    /// Default number of pre-booted stubs kept in the systrap stub pool (`1` on x86-64,
-    /// see `BENCHMARKS.md`, "x86-64 `SeccompTrapPlatform` fresh-stub pool"; `0` on arm64).
-    #[cfg(not(target_arch = "x86_64"))]
-    pub const DEFAULT_STUB_POOL_SIZE: usize = 0;
 
     /// Pure-futex configuration (`spin_ns = 0`, zero busy-spinning).
     #[inline]
@@ -239,9 +230,6 @@ mod tests {
             SeccompTrapConfig::MAX_STUB_POOL_SIZE
         );
         assert!(def.stub_pool_size <= SeccompTrapConfig::MAX_STUB_POOL_SIZE);
-        #[cfg(target_arch = "x86_64")]
         assert_eq!(SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE, 1);
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE, 0);
     }
 }

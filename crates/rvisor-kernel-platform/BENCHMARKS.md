@@ -5526,7 +5526,7 @@ Back to back, no pause between cycles:
 
 ### Decision
 
-`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE` stays `0` on arm64. `RVISOR_SYSTRAP_STUB_POOL=1`, or `with_stub_pool_size(1)`, turns the pool on where wall time per `fork` is worth the CPU.
+`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE` originally stayed `0` on arm64 after #1757; **updated in Wave 3 D12e (#3119 / #1483) to `1`** (matching x86-64) to take the measured 13.6–23.2% per-`fork` wall-time win (at 24 kB PSS per idle stub) now that #1824 fixed orphan reaping. `RVISOR_SYSTRAP_STUB_POOL=0`, or `with_stub_pool_size(0)`, turns the pool off and starts no thread where CPU overhead matters more than `fork` latency.
 
 The rule was written on #1757 before the run: the default becomes 1 if target 1 buys wall time outside the spread without the CPU cost the spare-stub prototypes for #706 had (20 to 46% per `fork`); if the spread is wider than the gap, or CPU regresses like that, it stays 0.
 
