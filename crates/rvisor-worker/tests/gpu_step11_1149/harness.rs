@@ -311,7 +311,7 @@ pub(crate) fn send_worker_msg(stream: &mut TcpStream, msg: &WorkerMessage, corr:
 pub(crate) fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read hdr");
-    let hdr = FrameHeader::decode_worker(&hdr_buf).expect("decode hdr");
+    let hdr = FrameHeader::decode(&hdr_buf).expect("decode hdr");
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload).expect("read payload");
     let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)

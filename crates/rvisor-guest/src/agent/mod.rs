@@ -370,9 +370,7 @@ where
                 Msg::Hello {
                     min_protocol_version,
                     max_protocol_version,
-                } => match negotiate_protocol_version(min_protocol_version, max_protocol_version)
-                    .filter(|&v| v >= PROTOCOL_VERSION)
-                {
+                } => match negotiate_protocol_version(min_protocol_version, max_protocol_version) {
                     Some(v) => writer
                         .send(
                             v,

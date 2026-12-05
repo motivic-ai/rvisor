@@ -144,7 +144,7 @@ fn reply_to_terminate(stream: &mut TcpStream, job: JobId) -> bool {
     if stream.read_exact(&mut frame).is_err() {
         return false;
     }
-    let Ok(header) = FrameHeader::decode_worker(&frame) else {
+    let Ok(header) = FrameHeader::decode(&frame) else {
         return false;
     };
     frame.resize(frame.len() + header.payload_len as usize, 0);

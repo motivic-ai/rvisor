@@ -158,9 +158,6 @@ impl SandboxControl {
         let clamped_max = max_version.clamp(PROTOCOL_VERSION, PROTOCOL_VERSION);
         self.max_negotiable_version
             .store(clamped_max, Ordering::Release);
-        if clamped_max < 2 {
-            return false;
-        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.terminated {
             return false;
@@ -199,9 +196,7 @@ impl SandboxControl {
         if let Some(grace_ms) = guard.pending_terminate.take() {
             let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
             write_warden_frame_with_version(&mut stream, ver, &msg, 2)?;
-        } else if ver >= 2
-            && let Some(pending) = guard.pending_renew.take()
-        {
+        } else if let Some(pending) = guard.pending_renew.take() {
             let remaining_ms = pending.remaining_ms(Instant::now());
             if remaining_ms > 0 {
                 let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
@@ -308,12 +303,8 @@ impl SandboxControl {
 
     /// Forward `WardenControlMessage::RenewLease` computing remaining monotonic
     /// milliseconds from `deadline` right before writing to the warden socket.
-    /// Never emits v2 frames on v1 sessions.
     pub fn send_renew_lease_deadline(&self, deadline: Option<Instant>, fallback_ms: u64) -> bool {
         let ver = self.protocol_version();
-        if ver < 2 {
-            return false;
-        }
         let pending = PendingLeaseRenew {
             deadline,
             fallback_ms,
@@ -373,13 +364,9 @@ impl SandboxControl {
         self.pending_resize.store(packed, Ordering::Release);
     }
 
-    /// Deliver any pending console resize to the warden once the control session
-    /// has negotiated wire protocol >= [`PROTOCOL_VERSION`].
+    /// Deliver any pending console resize to the warden.
     pub fn flush_pending_resize(&self) -> bool {
         let ver = self.protocol_version();
-        if ver < PROTOCOL_VERSION {
-            return false;
-        }
         let packed = self.pending_resize.swap(0, Ordering::AcqRel);
         if packed == 0 {
             return false;
@@ -532,9 +519,6 @@ impl SandboxControl {
         timeout: Duration,
     ) -> Result<WardenSnapshotCommitted, String> {
         let ver = self.protocol_version();
-        if ver < 2 {
-            return Err("warden control session is wire v1; live snapshot needs v2".into());
-        }
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         {

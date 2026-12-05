@@ -675,7 +675,7 @@ fn read_worker_frame(
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     hdr_buf[0] = first_byte;
     read_exact_with_stop(stream, &mut hdr_buf[1..], deadline, stop)?;
-    let hdr = FrameHeader::decode_worker(&hdr_buf)
+    let hdr = FrameHeader::decode(&hdr_buf)
         .map_err(|e| WorkerRpcError::Protocol(format!("invalid worker frame header: {e}")))?;
     let payload_len = hdr.payload_len as usize;
     if payload_len > MAX_FRAME_PAYLOAD_LEN as usize {

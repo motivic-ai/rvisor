@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, SvidRoleKind};
 use rvisor_protocol::{
-    BlobId, MaintenanceNoticeResponse, MaintenanceNoticeStatus, PROTOCOL_VERSION, SnapshotParts,
-    SnapshotResponse, SnapshotStatus, TerminateResponse, TerminateStatus, WorkerMessage,
+    BlobId, MaintenanceNoticeResponse, MaintenanceNoticeStatus, SnapshotParts, SnapshotResponse,
+    SnapshotStatus, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 use crate::mtls::WorkerMtlsListener;
@@ -422,11 +422,6 @@ pub(super) fn run_connection_loop(
             }
             WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
                 if !is_inbound_peer => {}
-            WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
-                if shared.negotiated_protocol_version < PROTOCOL_VERSION =>
-            {
-                return Ok(());
-            }
             WorkerMessage::ConsoleAttachRequest(req) => {
                 let authorized = shared.inbound_peer_authorized(
                     peer,

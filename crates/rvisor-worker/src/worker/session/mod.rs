@@ -292,24 +292,6 @@ fn run_session(
 
     remove_inactive_job_dirs(journal.dir(), &worker_state);
 
-    if data_config.is_some() && negotiated_protocol_version < PROTOCOL_VERSION {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "rvisor-worker: data service isolation requires wire protocol >= \
-                 {PROTOCOL_VERSION} for per-job tenant_id \
-                 (scheduler negotiated v{negotiated_protocol_version}); refusing to start \
-                 to prevent cross-tenant --data-namespace collapse"
-            ),
-        ));
-    }
-
-    if config.net.is_some() && negotiated_protocol_version < PROTOCOL_VERSION {
-        eprintln!(
-            "rvisor-worker: protocol {negotiated_protocol_version} names no tenant per job; \
-             every sandbox on this worker shares --net-tenant's network"
-        );
-    }
     let net = joined
         .bound_net
         .zip(config.net.as_ref())
@@ -555,9 +537,8 @@ fn run_session(
         }
     }
 
-    // Spawn periodic v2 telemetry emitter & warden lease renewal fan-out worker
-    // ONLY when wire protocol >= 2 was negotiated.
-    if negotiated_protocol_version >= 2 {
+    // Spawn periodic telemetry emitter & warden lease renewal fan-out worker.
+    {
         let tel_shared = Arc::clone(&shared);
         let tel_writer = Arc::clone(&cp_writer);
         if let Ok(h) = thread::Builder::new()

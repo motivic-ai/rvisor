@@ -83,8 +83,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
     let frame_v1 = join_v1
         .encode_frame_with_version(v_no_gpu, 1)
         .expect("encode v1 JoinRequest");
-    let hdr_v1 =
-        FrameHeader::decode_worker(&frame_v1[..FrameHeader::WIRE_LEN]).expect("decode hdr v1");
+    let hdr_v1 = FrameHeader::decode(&frame_v1[..FrameHeader::WIRE_LEN]).expect("decode hdr v1");
     assert_eq!(hdr_v1.version, PROTOCOL_VERSION);
     let decoded_v1 = WorkerMessage::decode_payload(
         hdr_v1.version,
@@ -134,8 +133,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
     let frame_v4 = join_v4
         .encode_frame_with_version(v_with_gpu, 2)
         .expect("encode v4 JoinRequest");
-    let hdr_v4 =
-        FrameHeader::decode_worker(&frame_v4[..FrameHeader::WIRE_LEN]).expect("decode hdr v4");
+    let hdr_v4 = FrameHeader::decode(&frame_v4[..FrameHeader::WIRE_LEN]).expect("decode hdr v4");
     assert_eq!(hdr_v4.version, PROTOCOL_VERSION);
     let decoded_v4 = WorkerMessage::decode_payload(
         hdr_v4.version,

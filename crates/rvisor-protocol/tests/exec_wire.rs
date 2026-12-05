@@ -152,7 +152,7 @@ fn decode_rejects_truncation_at_every_byte_and_trailing_bytes() {
         .unwrap(),
     ];
     for frame in &worker_frames {
-        let hdr = FrameHeader::decode_worker(frame).unwrap();
+        let hdr = FrameHeader::decode(frame).unwrap();
         let payload = &frame[FrameHeader::WIRE_LEN..];
         for len in 0..payload.len() {
             assert!(

@@ -212,16 +212,12 @@ impl NullWorkerState {
         }
         let fenced_window = Duration::from_millis(fenced_window_ms);
         let fenced_deadline = self.lease_granted_at.checked_add(fenced_window);
-        let renew_deadline = if self.negotiated_protocol_version >= 2 {
-            if let Some(prev) = self.last_renew_sent_at {
-                let retry_step =
-                    (fenced_window / 4).clamp(Duration::from_millis(25), Duration::from_secs(2));
-                prev.checked_add(retry_step)
-            } else {
-                self.lease_granted_at.checked_add(fenced_window / 2)
-            }
+        let renew_deadline = if let Some(prev) = self.last_renew_sent_at {
+            let retry_step =
+                (fenced_window / 4).clamp(Duration::from_millis(25), Duration::from_secs(2));
+            prev.checked_add(retry_step)
         } else {
-            None
+            self.lease_granted_at.checked_add(fenced_window / 2)
         };
         min_opt_instant(fenced_deadline, renew_deadline)
     }
@@ -255,7 +251,7 @@ impl NullWorkerState {
             let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
             if fenced_window_ms == 0 || self.lease_expired(now) {
                 self.trigger_self_fence("lease_expired", now);
-            } else if self.negotiated_protocol_version >= 2 {
+            } else {
                 let fenced_window = Duration::from_millis(fenced_window_ms);
                 let renew_offset = fenced_window / 2;
                 let retry_step =

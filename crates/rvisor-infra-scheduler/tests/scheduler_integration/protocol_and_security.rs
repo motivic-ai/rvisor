@@ -499,7 +499,7 @@ fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_ver
     let frame = join
         .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 42)
         .expect("encode join");
-    let req_hdr = FrameHeader::decode_worker(&frame).expect("decode req hdr");
+    let req_hdr = FrameHeader::decode(&frame).expect("decode req hdr");
     assert_eq!(req_hdr.version, rvisor_protocol::PROTOCOL_VERSION);
     stream.write_all(&frame).expect("send join");
 
@@ -507,7 +507,7 @@ fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_ver
     stream
         .read_exact(&mut resp_hdr_buf)
         .expect("read JoinResponse header");
-    let resp_hdr = FrameHeader::decode_worker(&resp_hdr_buf).expect("decode resp hdr");
+    let resp_hdr = FrameHeader::decode(&resp_hdr_buf).expect("decode resp hdr");
     assert_eq!(resp_hdr.version, rvisor_protocol::PROTOCOL_VERSION);
     assert_eq!(resp_hdr.correlation_id, 42);
     let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + resp_hdr.payload_len as usize);
