@@ -414,9 +414,11 @@ fn mountpoints(export_root_at_exit: bool) -> &'static [&'static [u8]] {
 }
 
 /// Contents written to `/etc/resolv.conf` when a sandbox attaches a switch NIC
-/// (`--nic-socket`). Points guest resolvers at `rvisor-worker-switch`'s DNS
-/// proxy (`100.64.0.53` IPv4 / `fd00:7276:2::53` IPv6).
-pub const DEFAULT_NIC_RESOLV_CONF: &[u8] = b"nameserver 100.64.0.53\nnameserver fd00:7276:2::53\n";
+/// (`--nic-socket`). Sets `search rvisor.internal` so bare mesh aliases resolve
+/// through `rvisor-worker-switch`'s DNS proxy (`100.64.0.53` IPv4 /
+/// `fd00:7276:2::53` IPv6) with default `ndots` (#1591).
+pub const DEFAULT_NIC_RESOLV_CONF: &[u8] =
+    b"search rvisor.internal\nnameserver 100.64.0.53\nnameserver fd00:7276:2::53\n";
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
