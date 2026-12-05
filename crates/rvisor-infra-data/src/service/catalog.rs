@@ -44,7 +44,7 @@ impl DataService {
         if let Caller::Job(grant) = caller {
             grant.check_object_permission(
                 opcode,
-                entry.meta.object_id,
+                entry.grant_object_id(),
                 entry.meta.kind,
                 &entry.meta.namespace,
             )?;
@@ -941,7 +941,7 @@ impl DataService {
                 .filter(|e| self.creation_pending(e))
                 .filter(|e| match caller {
                     Caller::Job(grant) => {
-                        grant.names_object(e.meta.object_id, e.meta.kind, &e.meta.namespace)
+                        grant.names_object(e.grant_object_id(), e.meta.kind, &e.meta.namespace)
                     }
                     _ => true,
                 })
@@ -963,7 +963,11 @@ impl DataService {
                 .filter(|e| !self.creation_pending(e))
                 .ok_or_else(not_found)?;
             if let Caller::Job(grant) = caller
-                && !grant.names_object(entry.meta.object_id, entry.meta.kind, &entry.meta.namespace)
+                && !grant.names_object(
+                    entry.grant_object_id(),
+                    entry.meta.kind,
+                    &entry.meta.namespace,
+                )
             {
                 return Err(not_found());
             }
@@ -993,10 +997,11 @@ impl DataService {
                 let (may_read, grant_may_write) = match caller {
                     Caller::Job(grant) => {
                         let now_ms = self.clock.now_unix_ms();
+                        let grant_id = entry.grant_object_id();
                         let may_read = grant
                             .check_object(
                                 Opcode::FutureAwait,
-                                entry.meta.object_id,
+                                grant_id,
                                 entry.meta.kind,
                                 &entry.meta.namespace,
                                 now_ms,
@@ -1005,7 +1010,7 @@ impl DataService {
                         let may_write = grant
                             .check_object(
                                 Opcode::FutureResolve,
-                                entry.meta.object_id,
+                                grant_id,
                                 entry.meta.kind,
                                 &entry.meta.namespace,
                                 now_ms,

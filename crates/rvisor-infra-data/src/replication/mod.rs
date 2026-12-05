@@ -6,18 +6,23 @@ use std::io::Write;
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
+use rvisor_protocol::JobId;
 
+use crate::auth::ForwardedGrant;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterDeltaSlot, DictDeltaEntry, FLAG_GRANT, FrameHeader,
-    MAX_DATA_FRAME_LEN, Opcode, decode_error_payload, read_raw_frame, write_frame,
+    GRANT_HANDLE_LEN, MAX_DATA_FRAME_LEN, Opcode, decode_error_payload, read_raw_frame,
+    write_frame,
 };
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
+use crate::server::MAX_GRANTS_PER_CONNECTION;
 use crate::tls::{
     BufferedConn, complete_client_handshake, default_tls_server_name, shutdown_client_tls,
 };
@@ -245,6 +250,10 @@ struct PersistentRpcConn {
     io: Option<BufferedConn<PeerTransport>>,
     next_stream_id: u64,
     read_buf: Vec<u8>,
+    /// Connection-local grant handles established via `Opcode::GrantPresentForwarded`, keyed by
+    /// `JobId`. Cleared unconditionally on disconnect so stale handles are never sent on a new
+    /// connection.
+    forwarded_grants: HashMap<JobId, (Arc<ForwardedGrant>, u32)>,
     /// Whether the last call ended in a complete frame from the peer.
     answered: bool,
 }
@@ -262,6 +271,7 @@ impl PersistentRpcConn {
             io: None,
             next_stream_id: 1,
             read_buf: Vec::with_capacity(64 * 1024),
+            forwarded_grants: HashMap::new(),
             answered: false,
         }
     }
@@ -271,6 +281,7 @@ impl PersistentRpcConn {
     }
 
     fn disconnect(&mut self) {
+        self.forwarded_grants.clear();
         if let Some(mut io) = self.io.take() {
             io.get_mut().shutdown_tls();
         }
@@ -390,6 +401,220 @@ impl PersistentRpcConn {
             }
         }
         Err(last_err.unwrap_or_else(|| DataError::Io("peer RPC failed".into())))
+    }
+
+    /// Present `grant` to the peer via `Opcode::GrantPresentForwarded` on this connection.
+    ///
+    /// Idempotent: if a pooled idle connection had closed before receiving a reply, reconnects
+    /// once and retries `GrantPresentForwarded`. Peer errors (`Unauthorized`, `FencingTokenStale`,
+    /// `NotLeader`, etc.) propagate immediately without caching.
+    fn present_forwarded_grant(&mut self, grant: &Arc<ForwardedGrant>) -> Result<u32, DataError> {
+        let mut w = BinWriter::with_capacity(8 + grant.holder.len() + grant.raw_bytes.len());
+        w.write_str(&grant.holder);
+        w.write_bytes(&grant.raw_bytes);
+        let payload = w.as_slice();
+        if payload.len() > MAX_DATA_FRAME_LEN as usize {
+            return Err(DataError::InvalidFrame(format!(
+                "outgoing GrantPresentForwarded payload {} exceeds max {MAX_DATA_FRAME_LEN}",
+                payload.len()
+            )));
+        }
+
+        let mut last_err = None;
+        for attempt in 0..2 {
+            if let Err(e) = self.ensure_connected() {
+                last_err = Some(match e {
+                    DataError::Timeout(msg) => DataError::Io(msg),
+                    e => e,
+                });
+                self.disconnect();
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+            self.set_read_timeout(PEER_IO_TIMEOUT);
+            let sid = self.next_stream_id;
+            self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+            let req_hdr =
+                FrameHeader::request(Opcode::GrantPresentForwarded, 0, sid, payload.len() as u32);
+
+            let io = self.io.as_mut().unwrap();
+            let exchange = (|| -> Result<Result<u32, DataError>, DataError> {
+                write_frame(io, &req_hdr, payload)?;
+                io.flush()?;
+                let Some(raw) = read_raw_frame(io, &mut self.read_buf)? else {
+                    return Err(DataError::Io("peer closed connection".into()));
+                };
+                let hdr = raw.validate(true)?;
+                Ok(match hdr.status {
+                    StatusCode::Ok => {
+                        let mut r = BinReader::new(&self.read_buf);
+                        let handle = r.read_u32()?;
+                        r.finish()?;
+                        Ok(handle)
+                    }
+                    StatusCode::Timeout => Err(DataError::Timeout(
+                        match decode_error_payload(hdr.status, &self.read_buf) {
+                            DataError::Timeout(msg) => msg,
+                            undecodable => undecodable.to_string(),
+                        },
+                    )),
+                    status => Err(decode_error_payload(status, &self.read_buf)),
+                })
+            })();
+
+            self.answered = exchange.is_ok();
+            match exchange {
+                Ok(Ok(handle)) => {
+                    self.forwarded_grants
+                        .insert(grant.job_id, (Arc::clone(grant), handle));
+                    return Ok(handle);
+                }
+                Ok(Err(peer_err)) => {
+                    if matches!(
+                        peer_err,
+                        DataError::InvalidFrame(_) | DataError::Draining(_)
+                    ) {
+                        self.disconnect();
+                    }
+                    return Err(peer_err);
+                }
+                Err(err) => {
+                    self.disconnect();
+                    let err = match err {
+                        DataError::Io(_) => err,
+                        other => DataError::Io(other.to_string()),
+                    };
+                    if attempt == 1 {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DataError::Io("GrantPresentForwarded RPC failed".into())))
+    }
+
+    /// Forward an object operation under `grant`, presenting it via `Opcode::GrantPresentForwarded`
+    /// on cache miss (or always when `!use_cache`) and attaching `FLAG_GRANT` plus the 4-byte
+    /// connection-local handle to the forwarded op frame.
+    fn call_granted_with_timeout(
+        &mut self,
+        opcode: Opcode,
+        flags: u16,
+        payload: &[u8],
+        read_timeout: Duration,
+        grant: &Arc<ForwardedGrant>,
+        use_cache: bool,
+    ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        self.answered = false;
+        let Some(total_len) = payload.len().checked_add(GRANT_HANDLE_LEN) else {
+            return Err(DataError::InvalidFrame(
+                "outgoing granted payload length overflow".into(),
+            ));
+        };
+        if total_len > MAX_DATA_FRAME_LEN as usize {
+            return Err(DataError::InvalidFrame(format!(
+                "outgoing granted payload {total_len} exceeds max {MAX_DATA_FRAME_LEN}"
+            )));
+        }
+        let retryable = is_retryable_opcode(opcode);
+        let mut last_err = None;
+        for attempt in 0..2 {
+            if self.io.is_some()
+                && !self.forwarded_grants.contains_key(&grant.job_id)
+                && self.forwarded_grants.len() >= MAX_GRANTS_PER_CONNECTION
+            {
+                self.disconnect();
+            }
+            if let Err(e) = self.ensure_connected() {
+                last_err = Some(match e {
+                    DataError::Timeout(msg) => DataError::Io(msg),
+                    e => e,
+                });
+                self.disconnect();
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+            let cached_handle = if use_cache {
+                self.forwarded_grants
+                    .get(&grant.job_id)
+                    .filter(|(cached, _)| {
+                        cached.raw_bytes == grant.raw_bytes && cached.holder == grant.holder
+                    })
+                    .map(|&(_, handle)| handle)
+            } else {
+                None
+            };
+            let handle = match cached_handle {
+                Some(h) => h,
+                None => self.present_forwarded_grant(grant)?,
+            };
+
+            self.set_read_timeout(read_timeout);
+            let sid = self.next_stream_id;
+            self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+            let req_hdr = FrameHeader::request(opcode, flags | FLAG_GRANT, sid, total_len as u32);
+
+            let io = self.io.as_mut().unwrap();
+            let exchange = (|| -> Result<Result<(FrameHeader, Vec<u8>), DataError>, DataError> {
+                io.write_all(&req_hdr.encode())?;
+                if !payload.is_empty() {
+                    io.write_all(payload)?;
+                }
+                io.write_all(&handle.to_le_bytes())?;
+                io.flush()?;
+                let Some(raw) = read_raw_frame(io, &mut self.read_buf)? else {
+                    return Err(DataError::Io("peer closed connection".into()));
+                };
+                let hdr = raw.validate(true)?;
+                Ok(match hdr.status {
+                    StatusCode::Ok => Ok((hdr, self.read_buf.clone())),
+                    StatusCode::Timeout => Err(DataError::Timeout(
+                        match decode_error_payload(hdr.status, &self.read_buf) {
+                            DataError::Timeout(msg) => msg,
+                            undecodable => undecodable.to_string(),
+                        },
+                    )),
+                    status => Err(decode_error_payload(status, &self.read_buf)),
+                })
+            })();
+
+            self.answered = exchange.is_ok();
+            match exchange {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(peer_err)) => {
+                    if matches!(
+                        peer_err,
+                        DataError::InvalidFrame(_) | DataError::Draining(_)
+                    ) {
+                        self.disconnect();
+                    }
+                    return Err(peer_err);
+                }
+                Err(err) => {
+                    self.disconnect();
+                    if !retryable {
+                        return Err(DataError::Timeout(format!(
+                            "peer {} failed after the request was sent: {err}",
+                            self.addr
+                        )));
+                    }
+                    let err = match err {
+                        DataError::Io(_) => err,
+                        other => DataError::Io(other.to_string()),
+                    };
+                    if attempt == 1 {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DataError::Io("peer granted RPC failed".into())))
     }
 }
 
@@ -554,6 +779,7 @@ impl RegionConnPool {
 /// synchronization and `Global` home-leader forwarding without head-of-line blocking.
 pub struct RemoteRegionPool {
     regions: HashMap<String, Arc<RegionConnPool>>,
+    cache_forwarded_grants: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteRegionPool {
@@ -597,7 +823,18 @@ impl RemoteRegionPool {
                 )),
             );
         }
-        Self { regions }
+        Self {
+            regions,
+            cache_forwarded_grants: AtomicBool::new(true),
+        }
+    }
+
+    /// Enable or disable per-connection caching of `Opcode::GrantPresentForwarded` handles.
+    /// Enabled by default; disabling forces a fresh `GrantPresentForwarded` before every
+    /// forwarded granted operation (used by benchmarks comparing cached vs uncached forwarding).
+    pub fn set_forwarded_grant_cache(&self, enabled: bool) {
+        self.cache_forwarded_grants
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -657,18 +894,14 @@ impl RemoteRegionPool {
         }
     }
 
-    /// Forward an arbitrary `RVDT` request frame to `region_name` using a pooled connection and
-    /// per-call timeout derived from `wait_ms` (`max(5s, wait_ms + 5s)`).
-    ///
-    /// Fails fast without attempting to connect if `region_name` is currently in
-    /// [`RegionHealth::Blackout`].
-    pub fn forward_raw(
+    fn forward_with_pool<F>(
         &self,
         region_name: &str,
-        opcode: Opcode,
-        flags: u16,
-        payload: &[u8],
-    ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        f: F,
+    ) -> Result<(FrameHeader, Vec<u8>), DataError>
+    where
+        F: FnOnce(&mut PersistentRpcConn) -> Result<(FrameHeader, Vec<u8>), DataError>,
+    {
         let pool = self.regions.get(region_name).ok_or_else(|| {
             DataError::InvalidArgument(format!("unknown remote region '{region_name}'"))
         })?;
@@ -677,9 +910,8 @@ impl RemoteRegionPool {
                 "remote region '{region_name}' is in blackout"
             )));
         }
-        let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
-        let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
+        let res = f(&mut conn);
         let answered = conn.answered;
         let peer_timeout = answered && matches!(res, Err(DataError::Timeout(_)));
         let keep_conn = match &res {
@@ -695,6 +927,42 @@ impl RemoteRegionPool {
             pool.checkin(conn);
         }
         res
+    }
+
+    /// Forward an arbitrary `RVDT` request frame to `region_name` using a pooled connection and
+    /// per-call timeout derived from `wait_ms` (`max(5s, wait_ms + 5s)`).
+    ///
+    /// Fails fast without attempting to connect if `region_name` is currently in
+    /// [`RegionHealth::Blackout`].
+    pub fn forward_raw(
+        &self,
+        region_name: &str,
+        opcode: Opcode,
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        let timeout = read_timeout_for_request(opcode, payload);
+        self.forward_with_pool(region_name, |conn| {
+            conn.call_raw_with_timeout(opcode, flags, payload, timeout)
+        })
+    }
+
+    /// Forward a grant-authorized `RVDT` request frame to `region_name`, presenting the signed
+    /// grant via `Opcode::GrantPresentForwarded` (cached per pooled connection unless disabled)
+    /// so the home region independently verifies signature, holder, scope, and its own fence.
+    pub(crate) fn forward_granted(
+        &self,
+        region_name: &str,
+        opcode: Opcode,
+        flags: u16,
+        payload: &[u8],
+        grant: &Arc<ForwardedGrant>,
+    ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        let timeout = read_timeout_for_request(opcode, payload);
+        let use_cache = self.cache_forwarded_grants.load(Ordering::Relaxed);
+        self.forward_with_pool(region_name, |conn| {
+            conn.call_granted_with_timeout(opcode, flags, payload, timeout, grant, use_cache)
+        })
     }
 
     /// Push a batch of `Dict` LWW-Element-Map CRDT deltas to `region_name`.

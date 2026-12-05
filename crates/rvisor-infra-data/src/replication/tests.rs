@@ -480,3 +480,204 @@ fn probe_region_still_promotes_blackout_to_recovering() {
     assert_eq!(region_state(&pool), (RegionHealth::Recovering, 0, 1));
     assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(1));
 }
+
+fn test_forwarded_grant(seq: u64, raw: &[u8]) -> Arc<ForwardedGrant> {
+    Arc::new(ForwardedGrant {
+        job_id: JobId::new(0, seq),
+        holder: "spiffe://rvisor.test/role/worker/region/us-west/id/w-1".into(),
+        raw_bytes: raw.into(),
+    })
+}
+
+#[test]
+fn forward_granted_caches_handle_and_clears_on_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let mut seen_opcodes = Vec::new();
+        // Connection 1: GrantPresentForwarded -> handle 7, CounterGet (with FLAG_GRANT + handle 7),
+        // CounterGet (cached handle 7), then close before 3rd op.
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        for i in 0..3 {
+            let raw = read_raw_frame(&mut s1, &mut buf).unwrap().unwrap();
+            let hdr = raw.validate(false).unwrap();
+            seen_opcodes.push((hdr.opcode, hdr.flags));
+            if i == 0 {
+                assert_eq!(hdr.opcode, Opcode::GrantPresentForwarded);
+                assert_eq!(hdr.flags & FLAG_GRANT, 0);
+                s1.write_all(&frame(
+                    Opcode::GrantPresentForwarded,
+                    StatusCode::Ok,
+                    &7u32.to_le_bytes(),
+                ))
+                .unwrap();
+            } else {
+                assert_eq!(hdr.opcode, Opcode::CounterGet);
+                assert_ne!(hdr.flags & FLAG_GRANT, 0);
+                let handle = u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
+                assert_eq!(handle, 7);
+                s1.write_all(&frame(
+                    Opcode::CounterGet,
+                    StatusCode::Ok,
+                    &42i64.to_le_bytes(),
+                ))
+                .unwrap();
+            }
+        }
+        // Close s1 so the next retryable op sees EOF and must reconnect + re-present!
+        drop(s1);
+
+        let (mut s2, _) = listener.accept().unwrap();
+        let raw = read_raw_frame(&mut s2, &mut buf).unwrap().unwrap();
+        let hdr = raw.validate(false).unwrap();
+        seen_opcodes.push((hdr.opcode, hdr.flags));
+        assert_eq!(hdr.opcode, Opcode::GrantPresentForwarded);
+        s2.write_all(&frame(
+            Opcode::GrantPresentForwarded,
+            StatusCode::Ok,
+            &9u32.to_le_bytes(),
+        ))
+        .unwrap();
+
+        let raw = read_raw_frame(&mut s2, &mut buf).unwrap().unwrap();
+        let hdr = raw.validate(false).unwrap();
+        seen_opcodes.push((hdr.opcode, hdr.flags));
+        assert_eq!(hdr.opcode, Opcode::CounterGet);
+        let handle = u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
+        assert_eq!(handle, 9);
+        s2.write_all(&frame(
+            Opcode::CounterGet,
+            StatusCode::Ok,
+            &99i64.to_le_bytes(),
+        ))
+        .unwrap();
+        seen_opcodes
+    });
+
+    let pool = pool_of_one(addr);
+    let grant = test_forwarded_grant(1, b"signed-grant-v1");
+    let req = 1u64.to_le_bytes();
+
+    // Op 1: cache miss -> GrantPresentForwarded + CounterGet
+    let (_, r1) = pool
+        .forward_granted("home", Opcode::CounterGet, 0, &req, &grant)
+        .unwrap();
+    assert_eq!(r1, 42i64.to_le_bytes());
+
+    // Op 2: cache hit -> CounterGet only
+    let (_, r2) = pool
+        .forward_granted("home", Opcode::CounterGet, 0, &req, &grant)
+        .unwrap();
+    assert_eq!(r2, 42i64.to_le_bytes());
+
+    // Op 3: s1 was closed -> retryable CounterGet disconnects (clearing cache), reconnects,
+    // re-presents grant (handle 9), and succeeds.
+    let (_, r3) = pool
+        .forward_granted("home", Opcode::CounterGet, 0, &req, &grant)
+        .unwrap();
+    assert_eq!(r3, 99i64.to_le_bytes());
+
+    let seen = peer.join().unwrap();
+    assert_eq!(
+        seen.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+        vec![
+            Opcode::GrantPresentForwarded,
+            Opcode::CounterGet,
+            Opcode::CounterGet,
+            Opcode::GrantPresentForwarded,
+            Opcode::CounterGet,
+        ]
+    );
+}
+
+#[test]
+fn forward_granted_propagates_peer_error_without_caching_and_keeps_region_healthy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        // Two calls: both must send GrantPresentForwarded because the first was refused and not cached.
+        for _ in 0..2 {
+            let raw = read_raw_frame(&mut s, &mut buf).unwrap().unwrap();
+            let hdr = raw.validate(false).unwrap();
+            assert_eq!(hdr.opcode, Opcode::GrantPresentForwarded);
+            s.write_all(&error_frame(
+                Opcode::GrantPresentForwarded,
+                &DataError::FencingTokenStale("stale".into()),
+            ))
+            .unwrap();
+        }
+    });
+
+    let pool = pool_of_one(addr);
+    let grant = test_forwarded_grant(2, b"stale-grant");
+    let req = 1u64.to_le_bytes();
+
+    for _ in 0..2 {
+        let err = pool
+            .forward_granted("home", Opcode::CounterAdd, 0, &req, &grant)
+            .unwrap_err();
+        assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+        assert_eq!(pool.region_health("home"), Some(RegionHealth::Healthy));
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn forward_granted_uncached_mode_presents_every_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut ops = Vec::new();
+        for _ in 0..4 {
+            let raw = read_raw_frame(&mut s, &mut buf).unwrap().unwrap();
+            let hdr = raw.validate(false).unwrap();
+            ops.push(hdr.opcode);
+            match hdr.opcode {
+                Opcode::GrantPresentForwarded => {
+                    s.write_all(&frame(
+                        Opcode::GrantPresentForwarded,
+                        StatusCode::Ok,
+                        &0u32.to_le_bytes(),
+                    ))
+                    .unwrap();
+                }
+                Opcode::CounterGet => {
+                    s.write_all(&frame(
+                        Opcode::CounterGet,
+                        StatusCode::Ok,
+                        &5i64.to_le_bytes(),
+                    ))
+                    .unwrap();
+                }
+                other => panic!("unexpected opcode {other:?}"),
+            }
+        }
+        ops
+    });
+
+    let pool = pool_of_one(addr);
+    pool.set_forwarded_grant_cache(false);
+    let grant = test_forwarded_grant(3, b"uncached-grant");
+    let req = 1u64.to_le_bytes();
+
+    for _ in 0..2 {
+        let (_, resp) = pool
+            .forward_granted("home", Opcode::CounterGet, 0, &req, &grant)
+            .unwrap();
+        assert_eq!(resp, 5i64.to_le_bytes());
+    }
+    assert_eq!(
+        peer.join().unwrap(),
+        vec![
+            Opcode::GrantPresentForwarded,
+            Opcode::CounterGet,
+            Opcode::GrantPresentForwarded,
+            Opcode::CounterGet,
+        ]
+    );
+}

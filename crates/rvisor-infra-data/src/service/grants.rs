@@ -35,7 +35,7 @@ impl DataService {
     /// Verify the signed grant a connection presented with `GrantPresent`. `presenter` is the
     /// SPIFFE URI of the connection's verified peer.
     pub fn verify_grant(&self, bytes: &[u8], presenter: &str) -> Result<JobGrant, DataError> {
-        self.admit_grant(self.decode_grant(bytes, presenter)?)
+        self.admit_grant_with_raw(self.decode_grant(bytes, presenter)?, Some(bytes))
     }
 
     pub(crate) fn decode_grant(
@@ -83,7 +83,16 @@ impl DataService {
 
     /// Holds the grant to its job's fence: below it the grant is refused, above it the fence is
     /// raised (and committed) before the grant is accepted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn admit_grant(&self, grant: DataGrant) -> Result<JobGrant, DataError> {
+        self.admit_grant_with_raw(grant, None)
+    }
+
+    pub(crate) fn admit_grant_with_raw(
+        &self,
+        grant: DataGrant,
+        raw_bytes: Option<&[u8]>,
+    ) -> Result<JobGrant, DataError> {
         let job_id = grant.job_id;
         let fence = JobFence {
             incarnation: grant.incarnation,
@@ -160,7 +169,10 @@ impl DataService {
         tests::before_grant_counter_sample();
         let moves = cell.moves();
         drop(order);
-        Ok(JobGrant::fenced(grant, cell, moves, raised_at))
+        Ok(match raw_bytes {
+            Some(bytes) => JobGrant::fenced_with_raw(grant, cell, moves, raised_at, bytes),
+            None => JobGrant::fenced(grant, cell, moves, raised_at),
+        })
     }
 
     pub(super) fn fence_cell(&self, job_id: JobId) -> Arc<FenceCell> {

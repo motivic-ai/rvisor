@@ -55,6 +55,15 @@ pub(crate) fn check_grant_expiry(
     Ok(())
 }
 
+/// Verified raw signed grant bytes and holder SPIFFE URI preserved on [`JobGrant`] for
+/// authenticated inter-region forwarding (`Opcode::GrantPresentForwarded`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ForwardedGrant {
+    pub(crate) job_id: rvisor_protocol::JobId,
+    pub(crate) holder: Box<str>,
+    pub(crate) raw_bytes: Box<[u8]>,
+}
+
 /// A grant that a connection presented with `GrantPresent` and the service verified.
 #[derive(Debug)]
 pub struct JobGrant {
@@ -64,6 +73,8 @@ pub struct JobGrant {
     /// Log index of the raise this grant was admitted at or after: what the log ordered below
     /// it is applied to an object before this grant reads the object.
     raised_at: u64,
+    /// Original signed grant bytes and verified holder URI for forwarding to a home region.
+    forwarded: Option<Arc<ForwardedGrant>>,
 }
 
 impl PartialEq for JobGrant {
@@ -80,6 +91,7 @@ impl JobGrant {
             grant,
             fence: None,
             raised_at: 0,
+            forwarded: None,
         }
     }
 
@@ -90,7 +102,37 @@ impl JobGrant {
             grant,
             raised_at,
             fence: Some((cell, AtomicU64::new(moves))),
+            forwarded: None,
         }
+    }
+
+    /// Like [`Self::fenced`], also retaining the exact signed wire bytes for cross-region
+    /// forwarding without re-encoding.
+    pub(crate) fn fenced_with_raw(
+        grant: DataGrant,
+        cell: Arc<FenceCell>,
+        moves: u64,
+        raised_at: u64,
+        raw_bytes: &[u8],
+    ) -> Self {
+        let forwarded = (!raw_bytes.is_empty()).then(|| {
+            Arc::new(ForwardedGrant {
+                job_id: grant.job_id,
+                holder: grant.holder.as_str().into(),
+                raw_bytes: raw_bytes.into(),
+            })
+        });
+        Self {
+            grant,
+            raised_at,
+            fence: Some((cell, AtomicU64::new(moves))),
+            forwarded,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forwarded_grant(&self) -> Option<&Arc<ForwardedGrant>> {
+        self.forwarded.as_ref()
     }
 
     pub fn fence(&self) -> JobFence {
@@ -256,6 +298,7 @@ pub const fn grant_rule(opcode: Opcode) -> GrantRule {
         | Opcode::ObjectScan
         | Opcode::BlobRoots
         | Opcode::GrantPresent
+        | Opcode::GrantPresentForwarded
         | Opcode::SyncDictDelta
         | Opcode::SyncCounterDelta => GrantRule::Never,
     }
@@ -422,6 +465,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::BlobRoots
         | Opcode::SessionOpenFenced
         | Opcode::GrantPresent
+        | Opcode::GrantPresentForwarded
         | Opcode::RingAppend
         | Opcode::RingSeek
         | Opcode::QueuePut

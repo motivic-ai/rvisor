@@ -12,7 +12,7 @@ use rvisor_infra_svid::{SvidRoleKind, peer_svid_from_server_conn};
 use crate::auth::{Caller, GrantRule, JobGrant, grant_rule};
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinWriter, FLAG_CANCEL, FLAG_GRANT, FRAME_HEADER_LEN, FrameHeader, GRANT_HANDLE_LEN,
+    BinReader, BinWriter, FLAG_CANCEL, FLAG_GRANT, FRAME_HEADER_LEN, FrameHeader, GRANT_HANDLE_LEN,
     MAX_DATA_FRAME_LEN, Opcode, RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
 };
 use crate::service::{BufferedBurstFrame, DataService};
@@ -245,13 +245,32 @@ fn present_grant(
             "this connection already holds {MAX_GRANTS_PER_CONNECTION} grants"
         )));
     }
-    let admitted = service.admit_grant(grant)?;
+    let admitted = service.admit_grant_with_raw(grant, Some(bytes))?;
     if slot == grants.len() {
         grants.push(admitted);
     } else {
         grants[slot] = admitted;
     }
     Ok(slot as u32)
+}
+
+/// Decode and admit a grant forwarded by an authenticated peer data node
+/// (`Opcode::GrantPresentForwarded`).
+fn present_forwarded_grant(
+    service: &DataService,
+    grants: &mut Vec<JobGrant>,
+    payload: &[u8],
+) -> Result<u32, DataError> {
+    let mut r = BinReader::new(payload);
+    let asserted_holder = r.read_str_slice()?;
+    let grant_bytes = r.read_bytes_slice()?;
+    r.finish()?;
+    if asserted_holder.is_empty() {
+        return Err(DataError::InvalidArgument(
+            "forwarded grant requires a non-empty asserted holder".into(),
+        ));
+    }
+    present_grant(service, grants, grant_bytes, asserted_holder)
 }
 
 /// Who a request frame acts for: the job whose grant handle ends its payload, or the peer.
@@ -463,13 +482,30 @@ pub(super) fn handle_connection(
             continue;
         }
 
-        if hdr.opcode == Opcode::GrantPresent {
-            let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
-                present_grant(&service, &mut grants, &req_payload, &peer_uri)
-            } else {
-                Err(DataError::Unauthorized(
-                    "only a worker presents a job's grant".into(),
-                ))
+        if matches!(
+            hdr.opcode,
+            Opcode::GrantPresent | Opcode::GrantPresentForwarded
+        ) {
+            let presented = match hdr.opcode {
+                Opcode::GrantPresent => {
+                    if caller == Caller::Role(SvidRoleKind::Worker) {
+                        present_grant(&service, &mut grants, &req_payload, &peer_uri)
+                    } else {
+                        Err(DataError::Unauthorized(
+                            "only a worker presents a job's grant".into(),
+                        ))
+                    }
+                }
+                Opcode::GrantPresentForwarded => {
+                    if caller == Caller::DataNode {
+                        present_forwarded_grant(&service, &mut grants, &req_payload)
+                    } else {
+                        Err(DataError::Unauthorized(
+                            "only a peer data node presents a forwarded grant".into(),
+                        ))
+                    }
+                }
+                _ => unreachable!(),
             };
             let written = match presented {
                 Ok(handle) => {

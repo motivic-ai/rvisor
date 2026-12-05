@@ -2,7 +2,27 @@ use rvisor_protocol::{
     DATA_GRANT_EPHEMERAL_KINDS_MASK, DATA_GRANT_KIND_RANGE, is_valid_data_object_kind,
 };
 
-use super::ObjectKind;
+use super::{DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_GRANT, ObjectKind, Opcode, RawFrameHeader};
+
+#[test]
+fn grant_present_and_forwarded_reject_flag_grant() {
+    for opcode in [Opcode::GrantPresent, Opcode::GrantPresentForwarded] {
+        let raw = RawFrameHeader {
+            magic: DATA_FRAME_MAGIC,
+            version: DATA_PROTO_VERSION,
+            flags: FLAG_GRANT,
+            opcode: opcode as u16,
+            status: 0,
+            stream_id: 1,
+            payload_len: 0,
+        };
+        let err = raw.validate(false).unwrap_err();
+        assert!(
+            matches!(err, crate::error::DataError::InvalidFrame(_)),
+            "{opcode:?}: {err:?}"
+        );
+    }
+}
 
 #[test]
 fn data_grant_kind_range_matches_object_kind() {
