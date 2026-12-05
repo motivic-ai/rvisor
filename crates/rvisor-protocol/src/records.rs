@@ -176,7 +176,10 @@ pub enum PreemptionOutcome {
 ///   [`CreateMode::Resume`] it claims nothing: the log sets it as it applies the resume, from the
 ///   record the resume replaces, whatever the request carried, so the job's latest record still
 ///   says how the job was made)
-/// - bits `5..=7`: reserved (must be `0`)
+/// - bit `5`: allow GPU cross-driver snapshot resume (`0` = default off: require exact `GpuClass`
+///   including driver version when resuming/cloning a GPU snapshot; `1` = opt-in to cross-driver
+///   GPU snapshot resume)
+/// - bits `6..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -189,6 +192,7 @@ impl CreateFlags {
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
     const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
+    const ALLOW_GPU_CROSS_DRIVER_RESUME_BIT: u32 = 1 << 5;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
@@ -197,6 +201,7 @@ impl CreateFlags {
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
         | Self::CLAIMS_MANIFEST_BIT
+        | Self::ALLOW_GPU_CROSS_DRIVER_RESUME_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
 
@@ -270,6 +275,20 @@ impl CreateFlags {
             Self(self.0 | Self::CLAIMS_MANIFEST_BIT)
         } else {
             Self(self.0 & !Self::CLAIMS_MANIFEST_BIT)
+        }
+    }
+
+    /// Return whether cross-driver-version GPU snapshot resume is explicitly opted in (default `false`).
+    pub const fn allow_gpu_cross_driver_resume(self) -> bool {
+        self.0 & Self::ALLOW_GPU_CROSS_DRIVER_RESUME_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `allow_gpu_cross_driver_resume` bit set or cleared.
+    pub const fn with_allow_gpu_cross_driver_resume(self, allow: bool) -> Self {
+        if allow {
+            Self(self.0 | Self::ALLOW_GPU_CROSS_DRIVER_RESUME_BIT)
+        } else {
+            Self(self.0 & !Self::ALLOW_GPU_CROSS_DRIVER_RESUME_BIT)
         }
     }
 

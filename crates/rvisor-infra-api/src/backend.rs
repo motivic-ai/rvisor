@@ -19,7 +19,7 @@ use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
     CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
     JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
-    SlowWriteTimer,
+    SlowWriteTimer, WorkerNetworks,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -544,6 +544,21 @@ impl LogBackend {
                 Ok(shared.list_workers())
             }
             LogBackendInner::Multi(ms) => ms.list_workers_for_shard(shard_id),
+        }
+    }
+
+    /// All home networks and mesh memberships currently hosted by live placements on
+    /// `worker_identity` across all configured shards (#2352).
+    pub(crate) fn worker_networks(
+        &self,
+        worker_identity: &str,
+    ) -> Result<WorkerNetworks, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => {
+                pool.execute(|c| c.query_worker_networks(worker_identity))
+            }
+            LogBackendInner::Embedded(shared) => Ok(shared.query_worker_networks(worker_identity)),
+            LogBackendInner::Multi(ms) => ms.worker_networks(worker_identity),
         }
     }
 

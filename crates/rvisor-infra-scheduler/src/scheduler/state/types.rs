@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_protocol::{
-    Attempt, CancelStatus, DrainResponse, ExitRecord, HostProbe, JobCreateRequest, JobId,
+    Attempt, CancelStatus, DrainResponse, ExitRecord, GpuClass, HostProbe, JobCreateRequest, JobId,
     LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, RequestId, ShapeClassId, SpawnItem,
     TerminateResponse, WorkerId,
 };
@@ -229,6 +229,9 @@ pub(in crate::scheduler) struct TrackedJob {
     pub(in crate::scheduler) consecutive_failures: u32,
     pub(in crate::scheduler) active_placement: Option<ActivePlacement>,
     pub(in crate::scheduler) batch_promote_at: Option<Instant>,
+    /// Exact [`GpuClass`] required when restoring a GPU snapshot (default-on unless
+    /// `CreateFlags::allow_gpu_cross_driver_resume()` is set, #1778).
+    pub(in crate::scheduler) gpu_exact_class: Option<GpuClass>,
 }
 
 pub(in crate::scheduler) struct DispatchItem {
@@ -276,6 +279,7 @@ pub(in crate::scheduler) struct CandidateJob {
     pub(in crate::scheduler) next_epoch: PlacementEpoch,
     pub(in crate::scheduler) following_epoch: u64,
     pub(in crate::scheduler) batch_req: BatchPlacementRequest,
+    pub(in crate::scheduler) gpu_exact_class: Option<GpuClass>,
 }
 
 impl CandidateJob {
@@ -292,6 +296,7 @@ impl CandidateJob {
             next_epoch: job.next_epoch,
             following_epoch: job.next_epoch.0.checked_add(1)?,
             batch_req: BatchPlacementRequest::new(job_id, job.request).with_excluded(excluded),
+            gpu_exact_class: job.gpu_exact_class.clone(),
         })
     }
 }

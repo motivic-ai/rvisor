@@ -694,7 +694,10 @@ impl ResumeTarget {
             },
             cpu_millis: prev.cpu_millis,
             memory_mib: prev.memory_mib,
-            flags: prev.flags.for_resume(),
+            flags: prev
+                .flags
+                .for_resume()
+                .with_allow_gpu_cross_driver_resume(req.flags.allow_gpu_cross_driver_resume()),
             policy_id: prev.policy_id,
             affinity_hint: AffinityHint {
                 worker_id: self.remembered_worker,

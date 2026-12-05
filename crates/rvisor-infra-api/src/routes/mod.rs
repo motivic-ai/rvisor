@@ -431,8 +431,18 @@ pub(crate) fn dispatch_internal_listener_request(
     req: &HttpRequest,
     state: &ApiState,
 ) -> HttpResponse {
+    dispatch_internal_listener_request_with_peer(req, state, None)
+}
+
+/// Dispatch requests arriving on the dedicated `--internal-listen` listener with optional
+/// verified mTLS client peer identity (#2352).
+pub(crate) fn dispatch_internal_listener_request_with_peer(
+    req: &HttpRequest,
+    state: &ApiState,
+    peer: Option<&crate::mtls::VerifiedApiPeer>,
+) -> HttpResponse {
     let wants_json = req.wants_json();
-    let mut resp = dispatch_internal_listener_inner(req, state, wants_json);
+    let mut resp = dispatch_internal_listener_inner(req, state, wants_json, peer);
     resp.extra_headers.push((
         rvisor_protocol::X_RVISOR_BINARY_VERSION_HEADER,
         std::borrow::Cow::Borrowed(rvisor_protocol::BINARY_VERSION_TAG),
@@ -444,6 +454,7 @@ fn dispatch_internal_listener_inner(
     req: &HttpRequest,
     state: &ApiState,
     wants_json: bool,
+    peer: Option<&crate::mtls::VerifiedApiPeer>,
 ) -> HttpResponse {
     if req.path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -500,7 +511,7 @@ fn dispatch_internal_listener_inner(
     // 1. Dedicated internal signer / version / service-auth routes.
     rewritten.path = format!("/v1/internal/{rest}");
     if internal::is_internal_signer_path(&rewritten.path) {
-        return internal::dispatch_internal_signer(&rewritten, state);
+        return internal::dispatch_internal_signer(&rewritten, state, peer);
     }
 
     // 2. Scoped router-token wakeup (`/internal/v1/ingress/wakeup`).

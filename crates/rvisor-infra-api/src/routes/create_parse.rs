@@ -51,6 +51,8 @@ pub(super) struct ParsedCreate {
     pub(super) explicit_ram_mib: bool,
     pub(super) idle_policy: Option<IdlePausePolicy>,
     pub(super) bucket_mounts: Vec<ApiCloudBucketMount>,
+    /// Explicit opt-in to cross-driver-version GPU snapshot resume (default `false`, #1778).
+    pub(super) allow_gpu_cross_driver_resume: bool,
 }
 
 impl Default for ParsedCreate {
@@ -81,6 +83,7 @@ impl Default for ParsedCreate {
             explicit_ram_mib: false,
             idle_policy: None,
             bucket_mounts: Vec::new(),
+            allow_gpu_cross_driver_resume: false,
         }
     }
 }
@@ -534,6 +537,11 @@ pub(super) fn parse_create_json(
             v.as_u64()
                 .ok_or_else(|| "`wait_timeout_ms` must be an unsigned integer".to_owned())?,
         );
+    }
+    if let Some(v) = get_non_null(obj, "allow_gpu_cross_driver_resume") {
+        out.allow_gpu_cross_driver_resume = v
+            .as_bool()
+            .ok_or_else(|| "`allow_gpu_cross_driver_resume` must be a boolean".to_owned())?;
     }
     let idle_timeout_ms = match get_non_null(obj, "idle_timeout_ms") {
         Some(v) => Some(

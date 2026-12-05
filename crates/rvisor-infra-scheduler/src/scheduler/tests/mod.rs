@@ -422,6 +422,7 @@ fn execute_dispatches_rolls_back_missing_tail_results() {
                     consecutive_failures: 0,
                     active_placement: None,
                     batch_promote_at: None,
+                    gpu_exact_class: None,
                 },
             );
             state.enqueue_pending_back(job_id);

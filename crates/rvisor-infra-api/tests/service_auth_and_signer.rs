@@ -414,12 +414,23 @@ fn standalone_binary_signs_out_of_the_box() {
         ),
     );
     assert_eq!(r.status, 201, "body={}", r.body);
+    let sb = http(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        Some(ADMIN),
+        r#"{"tenant_id":5,"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}"#,
+    );
+    assert_eq!(sb.status, 201, "body={}", sb.body);
+    let sb_job_id = json_str(&sb.body, "job_id").expect("created job_id");
     let r = http(
         addr,
         "POST",
         "/v1/ingress/routes",
         Some(ADMIN),
-        r#"{"hostname":"bin.apps.rvisor.local","tenant_id":5,"target":{"kind":"single_job","job_id":"job-0000000000000001","network_id":5,"port":8443}}"#,
+        &format!(
+            r#"{{"hostname":"bin.apps.rvisor.local","tenant_id":5,"target":{{"kind":"single_job","job_id":"{sb_job_id}","network_id":5,"port":8443}}}}"#
+        ),
     );
     assert_eq!(r.status, 201, "body={}", r.body);
 

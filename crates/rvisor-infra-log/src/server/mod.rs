@@ -134,3 +134,10 @@ pub struct JobLocation {
     pub placement: Option<PlacementRecord>,
     pub worker: Option<WorkerSummary>,
 }
+
+/// Home networks and mesh memberships currently hosted by live placements on a worker (#2352).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkerNetworks {
+    pub network_ids: Vec<u64>,
+    pub mesh_ids: Vec<u64>,
+}

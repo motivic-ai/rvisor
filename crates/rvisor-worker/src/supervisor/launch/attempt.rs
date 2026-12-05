@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobRuntime, ReadyOutcome, SpawnReadyEvent, SpawnSource, WorkerMessage};
-use rvisor_warden_control::{WardenControlMessage, WardenStartColdBoot, WardenStartFromManifest};
+use rvisor_warden_control::{
+    WardenControlMessage, WardenStartColdBoot, WardenStartFromManifest, error_codes,
+};
 
 use crate::console;
 use crate::hooks::{JobSpawnContext, current_process_uid};
@@ -387,12 +389,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Error { code, message })) => {
-                return LaunchAttemptOutcome::RetryableFailure {
-                    child: Some(child),
-                    code,
-                    message,
-                    after_spawn_ran: true,
-                };
+                return classify_warden_start_error(Some(child), code, message);
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
                 if rec.job_id == spec.item.job_id
@@ -494,6 +491,105 @@ fn connect_warden_socket(
                 thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(20));
             }
+        }
+    }
+}
+
+/// Classify a `WardenControlMessage::Error` received before `Ready` (#1778).
+///
+/// `GPU_HARDWARE_MISMATCH` (`-17`) is a deterministic host/snapshot incompatibility that cannot
+/// succeed by restarting the gpuio broker on the same worker, so it fails terminally with a
+/// structured `gpu_hardware_mismatch` reason prefix so the scheduler and API can distinguish it
+/// from generic start failures (e.g. `RUNTIME_INIT_FAILED = -14`).
+pub(in crate::supervisor) fn classify_warden_start_error(
+    child: Option<Child>,
+    code: i32,
+    message: String,
+) -> LaunchAttemptOutcome {
+    if code == error_codes::GPU_HARDWARE_MISMATCH {
+        let formatted = if message.is_empty() {
+            "gpu_hardware_mismatch: host GPU hardware/driver does not match snapshot".to_owned()
+        } else if message.starts_with("gpu_hardware_mismatch:") {
+            message
+        } else {
+            format!("gpu_hardware_mismatch: {message}")
+        };
+        LaunchAttemptOutcome::TerminalFailure {
+            child,
+            code,
+            message: formatted,
+        }
+    } else {
+        LaunchAttemptOutcome::RetryableFailure {
+            child,
+            code,
+            message,
+            after_spawn_ran: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_hardware_mismatch_error_is_terminal_and_classified() {
+        let out = classify_warden_start_error(
+            None,
+            error_codes::GPU_HARDWARE_MISMATCH,
+            "driver 550.54 != 560.35".to_owned(),
+        );
+        match out {
+            LaunchAttemptOutcome::TerminalFailure {
+                code,
+                message,
+                child,
+            } => {
+                assert!(child.is_none());
+                assert_eq!(code, error_codes::GPU_HARDWARE_MISMATCH);
+                assert_eq!(message, "gpu_hardware_mismatch: driver 550.54 != 560.35");
+            }
+            other => panic!(
+                "expected TerminalFailure for GPU_HARDWARE_MISMATCH, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // Already-prefixed messages are not double-prefixed.
+        let out_prefixed = classify_warden_start_error(
+            None,
+            error_codes::GPU_HARDWARE_MISMATCH,
+            "gpu_hardware_mismatch: device mismatch".to_owned(),
+        );
+        match out_prefixed {
+            LaunchAttemptOutcome::TerminalFailure { code, message, .. } => {
+                assert_eq!(code, error_codes::GPU_HARDWARE_MISMATCH);
+                assert_eq!(message, "gpu_hardware_mismatch: device mismatch");
+            }
+            _ => panic!("expected TerminalFailure for already-prefixed GPU_HARDWARE_MISMATCH"),
+        }
+    }
+
+    #[test]
+    fn generic_runtime_init_error_remains_retryable() {
+        let out = classify_warden_start_error(
+            None,
+            error_codes::RUNTIME_INIT_FAILED,
+            "gpuio broker init timeout".to_owned(),
+        );
+        match out {
+            LaunchAttemptOutcome::RetryableFailure {
+                code,
+                message,
+                after_spawn_ran,
+                ..
+            } => {
+                assert_eq!(code, error_codes::RUNTIME_INIT_FAILED);
+                assert_eq!(message, "gpuio broker init timeout");
+                assert!(after_spawn_ran);
+            }
+            _ => panic!("expected RetryableFailure for RUNTIME_INIT_FAILED"),
         }
     }
 }

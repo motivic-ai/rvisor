@@ -1,5 +1,6 @@
 use crate::http::{HttpRequest, HttpResponse};
-use crate::locations::LOCATIONS_PREFIX;
+use crate::locations::{LOCATIONS_PREFIX, LocationAuth};
+use crate::mtls::VerifiedApiPeer;
 use crate::router_tokens::{
     RouterTokenScope, dispatch_internal_router_tokens, router_scope_forbidden,
 };
@@ -10,6 +11,7 @@ use crate::service_auth::{
     handle_internal_service_auth_verify,
 };
 use crate::tenancy::AuthIdentity;
+use rvisor_infra_svid::SvidRoleKind;
 
 use super::INGRESS_VERSION_PATH;
 use super::handlers::{
@@ -148,22 +150,48 @@ impl InternalSignerAuth {
 /// `/v1/internal/ingress/version`, `/v1/internal/locations/<job_id>`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, `version`, and
-/// the location of a job in its own pool only) a scoped service router credential. Never permits
+/// configured), `AuthIdentity::Admin`, a scoped service router credential (for `service-auth`
+/// snapshot, `sign`, `version`, and the location of a job in its own pool only), or (for
+/// `/v1/internal/locations/<job_id>` only, #2352) a verified `SvidRoleKind::Worker` mTLS peer
+/// scoped to jobs sharing a home network or mesh with a job placed on that worker. Never permits
 /// tenant API keys (`403`) or unauthenticated callers (`401`).
-pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+pub(crate) fn dispatch_internal_signer(
+    req: &HttpRequest,
+    state: &ApiState,
+    peer: Option<&VerifiedApiPeer>,
+) -> HttpResponse {
+    if let Some(job_id) = req.path.strip_prefix(LOCATIONS_PREFIX)
+        && extract_bearer_token(req).is_none()
+        && let Some(peer) = peer
+    {
+        if peer.role == SvidRoleKind::Worker {
+            return crate::locations::handle_internal_location(
+                req,
+                job_id,
+                state,
+                LocationAuth::WorkerPeer(peer),
+            );
+        }
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "worker SVID role or bearer credential required for location lookup",
+        );
+    }
+
     let signer_auth = match authenticate_ingress_signer(req, state) {
         Ok(auth) => auth,
         Err(resp) => return resp,
     };
 
     if let Some(job_id) = req.path.strip_prefix(LOCATIONS_PREFIX) {
-        return crate::locations::handle_internal_location(
-            req,
-            job_id,
-            state,
-            signer_auth.router_scope(),
-        );
+        let loc_auth = match signer_auth.router_scope() {
+            Some(scope) => LocationAuth::ScopedRouter(scope),
+            None => LocationAuth::Unscoped,
+        };
+        return crate::locations::handle_internal_location(req, job_id, state, loc_auth);
     }
 
     if req.path == SERVICE_AUTH_SNAPSHOT_PATH {

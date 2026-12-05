@@ -780,35 +780,68 @@ pub(super) fn handle_ingress_upsert_route(
                 }
                 unreachable!()
             } else {
-                for rep in patch.replicas.iter().flatten() {
-                    if let Err(resp) =
-                        query_network_job(state, rep.job_id).and_then(|s| refuse_vivid(&s))
-                    {
-                        return resp;
-                    }
-                }
-                match state.ingress.upsert_route_patch_replacing(
-                    tenant_id,
-                    is_admin,
-                    host,
-                    exposure_mode,
-                    patch,
-                    cert_id,
-                    None,
-                ) {
-                    Ok(PatchUpsertOutcome::Committed(rec, replaced)) => {
-                        if let Some(old) = replaced {
-                            drop_tokens_if_service_gone(state, &old);
+                // Admin replica_pool writes must also validate every effective replica (both
+                // supplied and inherited from the existing service pool) for existence
+                // (`status.found`) and non-Vivid runtime under CAS (#2252).
+                for attempt in 0..=MAX_INGRESS_POOL_CAS_RETRIES {
+                    let (existing, pool_version) =
+                        state.ingress.service_pool(tenant_id, &patch.service_id);
+                    let resolved = patch.clone().resolve(existing.as_ref());
+                    let IngressTarget::ReplicaPool {
+                        replicas: resolved_reps,
+                        ..
+                    } = resolved
+                    else {
+                        unreachable!("ReplicaPoolPatch::resolve always returns ReplicaPool")
+                    };
+                    for rep in &resolved_reps {
+                        let status = match query_network_job(state, rep.job_id) {
+                            Ok(s) => s,
+                            Err(resp) => return resp,
+                        };
+                        if let Err(resp) = job_owner(&status, auth, false) {
+                            return resp;
                         }
-                        HttpResponse::json(
-                            201,
-                            "Created",
-                            &ingress_route_to_json(&rec, is_internal),
-                        )
+                        if let Err(resp) = refuse_vivid(&status) {
+                            return resp;
+                        }
                     }
-                    Ok(PatchUpsertOutcome::StalePoolVersion) => unreachable!(),
-                    Err(err) => map_directory_error(&err),
+                    match state.ingress.upsert_route_patch_replacing(
+                        tenant_id,
+                        is_admin,
+                        host.clone(),
+                        exposure_mode,
+                        patch.clone(),
+                        cert_id.clone(),
+                        Some(pool_version),
+                    ) {
+                        Ok(PatchUpsertOutcome::Committed(rec, replaced)) => {
+                            if let Some(old) = replaced {
+                                drop_tokens_if_service_gone(state, &old);
+                            }
+                            return HttpResponse::json(
+                                201,
+                                "Created",
+                                &ingress_route_to_json(&rec, is_internal),
+                            );
+                        }
+                        Ok(PatchUpsertOutcome::StalePoolVersion) => {
+                            if attempt == MAX_INGRESS_POOL_CAS_RETRIES {
+                                return HttpResponse::error(
+                                    true,
+                                    503,
+                                    "Service Unavailable",
+                                    "ingress_pool_conflict",
+                                    "service pool changed concurrently; retry request",
+                                )
+                                .with_header("Retry-After", "1");
+                            }
+                            continue;
+                        }
+                        Err(err) => return map_directory_error(&err),
+                    }
                 }
+                unreachable!()
             }
         }
     }
@@ -915,9 +948,10 @@ fn resolve_ingress_network(
     network_id: Option<u64>,
 ) -> Result<u64, HttpResponse> {
     let status = query_network_job(state, job_id)?;
-    if matches!(auth, AuthIdentity::Tenant(_)) {
-        job_owner(&status, auth, false)?;
-    } else if let Some(id) = network_id {
+    job_owner(&status, auth, false)?;
+    if !matches!(auth, AuthIdentity::Tenant(_))
+        && let Some(id) = network_id
+    {
         refuse_vivid(&status)?;
         return Ok(id);
     }

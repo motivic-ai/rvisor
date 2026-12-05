@@ -280,7 +280,10 @@ pub(super) fn handle_resume(
             Err(e) => return invalid(&format!("invalid JSON: {e}")),
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "snapshot_id" | "wait" | "wait_timeout_ms") {
+            if !matches!(
+                key.as_str(),
+                "snapshot_id" | "wait" | "wait_timeout_ms" | "allow_gpu_cross_driver_resume"
+            ) {
                 return invalid(&format!("unknown resume field `{key}`"));
             }
         }
@@ -310,6 +313,12 @@ pub(super) fn handle_resume(
                 return invalid("`wait_timeout_ms` must be an unsigned integer");
             };
             parsed.wait_timeout_ms = Some(ms);
+        }
+        if let Some(v) = get_non_null(&obj, "allow_gpu_cross_driver_resume") {
+            let Some(allow) = v.as_bool() else {
+                return invalid("`allow_gpu_cross_driver_resume` must be a boolean");
+            };
+            parsed.allow_gpu_cross_driver_resume = allow;
         }
     }
     if let Some(snap_id) = requested_snapshot_id {
@@ -418,7 +427,7 @@ pub(super) fn handle_clone_snapshot(
 }
 
 /// The fields of a fork's body; each means what it means in a create.
-const FORK_FIELDS: [&str; 8] = [
+const FORK_FIELDS: [&str; 9] = [
     "tier",
     "preemption_outcome",
     "wait",
@@ -427,6 +436,7 @@ const FORK_FIELDS: [&str; 8] = [
     "vcpus_limit",
     "ram_mib",
     "ram_mib_limit",
+    "allow_gpu_cross_driver_resume",
 ];
 
 /// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
@@ -679,7 +689,8 @@ fn execute_create_sandbox(
         cpu_millis: parsed.cpu_millis,
         memory_mib: parsed.memory_mib,
         deadline_unix_ms,
-        flags: CreateFlags::new(parsed.mode, parsed.tier, parsed.preemption_outcome, false),
+        flags: CreateFlags::new(parsed.mode, parsed.tier, parsed.preemption_outcome, false)
+            .with_allow_gpu_cross_driver_resume(parsed.allow_gpu_cross_driver_resume),
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),

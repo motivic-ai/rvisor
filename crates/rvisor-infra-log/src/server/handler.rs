@@ -191,6 +191,29 @@ impl SharedShardLog {
                     worker: loc.worker,
                 }
             }
+            ControlMessage::RecordJobGpuClass { job_id, gpu_class } => {
+                self.record_job_gpu_class(job_id, gpu_class);
+                ControlMessage::Ack
+            }
+            ControlMessage::RecordSnapshotGpuClass {
+                manifest,
+                gpu_class,
+            } => {
+                self.record_snapshot_gpu_class(manifest, gpu_class);
+                ControlMessage::Ack
+            }
+            ControlMessage::QuerySnapshotGpuClass { manifest } => {
+                ControlMessage::QuerySnapshotGpuClassReply {
+                    gpu_class: self.query_snapshot_gpu_class(&manifest),
+                }
+            }
+            ControlMessage::QueryWorkerNetworks { worker_identity } => {
+                let nets = self.query_worker_networks(&worker_identity);
+                ControlMessage::QueryWorkerNetworksReply {
+                    network_ids: nets.network_ids,
+                    mesh_ids: nets.mesh_ids,
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -207,6 +230,8 @@ impl SharedShardLog {
             | ControlMessage::ShardCapabilitiesReply { .. }
             | ControlMessage::RemoveManifestOwnerReply { .. }
             | ControlMessage::QueryJobLocationReply { .. }
+            | ControlMessage::QuerySnapshotGpuClassReply { .. }
+            | ControlMessage::QueryWorkerNetworksReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

@@ -6291,6 +6291,19 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
             .expect("decode wc1 cert_id");
     assert_eq!(wc1_id, 1);
 
+    let created_sb = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"tenant_id":10,"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}"#,
+    );
+    assert_eq!(created_sb.status, 201, "body={}", created_sb.body);
+    let rot_job_id = extract_json_str(&created_sb.body, "job_id").expect("created job_id");
+
     assert_eq!(
         http_send(
             addr,
@@ -6300,7 +6313,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
                 ("Authorization", admin_hdr),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"hostname":"rot.apps.rvisor.local","tenant_id":10,"job_id":"job-0000000000000001","network_id":10}"#,
+            &format!(
+                r#"{{"hostname":"rot.apps.rvisor.local","tenant_id":10,"job_id":"{rot_job_id}","network_id":10}}"#
+            ),
         )
         .status,
         201

@@ -297,6 +297,7 @@ fn prepare_dispatches_skips_pending_jobs_with_exits_in_flight() {
                     consecutive_failures: 0,
                     active_placement: None,
                     batch_promote_at: None,
+                    gpu_exact_class: None,
                 },
             );
             state.enqueue_pending_back(job);
@@ -364,6 +365,7 @@ fn batch_fill_skips_batch_jobs_with_exits_in_flight() {
                     consecutive_failures: 0,
                     active_placement: None,
                     batch_promote_at: Some(Instant::now() + Duration::from_secs(3600)),
+                    gpu_exact_class: None,
                 },
             );
             state.enqueue_pending_back(job);
