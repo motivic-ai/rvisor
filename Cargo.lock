@@ -1332,6 +1332,7 @@ dependencies = [
  "rvisor-common",
  "rvisor-infra-log",
  "rvisor-infra-svid",
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
