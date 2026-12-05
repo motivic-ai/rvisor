@@ -28,7 +28,8 @@ pub(crate) fn print_root_help() {
          \x20 image      Manage container images\n\
          \x20 build      Manage image builds\n\
          \x20 volume     Manage persistent volumes\n\
-         \x20 secret     Manage encrypted secrets\n\
+         \x20 secret     Manage encrypted secrets (set|get|ls|delete)\n\
+         \x20 billing    Inspect tenant usage and debit ledger (usage|ledger)\n\
          \x20 local      Local dev stack and dashboard (up|smoke|dashboard)\n\
          \x20 worker     Worker host commands (join)\n\
          \x20 admin      Operator and fleet commands (workers|release|control-plane|fleet|tenant|ingress|machines|quotas|alias)\n\
@@ -100,7 +101,13 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \x20 --no-wait                    Return immediately without waiting for ready\n\
              \x20 --wait                       Wait until the sandbox exits\n\
              \x20 --timeout <DUR>              Wait timeout (e.g. 30s, 5m)\n\
-             \x20 --poll <DUR>                 Wait poll interval (e.g. 100ms, 1s)"
+             \x20 --poll <DUR>                 Wait poll interval (e.g. 100ms, 1s)\n\
+             \x20 --idle-timeout-ms <MS>       Idle timeout before auto-pause\n\
+             \x20 --auto-pause                 Automatically pause when idle\n\
+             \x20 --auto-resume                Automatically resume when stopped/paused\n\
+             \x20 --egress-secret <NAME:HOSTS> Egress proxy secret mount (repeatable)\n\
+             \x20 --env-secret <NAME>          Environment secret name (repeatable)\n\
+             \x20 --bucket-mount <SPEC>        Cloud bucket mount `provider:bucket[/prefix]:mount_path[:ro|rw]`"
         ),
         "ls" | "ps" | "sandbox-ls" => println!(
             "USAGE:\n\
@@ -330,7 +337,18 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         "image" => println!("USAGE:\n  rvisor image <ls|get|rm> [ARGS...]"),
         "build" => println!("USAGE:\n  rvisor build <create|ls|get|rm> [ARGS...]"),
         "volume" => println!("USAGE:\n  rvisor volume <create|ls|get|rm> [ARGS...]"),
-        "secret" => println!("USAGE:\n  rvisor secret <create|ls|get|rm> [ARGS...]"),
+        "secret" => println!(
+            "USAGE:\n\
+             \x20 rvisor secret set <name> (--value <v> | --value-stdin | --value-file <path>) [--description <d>] [--allowed-host <h>] [--json]\n\
+             \x20 rvisor secret get <name> [--json]\n\
+             \x20 rvisor secret ls [--cursor <c>] [--limit <n>] [--json]\n\
+             \x20 rvisor secret delete <name> [--json]"
+        ),
+        "billing" => println!(
+            "USAGE:\n\
+             \x20 rvisor billing usage [--start-unix-ms <ms>] [--end-unix-ms <ms>] [--json]\n\
+             \x20 rvisor billing ledger [--start-unix-ms <ms>] [--end-unix-ms <ms>] [--cursor <c>] [--limit <n>] [--json]"
+        ),
         _ => print_root_help(),
     }
 }

@@ -8,6 +8,22 @@ import os
 import secrets
 import time
 from typing import Any, Mapping, Sequence
+import urllib.parse
+
+from .billing import (
+    BillingLedgerResponse,
+    BillingUsageSummary,
+    validate_billing_time_range,
+)
+from .buckets import CloudBucketMount
+from .secrets import (
+    PutSecretRequest,
+    SecretListResponse,
+    SecretMetadata,
+    SecretMount,
+    SecretMountMode,
+    validate_secret_name,
+)
 
 from .console import CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput
 from .errors import (
@@ -144,6 +160,8 @@ _EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S = 60.0
 _SANDBOX_NOT_RUNNING_CODES = frozenset(
     {
         "sandbox_exited",
+        "sandbox_stopped",
+        "sandbox_paused",
         "sandbox_not_ready",
         "job_not_placed",
         "worker_job_not_found",
@@ -687,6 +705,12 @@ class Client(WorkflowsMixin):
         ram_mib_limit: int | None = None,
         disk_mib: int | None = None,
         sensitive: bool | None = None,
+        idle_timeout_ms: int | None = None,
+        auto_pause: bool | None = None,
+        auto_resume: bool | None = None,
+        egress_secrets: Sequence[SecretMount] | None = None,
+        env_secrets: Sequence[str | SecretMount] | None = None,
+        bucket_mounts: Sequence[CloudBucketMount] | None = None,
     ) -> SandboxInfo:
         """Cold-create a sandbox via `POST /v1/sandboxes` or `RVRP`."""
         idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
@@ -794,6 +818,12 @@ class Client(WorkflowsMixin):
             and wait_timeout_ms is None
             and not validated_regions
             and region_fallback is None
+            and idle_timeout_ms is None
+            and auto_pause is None
+            and auto_resume is None
+            and egress_secrets is None
+            and env_secrets is None
+            and bucket_mounts is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
         ):
             rpc_cpu_millis = round(float(vcpus) * 1000) if vcpus is not None else None
@@ -835,6 +865,57 @@ class Client(WorkflowsMixin):
             payload["wait"] = bool(wait)
         if wait_timeout_ms is not None:
             payload["wait_timeout_ms"] = self._validate_u64(wait_timeout_ms, "wait_timeout_ms")
+        if idle_timeout_ms is not None:
+            payload["idle_timeout_ms"] = self._validate_u64(idle_timeout_ms, "idle_timeout_ms")
+        if auto_pause is not None:
+            if not isinstance(auto_pause, bool):
+                raise ValueError(f"auto_pause must be a bool, got {auto_pause!r}")
+            payload["auto_pause"] = auto_pause
+        if auto_resume is not None:
+            if not isinstance(auto_resume, bool):
+                raise ValueError(f"auto_resume must be a bool, got {auto_resume!r}")
+            payload["auto_resume"] = auto_resume
+        if egress_secrets is not None:
+            if isinstance(egress_secrets, (str, bytes)):
+                raise ValueError("egress_secrets must be a sequence of SecretMount")
+            serialized_egress: list[dict[str, Any]] = []
+            for item in egress_secrets:
+                if not isinstance(item, SecretMount):
+                    raise ValueError(f"egress_secrets entry must be SecretMount, got {item!r}")
+                if item.mode != SecretMountMode.EGRESS:
+                    raise ValueError(
+                        f"egress_secrets entry must use mode='egress', got {item.mode!r}"
+                    )
+                serialized_egress.append(item.to_dict())
+            payload["egress_secrets"] = serialized_egress
+        if env_secrets is not None:
+            if isinstance(env_secrets, (str, bytes)):
+                raise ValueError("env_secrets must be a sequence of secret names")
+            serialized_env: list[str] = []
+            for item in env_secrets:
+                if isinstance(item, SecretMount):
+                    item.validate()
+                    if item.mode != SecretMountMode.ENV:
+                        raise ValueError(
+                            f"env_secrets SecretMount must use mode='env', got {item.mode!r}"
+                        )
+                    if item.env_var is not None:
+                        raise ValueError(
+                            "env_secrets accepts secret names only; explicit env_var overrides are not supported by the API"
+                        )
+                    serialized_env.append(item.name)
+                else:
+                    serialized_env.append(validate_secret_name(item))
+            payload["env_secrets"] = serialized_env
+        if bucket_mounts is not None:
+            if isinstance(bucket_mounts, (str, bytes)):
+                raise ValueError("bucket_mounts must be a sequence of CloudBucketMount")
+            serialized_buckets: list[dict[str, Any]] = []
+            for mount in bucket_mounts:
+                if not isinstance(mount, CloudBucketMount):
+                    raise ValueError(f"bucket_mounts entry must be CloudBucketMount, got {mount!r}")
+                serialized_buckets.append(mount.to_dict())
+            payload["bucket_mounts"] = serialized_buckets
         if constraint_payload is not None:
             payload.update(constraint_payload)
         else:
@@ -2154,6 +2235,125 @@ class Client(WorkflowsMixin):
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from DELETE /v1/job-groups/<group_id>")
         return DeleteJobGroupResponse.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # Wave 2B: Secrets (/v1/secrets) & Billing (/v1/billing/*)
+    # ------------------------------------------------------------------
+
+    def put_secret(
+        self,
+        name: str,
+        value: str,
+        *,
+        description: str | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+    ) -> SecretMetadata:
+        """Create or update a tenant secret (`PUT /v1/secrets/{name}`)."""
+        valid_name = validate_secret_name(name)
+        req = PutSecretRequest(
+            value=value,
+            description=description,
+            allowed_hosts=tuple(allowed_hosts) if allowed_hosts is not None else None,
+        )
+        encoded = urllib.parse.quote(valid_name, safe="")
+        resp = self._request(
+            "PUT",
+            f"/v1/secrets/{encoded}",
+            json_body=req.to_dict(),
+            idempotent=True,
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/secrets/{name}")
+        return SecretMetadata.from_dict(parsed)
+
+    def get_secret(self, name: str) -> SecretMetadata:
+        """Fetch tenant secret metadata (`GET /v1/secrets/{name}`)."""
+        valid_name = validate_secret_name(name)
+        encoded = urllib.parse.quote(valid_name, safe="")
+        resp = self._request("GET", f"/v1/secrets/{encoded}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/secrets/{name}")
+        return SecretMetadata.from_dict(parsed)
+
+    def list_secrets(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> SecretListResponse:
+        """List tenant secret metadata (`GET /v1/secrets`)."""
+        params: list[tuple[str, str]] = []
+        if cursor is not None:
+            params.append(("cursor", str(cursor)))
+        if limit is not None:
+            params.append(("limit", str(self._validate_u32(limit, "limit", non_zero=True))))
+        qs = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        path = f"/v1/secrets?{qs}" if qs else "/v1/secrets"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/secrets")
+        return SecretListResponse.from_dict(parsed)
+
+    def delete_secret(self, name: str) -> DeletedResponse:
+        """Delete a tenant secret (`DELETE /v1/secrets/{name}`)."""
+        valid_name = validate_secret_name(name)
+        encoded = urllib.parse.quote(valid_name, safe="")
+        resp = self._request("DELETE", f"/v1/secrets/{encoded}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/secrets/{name}")
+        return DeletedResponse.from_dict(parsed)
+
+    def billing_usage(
+        self,
+        *,
+        start_unix_ms: int | None = None,
+        end_unix_ms: int | None = None,
+    ) -> BillingUsageSummary:
+        """Fetch tenant billing usage summary (`GET /v1/billing/usage`)."""
+        validate_billing_time_range(start_unix_ms, end_unix_ms)
+        params: list[tuple[str, str]] = []
+        if start_unix_ms is not None:
+            params.append(("start_unix_ms", str(start_unix_ms)))
+        if end_unix_ms is not None:
+            params.append(("end_unix_ms", str(end_unix_ms)))
+        qs = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        path = f"/v1/billing/usage?{qs}" if qs else "/v1/billing/usage"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/billing/usage")
+        return BillingUsageSummary.from_dict(parsed)
+
+    def billing_ledger(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+        start_unix_ms: int | None = None,
+        end_unix_ms: int | None = None,
+    ) -> BillingLedgerResponse:
+        """List tenant billing debit ledger entries (`GET /v1/billing/ledger`)."""
+        validate_billing_time_range(start_unix_ms, end_unix_ms)
+        params: list[tuple[str, str]] = []
+        if cursor is not None:
+            params.append(("cursor", str(cursor)))
+        if limit is not None:
+            params.append(("limit", str(self._validate_u32(limit, "limit", non_zero=True))))
+        if start_unix_ms is not None:
+            params.append(("start_unix_ms", str(start_unix_ms)))
+        if end_unix_ms is not None:
+            params.append(("end_unix_ms", str(end_unix_ms)))
+        qs = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        path = f"/v1/billing/ledger?{qs}" if qs else "/v1/billing/ledger"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/billing/ledger")
+        return BillingLedgerResponse.from_dict(parsed)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

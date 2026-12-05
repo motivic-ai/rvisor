@@ -36,6 +36,15 @@ impl JsonNumber {
             Self::Float(_) => None,
         }
     }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::Uint(v) => Some(v as f64),
+            Self::Int(v) => Some(v as f64),
+            Self::Float(v) if v.is_finite() => Some(v),
+            Self::Float(_) => None,
+        }
+    }
 }
 
 /// Dynamic JSON value.
@@ -71,6 +80,13 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Number(n) => n.as_i64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => n.as_f64(),
             _ => None,
         }
     }
@@ -133,6 +149,12 @@ impl From<i32> for JsonValue {
 impl From<i64> for JsonValue {
     fn from(v: i64) -> Self {
         Self::Number(JsonNumber::Int(v))
+    }
+}
+
+impl From<f64> for JsonValue {
+    fn from(v: f64) -> Self {
+        Self::Number(JsonNumber::Float(v))
     }
 }
 

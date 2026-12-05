@@ -1852,6 +1852,9 @@ fn handle_create_sandbox(
         spec_digest: parsed_spec_digest,
         last_snapshot_id: None,
         exit: None,
+        idle_timeout_ms: None,
+        auto_pause: None,
+        auto_resume: None,
     };
     state.idempotency.insert(req_key, id);
     state.sandboxes.insert(id, info.clone());
@@ -2015,6 +2018,9 @@ fn handle_clone_snapshot(
         spec_digest: None,
         last_snapshot_id: Some(snap_id.to_owned()),
         exit: None,
+        idle_timeout_ms: None,
+        auto_pause: None,
+        auto_resume: None,
     };
     state.idempotency.insert(req_key, id);
     state.sandboxes.insert(id, info.clone());
@@ -2851,6 +2857,9 @@ fn handle_fork(
         spec_digest: None,
         last_snapshot_id: None,
         exit: None,
+        idle_timeout_ms: None,
+        auto_pause: None,
+        auto_resume: None,
     };
     let src_resources = state
         .sandbox_resources

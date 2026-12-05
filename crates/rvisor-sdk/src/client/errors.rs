@@ -6,6 +6,8 @@ fn is_sandbox_not_running_code(code: &str) -> bool {
     matches!(
         code,
         "sandbox_exited"
+            | "sandbox_stopped"
+            | "sandbox_paused"
             | "sandbox_not_ready"
             | "job_not_placed"
             | "worker_job_not_found"
