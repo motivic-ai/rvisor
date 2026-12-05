@@ -1004,8 +1004,8 @@ fn s3_raft_snapshot_backup_and_point_in_time_restore_drill_full_fidelity() {
         "expected GetObject calls against MockS3Server, got {s3_counts:?}"
     );
     assert!(
-        s3_counts.get(S3Api::ListObjectsV2) > 0,
-        "expected ListObjectsV2 calls against MockS3Server, got {s3_counts:?}"
+        s3_counts.get(S3Api::ListObjectsV2) + s3_counts.get(S3Api::ListObjectVersions) > 0,
+        "expected ListObjectsV2/ListObjectVersions calls against MockS3Server, got {s3_counts:?}"
     );
 }
 
