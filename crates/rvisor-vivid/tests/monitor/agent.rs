@@ -222,8 +222,8 @@ fn a_client_that_stops_reading_holds_up_no_other() {
     assert_eq!(result(&mut stalled, 11), exited(0, b"", b""));
     let (hdr, msg) = recv_msg(&mut stalled, CONTROL_TIMEOUT);
     let refusal = Msg::Error {
-        code: -95,
-        message: "Snapshot is not supported by rvisor-vivid-monitor".into(),
+        code: -16,
+        message: "Snapshot requires --blob-dir".into(),
     };
     assert_eq!((hdr.correlation_id, msg), (12, refusal));
     assert_eq!(result(&mut stalled, 13), exited(0, b"", b""));

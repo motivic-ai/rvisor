@@ -38,7 +38,6 @@ fn a_write_that_cannot_finish_holds_up_only_its_own_clients_later_answers() {
             client_id: 1,
             correlation_id: 7,
         };
-        answers.refuse_snapshot(dest);
         answers.refuse_exec(dest);
         answers.fail_exec(dest, "machine ended");
         for later in ["second", "third"] {
@@ -47,7 +46,7 @@ fn a_write_that_cannot_finish_holds_up_only_its_own_clients_later_answers() {
                 let _ = wrote.send(later);
             });
         }
-        assert_eq!(queued(1), Some(5));
+        assert_eq!(queued(1), Some(4));
 
         let other = wrote.clone();
         answers.send(2, move |_| {
@@ -57,7 +56,7 @@ fn a_write_that_cannot_finish_holds_up_only_its_own_clients_later_answers() {
 
         // The wait for answers ends at its bound, not when this client's are written.
         answers.flush(Duration::from_millis(20));
-        assert_eq!(queued(1), Some(5));
+        assert_eq!(queued(1), Some(4));
 
         release.send(()).unwrap();
         for answer in ["stalled", "second", "third"] {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_protocol::{WardenControlMessage as Msg, WardenExecResult};
+use rvisor_protocol::{WardenControlMessage as Msg, WardenExecResult, WardenSnapshotCommitted};
 use rvisor_warden_control::{ControlHandle, WardenControlServer};
 
 use crate::output::lock_unpoison;
@@ -113,9 +113,13 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         });
     }
 
-    pub fn refuse_snapshot(&self, dest: Destination) {
+    pub fn snapshot(
+        &self,
+        dest: Destination,
+        result: Result<WardenSnapshotCommitted, (i32, String)>,
+    ) {
         self.send(dest.client_id, move |control| {
-            super::refuse_snapshot(control, dest.client_id, dest.correlation_id)
+            let _ = control.notify_snapshot_result(dest.client_id, dest.correlation_id, result);
         });
     }
 

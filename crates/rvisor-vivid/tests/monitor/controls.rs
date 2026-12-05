@@ -246,7 +246,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     };
     assert!(wire_ver >= PROTOCOL_VERSION);
 
-    // StartFromManifest while Idle is refused by name and leaves monitor Idle.
+    // StartFromManifest while Idle without --blob-dir fails cleanly and leaves monitor Idle.
     let manifest_start = WardenStartFromManifest {
         job_id: JobId::new(1, 500),
         worker_id: 7,
@@ -267,8 +267,8 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     assert_eq!(hdr.correlation_id, 2);
     match msg {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, error_codes::EOPNOTSUPP);
-            assert!(message.contains("StartFromManifest"), "msg: {message}");
+            assert_eq!(code, error_codes::SNAPSHOT_FAILED);
+            assert!(message.contains("--blob-dir"), "msg: {message}");
         }
         other => panic!("expected Error for StartFromManifest, got {other:?}"),
     }
@@ -352,7 +352,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
         other => panic!("expected ExecResult::Failed, got {other:?}"),
     }
 
-    // Snapshot is answered with Error(-EOPNOTSUPP) naming Snapshot.
+    // Snapshot without --blob-dir is answered with Error(SNAPSHOT_FAILED) without ending machine.
     send_msg_versioned(
         &mut client,
         wire_ver,
@@ -367,8 +367,8 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     assert_eq!(hdr.correlation_id, 7);
     match msg {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, error_codes::EOPNOTSUPP);
-            assert!(message.contains("Snapshot"), "msg: {message}");
+            assert_eq!(code, error_codes::SNAPSHOT_FAILED);
+            assert!(message.contains("--blob-dir"), "msg: {message}");
         }
         other => panic!("expected Error for Snapshot, got {other:?}"),
     }
@@ -552,10 +552,34 @@ fn monitor_cli_bad_invocations_exit_2_without_socket() {
                 j,
                 "--kernel",
                 k,
-                "--blob-dir",
-                "/tmp",
+                "--blob-dir=",
             ],
             "--blob-dir",
+        ),
+        (
+            &[
+                "--control-socket",
+                s,
+                "--exit-journal",
+                j,
+                "--kernel",
+                k,
+                "--pager-socket=",
+            ],
+            "--pager-socket",
+        ),
+        (
+            &[
+                "--control-socket",
+                s,
+                "--exit-journal",
+                j,
+                "--kernel",
+                k,
+                "--unknown-flag",
+                "/tmp",
+            ],
+            "--unknown-flag",
         ),
         (&["--control-socket"], "--control-socket"),
         (&["--exit-journal", j, "--kernel", k], "--control-socket"),

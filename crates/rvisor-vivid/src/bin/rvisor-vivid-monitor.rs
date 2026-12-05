@@ -152,6 +152,8 @@ Optional:
   --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})
   --agent                   Wait for the guest agent on /dev/hvc1 and serve Exec
   --agent-timeout-ms <n>    Time allowed for the agent to answer hello (default: 60000, requires --agent)
+  --blob-dir <path>         Local blob store directory for live snapshots and manifest restores
+  --pager-socket <path>     Worker pager Unix socket for partial RAM restores
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
   --cpu-tag <tag>           Curated CPU generation tag (e.g. intel-sapphire-rapids, amd-zen4)
   -h, --help                Print this help and exit
@@ -186,6 +188,8 @@ Optional:
         let mut memory_mib: Option<u64> = None;
         let mut agent = None;
         let mut agent_timeout = None;
+        let mut blob_dir: Option<PathBuf> = None;
+        let mut pager_socket: Option<PathBuf> = None;
         let mut cmdline: Option<String> = None;
         let mut cpu_tag: Option<String> = None;
 
@@ -276,6 +280,14 @@ Optional:
                         "--agent-timeout-ms",
                     )?;
                 }
+                Arg::Long("blob-dir") => {
+                    let val = take_path(&mut parser, "--blob-dir")?;
+                    set_once(&mut blob_dir, val, "--blob-dir")?;
+                }
+                Arg::Long("pager-socket") => {
+                    let val = take_path(&mut parser, "--pager-socket")?;
+                    set_once(&mut pager_socket, val, "--pager-socket")?;
+                }
                 Arg::Long("cmdline") => {
                     let val = take_utf8(&mut parser, "--cmdline")?;
                     if !val.is_ascii() || val.as_bytes().contains(&0) {
@@ -359,6 +371,8 @@ Optional:
             agent_timeout: agent.map(|()| agent_timeout.unwrap_or(Duration::from_secs(60))),
             cmdline,
             cpu_tag,
+            blob_dir,
+            pager_socket,
         })))
     }
 
@@ -493,6 +507,9 @@ Optional:
                 "128",
                 "--cmdline",
                 "init=/sbin/vivid-init",
+                "--blob-dir",
+                "/tmp/blobs",
+                "--pager-socket=/tmp/pager.sock",
             ]))
             .expect("valid args");
 
@@ -507,6 +524,8 @@ Optional:
             assert_eq!(cfg.vcpus, 2);
             assert_eq!(cfg.memory_mib, 128);
             assert_eq!(cfg.cmdline, "init=/sbin/vivid-init");
+            assert_eq!(cfg.blob_dir, Some(PathBuf::from("/tmp/blobs")));
+            assert_eq!(cfg.pager_socket, Some(PathBuf::from("/tmp/pager.sock")));
         }
 
         #[test]
@@ -639,6 +658,8 @@ Optional:
             assert_eq!(cfg.initrd, None);
             assert_eq!(cfg.vcpus, DEFAULT_VCPUS);
             assert_eq!(cfg.memory_mib, DEFAULT_MEMORY_MIB);
+            assert_eq!(cfg.blob_dir, None);
+            assert_eq!(cfg.pager_socket, None);
         }
 
         #[test]
@@ -651,8 +672,24 @@ Optional:
                 let err = parse_args(args(flags)).err().unwrap();
                 assert!(err.contains("--initrd"));
             }
-            let err = parse_args(args(&["--blob-dir", "/tmp"])).err().unwrap();
-            assert!(err.contains("--blob-dir"));
+            for flags in [
+                &["--blob-dir"][..],
+                &["--blob-dir="],
+                &["--blob-dir=a", "--blob-dir=b"],
+            ] {
+                let err = parse_args(args(flags)).err().unwrap();
+                assert!(err.contains("--blob-dir"), "{flags:?}: {err}");
+            }
+            for flags in [
+                &["--pager-socket"][..],
+                &["--pager-socket="],
+                &["--pager-socket=a", "--pager-socket=b"],
+            ] {
+                let err = parse_args(args(flags)).err().unwrap();
+                assert!(err.contains("--pager-socket"), "{flags:?}: {err}");
+            }
+            let err = parse_args(args(&["--unknown-flag", "/tmp"])).err().unwrap();
+            assert!(err.contains("--unknown-flag"));
 
             let err = parse_args(args(&["--control-socket"])).err().unwrap();
             assert!(err.contains("--control-socket"));

@@ -1,7 +1,8 @@
 //! A Vivid machine restored while its RAM image is only partly on the host, through the worker
 //! pager's planner and resolver over an in-process daemon, beside the local warm restore. The
 //! `partial-prefetch` arm starts as `partial-cold` and, before it plans, fetches the ranges
-//! `restore_touched_ranges` gives for the state.
+//! `restore_touched_ranges` gives for the state; `partial-async-prefetch` overlaps that fetch on
+//! a background worker thread concurrently with planning, restore, and start.
 //!
 //! `RVISOR_VIVID_FIXTURE=<dir> cargo bench -p rvisor-vivid --bench restore_partial`
 //!
@@ -58,12 +59,13 @@ mod bench {
     const MIB: u64 = 1 << 20;
     const TIMEOUT: Duration = Duration::from_secs(120);
     const HASH: &str = "value=$(/bin/busybox sha256sum /tmp/held)";
-    const ARMS: [&str; 5] = [
+    const ARMS: [&str; 6] = [
         "mapped",
         "partial-cold",
         "partial-replay",
         "partial-resident",
         "partial-prefetch",
+        "partial-async-prefetch",
     ];
     type Span = (u64, u64);
 
@@ -538,6 +540,8 @@ mod bench {
         let cfg = config(ram_bytes, s.vcpus, &disk);
         let image = File::open(s.dir.0.join("ram")).unwrap();
         let client = pager.map(Pager::client);
+        let prefetch_client = (arm == "partial-async-prefetch")
+            .then(|| pager.expect("async prefetch pager").client());
         let baseline = s.store.counts();
         let mut live = None;
         let mut replay_calls = 0;
@@ -545,6 +549,19 @@ mod bench {
         let (mut plan_ms, mut prepare_ms) = (None, None);
         let (mut prefetch_ms, mut prefetch_fetches) = (None, None);
         let start = Instant::now();
+        let mut async_prefetch = prefetch_client.map(|mut prefetch_client| {
+            let state = s.state.clone();
+            let tree = s.tree.clone();
+            let store = s.store.clone();
+            let start_calls = baseline[0];
+            thread::spawn(move || {
+                let touched = X86_64Machine::restore_touched_ranges(&state).unwrap();
+                fetch_image_ranges(&tree, &touched, &mut prefetch_client).unwrap();
+                let elapsed = ms(start.elapsed());
+                let fetches = (store.counts()[0] - start_calls) as f64;
+                (elapsed, fetches)
+            })
+        });
         let prepared = if let Some(mut client) = client {
             if arm == "partial-prefetch" {
                 let touched = X86_64Machine::restore_touched_ranges(&s.state).unwrap();
@@ -560,6 +577,7 @@ mod bench {
             match arm {
                 "partial-resident" => assert_eq!(resident, s.data_bytes),
                 "partial-prefetch" => assert!(0 < resident && resident < s.data_bytes),
+                "partial-async-prefetch" => assert!(resident < s.data_bytes),
                 _ => assert_eq!(resident, 0),
             }
             let missing = watch_ranges(&plan.missing_ranges(), &replay.placed);
@@ -633,6 +651,11 @@ mod bench {
         let mut guest = prepared.start().unwrap();
         assert_eq!(command(&mut guest, "reply", "value=$((20+22))"), "42");
         let reply = ms(start.elapsed());
+        if let Some(handle) = async_prefetch.take() {
+            let (elapsed, fetches) = handle.join().unwrap();
+            prefetch_ms = Some(elapsed);
+            prefetch_fetches = Some(fetches);
+        }
         if trial == 0 {
             let trained = profile(&live.unwrap().lock().unwrap());
             assert!(!trained.order.is_empty());
@@ -779,12 +802,12 @@ mod bench {
                 .prefetch_range(*id, 0, meta.size)
                 .unwrap();
         }
-        let mut samples: [Vec<Metrics>; 5] = Default::default();
+        let mut samples: [Vec<Metrics>; ARMS.len()] = Default::default();
         s.residency("before");
         for round in 0..trials {
             for pos in 0..ARMS.len() {
                 let idx = (round as usize + pos) % ARMS.len();
-                let fresh = matches!(idx, 1 | 2 | 4).then(|| Pager::new(&s));
+                let fresh = matches!(idx, 1 | 2 | 4 | 5).then(|| Pager::new(&s));
                 let pager = if idx == 3 {
                     Some(&resident)
                 } else {

@@ -126,9 +126,13 @@ pub(super) struct GuestMux {
 
 impl GuestMux {
     pub fn new(outbound: OutboundSender) -> Self {
+        Self::with_initial_id(outbound, 2) // `Client::hello` uses correlation id 1; 0 is unsolicited.
+    }
+
+    pub fn with_initial_id(outbound: OutboundSender, initial_id: u64) -> Self {
         Self {
             outbound,
-            next_id: 2, // `Client::hello` uses correlation id 1; 0 is unsolicited.
+            next_id: initial_id.max(2),
             exec_queue: VecDeque::new(),
             active_exec: None,
             routes: HashMap::new(),
@@ -136,6 +140,23 @@ impl GuestMux {
             write_stream_chunks: HashMap::new(),
             aborted_write_streams: VecDeque::new(),
         }
+    }
+
+    pub fn has_active_exec(&self) -> bool {
+        self.active_exec.is_some()
+    }
+
+    pub fn send_control_frame(&mut self, deadline: Instant, msg: Msg) -> Result<u64, PushError> {
+        let id = self.alloc_id();
+        self.outbound.push(
+            Priority::High,
+            OutboundFrame {
+                id,
+                deadline: Some(deadline),
+                msg,
+            },
+        )?;
+        Ok(id)
     }
 
     fn alloc_id(&mut self) -> u64 {
