@@ -332,6 +332,9 @@ impl Vfs {
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
         self.memory_tracker.register(&root_fs);
+        if let Some(lock_backend) = root_fs.file_lock_backend() {
+            lock_backend.bind_waker(self.locks.waker_for_space(root_fs.id().raw()));
+        }
         self.mounts.mount_root(thread, root_fs, flags)
     }
 
@@ -344,6 +347,11 @@ impl Vfs {
         child_fs: Arc<Filesystem>,
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
+        // Bind lock waker before publishing the mount so concurrent waiters on
+        // the newly visible filesystem can never observe an unbound waker.
+        if let Some(lock_backend) = child_fs.file_lock_backend() {
+            lock_backend.bind_waker(self.locks.waker_for_space(child_fs.id().raw()));
+        }
         loop {
             let target = self.lookup_path(
                 thread,
