@@ -89,7 +89,9 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
         crate::rootfs::remove_stale_export_file(path)?;
     }
     let volume_pager = match &args.blobs {
-        BlobSource::Pager { socket, job_id } if !args.volumes.is_empty() => {
+        BlobSource::Pager { socket, job_id }
+            if !args.volumes.is_empty() || !args.buckets.is_empty() =>
+        {
             Some(connect_volume_pager(*job_id, socket)?)
         }
         _ => None,
@@ -122,6 +124,7 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
             export_root_at_exit: args.export_root.is_some(),
             cwd: args.cwd.clone(),
             volume_mounts: args.volumes.clone(),
+            bucket_mounts: args.buckets.clone(),
             volume_pager: volume_pager.clone(),
             volume_placement_epoch: args.volume_epoch,
             ..base

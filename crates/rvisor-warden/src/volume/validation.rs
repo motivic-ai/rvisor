@@ -82,7 +82,7 @@ pub(crate) fn validate_volume_mount_specs(specs: &[VolumeMountSpec]) -> Result<(
 }
 
 /// Walk and create each component of a validated absolute mountpoint without following symlinks.
-pub(super) fn prepare_mountpoint_no_symlinks(
+pub(crate) fn prepare_mountpoint_no_symlinks(
     vfs: &Vfs,
     thread: &RegisteredThread,
     fs_ctx: Handle<FsContext>,

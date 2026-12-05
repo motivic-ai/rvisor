@@ -42,6 +42,7 @@ pub struct FsSnapshotGuard {
     pub(super) tty_pty_id: Option<u64>,
     pub(super) tty_quiesce: Option<TtySnapshotQuiesce>,
     pub(super) has_volumes: bool,
+    pub(super) has_buckets: bool,
     pub(super) volumes: Option<Weak<MountedVolumesInner>>,
     pub(super) root_is_tmpfs: bool,
     pub(super) image: Option<(Weak<ExtentFs>, Arc<RvimExtentImageSource>)>,
@@ -620,6 +621,9 @@ impl FsSnapshotGuard {
         if self.has_volumes && !allow_quiesced_volumes {
             return Some("the sandbox has mounted shared volumes");
         }
+        if self.has_buckets {
+            return Some("the sandbox has mounted cloud buckets");
+        }
         if !(self.root_is_tmpfs || allow_fs_capture && self.image.is_some()) {
             return Some("the root filesystem is not captured");
         }
@@ -691,6 +695,7 @@ impl FsSnapshotGuard {
             tty_pty_id: None,
             tty_quiesce: None,
             has_volumes: false,
+            has_buckets: false,
             volumes: None,
             root_is_tmpfs: true,
             image: None,
@@ -720,6 +725,7 @@ impl FsSnapshotGuard {
             tty_pty_id: Some(tty_pty_id),
             tty_quiesce: Some(tty_quiesce),
             has_volumes: false,
+            has_buckets: false,
             volumes: None,
             root_is_tmpfs: true,
             image: None,

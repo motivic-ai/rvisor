@@ -21,6 +21,7 @@ use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
 use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsSnapshotState};
 use rvisor_warden_snapshot::SnapshotError;
 
+use crate::bucket::MountedBuckets;
 use crate::cgroup::{
     HostCgroupBridge, cgroup_config_from_host_snapshot, sync_host_snapshot_into_controller,
 };
@@ -134,6 +135,11 @@ impl SandboxFs {
                 "--volume requires --pager-socket".into(),
             ));
         }
+        if !config.bucket_mounts.is_empty() && config.volume_pager.is_none() {
+            return Err(WardenError::Volume(
+                "--bucket requires --pager-socket".into(),
+            ));
+        }
         if config.data_socket.is_some() && config.data_worker_socket.is_some() {
             return Err(WardenError::Cli(
                 "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
@@ -212,6 +218,7 @@ impl SandboxFs {
         let mut cgroup_controller_out: Option<Arc<CgroupController>> = None;
         let mut host_cgroup_bridge_out: Option<Arc<HostCgroupBridge>> = None;
         let mut volumes_out: Option<MountedVolumes> = None;
+        let mut buckets_out: Option<MountedBuckets> = None;
 
         let restored = match vfs_snapshot.restore_with_mount_hooks(
             &vfs,
@@ -380,11 +387,36 @@ impl SandboxFs {
                         }
                     }
                 }
+                if !config.bucket_mounts.is_empty() {
+                    let Some(pager) = config.volume_pager.clone() else {
+                        vol_mount_err = Some(WardenError::Volume(
+                            "--bucket requires --pager-socket".into(),
+                        ));
+                        return Err(VfsSnapshotError::Errno(Errno::EINVAL));
+                    };
+                    match MountedBuckets::mount_all(
+                        vfs,
+                        thread,
+                        root_ctx,
+                        &config.bucket_mounts,
+                        &config.volume_mounts,
+                        pager,
+                    ) {
+                        Ok(mounted) => buckets_out = Some(mounted),
+                        Err(err) => {
+                            vol_mount_err = Some(err);
+                            return Err(VfsSnapshotError::Errno(Errno::EIO));
+                        }
+                    }
+                }
                 Ok(())
             },
         ) {
             Ok(restored) => restored,
             Err(err) => {
+                if let Some(mut buckets) = buckets_out.take() {
+                    buckets.unmount_all(&vfs, thread);
+                }
                 if let Some(vols) = volumes_out.take() {
                     vols.unmount_only(&vfs, thread);
                 }
@@ -435,6 +467,7 @@ impl SandboxFs {
             cgroup_controller: cgroup_controller_out,
             host_cgroup_bridge: host_cgroup_bridge_out,
             volumes: volumes_out,
+            buckets: buckets_out,
             live: true,
         };
         // Rebind after `sandbox` so any early error drops `restored` first (closing

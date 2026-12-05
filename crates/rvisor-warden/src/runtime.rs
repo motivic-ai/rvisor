@@ -1284,6 +1284,7 @@ impl RunningSandbox {
             export_root_at_exit: fs_override.export_root_at_exit,
             gpus: fs_override.gpus,
             volume_mounts: fs_override.volume_mounts,
+            bucket_mounts: fs_override.bucket_mounts,
             volume_pager: fs_override.volume_pager,
             volume_placement_epoch: fs_override.volume_placement_epoch,
             ..SandboxFsConfig::default()

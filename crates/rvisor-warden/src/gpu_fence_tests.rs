@@ -600,6 +600,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: Vec::new(),
+        buckets: Vec::new(),
     };
 
     let admit_start_req =

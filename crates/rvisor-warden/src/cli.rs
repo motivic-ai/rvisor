@@ -26,6 +26,7 @@ use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
+use crate::bucket::{WardenBucketMountSpec, validate_bucket_mount_specs};
 use crate::gpu_snapshot::GPU_RESUME_STALL_TIMEOUT_MS;
 use crate::guestfs_bridge::parse_blob_id_hex;
 use crate::runtime::PlatformBackend;
@@ -77,6 +78,8 @@ pub struct ControlSocketArgs {
     pub export_blob_dir: Option<PathBuf>,
     /// Repeatable `--volume <volume-id>,<guest-path>[,ro]` shared volume mounts (requires `--pager-socket`).
     pub volumes: Vec<VolumeMountSpec>,
+    /// Repeatable `--bucket <grant-id>,<guest-path>[,ro|rw][,prefix=<prefix>][,max-bytes=<n>]` cloud bucket mounts (requires `--pager-socket`).
+    pub buckets: Vec<WardenBucketMountSpec>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -158,6 +161,8 @@ pub struct DirectImageArgs {
     pub volumes: Vec<VolumeMountSpec>,
     /// `--volume-epoch <n>` (default `1`): placement epoch passed when mounting shared volumes.
     pub volume_epoch: PlacementEpoch,
+    /// Repeatable `--bucket <grant-id>,<guest-path>[,ro|rw][,prefix=<prefix>][,max-bytes=<n>]` cloud bucket mounts (requires `--pager-socket` and `--job-id`).
+    pub buckets: Vec<WardenBucketMountSpec>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -212,6 +217,7 @@ where
     let mut cwd: Option<String> = None;
     let mut volumes: Vec<VolumeMountSpec> = Vec::new();
     let mut volume_epoch: Option<u64> = None;
+    let mut buckets: Vec<WardenBucketMountSpec> = Vec::new();
     let mut gpu_resume_stall_ms: Option<u64> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
@@ -351,6 +357,14 @@ where
                     push_volume_spec(&mut volumes, &utf8("--volume", val)?)?;
                     continue;
                 }
+                "--bucket" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "`--bucket` requires `<grant-id>,<guest-path>[,ro|rw][,prefix=<prefix>][,max-bytes=<n>]`"
+                            .to_owned()
+                    })?;
+                    push_bucket_spec(&mut buckets, &utf8("--bucket", val)?)?;
+                    continue;
+                }
                 "--volume-epoch" => {
                     let val = iter
                         .next()
@@ -434,6 +448,8 @@ where
             set_once_string(&mut cwd, "--cwd", dir)?;
         } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--volume=")) {
             push_volume_spec(&mut volumes, val)?;
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--bucket=")) {
+            push_bucket_spec(&mut buckets, val)?;
         } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--volume-epoch=")) {
             set_once_u64(
                 &mut volume_epoch,
@@ -483,6 +499,12 @@ where
     }
     if export_root.is_some() && !volumes.is_empty() {
         return Err("`--export-root` cannot be combined with `--volume`".into());
+    }
+    if export_root.is_some() && !buckets.is_empty() {
+        return Err("`--export-root` cannot be combined with `--bucket`".into());
+    }
+    if !buckets.is_empty() {
+        validate_bucket_mount_specs(&buckets, &volumes)?;
     }
 
     if gpu_resume_stall_ms.is_some() && (image.is_some() || run_elf.is_some()) {
@@ -538,6 +560,12 @@ where
                             .into(),
                     );
                 }
+                if !buckets.is_empty() {
+                    return Err(
+                        "`--bucket` in `--image` mode requires `--pager-socket <path>` and `--job-id <job_id>`"
+                            .into(),
+                    );
+                }
                 BlobSource::Dir(dir)
             }
             (None, Some(socket), Some(job_id)) => BlobSource::Pager {
@@ -573,6 +601,7 @@ where
             cwd,
             volumes,
             volume_epoch: PlacementEpoch(volume_epoch.unwrap_or(1)),
+            buckets,
             guest_args,
         }));
     }
@@ -598,6 +627,9 @@ where
         }
         if !volumes.is_empty() {
             return Err("`--volume` is only valid with `--image` or control-socket mode".into());
+        }
+        if !buckets.is_empty() {
+            return Err("`--bucket` is only valid with `--image` or control-socket mode".into());
         }
         if volume_epoch.is_some() {
             return Err("`--volume-epoch` is only valid with `--image`".into());
@@ -703,6 +735,9 @@ where
     if !volumes.is_empty() && pager_socket.is_none() {
         return Err("`--volume` in control-socket mode requires `--pager-socket <path>`".into());
     }
+    if !buckets.is_empty() && pager_socket.is_none() {
+        return Err("`--bucket` in control-socket mode requires `--pager-socket <path>`".into());
+    }
     if net_policy_enforced && nic_socket.is_none() {
         return Err("`--net-policy-enforced` requires `--nic-socket <unix-socket-path>`".into());
     }
@@ -725,6 +760,7 @@ where
         export_root_from_job_dir,
         export_blob_dir,
         volumes,
+        buckets,
     }))
 }
 
@@ -821,6 +857,73 @@ fn push_volume_spec(volumes: &mut Vec<VolumeMountSpec>, raw: &str) -> Result<(),
     Ok(())
 }
 
+fn push_bucket_spec(buckets: &mut Vec<WardenBucketMountSpec>, raw: &str) -> Result<(), String> {
+    let mut parts = raw.split(',');
+    let id_str = parts.next().unwrap_or("");
+    let Some(path) = parts.next() else {
+        return Err(format!(
+            "invalid `--bucket` value {raw:?}: expected `<grant-id>,<guest-path>[,ro|rw][,prefix=<prefix>][,max-bytes=<n>]`"
+        ));
+    };
+    let grant_id_u64 = parse_u64_flag("--bucket grant-id", id_str)?;
+    let grant_id = u32::try_from(grant_id_u64)
+        .map_err(|_| format!("invalid `--bucket` grant-id {id_str:?}: exceeds u32::MAX"))?;
+    validate_volume_mount_path(path)?;
+
+    let mut read_only: Option<bool> = None;
+    let mut prefix: Option<String> = None;
+    let mut max_object_bytes: Option<u64> = None;
+
+    for opt in parts {
+        if opt == "ro" {
+            if read_only.is_some() {
+                return Err(format!(
+                    "duplicate access mode option in `--bucket` {raw:?}"
+                ));
+            }
+            read_only = Some(true);
+        } else if opt == "rw" {
+            if read_only.is_some() {
+                return Err(format!(
+                    "duplicate access mode option in `--bucket` {raw:?}"
+                ));
+            }
+            read_only = Some(false);
+        } else if let Some(val) = opt.strip_prefix("prefix=") {
+            if prefix.is_some() {
+                return Err(format!("duplicate `prefix=` option in `--bucket` {raw:?}"));
+            }
+            prefix = Some(val.to_owned());
+        } else if let Some(val) = opt.strip_prefix("max-bytes=") {
+            if max_object_bytes.is_some() {
+                return Err(format!(
+                    "duplicate `max-bytes=` option in `--bucket` {raw:?}"
+                ));
+            }
+            let n = parse_u64_flag("--bucket max-bytes", val)?;
+            if n == 0 {
+                return Err(format!(
+                    "invalid `--bucket` option {opt:?} in {raw:?}: max-bytes must be greater than 0"
+                ));
+            }
+            max_object_bytes = Some(n);
+        } else {
+            return Err(format!(
+                "invalid `--bucket` option {opt:?} in {raw:?}: expected `ro`, `rw`, `prefix=<prefix>`, or `max-bytes=<n>`"
+            ));
+        }
+    }
+
+    buckets.push(WardenBucketMountSpec {
+        grant_id,
+        path: path.to_owned(),
+        prefix: prefix.unwrap_or_default(),
+        read_only: read_only.unwrap_or(true),
+        max_object_bytes,
+    });
+    Ok(())
+}
+
 /// Validate a `--data-namespace` value against [`DataScope`] and wire length limits.
 pub(crate) fn validate_data_namespace(ns: String) -> Result<String, String> {
     if ns.is_empty() {
@@ -904,6 +1007,8 @@ pub fn usage_text() -> &'static str {
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
+     --bucket <grant-id>,<guest-path>[,ro|rw][,prefix=<prefix>][,max-bytes=<n>] mounts a cloud bucket\n\
+     over --pager-socket (repeatable; defaults to ro and empty prefix)\n\
      --data-worker-socket in direct mode (--run, --image) requires --job-id: the relay refuses the zero job id\n\
      --gpu-resume-stall-ms <n> (control-socket mode): after a start from a manifest, the GPU resume fails\n\
      after this long with no snapshot backing activity in the sandbox (default: 180000)\n\
@@ -963,6 +1068,7 @@ mod tests {
                 export_root_from_job_dir: false,
                 export_blob_dir: None,
                 volumes: vec![],
+                buckets: vec![],
             })
         );
         let WardenCommand::ControlSocket(with_nic) = parse_args([
@@ -1319,6 +1425,7 @@ mod tests {
                 cwd: None,
                 volumes: vec![],
                 volume_epoch: PlacementEpoch(1),
+                buckets: vec![],
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -1348,6 +1455,7 @@ mod tests {
                 cwd: None,
                 volumes: vec![],
                 volume_epoch: PlacementEpoch(1),
+                buckets: vec![],
                 guest_args: vec![],
             })
         );
@@ -1453,6 +1561,7 @@ mod tests {
                 cwd: None,
                 volumes: vec![],
                 volume_epoch: PlacementEpoch(1),
+                buckets: vec![],
                 guest_args: vec![],
             })
         );
@@ -1583,6 +1692,7 @@ mod tests {
                 export_root_from_job_dir: true,
                 export_blob_dir: None,
                 volumes: vec![],
+                buckets: vec![],
             })
         );
 
