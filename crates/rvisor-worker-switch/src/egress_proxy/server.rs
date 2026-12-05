@@ -427,9 +427,6 @@ impl EgressProxyServer {
         for rule in &rules {
             rule.validate()?;
         }
-        if self.core.sandboxes.read().unwrap().contains_key(&job_id) {
-            return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
-        }
         let Some(entry) = self.core.get_sandbox(job_id) else {
             return Err(EgressProxyError::SandboxNotFound(job_id));
         };
