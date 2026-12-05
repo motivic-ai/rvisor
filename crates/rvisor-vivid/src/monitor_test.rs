@@ -210,7 +210,7 @@ fn validate_start_cold_boot_checks_lease_and_spec_blob() {
         base_image_id: None,
         pager_socket: None,
     };
-    let req = WardenStartColdBoot {
+    let req = RuntimeStartColdBoot {
         job_id: JobId::new(1, 1),
         worker_id: 7,
         attempt: Attempt(1),
@@ -221,7 +221,7 @@ fn validate_start_cold_boot_checks_lease_and_spec_blob() {
 
     assert!(validate_start_cold_boot(&base_config, &req).is_ok());
 
-    let zero_lease = WardenStartColdBoot {
+    let zero_lease = RuntimeStartColdBoot {
         lease_deadline_ms: 0,
         ..req
     };
@@ -235,7 +235,7 @@ fn validate_start_cold_boot_checks_lease_and_spec_blob() {
         fail.message
     );
 
-    let nonzero_spec = WardenStartColdBoot {
+    let nonzero_spec = RuntimeStartColdBoot {
         spec_blob: BlobId::new(rvisor_protocol::BlobTag(1), [0xab; 32]),
         ..req
     };

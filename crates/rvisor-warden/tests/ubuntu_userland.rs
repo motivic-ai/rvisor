@@ -26,8 +26,8 @@ use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, WardenControlMessage,
-    WardenStartColdBoot,
+    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage,
+    RuntimeStartColdBoot,
 };
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::{ResolvedColdBoot, resolve_image_boot};
@@ -393,7 +393,7 @@ fn ubuntu_image_root_boots_dynamic_bash() {
     };
     conn.set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 1),
         worker_id: 1,
         attempt: Attempt(1),
@@ -402,9 +402,9 @@ fn ubuntu_image_root_boots_dynamic_bash() {
         lease_deadline_ms: 120_000,
     });
     conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+    assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
     let exit = loop {
-        if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+        if let RuntimeControlMessage::Exited(rec) = read_frame(&mut conn) {
             break (rec.reason, rec.exit_code);
         }
     };
@@ -419,7 +419,7 @@ fn ubuntu_image_root_boots_dynamic_bash() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), IMAGE_OUT);
 }
 
-fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+fn read_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).expect("read frame header");
     let len = FrameHeader::decode(&hdr)
@@ -430,7 +430,7 @@ fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
     stream
         .read_exact(&mut full[FrameHeader::WIRE_LEN..])
         .expect("read frame payload");
-    WardenControlMessage::decode_frame(&full)
+    RuntimeControlMessage::decode_frame(&full)
         .expect("decode frame")
         .1
 }

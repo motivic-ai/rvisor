@@ -273,7 +273,7 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
         epoch,
         tenant_id: 1,
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         source: SpawnSource::ColdBoot {
             spec: BlobId::new(
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),

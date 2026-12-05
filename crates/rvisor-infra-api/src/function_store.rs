@@ -121,7 +121,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, MAX_DATA_FRAME_LEN, ObjectKind};
-use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, JobTier, ProjectId};
 
 use crate::functions::{
     FunctionPoolEntry, FunctionPoolRecord, FunctionRevision, MAX_FUNCTION_NAME_LEN,
@@ -241,14 +241,14 @@ const _: () = assert!(
 );
 
 /// Format the backing key (`<tenant_id>/<name>`) for one function pool entry.
-pub(crate) fn function_store_key(tenant_id: TenantId, name: &str) -> String {
+pub(crate) fn function_store_key(tenant_id: ProjectId, name: &str) -> String {
     format!("{tenant_id}/{name}")
 }
 
 /// Parse a `<tenant_id>/<name>` backing key, rejecting malformed keys.
-pub(crate) fn parse_function_store_key(key: &str) -> Option<(TenantId, String)> {
+pub(crate) fn parse_function_store_key(key: &str) -> Option<(ProjectId, String)> {
     let (tid_str, name) = key.split_once('/')?;
-    let tenant_id = tid_str.parse::<TenantId>().ok()?;
+    let tenant_id = tid_str.parse::<ProjectId>().ok()?;
     validate_function_name(name).ok()?;
     Some((tenant_id, name.to_owned()))
 }
@@ -284,7 +284,7 @@ fn tier_from_byte(b: u8) -> Result<JobTier, EntryCodecError> {
 
 fn runtime_to_byte(runtime: JobRuntime) -> u8 {
     match runtime {
-        JobRuntime::Rvisor => 0,
+        JobRuntime::Warden => 0,
         JobRuntime::Bare => 1,
         JobRuntime::Vivid => 2,
     }
@@ -292,7 +292,7 @@ fn runtime_to_byte(runtime: JobRuntime) -> u8 {
 
 fn runtime_from_byte(b: u8) -> Result<JobRuntime, EntryCodecError> {
     match b {
-        0 => Ok(JobRuntime::Rvisor),
+        0 => Ok(JobRuntime::Warden),
         1 => Ok(JobRuntime::Bare),
         2 => Err(EntryCodecError(
             crate::routes::VIVID_SANDBOX_ONLY.to_owned(),
@@ -1181,7 +1181,7 @@ pub(crate) trait FunctionStoreBacking: Send + Sync {
     /// in-memory stores (which derive a deterministic non-zero `queue_object_id`).
     fn provision_queue(
         &self,
-        _tenant_id: TenantId,
+        _tenant_id: ProjectId,
         _name: &str,
         _revision: u64,
     ) -> Result<Option<u64>, FunctionBackingError> {
@@ -1605,7 +1605,7 @@ impl FunctionStoreBacking for DataFunctionBacking {
 
     fn provision_queue(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<Option<u64>, FunctionBackingError> {

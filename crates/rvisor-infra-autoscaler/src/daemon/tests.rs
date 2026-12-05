@@ -120,7 +120,7 @@ impl StallingStatusApi {
         for i in 0..pool_count {
             let qid = 5_000 + i as u64;
             entries.push(format!(
-                r#"{{"name":"fn-{i}","tenant_id":1,"revision":1,"current":true,"spec_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queue_object_id":{qid},"shape_class":1,"cpu_millis":1000,"memory_mib":512,"tier":"spot","runtime":"rvisor","target_concurrency":1,"max_concurrency":2,"min_replicas":0,"max_replicas":4,"buffer_replicas":0,"scaleup_window_ms":0,"scaledown_window_ms":0,"stale_after_ms":30000,"created_at_unix_ms":1700000000000,"updated_at_unix_ms":1700000000000}}"#
+                r#"{{"name":"fn-{i}","tenant_id":1,"revision":1,"current":true,"spec_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queue_object_id":{qid},"shape_class":1,"cpu_millis":1000,"memory_mib":512,"tier":"spot","runtime":"warden","target_concurrency":1,"max_concurrency":2,"min_replicas":0,"max_replicas":4,"buffer_replicas":0,"scaleup_window_ms":0,"scaledown_window_ms":0,"stale_after_ms":30000,"created_at_unix_ms":1700000000000,"updated_at_unix_ms":1700000000000}}"#
             ));
         }
         let list_body = format!("{{\"functions\":[{}]}}", entries.join(","));

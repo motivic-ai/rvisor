@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::address::{IPPROTO_ICMPV6, TransportMeta, parse_ip_packet_with_gso, tcp_flags};
 use crate::gso::segment_tcp_gso;
@@ -306,7 +306,7 @@ impl Switch {
         id: JobId,
         requester: JobId,
         now: u64,
-    ) -> Option<(TenantId, u32, u64, MeshSet)> {
+    ) -> Option<(ProjectId, u32, u64, MeshSet)> {
         self.resolve_sandbox_network_or_pending(id, requester, now, |_| {})
     }
 
@@ -316,7 +316,7 @@ impl Switch {
         requester: JobId,
         now: u64,
         on_pending: impl FnOnce(JobId),
-    ) -> Option<(TenantId, u32, u64, MeshSet)> {
+    ) -> Option<(ProjectId, u32, u64, MeshSet)> {
         {
             let st = self.state.lock().unwrap();
             if let Some(sb) = st.sandboxes.get(&id) {
@@ -408,7 +408,7 @@ impl Switch {
             }
             let src_network = src_sb.network_id;
 
-            let check_peer = |peer_tenant: TenantId,
+            let check_peer = |peer_tenant: ProjectId,
                               peer_env: u32,
                               peer_net: u64,
                               peer_meshes: &MeshSet,

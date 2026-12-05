@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::sync::Arc;
 
 use rvisor_blob::{BlobError, BucketMountGrant, ExternalPin};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::*;
 
@@ -41,7 +41,7 @@ fn commit_fetched_unit_rejects_stale_inode_after_lease_detachment() {
     )
     .unwrap();
 
-    let tenant: TenantId = 10;
+    let tenant: ProjectId = 10;
     let hash = "a".repeat(64);
     let cache_key = (tenant, hash.clone());
     let tenant_dir = tmp.path().join("ext").join(tenant.to_string());
@@ -104,7 +104,7 @@ fn detach_leased_entry_preserves_reservation_during_active_fetch() {
     )
     .unwrap();
 
-    let tenant: TenantId = 20;
+    let tenant: ProjectId = 20;
     let hash = "b".repeat(64);
     let cache_key = (tenant, hash.clone());
     let tenant_dir = tmp.path().join("ext").join(tenant.to_string());
@@ -161,7 +161,7 @@ fn cold_detach_leased_entry_does_not_unlink_replacement_inode() {
     let cache =
         ExternalCache::with_budgets(tmp.path(), 4096, None, None, Arc::new(DummyFetcher)).unwrap();
 
-    let tenant: TenantId = 30;
+    let tenant: ProjectId = 30;
     let hash = "c".repeat(64);
     let cache_key = (tenant, hash.clone());
     let tenant_dir = tmp.path().join("ext").join(tenant.to_string());
@@ -206,8 +206,8 @@ fn invalidate_object_unlinks_and_reclaims_tenant_and_global_bytes() {
     )
     .unwrap();
 
-    let tenant_a: TenantId = 40;
-    let tenant_b: TenantId = 41;
+    let tenant_a: ProjectId = 40;
+    let tenant_b: ProjectId = 41;
     let hash_a = external_object_hash("bkt", "data/file.bin", &ExternalPin::Etag("e1".into()));
     let hash_b = external_object_hash("bkt", "data/file.bin", &ExternalPin::Etag("e1".into()));
 

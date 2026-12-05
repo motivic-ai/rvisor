@@ -24,7 +24,7 @@ use rvisor_infra_api::{
     TenantRegistry, build_tls13_server_cert_verify_payload, service_token_hash,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{JobId, LeaderTerm, TenantId};
+use rvisor_protocol::{JobId, LeaderTerm, ProjectId};
 
 const ADMIN: &str = "Bearer svc-admin";
 const SIGNER: &str = "Bearer svc-signer";
@@ -171,7 +171,7 @@ fn embedded_api(tenants: TenantRegistry) -> ApiServer {
     .expect("start api")
 }
 
-fn verified_domain(api: &ApiServer, tid: TenantId, host: &str) {
+fn verified_domain(api: &ApiServer, tid: ProjectId, host: &str) {
     let rec = api.ingress().register_custom_domain(tid, host).unwrap();
     let DomainOwnership::PendingOwnership { txt_token } = rec.ownership else {
         panic!("expected pending ownership");
@@ -181,7 +181,7 @@ fn verified_domain(api: &ApiServer, tid: TenantId, host: &str) {
         .unwrap();
 }
 
-fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressTarget {
+fn pool(service_id: &str, tid: ProjectId, auth_mode: ServiceAuthMode) -> IngressTarget {
     IngressTarget::ReplicaPool {
         service_id: service_id.into(),
         tenant_id: tid,

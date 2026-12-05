@@ -366,7 +366,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
         epoch: PlacementEpoch(1),
         request_id: [0x55; 16],
         issued_unix_ms: 0,
-        exec: rvisor_protocol::WardenExec {
+        exec: rvisor_protocol::RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: Vec::new(),
             workdir: None,
@@ -392,7 +392,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
                     if r.job_id == JobId::new(0, 4242)
                         && matches!(
                             r.result,
-                            rvisor_protocol::WardenExecResult::Failed { code: -74, .. }
+                            rvisor_protocol::RuntimeExecResult::Failed { code: -74, .. }
                         )
             ),
             "Api SVID must pass authorization and reach exec window check (-74), got {reply:?}"
@@ -448,7 +448,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
                     if r.job_id == JobId::new(0, 4242)
                         && matches!(
                             r.result,
-                            rvisor_protocol::WardenExecResult::Failed { code: -3, .. }
+                            rvisor_protocol::RuntimeExecResult::Failed { code: -3, .. }
                         )
             ),
             "Edge SVID must be denied ExecRequest before exec window check (-3), got {reply:?}"

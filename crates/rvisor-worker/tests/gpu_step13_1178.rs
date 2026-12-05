@@ -350,7 +350,7 @@ fn sample_sandbox_record(dir: &Path, job_id: JobId, epoch: PlacementEpoch) -> Ac
         deadline_unix_ms: 4_000_000_000_000,
         control_socket_path: dir.join(format!("warden-{}-{}.sock", job_id.shard, job_id.sequence)),
         exit_journal_path: dir.join(format!("warden-{}-{}.exit", job_id.shard, job_id.sequence)),
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_image_build: false,
         process_pid: 0,
         process_start_ticks: 0,

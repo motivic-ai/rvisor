@@ -20,7 +20,7 @@ use rvisor_infra_svid::{
     PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TrustBundleStore,
     TwoLoopAuthority, build_mtls_server_config, now_unix_secs,
 };
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, ProjectId};
 use rvisor_warden_volume::{
     FileKind, InodeAttr, ROOT_INODE, VolumeFrameHeader, VolumeMessage, VolumeRequest,
     VolumeRequestEnvelope, VolumeResponse, WireVolumeError,
@@ -734,7 +734,7 @@ fn svid_pem_loader_and_cli_tls_validation() {
 #[test]
 fn relay_multi_endpoint_not_leader_redirect_ssrf_guard_and_failover() {
     let job_id = JobId::new(1, 7);
-    let tenant_id: TenantId = 1;
+    let tenant_id: ProjectId = 1;
     let epoch = PlacementEpoch(3);
     let vol_id = 42u64;
 
@@ -864,7 +864,7 @@ fn relay_end_to_end_svid_mtls_failover_and_peer_authorization() {
 
     let sni = parse_server_name(DEFAULT_VOLUME_TLS_SERVER_NAME).unwrap();
     let job_id = JobId::new(2, 9);
-    let tenant_id: TenantId = 2;
+    let tenant_id: ProjectId = 2;
     let epoch = PlacementEpoch(1);
     let vol_id = 90u64;
 

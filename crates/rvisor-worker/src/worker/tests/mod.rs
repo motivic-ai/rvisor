@@ -249,7 +249,7 @@ pub(super) fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSand
             deadline_unix_ms: now_unix_ms() + 60_000,
             control_socket_path: PathBuf::from("/nonexistent/sock"),
             exit_journal_path: PathBuf::from("/nonexistent/exit"),
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_image_build: false,
             process_pid: 0,
             process_start_ticks: 0,

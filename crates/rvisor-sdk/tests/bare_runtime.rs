@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Unit and live `rvisor-infra-api` tests for `runtime: rvisor | bare` (#603).
+//! Unit and live `rvisor-infra-api` tests for `runtime: warden | bare` (#603).
 
 mod common;
 use common::parse_json;
@@ -109,20 +109,20 @@ fn start_api(admin_key: Option<&str>, with_rpc: bool) -> Option<Api> {
 
 #[test]
 fn parse_and_format_job_runtime() {
-    assert_eq!(job_runtime_str(JobRuntime::Rvisor), "rvisor");
+    assert_eq!(job_runtime_str(JobRuntime::Warden), "warden");
     assert_eq!(job_runtime_str(JobRuntime::Bare), "bare");
-    assert_eq!(parse_job_runtime("rvisor").unwrap(), JobRuntime::Rvisor);
-    assert_eq!(parse_job_runtime("RVISOR").unwrap(), JobRuntime::Rvisor);
+    assert_eq!(parse_job_runtime("warden").unwrap(), JobRuntime::Warden);
+    assert_eq!(parse_job_runtime("WARDEN").unwrap(), JobRuntime::Warden);
     assert_eq!(parse_job_runtime(" bare ").unwrap(), JobRuntime::Bare);
     assert_eq!(job_runtime_str(JobRuntime::Vivid), "vivid");
     assert_eq!(parse_job_runtime("vivid").unwrap(), JobRuntime::Vivid);
     assert_eq!(parse_job_runtime(" VIVID ").unwrap(), JobRuntime::Vivid);
-    for bad in ["", "vm", "docker", "container"] {
+    for bad in ["", "rvisor", "auto", "vm", "docker", "container"] {
         let err = parse_job_runtime(bad)
             .expect_err(&format!("expected error for `{bad}`"))
             .to_string();
         assert!(
-            err.contains("`rvisor`, `bare`, or `vivid`"),
+            err.contains("`warden`, `bare`, or `vivid`"),
             "unexpected error for `{bad}`: {err}"
         );
     }
@@ -149,10 +149,10 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     );
 
     let json_rvisor =
-        parse_json(r#"{"job_id":"job-0000000000000002","state":"running","runtime":"rvisor"}"#)
+        parse_json(r#"{"job_id":"job-0000000000000002","state":"running","runtime":"warden"}"#)
             .unwrap();
     let info = SandboxInfo::from_json_str(&json_rvisor.to_json_string()).unwrap();
-    assert_eq!(info.runtime, Some(JobRuntime::Rvisor));
+    assert_eq!(info.runtime, Some(JobRuntime::Warden));
 
     let json_vivid =
         parse_json(r#"{"job_id":"job-000000000000000b","state":"pending","runtime":"vivid"}"#)
@@ -269,17 +269,17 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
 
     // 2. Tenant can still create an ordinary rvisor sandbox; create/get/list expose runtime=rvisor.
     let rvisor_req = CreateSandboxRequest::new()
-        .with_runtime(JobRuntime::Rvisor)
+        .with_runtime(JobRuntime::Warden)
         .with_ram_mib(256)
         .with_wait(false);
     let rvisor_sb = tenant.create_sandbox(&rvisor_req).unwrap();
-    assert_eq!(rvisor_sb.runtime, Some(JobRuntime::Rvisor));
+    assert_eq!(rvisor_sb.runtime, Some(JobRuntime::Warden));
     let fetched = tenant.get_sandbox(rvisor_sb.job_id).unwrap();
-    assert_eq!(fetched.runtime, Some(JobRuntime::Rvisor));
+    assert_eq!(fetched.runtime, Some(JobRuntime::Warden));
     let listed = tenant.list_sandboxes().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].job_id, rvisor_sb.job_id);
-    assert_eq!(listed[0].runtime, Some(JobRuntime::Rvisor));
+    assert_eq!(listed[0].runtime, Some(JobRuntime::Warden));
 
     // 3. Admin key creates bare job; create/get/list expose runtime=bare.
     let bare_sb = admin.create_sandbox(&bare_req).unwrap();
@@ -296,7 +296,7 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
         .iter()
         .find(|s| s.job_id == rvisor_sb.job_id)
         .expect("rvisor job in admin list");
-    assert_eq!(rvisor_entry.runtime, Some(JobRuntime::Rvisor));
+    assert_eq!(rvisor_entry.runtime, Some(JobRuntime::Warden));
 
     // 4. Bare job is invisible to tenant key (404 on get, omitted from list).
     let get_err = tenant

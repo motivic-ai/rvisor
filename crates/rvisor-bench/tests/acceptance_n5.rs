@@ -129,7 +129,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 500,
                 memory_mib: 128,
@@ -217,7 +217,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits::default(),
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,

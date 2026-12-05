@@ -3,7 +3,7 @@ use std::io::{self, Write as _};
 use std::time::Instant;
 
 use rvisor_protocol::vivid_agent::Client;
-use rvisor_protocol::{WardenExec, WardenExecResult};
+use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
 use rvisor_vivid::console;
 use rvisor_vivid::x86_64::{
@@ -395,7 +395,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
         .expect("agent hello");
 
     let ok_res = client
-        .exec(WardenExec {
+        .exec(RuntimeExec {
             argv: vec![String::from("/bin/echo"), String::from("hello-vivid-agent")],
             env: Vec::new(),
             workdir: None,
@@ -404,7 +404,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
         .expect("exec echo");
     assert_eq!(
         ok_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: b"hello-vivid-agent\n".to_vec(),
             stderr: Vec::new(),
@@ -412,7 +412,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
     );
 
     let err_res = client
-        .exec(WardenExec {
+        .exec(RuntimeExec {
             argv: vec![
                 String::from("/bin/sh"),
                 String::from("-c"),
@@ -425,7 +425,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
         .expect("exec non-zero");
     assert_eq!(
         err_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 42,
             stdout: b"out-bytes".to_vec(),
             stderr: b"err-bytes".to_vec(),
@@ -433,7 +433,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
     );
 
     let env_res = client
-        .exec(WardenExec {
+        .exec(RuntimeExec {
             argv: vec![
                 String::from("/bin/sh"),
                 String::from("-c"),
@@ -446,7 +446,7 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
         .expect("exec env and workdir");
     assert_eq!(
         env_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: b"/bin\nok".to_vec(),
             stderr: Vec::new(),

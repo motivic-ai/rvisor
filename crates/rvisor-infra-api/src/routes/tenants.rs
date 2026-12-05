@@ -1,5 +1,5 @@
 use rvisor_common::id::{ID_PREFIX_WS, format_opaque_id_u64, parse_opaque_id_u64};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -15,7 +15,7 @@ use super::create_parse::{get_non_null, parse_json_u32};
 use super::parse_helpers::{now_unix_ms, parse_json_body_object, parse_tier_quota_json};
 
 /// Parse either an opaque `ws-*` workspace ID or a positive numeric tenant ID (for internal admin).
-fn parse_workspace_or_tenant_id(raw: &str) -> Result<TenantId, String> {
+fn parse_workspace_or_tenant_id(raw: &str) -> Result<ProjectId, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with(ID_PREFIX_WS) {
         let tid = parse_opaque_id_u64(ID_PREFIX_WS, trimmed)
@@ -373,7 +373,7 @@ fn handle_list_tenants(auth: AuthIdentity, state: &ApiState) -> HttpResponse {
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
-fn handle_get_tenant(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+fn handle_get_tenant(tenant_id: ProjectId, state: &ApiState) -> HttpResponse {
     let Some(tenant) = state.tenants.get_tenant(tenant_id) else {
         return HttpResponse::error(
             true,
@@ -393,7 +393,7 @@ fn handle_get_tenant(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
 }
 
 fn handle_create_tenant_key(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     req: &HttpRequest,
     state: &ApiState,
 ) -> HttpResponse {
@@ -438,7 +438,7 @@ fn handle_create_tenant_key(
     }
 }
 
-fn handle_revoke_tenant_key(tenant_id: TenantId, key_id: &str, state: &ApiState) -> HttpResponse {
+fn handle_revoke_tenant_key(tenant_id: ProjectId, key_id: &str, state: &ApiState) -> HttpResponse {
     match state.tenants.revoke_api_key(tenant_id, key_id) {
         Ok(true) => {
             if let Some(ref cs) = state.control_store {
@@ -462,7 +462,7 @@ fn handle_revoke_tenant_key(tenant_id: TenantId, key_id: &str, state: &ApiState)
     }
 }
 
-fn handle_list_tenant_keys(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+fn handle_list_tenant_keys(tenant_id: ProjectId, state: &ApiState) -> HttpResponse {
     match state.tenants.list_api_keys(tenant_id) {
         Ok(keys) => {
             let mut obj = JsonObject::new();
@@ -477,7 +477,7 @@ fn handle_list_tenant_keys(tenant_id: TenantId, state: &ApiState) -> HttpRespons
     }
 }
 
-fn handle_get_tenant_quotas(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+fn handle_get_tenant_quotas(tenant_id: ProjectId, state: &ApiState) -> HttpResponse {
     let shard_ids = reconcile_all_shards(state);
     let Some(snap) = state.tenants.quota_snapshot(tenant_id, &shard_ids) else {
         return HttpResponse::error(

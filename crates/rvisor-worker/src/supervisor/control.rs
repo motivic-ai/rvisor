@@ -7,10 +7,11 @@ use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, WardenMaintenanceNotice, is_supported_version,
+    BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, RuntimeMaintenanceNotice,
+    is_supported_version,
 };
 use rvisor_warden_control::{
-    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenTerminate,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeSnapshotCommitted, RuntimeTerminate,
 };
 
 use crate::wire::write_warden_frame_with_version;
@@ -27,7 +28,7 @@ pub enum TerminateDelivery {
     AlreadyGone,
 }
 
-/// Result of routing a [`WardenMaintenanceNotice`] to a sandbox's [`SandboxControl`].
+/// Result of routing a [`RuntimeMaintenanceNotice`] to a sandbox's [`SandboxControl`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MaintenanceDelivery {
     Delivered,
@@ -54,7 +55,7 @@ impl PendingLeaseRenew {
     }
 }
 
-type SnapshotReply = Result<WardenSnapshotCommitted, String>;
+type SnapshotReply = Result<RuntimeSnapshotCommitted, String>;
 
 #[derive(Default)]
 struct SandboxControlInner {
@@ -170,7 +171,7 @@ impl SandboxControl {
         };
         let _ = stream.set_write_timeout(Some(RENEW_WRITE_TIMEOUT));
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-        let msg = WardenControlMessage::Hello {
+        let msg = RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: clamped_max,
         };
@@ -197,13 +198,13 @@ impl SandboxControl {
         let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(grace_ms) = guard.pending_terminate.take() {
-            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
+            let msg = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms });
             write_warden_frame_with_version(&mut stream, ver, &msg, 2)?;
         } else if let Some(pending) = guard.pending_renew.take() {
             let remaining_ms = pending.remaining_ms(Instant::now());
             if remaining_ms > 0 {
                 let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-                let msg = WardenControlMessage::RenewLease {
+                let msg = RuntimeControlMessage::RenewLease {
                     lease_deadline_ms: remaining_ms,
                 };
                 write_warden_frame_with_version(&mut stream, ver, &msg, corr)?;
@@ -213,7 +214,7 @@ impl SandboxControl {
         Ok(())
     }
 
-    /// Deliver `WardenControlMessage::Terminate` (or queue it if the warden is
+    /// Deliver `RuntimeControlMessage::Terminate` (or queue it if the warden is
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +245,7 @@ impl SandboxControl {
 
         if let Some(ref mut stream) = guard.write_stream {
             let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
-            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
+            let msg = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms });
             match write_warden_frame_with_version(stream, ver, &msg, 2) {
                 Ok(()) => TerminateDelivery::Delivered,
                 Err(_) => {
@@ -294,7 +295,7 @@ impl SandboxControl {
             return false;
         };
         let _ = stream.set_write_timeout(Some(FENCE_NOTIFY_WRITE_TIMEOUT));
-        let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let msg = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         write_warden_frame_with_version(stream, ver, &msg, 2).is_ok()
     }
 
@@ -304,7 +305,7 @@ impl SandboxControl {
         self.notify_fence_terminate();
     }
 
-    /// Forward `WardenControlMessage::RenewLease` computing remaining monotonic
+    /// Forward `RuntimeControlMessage::RenewLease` computing remaining monotonic
     /// milliseconds from `deadline` right before writing to the warden socket.
     pub fn send_renew_lease_deadline(&self, deadline: Option<Instant>, fallback_ms: u64) -> bool {
         let ver = self.protocol_version();
@@ -323,7 +324,7 @@ impl SandboxControl {
             }
             let _ = stream.set_write_timeout(Some(RENEW_WRITE_TIMEOUT));
             let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-            let msg = WardenControlMessage::RenewLease {
+            let msg = RuntimeControlMessage::RenewLease {
                 lease_deadline_ms: remaining_ms,
             };
             write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
@@ -333,9 +334,9 @@ impl SandboxControl {
         }
     }
 
-    /// Deliver a graceful maintenance notice (`WardenControlMessage::NotifyMaintenance`)
+    /// Deliver a graceful maintenance notice (`RuntimeControlMessage::NotifyMaintenance`)
     /// over the warden's control socket.
-    pub fn notify_maintenance(&self, notice: WardenMaintenanceNotice) -> MaintenanceDelivery {
+    pub fn notify_maintenance(&self, notice: RuntimeMaintenanceNotice) -> MaintenanceDelivery {
         if notice.validate().is_err() {
             return MaintenanceDelivery::Failed;
         }
@@ -349,7 +350,7 @@ impl SandboxControl {
         };
         let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-        let msg = WardenControlMessage::NotifyMaintenance(notice);
+        let msg = RuntimeControlMessage::NotifyMaintenance(notice);
         match write_warden_frame_with_version(stream, ver, &msg, corr) {
             Ok(()) => MaintenanceDelivery::Delivered,
             Err(_) => MaintenanceDelivery::Failed,
@@ -385,7 +386,7 @@ impl SandboxControl {
         };
         let _ = stream.set_write_timeout(Some(RESIZE_WRITE_TIMEOUT));
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-        let msg = WardenControlMessage::ConsoleResize { rows, cols };
+        let msg = RuntimeControlMessage::ConsoleResize { rows, cols };
         write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
     }
 
@@ -528,9 +529,9 @@ impl SandboxControl {
     /// the sandbox's supervisor thread, which owns the read half.
     pub fn request_snapshot(
         &self,
-        request: WardenSnapshot,
+        request: RuntimeSnapshot,
         timeout: Duration,
-    ) -> Result<WardenSnapshotCommitted, String> {
+    ) -> Result<RuntimeSnapshotCommitted, String> {
         let ver = self.protocol_version();
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -555,7 +556,7 @@ impl SandboxControl {
             write_warden_frame_with_version(
                 stream,
                 ver,
-                &WardenControlMessage::Snapshot(request),
+                &RuntimeControlMessage::Snapshot(request),
                 corr,
             )
             .map_err(|err| format!("failed to send Snapshot to warden: {err}"))?;

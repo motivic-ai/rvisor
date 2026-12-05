@@ -7,9 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::{
-    JobId, PROTOCOL_VERSION, WardenControlMessage as WardenMsg, WardenFsDirEntry, WardenFsFileKind,
-    WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind,
-    WorkerFsOutcome, WorkerMessage,
+    JobId, PROTOCOL_VERSION, RuntimeControlMessage as WardenMsg, RuntimeFsDirEntry,
+    RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent,
+    RuntimeFsWatchEventKind, WorkerFsOutcome, WorkerMessage,
 };
 use tempfile::TempDir;
 
@@ -90,15 +90,15 @@ fn proxy_unary_stat_ls_mkdir_rm_mv_and_error() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let ok_placement = || Ok(());
 
-    let cases: Vec<(WardenFsRequest, WardenMsg, WorkerFsOutcome)> = vec![
+    let cases: Vec<(RuntimeFsRequest, WardenMsg, WorkerFsOutcome)> = vec![
         (
-            WardenFsRequest::Stat {
+            RuntimeFsRequest::Stat {
                 path: "/app/main.rs".into(),
                 follow_symlinks: true,
                 as_root: false,
             },
-            WardenMsg::FsResponse(WardenFsResponse::Stat(WardenFsStat {
-                kind: WardenFsFileKind::Regular,
+            WardenMsg::FsResponse(RuntimeFsResponse::Stat(RuntimeFsStat {
+                kind: RuntimeFsFileKind::Regular,
                 size: 512,
                 mode: 0o644,
                 uid: 0,
@@ -110,8 +110,8 @@ fn proxy_unary_stat_ls_mkdir_rm_mv_and_error() {
                 ctime_ns: 3,
                 symlink_target: None,
             })),
-            WorkerFsOutcome::Response(WardenFsResponse::Stat(WardenFsStat {
-                kind: WardenFsFileKind::Regular,
+            WorkerFsOutcome::Response(RuntimeFsResponse::Stat(RuntimeFsStat {
+                kind: RuntimeFsFileKind::Regular,
                 size: 512,
                 mode: 0o644,
                 uid: 0,
@@ -125,21 +125,21 @@ fn proxy_unary_stat_ls_mkdir_rm_mv_and_error() {
             })),
         ),
         (
-            WardenFsRequest::Ls {
+            RuntimeFsRequest::Ls {
                 path: "/app".into(),
                 as_root: false,
             },
-            WardenMsg::FsResponse(WardenFsResponse::Entries(vec![WardenFsDirEntry {
+            WardenMsg::FsResponse(RuntimeFsResponse::Entries(vec![RuntimeFsDirEntry {
                 name: "main.rs".into(),
-                kind: WardenFsFileKind::Regular,
+                kind: RuntimeFsFileKind::Regular,
                 ino: 9,
                 size: 512,
                 mode: 0o644,
                 mtime_ns: 2,
             }])),
-            WorkerFsOutcome::Response(WardenFsResponse::Entries(vec![WardenFsDirEntry {
+            WorkerFsOutcome::Response(RuntimeFsResponse::Entries(vec![RuntimeFsDirEntry {
                 name: "main.rs".into(),
-                kind: WardenFsFileKind::Regular,
+                kind: RuntimeFsFileKind::Regular,
                 ino: 9,
                 size: 512,
                 mode: 0o644,
@@ -147,37 +147,37 @@ fn proxy_unary_stat_ls_mkdir_rm_mv_and_error() {
             }])),
         ),
         (
-            WardenFsRequest::Mkdir {
+            RuntimeFsRequest::Mkdir {
                 path: "/app/sub".into(),
                 mode: 0o755,
                 parents: true,
                 as_root: false,
             },
-            WardenMsg::FsResponse(WardenFsResponse::Ok),
-            WorkerFsOutcome::Response(WardenFsResponse::Ok),
+            WardenMsg::FsResponse(RuntimeFsResponse::Ok),
+            WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
         ),
         (
-            WardenFsRequest::Rm {
+            RuntimeFsRequest::Rm {
                 path: "/app/sub".into(),
                 recursive: true,
                 force: false,
                 as_root: false,
             },
-            WardenMsg::FsResponse(WardenFsResponse::Ok),
-            WorkerFsOutcome::Response(WardenFsResponse::Ok),
+            WardenMsg::FsResponse(RuntimeFsResponse::Ok),
+            WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
         ),
         (
-            WardenFsRequest::Mv {
+            RuntimeFsRequest::Mv {
                 src: "/app/a".into(),
                 dst: "/app/b".into(),
                 replace: true,
                 as_root: false,
             },
-            WardenMsg::FsResponse(WardenFsResponse::Ok),
-            WorkerFsOutcome::Response(WardenFsResponse::Ok),
+            WardenMsg::FsResponse(RuntimeFsResponse::Ok),
+            WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
         ),
         (
-            WardenFsRequest::Stat {
+            RuntimeFsRequest::Stat {
                 path: "/missing".into(),
                 follow_symlinks: true,
                 as_root: false,
@@ -246,7 +246,7 @@ fn proxy_streaming_read_chunks() {
     let ok_placement = || Ok(());
 
     let (sock_path, warden_handle) = spawn_mock_warden(&dir, "read.sock", move |stream, reader| {
-        let FrameRead::Frame(hdr, WardenMsg::FsRequest(WardenFsRequest::Read { path, .. })) =
+        let FrameRead::Frame(hdr, WardenMsg::FsRequest(RuntimeFsRequest::Read { path, .. })) =
             reader.read_next(stream).expect("read FsRequest")
         else {
             panic!("expected Read");
@@ -254,7 +254,7 @@ fn proxy_streaming_read_chunks() {
         assert_eq!(path, "/data.bin");
         write_warden_frame(
             stream,
-            &WardenMsg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 7 }),
+            &WardenMsg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 7 }),
             hdr.correlation_id,
         )
         .unwrap();
@@ -287,7 +287,7 @@ fn proxy_streaming_read_chunks() {
     proxy_fs_session(
         &sock_path,
         job_id,
-        WardenFsRequest::Read {
+        RuntimeFsRequest::Read {
             path: "/data.bin".into(),
             offset: 0,
             max_bytes: 0,
@@ -306,7 +306,7 @@ fn proxy_streaming_read_chunks() {
         first,
         WorkerMessage::FsResponse(rvisor_protocol::WorkerFsResponse {
             job_id,
-            outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id: 7 }),
+            outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id: 7 }),
         })
     );
     let (_, c1) = read_worker_frame(&mut client_stream).unwrap().unwrap();
@@ -340,7 +340,7 @@ fn proxy_streaming_write_chunks() {
         spawn_mock_warden(&dir, "write.sock", move |stream, reader| {
             let FrameRead::Frame(
                 hdr,
-                WardenMsg::FsRequest(WardenFsRequest::WriteOpen { path, .. }),
+                WardenMsg::FsRequest(RuntimeFsRequest::WriteOpen { path, .. }),
             ) = reader.read_next(stream).expect("read WriteOpen")
             else {
                 panic!("expected WriteOpen");
@@ -348,7 +348,7 @@ fn proxy_streaming_write_chunks() {
             assert_eq!(path, "/out.bin");
             write_warden_frame(
                 stream,
-                &WardenMsg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 11 }),
+                &WardenMsg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 11 }),
                 hdr.correlation_id,
             )
             .unwrap();
@@ -375,7 +375,7 @@ fn proxy_streaming_write_chunks() {
             assert_eq!(received, b"part1-part2");
             write_warden_frame(
                 stream,
-                &WardenMsg::FsResponse(WardenFsResponse::Ok),
+                &WardenMsg::FsResponse(RuntimeFsResponse::Ok),
                 final_corr,
             )
             .unwrap();
@@ -391,7 +391,7 @@ fn proxy_streaming_write_chunks() {
         proxy_fs_session(
             &sock_path,
             job_id,
-            WardenFsRequest::WriteOpen {
+            RuntimeFsRequest::WriteOpen {
                 path: "/out.bin".into(),
                 atomic: true,
                 mode: 0o644,
@@ -412,7 +412,7 @@ fn proxy_streaming_write_chunks() {
         opened,
         WorkerMessage::FsResponse(rvisor_protocol::WorkerFsResponse {
             job_id,
-            outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id: 11 }),
+            outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id: 11 }),
         })
     );
 
@@ -446,7 +446,7 @@ fn proxy_streaming_write_chunks() {
         committed,
         WorkerMessage::FsResponse(rvisor_protocol::WorkerFsResponse {
             job_id,
-            outcome: WorkerFsOutcome::Response(WardenFsResponse::Ok),
+            outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
         })
     );
     proxy_handle.join().unwrap();
@@ -459,10 +459,10 @@ fn proxy_watch_events_and_close() {
     let job_id = JobId::new(1, 90);
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    let expected_event = WardenFsWatchEvent {
+    let expected_event = RuntimeFsWatchEvent {
         watch_id: 5,
         seq: 1,
-        kind: WardenFsWatchEventKind::Created,
+        kind: RuntimeFsWatchEventKind::Created,
         path: "/workspace/new.txt".into(),
         old_path: None,
         is_dir: false,
@@ -473,7 +473,7 @@ fn proxy_watch_events_and_close() {
         spawn_mock_warden(&dir, "watch.sock", move |stream, reader| {
             let FrameRead::Frame(
                 hdr,
-                WardenMsg::FsRequest(WardenFsRequest::WatchOpen { path, .. }),
+                WardenMsg::FsRequest(RuntimeFsRequest::WatchOpen { path, .. }),
             ) = reader.read_next(stream).expect("read WatchOpen")
             else {
                 panic!("expected WatchOpen");
@@ -481,7 +481,7 @@ fn proxy_watch_events_and_close() {
             assert_eq!(path, "/workspace");
             write_warden_frame(
                 stream,
-                &WardenMsg::FsResponse(WardenFsResponse::WatchOpened { watch_id: 5 }),
+                &WardenMsg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id: 5 }),
                 hdr.correlation_id,
             )
             .unwrap();
@@ -506,7 +506,7 @@ fn proxy_watch_events_and_close() {
         proxy_fs_session(
             &sock_path,
             job_id,
-            WardenFsRequest::WatchOpen {
+            RuntimeFsRequest::WatchOpen {
                 path: "/workspace".into(),
                 recursive: true,
                 as_root: false,
@@ -525,7 +525,7 @@ fn proxy_watch_events_and_close() {
         opened,
         WorkerMessage::FsResponse(rvisor_protocol::WorkerFsResponse {
             job_id,
-            outcome: WorkerFsOutcome::Response(WardenFsResponse::WatchOpened { watch_id: 5 }),
+            outcome: WorkerFsOutcome::Response(RuntimeFsResponse::WatchOpened { watch_id: 5 }),
         })
     );
     let (_, ev) = read_worker_frame(&mut client_stream).unwrap().unwrap();
@@ -555,7 +555,7 @@ fn proxy_write_stream_preserves_midstream_enospc_error() {
         spawn_mock_warden(&dir, "write-enospc.sock", |stream, reader| {
             let FrameRead::Frame(
                 hdr,
-                WardenMsg::FsRequest(WardenFsRequest::WriteOpen { path, .. }),
+                WardenMsg::FsRequest(RuntimeFsRequest::WriteOpen { path, .. }),
             ) = reader.read_next(stream).expect("read WriteOpen")
             else {
                 panic!("expected WriteOpen");
@@ -563,7 +563,7 @@ fn proxy_write_stream_preserves_midstream_enospc_error() {
             assert_eq!(path, "/full.bin");
             write_warden_frame(
                 stream,
-                &WardenMsg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 21 }),
+                &WardenMsg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 21 }),
                 hdr.correlation_id,
             )
             .unwrap();
@@ -617,7 +617,7 @@ fn proxy_write_stream_preserves_midstream_enospc_error() {
         proxy_fs_session(
             &sock_path,
             job_id,
-            WardenFsRequest::WriteOpen {
+            RuntimeFsRequest::WriteOpen {
                 path: "/full.bin".into(),
                 atomic: true,
                 mode: 0o644,
@@ -638,7 +638,7 @@ fn proxy_write_stream_preserves_midstream_enospc_error() {
         opened,
         WorkerMessage::FsResponse(rvisor_protocol::WorkerFsResponse {
             job_id,
-            outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id: 21 }),
+            outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id: 21 }),
         })
     );
 

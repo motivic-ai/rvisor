@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobActivitySample, MAX_TELEMETRY_JOB_ACTIVITY, TenantId};
+use rvisor_protocol::{JobActivitySample, MAX_TELEMETRY_JOB_ACTIVITY, ProjectId};
 
 use crate::directory::{
     CertificateMaterial, DirectoryError, DomainKind, IngressDirectory, IngressLookupOutcome,
@@ -820,7 +820,7 @@ pub(super) fn handle_internal_ingress_sign(
 fn resolve_verified_cert_for_internal_signer(
     state: &ApiState,
     raw_host: &str,
-    req_tenant_id: TenantId,
+    req_tenant_id: ProjectId,
     req_cert_id: u64,
     scope: Option<&RouterTokenScope>,
 ) -> Result<(IngressLookupRecord, CertificateMaterial), HttpResponse> {

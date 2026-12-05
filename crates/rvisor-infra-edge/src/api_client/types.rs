@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::proxy_tier::{BalancingPolicy, ExposureMode};
 
@@ -112,14 +112,14 @@ pub struct ApiSingleJobTarget {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AutoResumeTarget {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
 }
 
 /// Target payload when `"target": { "kind": "replica_pool", ... }`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiReplicaPoolTarget {
     pub service_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub balancing_policy: BalancingPolicy,
     pub scale_from_zero: bool,
     pub drain_timeout_ms: u64,
@@ -159,11 +159,11 @@ pub struct ApiIngressLookup {
     pub hostname: String,
     pub directory_epoch: u64,
     pub directory_version: u64,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub domain_kind: ApiDomainKind,
     pub exposure_mode: ExposureMode,
     pub cert_id: Option<u64>,
-    pub cert_tenant_id: Option<TenantId>,
+    pub cert_tenant_id: Option<ProjectId>,
     pub ownership_state: ApiOwnershipState,
     pub target: ApiIngressTarget,
 }

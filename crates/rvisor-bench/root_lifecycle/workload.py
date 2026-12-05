@@ -324,7 +324,7 @@ def main(argv=None) -> int:
     parser.add_argument("--manifest", required=True, help="the corpus manifest (`rvisor-root-disk-corpus/1`)")
     parser.add_argument("--spec-digest", required=True, help="cold-boot spec of the imported image (rvisor-image spec)")
     parser.add_argument("--image-digest", required=True)
-    parser.add_argument("--runtime", default="rvisor")
+    parser.add_argument("--runtime", default="warden")
     parser.add_argument("--layout", required=True, help="label of the root-disk layout under test, printed on every row")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--cpu-millis", type=int, default=1000)

@@ -105,7 +105,7 @@ fn job_create_req(
         record_version: RECORD_VERSION,
         blob_tag: tag,
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 42,
         request_id: [req_seq as u8; 16],

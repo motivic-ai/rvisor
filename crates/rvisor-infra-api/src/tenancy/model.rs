@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use rvisor_protocol::{JobTier, ShardId, TenantId};
+use rvisor_protocol::{JobTier, ProjectId, ShardId};
 
 use super::registry::now_unix_ms;
 use crate::router::TenantQuotaMode;
@@ -130,7 +130,7 @@ impl TierQuota {
 /// Registered tenant record stored in [`TenantRegistry`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenantRecord {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub quota_mode: TenantQuotaMode,
     pub enabled: bool,
@@ -144,7 +144,7 @@ pub struct TenantRecord {
 
 impl TenantRecord {
     /// Construct a new enabled tenant with default quotas.
-    pub fn new(tenant_id: TenantId, name: impl Into<String>, quota_mode: TenantQuotaMode) -> Self {
+    pub fn new(tenant_id: ProjectId, name: impl Into<String>, quota_mode: TenantQuotaMode) -> Self {
         Self {
             tenant_id,
             name: name.into(),
@@ -172,7 +172,7 @@ impl TenantRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiKeyMetadata {
     pub key_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub label: String,
     pub revoked: bool,
     pub created_at_unix_ms: u64,
@@ -223,31 +223,31 @@ pub enum AuthIdentity {
     Unauthenticated,
     /// Admin / legacy `--api-key` credential with cross-tenant visibility & tenant admin rights.
     Admin,
-    /// Tenant-scoped API key authenticated to a single [`TenantId`].
-    Tenant(TenantId),
+    /// Tenant-scoped API key authenticated to a single [`ProjectId`].
+    Tenant(ProjectId),
 }
 
 /// Denial returned when a create or resume request violates tenant status, rate limits, or quotas.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuotaDenial {
     TenantDisabled {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     },
     RateLimited {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         tier: JobTier,
         retry_after_secs: u64,
         retry_after_ms: u64,
     },
     ConcurrentJobsExceeded {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         shard_id: ShardId,
         tier: JobTier,
         current: u32,
         limit: u32,
     },
     MemoryQuotaExceeded {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         shard_id: ShardId,
         tier: JobTier,
         current_mib: u64,
@@ -259,8 +259,8 @@ pub enum QuotaDenial {
 /// Errors produced by tenant management operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TenancyError {
-    TenantNotFound(TenantId),
-    TenantAlreadyExists(TenantId),
+    TenantNotFound(ProjectId),
+    TenantAlreadyExists(ProjectId),
     InvalidInput(String),
     RngFailed(String),
 }
@@ -300,7 +300,7 @@ pub struct TierQuotaUsage {
 /// Full quota inspection snapshot for a tenant (`GET /v1/tenants/{id}/quotas`, `GET /v1/frontend/quotas`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenantQuotaSnapshot {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub quota_mode: TenantQuotaMode,
     pub enabled: bool,

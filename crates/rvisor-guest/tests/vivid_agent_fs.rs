@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use rvisor_guest::agent::{AgentConfig, AgentError, serve};
 use rvisor_guest::{MaintenanceKind, parse_maintenance};
 use rvisor_protocol::{
-    FrameHeader, MAX_FS_CHUNK_BYTES, PROTOCOL_VERSION, WardenControlMessage as Msg,
-    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsWatchEvent,
-    WardenFsWatchEventKind, WardenMaintenanceKind, WardenMaintenanceNotice,
+    FrameHeader, MAX_FS_CHUNK_BYTES, PROTOCOL_VERSION, RuntimeControlMessage as Msg,
+    RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsWatchEvent,
+    RuntimeFsWatchEventKind, RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
 };
 use tempfile::TempDir;
 
@@ -135,7 +135,7 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     // Mkdir single + parents + mode
     session.send(
         10,
-        &Msg::FsRequest(WardenFsRequest::Mkdir {
+        &Msg::FsRequest(RuntimeFsRequest::Mkdir {
             path: "/work".into(),
             mode: 0o750,
             parents: false,
@@ -144,18 +144,18 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 10);
-    assert_eq!(m, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(m, Msg::FsResponse(RuntimeFsResponse::Ok));
 
     session.send(
         11,
-        &Msg::FsRequest(WardenFsRequest::Mkdir {
+        &Msg::FsRequest(RuntimeFsRequest::Mkdir {
             path: "/work/a/b".into(),
             mode: 0o755,
             parents: true,
             as_root: false,
         }),
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
 
     // Populate files and symlink
     fs::write(root.join("work/alpha.txt"), b"alpha").unwrap();
@@ -165,7 +165,7 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     // Stat regular
     session.send(
         12,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/work/alpha.txt".into(),
             follow_symlinks: true,
             as_root: false,
@@ -173,61 +173,61 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 12);
-    let Msg::FsResponse(WardenFsResponse::Stat(st)) = m else {
+    let Msg::FsResponse(RuntimeFsResponse::Stat(st)) = m else {
         panic!("expected Stat, got {m:?}");
     };
-    assert_eq!(st.kind, WardenFsFileKind::Regular);
+    assert_eq!(st.kind, RuntimeFsFileKind::Regular);
     assert_eq!(st.size, 5);
     assert_eq!(st.symlink_target, None);
 
     // Stat dir
     session.send(
         13,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/work".into(),
             follow_symlinks: true,
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::Stat(dir_st)) = session.recv().1 else {
+    let Msg::FsResponse(RuntimeFsResponse::Stat(dir_st)) = session.recv().1 else {
         panic!("expected dir Stat");
     };
-    assert_eq!(dir_st.kind, WardenFsFileKind::Directory);
+    assert_eq!(dir_st.kind, RuntimeFsFileKind::Directory);
     assert_eq!(dir_st.mode & 0o777, 0o750);
 
     // Stat symlink with follow=true vs follow=false
     session.send(
         14,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/work/link.txt".into(),
             follow_symlinks: true,
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::Stat(link_follow)) = session.recv().1 else {
+    let Msg::FsResponse(RuntimeFsResponse::Stat(link_follow)) = session.recv().1 else {
         panic!("expected symlink follow Stat");
     };
-    assert_eq!(link_follow.kind, WardenFsFileKind::Regular);
+    assert_eq!(link_follow.kind, RuntimeFsFileKind::Regular);
     assert_eq!(link_follow.size, 5);
 
     session.send(
         15,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/work/link.txt".into(),
             follow_symlinks: false,
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::Stat(link_lstat)) = session.recv().1 else {
+    let Msg::FsResponse(RuntimeFsResponse::Stat(link_lstat)) = session.recv().1 else {
         panic!("expected symlink lstat");
     };
-    assert_eq!(link_lstat.kind, WardenFsFileKind::Symlink);
+    assert_eq!(link_lstat.kind, RuntimeFsFileKind::Symlink);
     assert_eq!(link_lstat.symlink_target.as_deref(), Some("alpha.txt"));
 
     // Stat missing -> -ENOENT (-2)
     session.send(
         16,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/work/missing".into(),
             follow_symlinks: true,
             as_root: false,
@@ -240,24 +240,24 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     // Ls sorted entries
     session.send(
         17,
-        &Msg::FsRequest(WardenFsRequest::Ls {
+        &Msg::FsRequest(RuntimeFsRequest::Ls {
             path: "/work".into(),
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::Entries(entries)) = session.recv().1 else {
+    let Msg::FsResponse(RuntimeFsResponse::Entries(entries)) = session.recv().1 else {
         panic!("expected Entries");
     };
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["a", "alpha.txt", "beta.txt", "link.txt"]);
-    assert_eq!(entries[0].kind, WardenFsFileKind::Directory);
+    assert_eq!(entries[0].kind, RuntimeFsFileKind::Directory);
     assert_eq!(entries[2].size, 9);
-    assert_eq!(entries[3].kind, WardenFsFileKind::Symlink);
+    assert_eq!(entries[3].kind, RuntimeFsFileKind::Symlink);
 
     // Mv replace=false rejects existing (-EEXIST = -17)
     session.send(
         18,
-        &Msg::FsRequest(WardenFsRequest::Mv {
+        &Msg::FsRequest(RuntimeFsRequest::Mv {
             src: "/work/alpha.txt".into(),
             dst: "/work/beta.txt".into(),
             replace: false,
@@ -269,42 +269,42 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
     // Mv replace=true overwrites
     session.send(
         19,
-        &Msg::FsRequest(WardenFsRequest::Mv {
+        &Msg::FsRequest(RuntimeFsRequest::Mv {
             src: "/work/alpha.txt".into(),
             dst: "/work/beta.txt".into(),
             replace: true,
             as_root: false,
         }),
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
     assert_eq!(fs::read(root.join("work/beta.txt")).unwrap(), b"alpha");
 
     // Rm file, force=true on missing, reject /, recursive=true on tree
     session.send(
         20,
-        &Msg::FsRequest(WardenFsRequest::Rm {
+        &Msg::FsRequest(RuntimeFsRequest::Rm {
             path: "/work/beta.txt".into(),
             recursive: false,
             force: false,
             as_root: false,
         }),
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
 
     session.send(
         21,
-        &Msg::FsRequest(WardenFsRequest::Rm {
+        &Msg::FsRequest(RuntimeFsRequest::Rm {
             path: "/work/nonexistent".into(),
             recursive: false,
             force: true,
             as_root: false,
         }),
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
 
     session.send(
         22,
-        &Msg::FsRequest(WardenFsRequest::Rm {
+        &Msg::FsRequest(RuntimeFsRequest::Rm {
             path: "/".into(),
             recursive: true,
             force: true,
@@ -315,20 +315,20 @@ fn direct_fs_stat_mkdir_ls_mv_rm_and_path_traversal() {
 
     session.send(
         23,
-        &Msg::FsRequest(WardenFsRequest::Rm {
+        &Msg::FsRequest(RuntimeFsRequest::Rm {
             path: "/work".into(),
             recursive: true,
             force: false,
             as_root: false,
         }),
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
     assert!(!root.join("work").exists());
 
     // Path traversal rejected (-EINVAL = -22)
     session.send(
         24,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "../escape".into(),
             follow_symlinks: true,
             as_root: false,
@@ -355,7 +355,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
         .collect();
     session.send(
         30,
-        &Msg::FsRequest(WardenFsRequest::WriteOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WriteOpen {
             path: "/deep/dir/blob.bin".into(),
             atomic: true,
             mode: 0o640,
@@ -365,7 +365,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 30);
-    let Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id }) = m else {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }) = m else {
         panic!("expected StreamOpened, got {m:?}");
     };
 
@@ -387,13 +387,13 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 32);
-    assert_eq!(m, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(m, Msg::FsResponse(RuntimeFsResponse::Ok));
     assert_eq!(fs::read(root.join("deep/dir/blob.bin")).unwrap(), payload);
 
     // Atomic write followed by FsWriteAbort leaves original file untouched and cleans up temp file
     session.send(
         33,
-        &Msg::FsRequest(WardenFsRequest::WriteOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WriteOpen {
             path: "/deep/dir/blob.bin".into(),
             atomic: true,
             mode: 0o600,
@@ -401,7 +401,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::StreamOpened {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened {
         stream_id: abort_id,
     }) = session.recv().1
     else {
@@ -423,7 +423,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 35);
-    assert_eq!(m, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(m, Msg::FsResponse(RuntimeFsResponse::Ok));
     assert_eq!(fs::read(root.join("deep/dir/blob.bin")).unwrap(), payload);
     let dir_count = fs::read_dir(root.join("deep/dir")).unwrap().count();
     assert_eq!(dir_count, 1, "atomic temp file must be unlinked on abort");
@@ -431,7 +431,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     // Non-atomic write
     session.send(
         36,
-        &Msg::FsRequest(WardenFsRequest::WriteOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WriteOpen {
             path: "/direct.txt".into(),
             atomic: false,
             mode: 0o644,
@@ -439,7 +439,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::StreamOpened {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened {
         stream_id: direct_id,
     }) = session.recv().1
     else {
@@ -453,13 +453,13 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
             finish: true,
         },
     );
-    assert_eq!(session.recv().1, Msg::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(session.recv().1, Msg::FsResponse(RuntimeFsResponse::Ok));
     assert_eq!(fs::read(root.join("direct.txt")).unwrap(), b"direct-write");
 
     // Full multi-chunk Read (> 256 KiB)
     session.send(
         40,
-        &Msg::FsRequest(WardenFsRequest::Read {
+        &Msg::FsRequest(RuntimeFsRequest::Read {
             path: "/deep/dir/blob.bin".into(),
             offset: 0,
             max_bytes: 0,
@@ -468,7 +468,7 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 40);
-    let Msg::FsResponse(WardenFsResponse::StreamOpened {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened {
         stream_id: read_sid,
     }) = m
     else {
@@ -501,14 +501,14 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
     // Read with offset + max_bytes slice
     session.send(
         41,
-        &Msg::FsRequest(WardenFsRequest::Read {
+        &Msg::FsRequest(RuntimeFsRequest::Read {
             path: "/deep/dir/blob.bin".into(),
             offset: 1000,
             max_bytes: 256,
             as_root: false,
         }),
     );
-    let Msg::FsResponse(WardenFsResponse::StreamOpened {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened {
         stream_id: slice_sid,
     }) = session.recv().1
     else {
@@ -531,8 +531,8 @@ fn direct_fs_streaming_write_abort_and_multichunk_read() {
 fn recv_watch_event_matching(
     session: &mut FsAgentSession,
     deadline: Instant,
-    pred: impl Fn(&WardenFsWatchEvent) -> bool,
-) -> WardenFsWatchEvent {
+    pred: impl Fn(&RuntimeFsWatchEvent) -> bool,
+) -> RuntimeFsWatchEvent {
     loop {
         assert!(
             Instant::now() < deadline,
@@ -561,7 +561,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     // Open recursive watch
     session.send(
         50,
-        &Msg::FsRequest(WardenFsRequest::WatchOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WatchOpen {
             path: "/watch_dir".into(),
             recursive: true,
             as_root: false,
@@ -569,7 +569,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 50);
-    let Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id }) = m else {
+    let Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }) = m else {
         panic!("expected WatchOpened, got {m:?}");
     };
 
@@ -579,14 +579,14 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     fs::write(root.join("watch_dir/f1.txt"), b"one").unwrap();
     let ev_create = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Created
+            && e.kind == RuntimeFsWatchEventKind::Created
             && e.path == "/watch_dir/f1.txt"
     });
 
     fs::write(root.join("watch_dir/f1.txt"), b"two").unwrap();
     let ev_mod = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Modified
+            && e.kind == RuntimeFsWatchEventKind::Modified
             && e.path == "/watch_dir/f1.txt"
     });
     assert!(ev_mod.seq > ev_create.seq);
@@ -594,7 +594,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     fs::rename(root.join("watch_dir/f1.txt"), root.join("watch_dir/f2.txt")).unwrap();
     let ev_rename = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Renamed
+            && e.kind == RuntimeFsWatchEventKind::Renamed
             && e.path == "/watch_dir/f2.txt"
             && e.old_path.as_deref() == Some("/watch_dir/f1.txt")
     });
@@ -603,7 +603,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     fs::remove_file(root.join("watch_dir/f2.txt")).unwrap();
     let ev_del = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Deleted
+            && e.kind == RuntimeFsWatchEventKind::Deleted
             && e.path == "/watch_dir/f2.txt"
     });
     assert!(ev_del.seq > ev_rename.seq);
@@ -612,7 +612,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     fs::create_dir(root.join("watch_dir/nested")).unwrap();
     let _ev_dir = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Created
+            && e.kind == RuntimeFsWatchEventKind::Created
             && e.path == "/watch_dir/nested"
             && e.is_dir
     });
@@ -620,7 +620,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     fs::write(root.join("watch_dir/nested/deep.txt"), b"ok").unwrap();
     let ev_deep = recv_watch_event_matching(&mut session, deadline, |e| {
         e.watch_id == watch_id
-            && e.kind == WardenFsWatchEventKind::Created
+            && e.kind == RuntimeFsWatchEventKind::Created
             && e.path == "/watch_dir/nested/deep.txt"
     });
     assert!(ev_deep.seq > ev_del.seq);
@@ -630,7 +630,7 @@ fn direct_fs_watch_non_recursive_recursive_and_close() {
     loop {
         let (hdr, msg) = session.recv();
         if hdr.correlation_id == 51 {
-            assert_eq!(msg, Msg::FsResponse(WardenFsResponse::Ok));
+            assert_eq!(msg, Msg::FsResponse(RuntimeFsResponse::Ok));
             break;
         }
         assert_eq!(hdr.correlation_id, 0);
@@ -659,9 +659,9 @@ fn notify_maintenance_writes_parseable_file_with_optional_reason() {
     // 4-token notice with reason
     session.send(
         60,
-        &Msg::NotifyMaintenance(WardenMaintenanceNotice {
+        &Msg::NotifyMaintenance(RuntimeMaintenanceNotice {
             id: "maint-drain-1".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 5_000,
             reason: Some("quota_exhausted".into()),
         }),
@@ -682,9 +682,9 @@ fn notify_maintenance_writes_parseable_file_with_optional_reason() {
     // 3-token notice without reason overwrites atomically
     session.send(
         61,
-        &Msg::NotifyMaintenance(WardenMaintenanceNotice {
+        &Msg::NotifyMaintenance(RuntimeMaintenanceNotice {
             id: "maint-mig-2".into(),
-            kind: WardenMaintenanceKind::Migrate,
+            kind: RuntimeMaintenanceKind::Migrate,
             grace_ms: 15_000,
             reason: None,
         }),
@@ -720,7 +720,7 @@ fn direct_fs_watch_non_recursive_quiesce_silence_and_clean_eof() {
     // Non-recursive watch on /dir: direct children emit events, nested sub/ files do not.
     session.send(
         70,
-        &Msg::FsRequest(WardenFsRequest::WatchOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WatchOpen {
             path: "/dir".into(),
             recursive: false,
             as_root: false,
@@ -728,7 +728,7 @@ fn direct_fs_watch_non_recursive_quiesce_silence_and_clean_eof() {
     );
     let (h, m) = session.recv();
     assert_eq!(h.correlation_id, 70);
-    let Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id }) = m else {
+    let Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }) = m else {
         panic!("expected WatchOpened, got {m:?}");
     };
 
@@ -747,7 +747,7 @@ fn direct_fs_watch_non_recursive_quiesce_silence_and_clean_eof() {
             ev.path, "/dir/sub/ignored.txt",
             "non-recursive watch must not emit events for nested subdir files"
         );
-        if ev.kind == WardenFsWatchEventKind::Created && ev.path == "/dir/top.txt" {
+        if ev.kind == RuntimeFsWatchEventKind::Created && ev.path == "/dir/top.txt" {
             break;
         }
     }

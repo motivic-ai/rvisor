@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
-    WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenTerminate,
+    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage,
+    RuntimeSnapshot, RuntimeStartColdBoot, RuntimeTerminate, SnapshotMode, SnapshotParts,
 };
 
 struct TempDir(tempfile::TempDir);
@@ -632,7 +632,7 @@ impl PipedWarden {
         conn.set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
 
-        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, job_seq),
             worker_id: 1,
             attempt: Attempt(1),
@@ -651,7 +651,7 @@ impl PipedWarden {
         };
         assert_eq!(
             this.recv_timeout(Duration::from_secs(10)),
-            Some((1, WardenControlMessage::Ready))
+            Some((1, RuntimeControlMessage::Ready))
         );
         this
     }
@@ -660,13 +660,13 @@ impl PipedWarden {
         self.child.as_ref().expect("child alive").id()
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+    fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
         self.conn
             .write_all(&msg.encode_frame(corr).unwrap())
             .expect("send frame");
     }
 
-    fn recv_timeout(&mut self, timeout: Duration) -> Option<(u64, WardenControlMessage)> {
+    fn recv_timeout(&mut self, timeout: Duration) -> Option<(u64, RuntimeControlMessage)> {
         self.conn.set_read_timeout(Some(timeout)).unwrap();
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         match self.conn.read_exact(&mut hdr) {
@@ -687,7 +687,7 @@ impl PipedWarden {
         self.conn
             .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .expect("read payload");
-        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode frame");
+        let (h, msg) = RuntimeControlMessage::decode_frame(&frame).expect("decode frame");
         Some((h.correlation_id, msg))
     }
 
@@ -729,14 +729,14 @@ fn console_backpressure_terminate_with_grace_ends_sandbox() {
 
     let t0 = Instant::now();
     w.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 200 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 200 }),
         2,
     );
     let msg = w.recv_timeout(Duration::from_secs(2));
     let elapsed = t0.elapsed();
     let threads = dump_warden_threads(pid);
     assert!(
-        matches!(msg, Some((_, WardenControlMessage::Exited(_)))),
+        matches!(msg, Some((_, RuntimeControlMessage::Exited(_)))),
         "Terminate(grace_ms=200) did not end sandbox within 2s (got {msg:?}); threads:\n{threads}"
     );
     assert!(
@@ -761,7 +761,7 @@ fn console_backpressure_fork_snapshot_does_not_stall() {
 
     let t0 = Instant::now();
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -771,7 +771,7 @@ fn console_backpressure_fork_snapshot_does_not_stall() {
     let msg = w.recv_timeout(Duration::from_secs(3));
     let elapsed = t0.elapsed();
     assert!(
-        matches!(msg, Some((10, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((10, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Fork snapshot failed/stalled under console backpressure after {elapsed:?}: {msg:?}\nthreads:\n{}",
         dump_warden_threads(pid)
     );
@@ -793,7 +793,7 @@ fn console_backpressure_stop_snapshot_does_not_stall() {
 
     let t0 = Instant::now();
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -803,7 +803,7 @@ fn console_backpressure_stop_snapshot_does_not_stall() {
     let msg = w.recv_timeout(Duration::from_secs(3));
     let elapsed = t0.elapsed();
     assert!(
-        matches!(msg, Some((11, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((11, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Stop snapshot failed/stalled under console backpressure after {elapsed:?}: {msg:?}\nthreads:\n{}",
         dump_warden_threads(pid)
     );
@@ -813,14 +813,14 @@ fn console_backpressure_stop_snapshot_does_not_stall() {
     );
 
     w.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         12,
     );
     let exit_msg = w.recv_timeout(Duration::from_secs(5));
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+            Some((_, RuntimeControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
         ),
         "Stop snapshot did not exit as Moved on Terminate(0): {exit_msg:?}"
     );
@@ -838,7 +838,7 @@ fn console_backpressure_stop_snapshot_with_long_grace_terminate_ends_as_moved() 
     );
 
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -847,14 +847,14 @@ fn console_backpressure_stop_snapshot_with_long_grace_terminate_ends_as_moved() 
     );
     let msg = w.recv_timeout(Duration::from_secs(3));
     assert!(
-        matches!(msg, Some((13, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((13, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Stop snapshot failed/stalled under console backpressure: {msg:?}\nthreads:\n{}",
         dump_warden_threads(pid)
     );
 
     let t0 = Instant::now();
     w.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 10_000 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 10_000 }),
         14,
     );
     let exit_msg = w.recv_timeout(Duration::from_secs(5));
@@ -862,7 +862,7 @@ fn console_backpressure_stop_snapshot_with_long_grace_terminate_ends_as_moved() 
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+            Some((_, RuntimeControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
         ),
         "Stop snapshot with Terminate(10_000) did not exit as Moved within 5s (elapsed={elapsed:?}): {exit_msg:?}\nthreads:\n{}",
         dump_warden_threads(pid)
@@ -909,7 +909,7 @@ fn console_backpressure_stop_snapshot_slow_reader_loses_no_bytes() {
     );
 
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -918,19 +918,19 @@ fn console_backpressure_stop_snapshot_slow_reader_loses_no_bytes() {
     );
     let msg = w.recv_timeout(Duration::from_secs(5));
     assert!(
-        matches!(msg, Some((15, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((15, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Stop snapshot failed: {msg:?}"
     );
 
     w.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         16,
     );
     let exit_msg = w.recv_timeout(Duration::from_secs(5));
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+            Some((_, RuntimeControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
         ),
         "Stop snapshot did not exit as Moved: {exit_msg:?}"
     );
@@ -980,7 +980,7 @@ fn console_backpressure_stop_snapshot_terminate_zero_delivers_buffered_tail() {
     );
 
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -989,17 +989,17 @@ fn console_backpressure_stop_snapshot_terminate_zero_delivers_buffered_tail() {
     );
     let msg = w.recv_timeout(Duration::from_secs(5));
     assert!(
-        matches!(msg, Some((19, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((19, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Stop snapshot failed: {msg:?}"
     );
     w.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         20,
     );
     // Commands are handled in order: the refusal of this request for a stale epoch
     // arrives after the warden has acted on the terminate.
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(2),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -1008,7 +1008,7 @@ fn console_backpressure_stop_snapshot_terminate_zero_delivers_buffered_tail() {
     );
     let refused = w.recv_timeout(Duration::from_secs(2));
     assert!(
-        matches!(refused, Some((21, WardenControlMessage::Error { .. }))),
+        matches!(refused, Some((21, RuntimeControlMessage::Error { .. }))),
         "expected the stale-epoch snapshot to be refused after Terminate(0): {refused:?}"
     );
 
@@ -1022,7 +1022,7 @@ fn console_backpressure_stop_snapshot_terminate_zero_delivers_buffered_tail() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+            Some((_, RuntimeControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
         ),
         "Stop snapshot did not exit as Moved: {exit_msg:?}"
     );
@@ -1049,7 +1049,7 @@ fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
     );
 
     w.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Move,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -1058,7 +1058,7 @@ fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
     );
     let msg = w.recv_timeout(Duration::from_secs(3));
     assert!(
-        matches!(msg, Some((17, WardenControlMessage::SnapshotCommitted(_)))),
+        matches!(msg, Some((17, RuntimeControlMessage::SnapshotCommitted(_)))),
         "Move snapshot failed/stalled under console backpressure: {msg:?}"
     );
 
@@ -1067,7 +1067,7 @@ fn console_backpressure_stop_snapshot_without_terminate_ends_as_moved() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
+            Some((_, RuntimeControlMessage::Exited(rec))) if rec.reason == ExitReason::Moved
         ),
         "Move snapshot without Terminate did not exit as Moved after hold + drain limit: {exit_msg:?}\nthreads:\n{}",
         dump_warden_threads(pid)
@@ -1103,7 +1103,7 @@ fn console_backpressure_second_thread_and_second_writer() {
 
     let exit_msg = w.recv_timeout(Duration::from_secs(10));
     assert!(
-        matches!(exit_msg, Some((_, WardenControlMessage::Exited(_)))),
+        matches!(exit_msg, Some((_, RuntimeControlMessage::Exited(_)))),
         "guest did not exit after draining stdout: {exit_msg:?}"
     );
     assert!(w.wait_child_exit(Duration::from_secs(5)).is_some());
@@ -1197,7 +1197,7 @@ fn console_output_order_and_completeness_across_buffer_boundary() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "interleave guest did not exit cleanly: {exit_msg:?}"
@@ -1283,7 +1283,7 @@ fn console_exit_right_after_large_write_loses_nothing() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "large_exit guest did not exit cleanly: {exit_msg:?}"
@@ -1325,7 +1325,7 @@ fn console_nonblock_write_returns_eagain_when_full() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "nonblock guest failed: {exit_msg:?}"
@@ -1385,7 +1385,7 @@ fn console_poll_out_blocks_while_full_and_wakes_on_drain() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "pollout guest failed: {exit_msg:?}"
@@ -1463,7 +1463,7 @@ fn console_epoll_et_out_wakes_after_short_write_without_eagain() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "epollet guest failed: {exit_msg:?}"
@@ -1567,7 +1567,7 @@ fn console_blocking_large_write_waits_for_full_count() {
     assert!(
         matches!(
             exit_msg,
-            Some((_, WardenControlMessage::Exited(rec)))
+            Some((_, RuntimeControlMessage::Exited(rec)))
                 if rec.reason == ExitReason::Exited && rec.exit_code == 0
         ),
         "blocking_large guest failed: {exit_msg:?}"

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, CancelRequest, CancelStatus, DrainRequest, ExitReason, JobId,
-    JobRuntime, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, SpawnBatch, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WorkerMessage,
+    JobRuntime, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, RuntimeControlMessage,
+    SpawnBatch, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 
 use crate::harness::{
@@ -149,7 +149,7 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
 
 #[test]
 fn restart_reattaches_live_warden_and_terminates() {
-    restart_reattaches_and_terminates(JobRuntime::Rvisor);
+    restart_reattaches_and_terminates(JobRuntime::Warden);
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 write_warden_msg(
                     &mut s,
-                    &WardenControlMessage::Terminate(rvisor_protocol::WardenTerminate {
+                    &RuntimeControlMessage::Terminate(rvisor_protocol::RuntimeTerminate {
                         grace_ms: 0,
                     }),
                     0,

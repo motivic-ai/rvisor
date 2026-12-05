@@ -9,7 +9,7 @@ import re
 from typing import Any, Literal, Mapping, Sequence
 
 TierLiteral = Literal["on-demand", "spot", "batch"]
-RuntimeLiteral = Literal["rvisor", "vivid", "bare"]
+RuntimeLiteral = Literal["warden", "vivid", "bare"]
 SnapshotModeLiteral = Literal["stop", "live", "fork", "template", "pass"]
 PreemptionLiteral = Literal["move", "stop", "terminate"]
 TunnelAuthLiteral = Literal["public", "token"]
@@ -72,9 +72,9 @@ class JobTier(str, Enum):
 
 
 class JobRuntime(str, Enum):
-    """Isolation runtime for a job (`rvisor`, `vivid`, `bare`; Issue #210 / #1919)."""
+    """Isolation runtime for a job (`warden`, `vivid`, `bare`; Issue #210 / #1919)."""
 
-    RVISOR = "rvisor"
+    WARDEN = "warden"
     VIVID = "vivid"
     BARE = "bare"
 
@@ -87,7 +87,7 @@ class JobRuntime(str, Enum):
             if member.value == normalized:
                 return member
         raise ValueError(
-            f"invalid JobRuntime {value!r} (expected 'rvisor', 'vivid', or 'bare')"
+            f"invalid JobRuntime {value!r} (expected 'warden', 'vivid', or 'bare')"
         )
 
 
@@ -2315,9 +2315,9 @@ class FunctionPool:
             raise ValueError("function pool missing 'ram_mib'")
         tier = JobTier.coerce(_strict_str(data, "tier"))
         runtime = JobRuntime.coerce(_strict_str(data, "runtime"))
-        if runtime not in (JobRuntime.RVISOR, JobRuntime.BARE):
+        if runtime not in (JobRuntime.WARDEN, JobRuntime.BARE):
             raise ValueError(
-                f"unknown function runtime {runtime.value!r} (expected 'rvisor' or 'bare')"
+                f"unknown function runtime {runtime.value!r} (expected 'warden' or 'bare')"
             )
         target_concurrency = _strict_u32(data, "target_concurrency")
         max_concurrency = _strict_u32(data, "max_concurrency", non_zero=True)

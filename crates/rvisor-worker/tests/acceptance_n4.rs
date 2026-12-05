@@ -102,7 +102,7 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,

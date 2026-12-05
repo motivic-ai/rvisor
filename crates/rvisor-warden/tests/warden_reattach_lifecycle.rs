@@ -58,7 +58,7 @@ mod linux_e2e {
     use rvisor_kernel_frames::PAGE_SIZE;
     use rvisor_protocol::{
         Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-        WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+        RuntimeControlMessage, RuntimeStartColdBoot, RuntimeStatus, RuntimeTerminate,
     };
     use rvisor_warden_control::{ExitJournal, WardenJobDir};
 
@@ -141,14 +141,19 @@ mod linux_e2e {
         }
     }
 
-    fn send_frame(stream: &mut UnixStream, version: u16, corr_id: u64, msg: &WardenControlMessage) {
+    fn send_frame(
+        stream: &mut UnixStream,
+        version: u16,
+        corr_id: u64,
+        msg: &RuntimeControlMessage,
+    ) {
         let bytes = msg
             .encode_frame_with_version(version, corr_id)
             .expect("encode frame");
         stream.write_all(&bytes).expect("write frame");
     }
 
-    fn read_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+    fn read_frame(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
         let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
         stream.read_exact(&mut hdr_buf).expect("read frame header");
         let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -159,7 +164,7 @@ mod linux_e2e {
             stream.read_exact(&mut payload).expect("read frame payload");
             full.extend_from_slice(&payload);
         }
-        WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+        RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
     }
 
     /// Build a minimal static native-arch ELF64 binary with the given machine code.
@@ -361,7 +366,7 @@ mod linux_e2e {
             &mut worker_a,
             PROTOCOL_VERSION,
             1,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -370,7 +375,7 @@ mod linux_e2e {
         assert_eq!(hdr.correlation_id, 1);
         assert_eq!(
             msg,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         );
@@ -379,7 +384,7 @@ mod linux_e2e {
             &mut worker_a,
             PROTOCOL_VERSION,
             2,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 11,
                 attempt: Attempt(1),
@@ -390,7 +395,7 @@ mod linux_e2e {
         );
         let (hdr, msg) = read_frame(&mut worker_a);
         assert_eq!(hdr.correlation_id, 2);
-        assert_eq!(msg, WardenControlMessage::Ready);
+        assert_eq!(msg, RuntimeControlMessage::Ready);
 
         // Worker A drops its Unix socket connection (simulating worker crash or live upgrade).
         drop(worker_a);
@@ -407,7 +412,7 @@ mod linux_e2e {
             &mut worker_b,
             PROTOCOL_VERSION,
             10,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -416,7 +421,7 @@ mod linux_e2e {
         assert_eq!(hdr.correlation_id, 10);
         assert_eq!(
             msg,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         );
@@ -425,34 +430,34 @@ mod linux_e2e {
             &mut worker_b,
             PROTOCOL_VERSION,
             11,
-            &WardenControlMessage::QueryStatus,
+            &RuntimeControlMessage::QueryStatus,
         );
         let (hdr, msg) = read_frame(&mut worker_b);
         assert_eq!(hdr.correlation_id, 11);
-        assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+        assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
         send_frame(
             &mut worker_b,
             PROTOCOL_VERSION,
             12,
-            &WardenControlMessage::RenewLease {
+            &RuntimeControlMessage::RenewLease {
                 lease_deadline_ms: 30_000,
             },
         );
         let (hdr, msg) = read_frame(&mut worker_b);
         assert_eq!(hdr.correlation_id, 12);
-        assert_eq!(msg, WardenControlMessage::RenewLeaseAck);
+        assert_eq!(msg, RuntimeControlMessage::RenewLeaseAck);
 
         // Worker B sends Terminate -> receives Exited and `<job_dir>/exit.journal` matches.
         send_frame(
             &mut worker_b,
             PROTOCOL_VERSION,
             13,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let (hdr, msg) = read_frame(&mut worker_b);
         assert_eq!(hdr.correlation_id, 13);
-        let WardenControlMessage::Exited(wire_record) = msg else {
+        let RuntimeControlMessage::Exited(wire_record) = msg else {
             panic!("expected Exited frame after Terminate, got {msg:?}");
         };
         assert_eq!(wire_record.job_id, job_id);
@@ -498,7 +503,7 @@ mod linux_e2e {
             &mut worker_a,
             PROTOCOL_VERSION,
             1,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 23,
                 attempt: Attempt(2),
@@ -509,7 +514,7 @@ mod linux_e2e {
         );
         let (hdr, msg) = read_frame(&mut worker_a);
         assert_eq!(hdr.correlation_id, 1);
-        assert_eq!(msg, WardenControlMessage::Ready);
+        assert_eq!(msg, RuntimeControlMessage::Ready);
 
         // Disconnect Worker A immediately BEFORE the guest exits.
         drop(worker_a);

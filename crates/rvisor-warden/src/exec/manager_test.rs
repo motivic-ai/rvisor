@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_kernel_table::QuiescenceDomain;
-use rvisor_protocol::WardenExec;
+use rvisor_protocol::RuntimeExec;
 
 use super::{ExecManager, ExecSession, MAX_RETAINED_COMPLETED};
 use crate::exec::GuestExecutor;
@@ -24,8 +24,8 @@ fn dummy_executor(exited: bool) -> GuestExecutor {
     )
 }
 
-fn valid_req() -> WardenExec {
-    WardenExec {
+fn valid_req() -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,

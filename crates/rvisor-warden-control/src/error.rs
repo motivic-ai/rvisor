@@ -3,9 +3,9 @@
 use std::fmt;
 use std::io;
 
-use rvisor_protocol::{FrameHeader, WardenStatus, WireError};
+use rvisor_protocol::{FrameHeader, RuntimeStatus, WireError};
 
-/// Stable error codes returned in [`rvisor_protocol::WardenControlMessage::Error`].
+/// Stable error codes returned in [`rvisor_protocol::RuntimeControlMessage::Error`].
 pub mod error_codes {
     /// Wire frame magic, version, length, or payload encoding was invalid.
     pub const MALFORMED_FRAME: i32 = -1;
@@ -44,7 +44,7 @@ pub mod error_codes {
     pub const EOPNOTSUPP: i32 = -95;
 }
 
-/// Errors produced when reading a framed [`rvisor_protocol::WardenControlMessage`] from a stream.
+/// Errors produced when reading a framed [`rvisor_protocol::RuntimeControlMessage`] from a stream.
 #[derive(Debug)]
 pub enum FrameError {
     /// Frame header magic or protocol version was invalid (stream framing is lost).
@@ -98,7 +98,7 @@ impl FrameError {
         }
     }
 
-    /// Returns the protocol error code for [`rvisor_protocol::WardenControlMessage::Error`].
+    /// Returns the protocol error code for [`rvisor_protocol::RuntimeControlMessage::Error`].
     pub const fn protocol_code(&self) -> i32 {
         match self {
             Self::PayloadTooLarge { .. } => error_codes::PAYLOAD_TOO_LARGE,
@@ -164,7 +164,7 @@ pub enum ControlError {
     /// Lifecycle transition was not valid in the current warden state.
     InvalidState {
         expected: &'static str,
-        actual: WardenStatus,
+        actual: RuntimeStatus,
     },
     /// Operation or snapshot requires a newer warden binary build than the running build.
     IncompatibleBuild {

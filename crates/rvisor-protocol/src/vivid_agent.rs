@@ -1,6 +1,6 @@
 //! Host-side client for the Vivid guest agent control protocol (`rvisor-vivid-agent`).
 //!
-//! Speaks [`WardenControlMessage`] frames over any duplex `Read + Write` byte stream.
+//! Speaks [`RuntimeControlMessage`] frames over any duplex `Read + Write` byte stream.
 
 use std::error::Error;
 use std::fmt;
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::{
     FrameHeader, LifecycleEvent, MAX_EXEC_OUTPUT_BYTES, PROTOCOL_VERSION,
-    WardenControlMessage as Msg, WardenExec, WardenExecResult,
+    RuntimeControlMessage as Msg, RuntimeExec, RuntimeExecResult,
 };
 
 /// Default maximum incoming frame payload length for guest-agent frames.
@@ -167,7 +167,7 @@ impl<R: Read, W: Write> Client<R, W> {
     }
 
     /// Run one command in the guest and wait for its result.
-    pub fn exec(&mut self, req: WardenExec) -> Result<WardenExecResult, ClientError> {
+    pub fn exec(&mut self, req: RuntimeExec) -> Result<RuntimeExecResult, ClientError> {
         match self.request(&Msg::Exec(req))? {
             Msg::ExecResult(result) => Ok(result),
             other => Err(unexpected("ExecResult", &other)),

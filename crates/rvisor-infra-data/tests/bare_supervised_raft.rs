@@ -22,8 +22,8 @@ use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, LockMode, Object
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
     JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
+    PlacementEpoch, ReadyOutcome, RuntimeControlMessage, RuntimeTerminate, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 
 const LEASE_MS: u64 = 60_000;
@@ -80,7 +80,7 @@ fn stop_supervisor(sock: &Path) {
     let Ok(mut conn) = UnixStream::connect(sock) else {
         return;
     };
-    let terminate = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let terminate = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     let _ = conn.write_all(&terminate.encode_frame(1).expect("encode terminate"));
     let _ = conn.set_read_timeout(Some(STOP_WAIT));
     let mut reply = [0u8; 256];

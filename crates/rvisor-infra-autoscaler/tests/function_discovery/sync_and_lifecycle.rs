@@ -25,7 +25,7 @@ fn initial_sync_discovers_multi_tenant_functions_verifies_auth_and_queue_binding
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             4,
             0,
             16,
@@ -43,7 +43,7 @@ fn initial_sync_discovers_multi_tenant_functions_verifies_auth_and_queue_binding
             8,
             0
         ),
-        fn_json("nightly-etl", 42, 3003, 4, "batch", "rvisor", 1, 0, 4, 0),
+        fn_json("nightly-etl", 42, 3003, 4, "batch", "warden", 1, 0, 4, 0),
     );
 
     let server = MockApiServer::start(vec![http_ok_content_length(&body)]);
@@ -86,7 +86,7 @@ fn initial_sync_discovers_multi_tenant_functions_verifies_auth_and_queue_binding
     assert_eq!(bindings.len(), 3);
     assert_eq!(bindings[&id_resize].queue_object_id, 1001);
     assert_eq!(bindings[&id_resize].function.tier, JobTier::OnDemand);
-    assert_eq!(bindings[&id_resize].function.runtime, JobRuntime::Rvisor);
+    assert_eq!(bindings[&id_resize].function.runtime, JobRuntime::Warden);
     assert_eq!(bindings[&id_transcode].queue_object_id, big_queue);
     assert_eq!(bindings[&id_transcode].function.tenant_id, big_tenant);
     assert_eq!(bindings[&id_transcode].function.tier, JobTier::Spot);
@@ -119,13 +119,13 @@ fn live_update_preserves_history_and_deletion_leaves_unrelated_service_pools_unt
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             4,
             0,
             8,
             10_000
         ),
-        fn_json("ephemeral-fn", 7, 1002, 2, "spot", "rvisor", 2, 0, 4, 0),
+        fn_json("ephemeral-fn", 7, 1002, 2, "spot", "warden", 2, 0, 4, 0),
     );
     // Second snapshot: resize-thumb changes target_concurrency 4->2 and max_replicas 8->20,
     // while ephemeral-fn is deleted.
@@ -137,7 +137,7 @@ fn live_update_preserves_history_and_deletion_leaves_unrelated_service_pools_unt
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             2,
             0,
             20,
@@ -244,7 +244,7 @@ fn fail_safe_on_errors_never_wipes_previously_synced_pools() {
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             4,
             0,
             16,
@@ -260,7 +260,7 @@ fn fail_safe_on_errors_never_wipes_previously_synced_pools() {
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             4,
             10,
             2,
@@ -276,7 +276,7 @@ fn fail_safe_on_errors_never_wipes_previously_synced_pools() {
             1001,
             2,
             "on-demand",
-            "rvisor",
+            "warden",
             4,
             0,
             16,

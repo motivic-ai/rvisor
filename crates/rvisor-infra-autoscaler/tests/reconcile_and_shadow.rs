@@ -413,7 +413,7 @@ fn spot_notice_hub_feeds_drain_orchestrator_and_deduplicates_eventbridge_echo() 
             tenant_id: 1,
             shape_class: 3,
             hardware: None,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             tier: JobTier::Spot,
             preemption_outcome: PreemptionOutcome::Move,
             epoch: PlacementEpoch(1),

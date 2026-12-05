@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mio::Token;
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 
 use crate::dns::TcpDnsTable;
 use crate::egress_throttle::EgressBandwidthBucket;
@@ -36,7 +36,7 @@ pub(super) struct LocalSandbox {
     /// Monotonic per-switch registration generation, assigned on every `insert_sandbox` so
     /// held frames from an earlier registration are never delivered to a re-registered job.
     pub(super) registration_gen: u64,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) environment_id: u32,
     pub(super) network_id: u64,
     pub(super) mesh_ids: MeshSet,
@@ -65,7 +65,7 @@ pub(super) struct LocalSandbox {
 pub(super) struct MovingOutEntry {
     /// Previous worker and its original attach deadline if this job moved twice.
     pub(super) migration_source: Option<(SocketAddr, u64)>,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) environment_id: u32,
     pub(super) network_id: u64,
     pub(super) mesh_ids: MeshSet,

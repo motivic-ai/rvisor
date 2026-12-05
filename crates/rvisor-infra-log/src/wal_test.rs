@@ -708,7 +708,7 @@ fn wal_create_frame_size_boundary_fits_stack_cap_and_round_trips() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 99,
         request_id: [0xAB; 16],

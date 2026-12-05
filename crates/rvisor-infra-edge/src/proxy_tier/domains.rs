@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::crypto::{ct_eq, sha256};
 use crate::service_domains::{
@@ -236,19 +236,19 @@ impl DomainConfig {
 pub enum CustomDomainState {
     /// Ownership challenge issued; proxy MUST refuse to serve until TXT record is verified.
     PendingOwnership {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         txt_record_name: String,
         expected_txt_value: String,
         created_at_ms: u64,
     },
     /// TXT ownership proved; proxy may serve traffic for this domain.
     Verified {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         verified_at_ms: u64,
     },
     /// Revoked/deleted domain; quarantined against dangling-CNAME takeover by other tenants.
     Revoked {
-        previous_tenant_id: TenantId,
+        previous_tenant_id: ProjectId,
         revoked_at_ms: u64,
         quarantine_until_ms: u64,
     },
@@ -277,7 +277,7 @@ pub enum IngressResolveError {
 #[derive(Clone, Debug)]
 pub struct ServiceSpec {
     pub service_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub exposure: ExposureMode,
     /// Single-label wildcard hostname (`<label>.<apps_domain>`) for `SharedProxy`/`DedicatedUrl`,
     /// or `None` if exposed exclusively via `PublicIpv6`.
@@ -292,7 +292,7 @@ pub struct ServiceSpec {
 #[derive(Clone)]
 pub struct ResolvedService {
     pub service_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub exposure: ExposureMode,
     pub matched_hostname: String,
     pub is_custom_domain: bool,
@@ -395,7 +395,7 @@ impl InMemoryIngressDirectory {
         &self,
         hostname: &str,
         service_id: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         now_ms: u64,
     ) -> Result<CustomDomainRecord, DomainError> {
         let normalized = normalize_hostname(hostname)?;
@@ -468,7 +468,7 @@ impl InMemoryIngressDirectory {
     pub fn verify_custom_domain_txt(
         &self,
         hostname: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         observed_txt_values: &[&str],
         now_ms: u64,
     ) -> Result<CustomDomainRecord, DomainError> {
@@ -510,7 +510,7 @@ impl InMemoryIngressDirectory {
     pub fn revoke_custom_domain(
         &self,
         hostname: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         now_ms: u64,
         quarantine_ms: u64,
     ) -> Result<CustomDomainRecord, DomainError> {

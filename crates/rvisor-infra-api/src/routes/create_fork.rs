@@ -607,7 +607,7 @@ fn execute_create_sandbox(
     };
 
     match (parsed.runtime, auth) {
-        (JobRuntime::Rvisor | JobRuntime::Vivid, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
+        (JobRuntime::Warden | JobRuntime::Vivid, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
         (JobRuntime::Bare, AuthIdentity::Tenant(_) | AuthIdentity::Unauthenticated) => {
             return HttpResponse::error(
                 wants_json,
@@ -624,7 +624,7 @@ fn execute_create_sandbox(
 
     let effective_tenant_id = match (parsed.runtime, auth) {
         (JobRuntime::Bare, _) => OPERATOR_TENANT_ID,
-        (JobRuntime::Rvisor | JobRuntime::Vivid, AuthIdentity::Tenant(auth_tid)) => {
+        (JobRuntime::Warden | JobRuntime::Vivid, AuthIdentity::Tenant(auth_tid)) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
                 return HttpResponse::error(
                     wants_json,
@@ -637,7 +637,7 @@ fn execute_create_sandbox(
             auth_tid
         }
         (
-            JobRuntime::Rvisor | JobRuntime::Vivid,
+            JobRuntime::Warden | JobRuntime::Vivid,
             AuthIdentity::Admin | AuthIdentity::Unauthenticated,
         ) => parsed.tenant_id,
     };
@@ -892,7 +892,7 @@ fn execute_create_sandbox(
     // `RVNP` magic, version 1) and fail-closed policy inheritance on fork/resume when a
     // replacement spec declares no net_policy of its own.
     let mut inherited_policy_spec: Option<crate::spec::ComposedSpec> = None;
-    if job_req.runtime == JobRuntime::Rvisor
+    if job_req.runtime == JobRuntime::Warden
         && let Some(spec_store) = &state.spec_store
     {
         let mut child_spec = if job_req.spec_digest != [0u8; 32] {

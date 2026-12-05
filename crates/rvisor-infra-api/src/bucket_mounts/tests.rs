@@ -139,7 +139,7 @@ fn rejects_invalid_schemes_both_keys_and_excessive_mounts() {
     let ok_body = format!(r#"{{"bucket_mounts": [{}]}}"#, ok_items.join(","));
     let parsed_ok = parse_body(&ok_body).expect("max mounts allowed");
     assert_eq!(parsed_ok.len(), MAX_BUCKET_MOUNTS_PER_SANDBOX);
-    assert!(validate_bucket_mounts(&parsed_ok, JobRuntime::Rvisor).is_ok());
+    assert!(validate_bucket_mounts(&parsed_ok, JobRuntime::Warden).is_ok());
     assert!(validate_bucket_mounts(&parsed_ok, JobRuntime::Bare).is_err());
     assert!(validate_bucket_mounts(&parsed_ok, JobRuntime::Vivid).is_err());
 

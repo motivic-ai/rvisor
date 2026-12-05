@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_blob::split::{WardenBuildTrustStore, verify_warden_build_manifest};
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore};
-use rvisor_protocol::{ShapeClassId, TenantId};
+use rvisor_protocol::{ProjectId, ShapeClassId};
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::RegistryError;
@@ -573,7 +573,7 @@ impl ManifestRegistry {
     }
 
     /// Fetch a tenant-scoped named image entry by `(tenant_id, name)`.
-    pub fn get_named_image(&self, tenant_id: TenantId, name: &str) -> Option<NamedImageEntry> {
+    pub fn get_named_image(&self, tenant_id: ProjectId, name: &str) -> Option<NamedImageEntry> {
         let inner = self.lock_inner();
         inner
             .state
@@ -583,7 +583,7 @@ impl ManifestRegistry {
     }
 
     /// Returns `true` if any tenant other than `tenant_id` owns a named image with `name`.
-    pub fn has_named_image_for_other_tenant(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub fn has_named_image_for_other_tenant(&self, tenant_id: ProjectId, name: &str) -> bool {
         let inner = self.lock_inner();
         inner
             .state
@@ -595,7 +595,7 @@ impl ManifestRegistry {
     /// Delete a tenant-scoped named image entry. Returns `true` if it existed.
     pub fn delete_named_image(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<bool, RegistryError> {
         let key = (tenant_id, name.to_owned());
@@ -603,7 +603,7 @@ impl ManifestRegistry {
     }
 
     /// List all named images belonging to `tenant_id` in deterministic name order.
-    pub fn list_named_images(&self, tenant_id: TenantId) -> Vec<NamedImageEntry> {
+    pub fn list_named_images(&self, tenant_id: ProjectId) -> Vec<NamedImageEntry> {
         let inner = self.lock_inner();
         inner
             .state
@@ -665,7 +665,7 @@ impl ManifestRegistry {
     /// until pruned or deleted).
     pub fn get_named_snapshot(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Option<NamedSnapshotEntry> {
         let inner = self.lock_inner();
@@ -679,7 +679,7 @@ impl ManifestRegistry {
     /// Delete a tenant-scoped named snapshot entry. Returns `true` if it existed.
     pub fn delete_named_snapshot(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<bool, RegistryError> {
         let key = (tenant_id, name.to_owned());
@@ -687,7 +687,7 @@ impl ManifestRegistry {
     }
 
     /// List all named snapshots belonging to `tenant_id` in deterministic name order.
-    pub fn list_named_snapshots(&self, tenant_id: TenantId) -> Vec<NamedSnapshotEntry> {
+    pub fn list_named_snapshots(&self, tenant_id: ProjectId) -> Vec<NamedSnapshotEntry> {
         let inner = self.lock_inner();
         inner
             .state
@@ -1249,9 +1249,9 @@ fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), RegistryErro
     Ok(())
 }
 
-type TenantNameRange = (Bound<(TenantId, String)>, Bound<(TenantId, String)>);
+type TenantNameRange = (Bound<(ProjectId, String)>, Bound<(ProjectId, String)>);
 
-fn tenant_name_range(tenant_id: TenantId) -> TenantNameRange {
+fn tenant_name_range(tenant_id: ProjectId) -> TenantNameRange {
     let start = Bound::Included((tenant_id, String::new()));
     let end = match tenant_id.checked_add(1) {
         Some(next) => Bound::Excluded((next, String::new())),

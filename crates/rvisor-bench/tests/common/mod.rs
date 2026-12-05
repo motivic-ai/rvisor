@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
-    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode,
-    WardenControlMessage, WardenSnapshotCommitted,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, RuntimeControlMessage,
+    RuntimeSnapshotCommitted, SnapshotMode, SnapshotParts, SpawnMode,
 };
 
 #[cfg(unix)]
@@ -25,7 +25,7 @@ const ENV_MOCK_BYTES: &str = "RVISOR_BENCH_MOCK_WARDEN_BYTES";
 
 /// Write a POSIX shell wrapper that forwards `--run <bin> [-- args...]` directly to `<bin>`
 /// and delegates `--control-socket <sock> ...` to the current integration test binary's
-/// `mock_warden_control_socket_helper` entrypoint speaking real `WardenControlMessage` frames.
+/// `mock_warden_control_socket_helper` entrypoint speaking real `RuntimeControlMessage` frames.
 #[cfg(unix)]
 pub fn write_mock_warden_script(dir: &Path, name: &str, bytes_written: u64) -> PathBuf {
     let exe = env::current_exe().expect("resolve test executable");
@@ -63,7 +63,7 @@ pub fn write_mock_warden_script(dir: &Path, name: &str, bytes_written: u64) -> P
 }
 
 #[cfg(unix)]
-fn read_frame(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
+fn read_frame(stream: &mut UnixStream) -> (u64, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read mock header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode mock header");
@@ -73,12 +73,12 @@ fn read_frame(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
     stream
         .read_exact(&mut full[FrameHeader::WIRE_LEN..])
         .expect("read mock payload");
-    let (header, msg) = WardenControlMessage::decode_frame(&full).expect("decode mock frame");
+    let (header, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode mock frame");
     (header.correlation_id, msg)
 }
 
 #[cfg(unix)]
-fn write_frame(stream: &mut UnixStream, seq: u64, msg: &WardenControlMessage) {
+fn write_frame(stream: &mut UnixStream, seq: u64, msg: &RuntimeControlMessage) {
     let frame = msg
         .encode_frame_with_version(PROTOCOL_VERSION, seq)
         .expect("encode mock frame");
@@ -127,27 +127,27 @@ pub fn run_mock_warden_from_env() {
 
     let (seq, hello) = read_frame(&mut conn);
     assert!(
-        matches!(hello, WardenControlMessage::Hello { .. }),
+        matches!(hello, RuntimeControlMessage::Hello { .. }),
         "expected Hello, got {hello:?}"
     );
     write_frame(
         &mut conn,
         seq,
-        &WardenControlMessage::HelloAck {
+        &RuntimeControlMessage::HelloAck {
             negotiated_protocol_version: PROTOCOL_VERSION,
         },
     );
 
     let (seq, start) = read_frame(&mut conn);
     match start {
-        WardenControlMessage::StartColdBoot(req) => {
-            write_frame(&mut conn, seq, &WardenControlMessage::Ready);
+        RuntimeControlMessage::StartColdBoot(req) => {
+            write_frame(&mut conn, seq, &RuntimeControlMessage::Ready);
             println!("ready");
             let _ = io::stdout().flush();
 
             let (seq, snap) = read_frame(&mut conn);
             match snap {
-                WardenControlMessage::Snapshot(s) => {
+                RuntimeControlMessage::Snapshot(s) => {
                     assert_eq!(s.mode, SnapshotMode::Stop);
                     assert_eq!(s.parts, SnapshotParts::FS_AND_MEMORY);
                 }
@@ -160,7 +160,7 @@ pub fn run_mock_warden_from_env() {
             write_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+                &RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
                     manifest,
                     captured_parts: SnapshotParts::FS_AND_MEMORY,
                     bytes_written,
@@ -169,13 +169,13 @@ pub fn run_mock_warden_from_env() {
 
             let (seq, term) = read_frame(&mut conn);
             assert!(
-                matches!(term, WardenControlMessage::Terminate(_)),
+                matches!(term, RuntimeControlMessage::Terminate(_)),
                 "expected Terminate, got {term:?}"
             );
             write_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Exited(exit_record(
+                &RuntimeControlMessage::Exited(exit_record(
                     req.job_id,
                     req.worker_id,
                     req.epoch,
@@ -184,19 +184,19 @@ pub fn run_mock_warden_from_env() {
                 )),
             );
         }
-        WardenControlMessage::StartFromManifest(req) => {
+        RuntimeControlMessage::StartFromManifest(req) => {
             assert_eq!(req.mode, SpawnMode::Resume);
-            write_frame(&mut conn, seq, &WardenControlMessage::Ready);
+            write_frame(&mut conn, seq, &RuntimeControlMessage::Ready);
 
             let (seq, term) = read_frame(&mut conn);
             assert!(
-                matches!(term, WardenControlMessage::Terminate(_)),
+                matches!(term, RuntimeControlMessage::Terminate(_)),
                 "expected Terminate, got {term:?}"
             );
             write_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Exited(exit_record(
+                &RuntimeControlMessage::Exited(exit_record(
                     req.job_id,
                     req.worker_id,
                     req.epoch,

@@ -4,11 +4,11 @@ use rvisor_protocol::{Attempt, JobRuntime, PlacementEpoch};
 
 use super::*;
 
-fn mk_job(shard: ShardId, seq: u64, tenant_id: TenantId, state: JobState) -> JobSummary {
+fn mk_job(shard: ShardId, seq: u64, tenant_id: ProjectId, state: JobState) -> JobSummary {
     JobSummary {
         job_id: JobId::new(shard, seq),
         tenant_id,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         tier: rvisor_protocol::JobTier::OnDemand,
         preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
         cpu_millis: 1000,

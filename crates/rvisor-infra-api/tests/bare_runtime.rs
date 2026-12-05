@@ -145,11 +145,11 @@ fn bare_runtime_is_refused_for_tenant_keys_and_accepted_for_the_admin_key() {
     assert_eq!(status, 403, "explicit own tenant_id, body={body}");
 
     // The tenant still creates ordinary sandboxes, recorded with the `rvisor` runtime.
-    let (status, body) = post_json(addr, tenant, r#"{"runtime":"rvisor","ram_mib":256}"#);
+    let (status, body) = post_json(addr, tenant, r#"{"runtime":"warden","ram_mib":256}"#);
     assert_eq!(status, 201, "body={body}");
     let rvisor_job = job_id_of(&body);
     let rec = log.query_job(rvisor_job).create_request.unwrap();
-    assert_eq!(rec.runtime, JobRuntime::Rvisor);
+    assert_eq!(rec.runtime, JobRuntime::Warden);
 
     // Nothing reached the log for the refused creates: the only job so far is the tenant's own.
     let (status, body) = post_json(addr, Some("fleet-admin"), &bare);
@@ -235,10 +235,10 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     let admin = Some("fleet-admin");
     let tenant = tenant_key.as_deref();
 
-    let (status, rvisor_create) = post_json(addr, tenant, r#"{"runtime":"rvisor","ram_mib":256}"#);
+    let (status, rvisor_create) = post_json(addr, tenant, r#"{"runtime":"warden","ram_mib":256}"#);
     assert_eq!(status, 201, "body={rvisor_create}");
     assert!(
-        rvisor_create.contains(r#""runtime":"rvisor""#),
+        rvisor_create.contains(r#""runtime":"warden""#),
         "POST create response missing runtime=rvisor: {rvisor_create}"
     );
     let rvisor_job = job_id_of(&rvisor_create);
@@ -258,7 +258,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     let rvisor_id = rvisor_job.to_string();
     let bare_id = bare_job.to_string();
 
-    // GET /v1/sandboxes/<id> exposes "runtime":"rvisor" for sandboxes.
+    // GET /v1/sandboxes/<id> exposes "runtime":"warden" for sandboxes.
     let (status, body) = send(
         addr,
         "GET",
@@ -269,7 +269,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     );
     assert_eq!(status, 200, "body={body}");
     assert!(
-        body.contains(r#""runtime":"rvisor""#),
+        body.contains(r#""runtime":"warden""#),
         "GET rvisor job missing runtime=rvisor: {body}"
     );
 
@@ -283,7 +283,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     );
     assert_eq!(status, 200, "body={body}");
     assert!(
-        body.contains(r#""runtime":"rvisor""#),
+        body.contains(r#""runtime":"warden""#),
         "tenant GET rvisor job missing runtime=rvisor: {body}"
     );
 
@@ -314,7 +314,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
         .find(|e| e.contains(&format!(r#""job_id":"{rvisor_id}""#)))
         .expect("rvisor entry in admin list");
     assert!(
-        rvisor_entry.contains(r#""runtime":"rvisor""#),
+        rvisor_entry.contains(r#""runtime":"warden""#),
         "rvisor list entry missing runtime=rvisor: {rvisor_entry}"
     );
     let bare_entry = entries
@@ -326,11 +326,11 @@ fn get_and_list_sandboxes_expose_runtime_field() {
         "bare list entry missing runtime=bare: {bare_entry}"
     );
 
-    // GET /v1/sandboxes as tenant sees only its rvisor sandbox with "runtime":"rvisor".
+    // GET /v1/sandboxes as tenant sees only its rvisor sandbox with "runtime":"warden".
     let (status, tenant_list) = send(addr, "GET", "/v1/sandboxes", tenant, "application/json", "");
     assert_eq!(status, 200, "body={tenant_list}");
     assert!(
-        tenant_list.contains(r#""runtime":"rvisor""#),
+        tenant_list.contains(r#""runtime":"warden""#),
         "tenant list missing runtime=rvisor: {tenant_list}"
     );
     assert!(
@@ -368,7 +368,7 @@ fn vivid_tenant_create_retry_read_and_authentication() {
         assert!(body.contains(r#""runtime":"vivid""#), "{body}");
         assert!(body.contains(&id.to_string()), "{body}");
     }
-    let rvisor = payload.replace("vivid", "rvisor");
+    let rvisor = payload.replace("vivid", "warden");
     let (status, body) = post_json_idem(addr, tenant, idem_1, &rvisor);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
@@ -379,19 +379,19 @@ fn vivid_tenant_create_retry_read_and_authentication() {
     assert_eq!(status, 201, "{body}");
     let other_id = job_id_of(&body);
     let other = log.query_job(other_id).create_request.unwrap();
-    assert_eq!(other.runtime, JobRuntime::Rvisor);
+    assert_eq!(other.runtime, JobRuntime::Warden);
     let (status, body) = post_json_idem(addr, tenant, idem_2, payload);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
     assert_eq!(log.query_job(other_id).create_request, Some(other));
     assert_eq!(log.list_jobs().len(), 2);
-    for (first, second, id_byte) in [("bare", "rvisor", "b1"), ("rvisor", "bare", "b2")] {
+    for (first, second, id_byte) in [("bare", "warden", "b1"), ("warden", "bare", "b2")] {
         let key = id_byte.repeat(16);
         let create = |runtime: &str| {
             let body = if runtime == "bare" {
                 format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}"}}"#)
             } else {
-                r#"{"runtime":"rvisor","tenant_id":0}"#.to_owned()
+                r#"{"runtime":"warden","tenant_id":0}"#.to_owned()
             };
             post_json_idem(addr, Some("fleet-admin"), &key, &body)
         };
@@ -404,7 +404,7 @@ fn vivid_tenant_create_retry_read_and_authentication() {
         assert!(body.contains("request_id_conflict"), "{body}");
         assert_eq!(log.query_job(id), before);
     }
-    for runtime in ["rvisor", "vivid"] {
+    for runtime in ["warden", "vivid"] {
         let (status, body) = post_json(addr, None, &format!(r#"{{"runtime":"{runtime}"}}"#));
         assert_eq!(status, 401, "{body}");
         let (status, body) = post_json(
@@ -565,7 +565,7 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
             "duplicate key `requested` in JSON object at byte 42",
         ),
         (
-            r#"{"runtime":"rvisor","ram_mib":256,"ram_mib":512}"#,
+            r#"{"runtime":"warden","ram_mib":256,"ram_mib":512}"#,
             "duplicate key `ram_mib` in JSON object at byte 34",
         ),
     ] {
@@ -664,7 +664,7 @@ fn vivid_create_modes_outcomes_and_tiers() {
         );
     }
     assert!(log.list_jobs().is_empty());
-    let (status, body) = query_create("arch=aarch64", "rvisor");
+    let (status, body) = query_create("arch=aarch64", "warden");
     assert_eq!(status, 201, "arch=aarch64: {body}");
 
     for fields in [

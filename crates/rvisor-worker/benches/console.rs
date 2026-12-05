@@ -29,8 +29,8 @@ use rvisor_protocol::console::{
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
     HostArch, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, PlacementRecord, RECORD_VERSION, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    WardenControlMessage, WorkerMessage,
+    PlacementEpoch, PlacementRecord, RECORD_VERSION, RuntimeControlMessage, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnSource, WorkerMessage,
 };
 use rvisor_worker::console::{Console, ConsoleHub};
 
@@ -219,13 +219,13 @@ fn arg_after(args: &[String], flag: &str) -> PathBuf {
     PathBuf::from(&args[i + 1])
 }
 
-fn read_warden_msg(s: &mut UnixStream, buf: &mut Vec<u8>) -> Option<Option<WardenControlMessage>> {
+fn read_warden_msg(s: &mut UnixStream, buf: &mut Vec<u8>) -> Option<Option<RuntimeControlMessage>> {
     loop {
         if buf.len() >= FrameHeader::WIRE_LEN {
             let hdr = FrameHeader::decode(&buf[..FrameHeader::WIRE_LEN]).unwrap();
             let total = FrameHeader::WIRE_LEN + hdr.payload_len as usize;
             if buf.len() >= total {
-                let (_, msg) = WardenControlMessage::decode_frame(&buf[..total]).unwrap();
+                let (_, msg) = RuntimeControlMessage::decode_frame(&buf[..total]).unwrap();
                 buf.drain(..total);
                 return Some(Some(msg));
             }
@@ -255,12 +255,12 @@ fn warden() {
     let mut buf = Vec::new();
     let start = loop {
         match read_warden_msg(&mut conn, &mut buf) {
-            Some(Some(WardenControlMessage::StartColdBoot(s))) => break s,
+            Some(Some(RuntimeControlMessage::StartColdBoot(s))) => break s,
             Some(_) if Instant::now() < deadline => {}
             _ => return,
         }
     };
-    conn.write_all(&WardenControlMessage::Ready.encode_frame(1).unwrap())
+    conn.write_all(&RuntimeControlMessage::Ready.encode_frame(1).unwrap())
         .unwrap();
     let mode = if start.job_id.sequence % 2 == 0 {
         "bulk"
@@ -270,7 +270,7 @@ fn warden() {
     let guest = thread::spawn(move || run_guest(mode, std::io::stdin(), std::io::stdout()));
     while Instant::now() < deadline && !guest.is_finished() {
         match read_warden_msg(&mut conn, &mut buf) {
-            Some(Some(WardenControlMessage::Terminate(_))) | None => break,
+            Some(Some(RuntimeControlMessage::Terminate(_))) | None => break,
             Some(_) => {}
         }
     }
@@ -292,7 +292,7 @@ fn warden() {
     let tmp = journal.with_extension("tmp");
     fs::write(&tmp, rec.encode().unwrap()).unwrap();
     fs::rename(&tmp, &journal).unwrap();
-    let _ = conn.write_all(&WardenControlMessage::Exited(rec).encode_frame(2).unwrap());
+    let _ = conn.write_all(&RuntimeControlMessage::Exited(rec).encode_frame(2).unwrap());
     std::process::exit(0);
 }
 
@@ -445,7 +445,7 @@ impl Stack {
                 ),
             },
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,

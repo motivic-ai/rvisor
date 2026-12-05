@@ -3,10 +3,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec, WardenExecOutputSlice,
-    WardenExecResult, WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-    WardenExecStreamKind, WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsStat,
-    WardenFsWatchEvent, WardenFsWatchEventKind, WardenMaintenanceKind, WardenMaintenanceNotice,
+    PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExec, RuntimeExecOutputSlice,
+    RuntimeExecResult, RuntimeExecStart, RuntimeExecState, RuntimeExecStatus,
+    RuntimeExecStreamEvent, RuntimeExecStreamKind, RuntimeFsFileKind, RuntimeFsRequest,
+    RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent, RuntimeFsWatchEventKind,
+    RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
 };
 use rvisor_warden_control::{
     DEFAULT_MAX_FRAME_PAYLOAD_LEN, WardenControlServer, read_frame, write_frame,
@@ -105,9 +106,9 @@ fn poll_and_recv(
     out
 }
 
-fn sample_stat() -> WardenFsStat {
-    WardenFsStat {
-        kind: WardenFsFileKind::Regular,
+fn sample_stat() -> RuntimeFsStat {
+    RuntimeFsStat {
+        kind: RuntimeFsFileKind::Regular,
         size: 42,
         mode: 0o644,
         uid: 0,
@@ -121,10 +122,10 @@ fn sample_stat() -> WardenFsStat {
     }
 }
 
-fn sample_notice(id: &str) -> WardenMaintenanceNotice {
-    WardenMaintenanceNotice {
+fn sample_notice(id: &str) -> RuntimeMaintenanceNotice {
+    RuntimeMaintenanceNotice {
         id: id.into(),
-        kind: WardenMaintenanceKind::Migrate,
+        kind: RuntimeMaintenanceKind::Migrate,
         grace_ms: 5_000,
         reason: Some("host_drain".into()),
     }
@@ -145,7 +146,7 @@ fn an_exec_expired_before_enqueue_times_out_without_writing_to_the_agent() {
             client_id: 1,
             correlation_id: 7,
         },
-        WardenExec {
+        RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: vec![],
             workdir: None,
@@ -169,7 +170,7 @@ fn an_exec_expired_before_enqueue_times_out_without_writing_to_the_agent() {
     assert_eq!(corr_id, 7);
     assert_eq!(
         msg,
-        Msg::ExecResult(WardenExecResult::Failed {
+        Msg::ExecResult(RuntimeExecResult::Failed {
             code: -110,
             message: "guest agent exec result timed out".into(),
         })
@@ -195,7 +196,7 @@ fn multi_client_correlation_id_remapping_concurrent() {
                 client_id: 1,
                 correlation_id: 7,
             },
-            GuestCommand::FsRequest(WardenFsRequest::Stat {
+            GuestCommand::FsRequest(RuntimeFsRequest::Stat {
                 path: "/one".into(),
                 follow_symlinks: true,
                 as_root: false,
@@ -217,7 +218,7 @@ fn multi_client_correlation_id_remapping_concurrent() {
 
         // Reply out-of-order (second received frame first) and verify each client gets its own reply.
         let reply_for = |msg: &Msg| match msg {
-            Msg::FsRequest(_) => Msg::FsResponse(WardenFsResponse::Stat(sample_stat())),
+            Msg::FsRequest(_) => Msg::FsResponse(RuntimeFsResponse::Stat(sample_stat())),
             Msg::NotifyMaintenance(_) => Msg::NotifyMaintenanceAck,
             other => panic!("unexpected agent msg: {other:?}"),
         };
@@ -228,7 +229,7 @@ fn multi_client_correlation_id_remapping_concurrent() {
         assert_eq!(c1_id, 7);
         assert_eq!(
             c1_msg,
-            Msg::FsResponse(WardenFsResponse::Stat(sample_stat()))
+            Msg::FsResponse(RuntimeFsResponse::Stat(sample_stat()))
         );
         let (c2_id, c2_msg) = poll_and_recv(&mut agent, &answers, &mut client2);
         assert_eq!(c2_id, 7);
@@ -379,7 +380,7 @@ fn fs_read_streaming_and_route_cleanup() {
         };
         mux.forward(
             dest,
-            GuestCommand::FsRequest(WardenFsRequest::Read {
+            GuestCommand::FsRequest(RuntimeFsRequest::Read {
                 path: "/data.bin".into(),
                 offset: 0,
                 max_bytes: 0,
@@ -394,7 +395,7 @@ fn fs_read_streaming_and_route_cleanup() {
         let now = Instant::now();
         mux.handle_agent_frame(
             agent_id,
-            Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 9 }),
+            Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 9 }),
             now,
             &answers,
         );
@@ -430,7 +431,7 @@ fn fs_read_streaming_and_route_cleanup() {
         read_control_frame(&mut client),
         (
             41,
-            Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 9 })
+            Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 9 })
         )
     );
     assert_eq!(
@@ -478,7 +479,7 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
                 client_id: 1,
                 correlation_id: 1,
             },
-            GuestCommand::FsRequest(WardenFsRequest::WriteOpen {
+            GuestCommand::FsRequest(RuntimeFsRequest::WriteOpen {
                 path: "/out.bin".into(),
                 atomic: true,
                 mode: 0o644,
@@ -490,7 +491,7 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
         let open_id = rx.recv().unwrap().id;
         mux.handle_agent_frame(
             open_id,
-            Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 10 }),
+            Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 10 }),
             now,
             &answers,
         );
@@ -532,7 +533,12 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
             &answers,
         );
         let fin_id = rx.recv().unwrap().id;
-        mux.handle_agent_frame(fin_id, Msg::FsResponse(WardenFsResponse::Ok), now, &answers);
+        mux.handle_agent_frame(
+            fin_id,
+            Msg::FsResponse(RuntimeFsResponse::Ok),
+            now,
+            &answers,
+        );
         assert_eq!(mux.tracked_write_chunk_count(10), 0);
         assert_eq!(mux.active_route_count(), 0);
 
@@ -590,7 +596,7 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
         let abort_id = rx.recv().unwrap().id;
         mux.handle_agent_frame(
             abort_id,
-            Msg::FsResponse(WardenFsResponse::Ok),
+            Msg::FsResponse(RuntimeFsResponse::Ok),
             now,
             &answers,
         );
@@ -604,12 +610,12 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
         read_control_frame(&mut client),
         (
             1,
-            Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id: 10 })
+            Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 10 })
         )
     );
     assert_eq!(
         read_control_frame(&mut client),
-        (300, Msg::FsResponse(WardenFsResponse::Ok))
+        (300, Msg::FsResponse(RuntimeFsResponse::Ok))
     );
     assert_eq!(
         read_control_frame(&mut client),
@@ -623,7 +629,7 @@ fn fs_write_stream_bounded_tracking_error_routing_and_abort_cleanup() {
     );
     assert_eq!(
         read_control_frame(&mut client),
-        (599, Msg::FsResponse(WardenFsResponse::Ok))
+        (599, Msg::FsResponse(RuntimeFsResponse::Ok))
     );
     server.shutdown();
 }
@@ -646,7 +652,7 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
                 client_id: 1,
                 correlation_id: 11,
             },
-            GuestCommand::FsRequest(WardenFsRequest::WatchOpen {
+            GuestCommand::FsRequest(RuntimeFsRequest::WatchOpen {
                 path: "/watched".into(),
                 recursive: false,
                 as_root: false,
@@ -657,13 +663,13 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
         write_frame(
             &mut mock,
             open1_id,
-            &Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id: 42 }),
+            &Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id: 42 }),
         )
         .unwrap();
-        let watch_ev = WardenFsWatchEvent {
+        let watch_ev = RuntimeFsWatchEvent {
             watch_id: 42,
             seq: 1,
-            kind: WardenFsWatchEventKind::Created,
+            kind: RuntimeFsWatchEventKind::Created,
             path: "/watched/a.txt".into(),
             old_path: None,
             is_dir: false,
@@ -674,7 +680,7 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
             poll_and_recv(&mut agent, &answers, &mut client1),
             (
                 11,
-                Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id: 42 })
+                Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id: 42 })
             )
         );
         assert_eq!(
@@ -692,10 +698,15 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
         );
         let (close1_id, close1_msg) = read_control_frame(&mut mock);
         assert_eq!(close1_msg, Msg::FsWatchClose { watch_id: 42 });
-        write_frame(&mut mock, close1_id, &Msg::FsResponse(WardenFsResponse::Ok)).unwrap();
+        write_frame(
+            &mut mock,
+            close1_id,
+            &Msg::FsResponse(RuntimeFsResponse::Ok),
+        )
+        .unwrap();
         assert_eq!(
             poll_and_recv(&mut agent, &answers, &mut client1),
-            (12, Msg::FsResponse(WardenFsResponse::Ok))
+            (12, Msg::FsResponse(RuntimeFsResponse::Ok))
         );
 
         // Client 2 opens watch 43, then disconnects; next watch event triggers auto FsWatchClose!
@@ -704,7 +715,7 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
                 client_id: 2,
                 correlation_id: 21,
             },
-            GuestCommand::FsRequest(WardenFsRequest::WatchOpen {
+            GuestCommand::FsRequest(RuntimeFsRequest::WatchOpen {
                 path: "/other".into(),
                 recursive: true,
                 as_root: false,
@@ -715,7 +726,7 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
         write_frame(
             &mut mock,
             open2_id,
-            &Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id: 43 }),
+            &Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id: 43 }),
         )
         .unwrap();
         // Disconnect client 2 before polling so WatchOpened / FsWatchEvent write returns Ok(false).
@@ -725,10 +736,10 @@ fn fs_watch_streaming_close_and_disconnect_auto_close() {
             thread::sleep(Duration::from_millis(5));
         }
 
-        let watch_ev2 = WardenFsWatchEvent {
+        let watch_ev2 = RuntimeFsWatchEvent {
             watch_id: 43,
             seq: 1,
-            kind: WardenFsWatchEventKind::Modified,
+            kind: RuntimeFsWatchEventKind::Modified,
             path: "/other/f".into(),
             old_path: None,
             is_dir: false,
@@ -777,8 +788,8 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
                 client_id: 1,
                 correlation_id: 10,
             },
-            GuestCommand::ExecStart(WardenExecStart {
-                exec: WardenExec {
+            GuestCommand::ExecStart(RuntimeExecStart {
+                exec: RuntimeExec {
                     argv: vec!["/bin/echo".into(), "hi".into()],
                     env: vec![],
                     workdir: None,
@@ -804,9 +815,9 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         assert_eq!(mux.active_route_count(), 1);
         mux.handle_agent_frame(
             start_id,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id: 1,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset: 0,
                 data: b"hi\n".to_vec(),
             }),
@@ -816,9 +827,9 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         assert_eq!(mux.active_route_count(), 1);
         mux.handle_agent_frame(
             start_id,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Done {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done {
                 exec_id: 1,
-                state: WardenExecState::Exited {
+                state: RuntimeExecState::Exited {
                     exit_code: 0,
                     signal: None,
                 },
@@ -844,9 +855,9 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         let sub_id = rx.recv().unwrap().id;
         mux.handle_agent_frame(
             sub_id,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Truncated {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Truncated {
                 exec_id: 1,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 dropped_until: 4,
             }),
             now,
@@ -855,9 +866,9 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         assert_eq!(mux.active_route_count(), 1);
         mux.handle_agent_frame(
             sub_id,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Done {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done {
                 exec_id: 1,
-                state: WardenExecState::Exited {
+                state: RuntimeExecState::Exited {
                     exit_code: 0,
                     signal: None,
                 },
@@ -879,9 +890,9 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         let poll_id = rx.recv().unwrap().id;
         mux.handle_agent_frame(
             poll_id,
-            Msg::ExecStatus(WardenExecStatus {
+            Msg::ExecStatus(RuntimeExecStatus {
                 exec_id: 1,
-                state: WardenExecState::Running { pid: 42 },
+                state: RuntimeExecState::Running { pid: 42 },
                 stdout_bytes: 3,
                 stderr_bytes: 0,
                 stdout_dropped_bytes: 0,
@@ -907,7 +918,7 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         let out_id = rx.recv().unwrap().id;
         mux.handle_agent_frame(
             out_id,
-            Msg::ExecOutputSlice(WardenExecOutputSlice {
+            Msg::ExecOutputSlice(RuntimeExecOutputSlice {
                 exec_id: 1,
                 stdout: b"hi\n".to_vec(),
                 stdout_offset: 0,
@@ -953,23 +964,29 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
         read_control_frame(&mut client),
         (
             10,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk { .. })
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk { .. })
         )
     ));
     assert!(matches!(
         read_control_frame(&mut client),
-        (10, Msg::ExecStreamEvent(WardenExecStreamEvent::Done { .. }))
+        (
+            10,
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { .. })
+        )
     ));
     assert!(matches!(
         read_control_frame(&mut client),
         (
             11,
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Truncated { .. })
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Truncated { .. })
         )
     ));
     assert!(matches!(
         read_control_frame(&mut client),
-        (11, Msg::ExecStreamEvent(WardenExecStreamEvent::Done { .. }))
+        (
+            11,
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { .. })
+        )
     ));
     assert!(matches!(
         read_control_frame(&mut client),
@@ -999,7 +1016,7 @@ fn agent_disconnect_fails_all_pending_routes_cleanly() {
                 client_id: 1,
                 correlation_id: 1,
             },
-            WardenExec {
+            RuntimeExec {
                 argv: vec!["/bin/sleep".into(), "60".into()],
                 env: vec![],
                 workdir: None,
@@ -1068,7 +1085,7 @@ fn agent_disconnect_fails_all_pending_routes_cleanly() {
     }
     assert_eq!(
         received.get(&1),
-        Some(&Msg::ExecResult(WardenExecResult::Failed {
+        Some(&Msg::ExecResult(RuntimeExecResult::Failed {
             code: -5,
             message: "guest agent disconnected".into(),
         }))

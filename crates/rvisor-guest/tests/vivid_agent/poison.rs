@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Instant;
 
 use rvisor_guest::agent::{AgentConfig, AgentError, serve};
-use rvisor_protocol::{FrameHeader, PROTOCOL_VERSION, WardenControlMessage};
+use rvisor_protocol::{FrameHeader, PROTOCOL_VERSION, RuntimeControlMessage};
 
 use crate::harness::{
     LONG_TIMEOUT_MS, PidGuard, TempDir, WAIT_DEADLINE, agent_info, assert_pid_gone, make_fifo,
@@ -141,7 +141,7 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
     send_default_frame(
         &mut client_writer,
         1,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -153,10 +153,10 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
     let ack_bytes = fail_writer.wait_for_bytes(ack_len + intro.len());
     assert_eq!(ack_bytes[ack_len..], intro[..]);
     let (ack_hdr, ack_msg) =
-        WardenControlMessage::decode_frame(&ack_bytes[..ack_len]).expect("HelloAck");
+        RuntimeControlMessage::decode_frame(&ack_bytes[..ack_len]).expect("HelloAck");
     assert_eq!(ack_hdr.correlation_id, 1);
     let ver = match ack_msg {
-        WardenControlMessage::HelloAck {
+        RuntimeControlMessage::HelloAck {
             negotiated_protocol_version,
         } => negotiated_protocol_version,
         other => panic!("expected HelloAck, got {other:?}"),
@@ -178,7 +178,7 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
             &mut client_writer,
             ver,
             corr,
-            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
     }
 
@@ -200,7 +200,7 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
         &mut client_writer,
         ver,
         12,
-        &WardenControlMessage::QueryStatus,
+        &RuntimeControlMessage::QueryStatus,
     );
     drop(client_writer);
 

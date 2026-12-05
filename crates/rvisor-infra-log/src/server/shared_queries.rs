@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, Digest, GpuClass, JobId, JobTier, PlacementEpoch, PreemptionOutcome, TenantId,
+    Attempt, Digest, GpuClass, JobId, JobTier, PlacementEpoch, PreemptionOutcome, ProjectId,
     WorkerId, format_worker_id,
 };
 
@@ -324,7 +324,7 @@ impl SharedShardLog {
     /// already absent (idempotent).
     pub fn remove_manifest_owner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, LogError> {
         let mut solo = self.acquire_solo_write();
@@ -363,7 +363,7 @@ impl SharedShardLog {
     }
 
     /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
-    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+    pub fn manifest_owned(&self, tenant_id: ProjectId, manifest: &Digest) -> bool {
         self.lock_state().log.manifest_owned(tenant_id, manifest)
     }
 

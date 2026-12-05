@@ -2,7 +2,7 @@
 //! `/internal/v1/billing/*`.
 
 use rvisor_infra_data::{DictDebitOutcome, DictDebitStatus, QuotaAccountValue};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonNumber, JsonObject, JsonValue};
@@ -76,7 +76,7 @@ fn parse_optional_u64_field(obj: &JsonObject, field: &str) -> Result<u64, HttpRe
 
 pub(super) fn parse_internal_credit_request(
     req: &HttpRequest,
-) -> Result<(TenantId, i64, u128), HttpResponse> {
+) -> Result<(ProjectId, i64, u128), HttpResponse> {
     let obj = parse_json_body_object(req).map_err(|msg| bad_request(&msg))?;
     let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
         return Err(bad_request(
@@ -103,7 +103,7 @@ pub(super) fn parse_internal_credit_request(
 pub(super) fn parse_internal_debit_request(
     req: &HttpRequest,
     default_now_ms: u64,
-) -> Result<(TenantId, BillingDebitInput, u128), HttpResponse> {
+) -> Result<(ProjectId, BillingDebitInput, u128), HttpResponse> {
     let obj = parse_json_body_object(req).map_err(|msg| bad_request(&msg))?;
     let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
         return Err(bad_request(
@@ -300,7 +300,7 @@ pub(super) fn ledger_response_to_json(resp: &BillingLedgerResponse) -> JsonValue
     JsonValue::Object(obj)
 }
 
-pub(super) fn credit_result_to_json(tenant_id: TenantId, acct: QuotaAccountValue) -> JsonValue {
+pub(super) fn credit_result_to_json(tenant_id: ProjectId, acct: QuotaAccountValue) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
     obj.insert(

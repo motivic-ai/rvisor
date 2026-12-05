@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use rvisor_protocol::{ExitRecord, WardenControlMessage, WardenStatus};
+use rvisor_protocol::{ExitRecord, RuntimeControlMessage, RuntimeStatus};
 
 use crate::lease::LeaseFence;
 
@@ -67,11 +67,11 @@ pub(super) enum LifecycleState {
 }
 
 impl LifecycleState {
-    pub(super) const fn status(&self) -> WardenStatus {
+    pub(super) const fn status(&self) -> RuntimeStatus {
         match self {
-            Self::Idle | Self::Starting { .. } => WardenStatus::Idle,
-            Self::Running => WardenStatus::Running,
-            Self::Exited { .. } => WardenStatus::Exited,
+            Self::Idle | Self::Starting { .. } => RuntimeStatus::Idle,
+            Self::Running => RuntimeStatus::Running,
+            Self::Exited { .. } => RuntimeStatus::Exited,
         }
     }
 }
@@ -158,7 +158,7 @@ impl ClientConn {
         code: i32,
         message: impl Into<String>,
     ) -> io::Result<()> {
-        let msg = WardenControlMessage::Error {
+        let msg = RuntimeControlMessage::Error {
             code,
             message: message.into(),
         };

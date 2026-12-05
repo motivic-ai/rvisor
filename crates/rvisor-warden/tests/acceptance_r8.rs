@@ -7,7 +7,7 @@
 //! Black-box acceptance tests for Package R8 (`rvisor-warden` binary).
 //!
 //! Launches the `rvisor-warden` binary with fresh temporary directories and
-//! speaks `rvisor_protocol::WardenControlMessage` over its listening Unix socket.
+//! speaks `rvisor_protocol::RuntimeControlMessage` over its listening Unix socket.
 //! Runs live on Linux `aarch64` and `x86_64` (default `SeccompTrapPlatform`, plus
 //! explicit `PtracePlatform`, and `KvmPlatform` on `x86_64`).
 
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch, RECORD_VERSION,
-    WardenControlMessage, WardenStartColdBoot, WardenTerminate,
+    RuntimeControlMessage, RuntimeStartColdBoot, RuntimeTerminate,
 };
 
 struct TempDir(tempfile::TempDir);
@@ -219,7 +219,7 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn read_warden_frame(stream: &mut UnixStream) -> WardenControlMessage {
+fn read_warden_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -228,7 +228,7 @@ fn read_warden_frame(stream: &mut UnixStream) -> WardenControlMessage {
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload).expect("read frame payload");
     full.extend_from_slice(&payload);
-    let (_, msg) = WardenControlMessage::decode_frame(&full).expect("decode warden frame");
+    let (_, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode warden frame");
     msg
 }
 
@@ -349,7 +349,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
     let stderr_cap = PipeCapture::spawn(warden.take_stderr());
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(2));
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 1),
         worker_id: 1,
         attempt: Attempt(1),
@@ -360,7 +360,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
     conn.write_all(&start.encode_frame(1).unwrap())
         .expect("send StartColdBoot");
 
-    assert_eq!(read_warden_frame(&mut conn), WardenControlMessage::Ready);
+    assert_eq!(read_warden_frame(&mut conn), RuntimeControlMessage::Ready);
 
     // Wait for `ready\n` emitted by the fixture once its SIGTERM handler is installed
     // so there is zero startup/SIGTERM race (Issue #34).
@@ -372,13 +372,13 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
         );
     }
 
-    let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 });
+    let term = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 });
     conn.write_all(&term.encode_frame(2).unwrap())
         .expect("send Terminate");
 
     let exited = read_warden_frame(&mut conn);
     let socket_rec = match exited {
-        WardenControlMessage::Exited(rec) => {
+        RuntimeControlMessage::Exited(rec) => {
             assert_eq!(rec.record_version, RECORD_VERSION);
             assert_eq!(rec.job_id, JobId::new(1, 1));
             assert_eq!(rec.worker_id, 1);
@@ -389,7 +389,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
             rec
         }
         other => panic!(
-            "expected WardenControlMessage::Exited(0), got {other:?} (stderr={:?})",
+            "expected RuntimeControlMessage::Exited(0), got {other:?} (stderr={:?})",
             stderr_cap.snapshot()
         ),
     };

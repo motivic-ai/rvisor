@@ -20,8 +20,8 @@ use rvisor_guest::agent::{
 };
 use rvisor_guest::{BINARY_VERSION_TAG, Events};
 use rvisor_protocol::{
-    FrameHeader, LifecycleEvent, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec,
-    WardenExecResult,
+    FrameHeader, LifecycleEvent, PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExec,
+    RuntimeExecResult,
 };
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -162,8 +162,8 @@ impl Drop for Session {
     }
 }
 
-fn sh(script: &str) -> WardenExec {
-    WardenExec {
+fn sh(script: &str) -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: Vec::new(),
         workdir: None,
@@ -171,8 +171,8 @@ fn sh(script: &str) -> WardenExec {
     }
 }
 
-fn said(text: &str) -> WardenExecResult {
-    WardenExecResult::Exited {
+fn said(text: &str) -> RuntimeExecResult {
+    RuntimeExecResult::Exited {
         exit_code: 0,
         stdout: text.as_bytes().to_vec(),
         stderr: Vec::new(),
@@ -498,7 +498,7 @@ fn a_new_stream_attaches_to_the_session_and_the_agent_introduces_itself_once() {
 }
 
 /// A command that prints its name once a file of that name exists.
-fn held(session: &Session, name: &str) -> WardenExec {
+fn held(session: &Session, name: &str) -> RuntimeExec {
     let gate = session.tmp.path().join(name);
     sh(&format!(
         "until [ -e '{0}' ]; do sleep 0.02; done; printf {name}; : > '{0}.done'",

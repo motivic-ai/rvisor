@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecStart, WardenExecState, WardenExecStreamEvent,
-    WardenExecStreamKind,
+    MAX_EXEC_TIMEOUT_MS, RuntimeExec, RuntimeExecStart, RuntimeExecState, RuntimeExecStreamEvent,
+    RuntimeExecStreamKind,
 };
 
 use super::{
@@ -13,9 +13,9 @@ use super::{
 };
 use crate::agent::AgentConfig;
 
-fn sh_start(script: &str, detached: bool, stream: bool) -> WardenExecStart {
-    WardenExecStart {
-        exec: WardenExec {
+fn sh_start(script: &str, detached: bool, stream: bool) -> RuntimeExecStart {
+    RuntimeExecStart {
+        exec: RuntimeExec {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: Vec::new(),
             workdir: None,
@@ -59,13 +59,13 @@ fn poll_wait_handles_infinite_deadline_and_post_exit_drain() {
 fn session_subscribe_replays_truncation_chunks_and_live_done() {
     let pid = rustix::process::getpid();
     let session = Arc::new(ExecSession::new(7, 42, pid, 8));
-    session.push_chunk(WardenExecStreamKind::Stdout, b"0123456789ab");
+    session.push_chunk(RuntimeExecStreamKind::Stdout, b"0123456789ab");
     // Ring holds "456789ab" (offsets 4..12).
 
     let mut rx = session.subscribe_with_capacity(0, 0, 16);
-    session.push_chunk(WardenExecStreamKind::Stdout, b"cd");
-    session.push_chunk(WardenExecStreamKind::Stderr, b"err!");
-    session.finish(WardenExecState::Exited {
+    session.push_chunk(RuntimeExecStreamKind::Stdout, b"cd");
+    session.push_chunk(RuntimeExecStreamKind::Stderr, b"err!");
+    session.finish(RuntimeExecState::Exited {
         exit_code: 0,
         signal: None,
     });
@@ -78,32 +78,32 @@ fn session_subscribe_replays_truncation_chunks_and_live_done() {
     assert_eq!(
         events,
         vec![
-            WardenExecStreamEvent::Truncated {
+            RuntimeExecStreamEvent::Truncated {
                 exec_id: 7,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 dropped_until: 4,
             },
-            WardenExecStreamEvent::Chunk {
+            RuntimeExecStreamEvent::Chunk {
                 exec_id: 7,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset: 4,
                 data: b"456789ab".to_vec(),
             },
-            WardenExecStreamEvent::Chunk {
+            RuntimeExecStreamEvent::Chunk {
                 exec_id: 7,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset: 12,
                 data: b"cd".to_vec(),
             },
-            WardenExecStreamEvent::Chunk {
+            RuntimeExecStreamEvent::Chunk {
                 exec_id: 7,
-                stream: WardenExecStreamKind::Stderr,
+                stream: RuntimeExecStreamKind::Stderr,
                 offset: 0,
                 data: b"err!".to_vec(),
             },
-            WardenExecStreamEvent::Done {
+            RuntimeExecStreamEvent::Done {
                 exec_id: 7,
-                state: WardenExecState::Exited {
+                state: RuntimeExecState::Exited {
                     exit_code: 0,
                     signal: None,
                 },
@@ -120,9 +120,9 @@ fn slow_subscriber_receives_truncation_and_guaranteed_done() {
 
     // Push more chunks than channel capacity (1) without draining rx.
     for i in 0..8u8 {
-        session.push_chunk(WardenExecStreamKind::Stdout, &[b'a' + i; 4]);
+        session.push_chunk(RuntimeExecStreamKind::Stdout, &[b'a' + i; 4]);
     }
-    session.finish(WardenExecState::Exited {
+    session.finish(RuntimeExecState::Exited {
         exit_code: 0,
         signal: None,
     });
@@ -131,14 +131,14 @@ fn slow_subscriber_receives_truncation_and_guaranteed_done() {
     let mut saw_done = false;
     while let Some(ev) = rx.recv() {
         match ev {
-            WardenExecStreamEvent::Truncated {
+            RuntimeExecStreamEvent::Truncated {
                 exec_id: 9,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 ..
             } => saw_truncated = true,
-            WardenExecStreamEvent::Done {
+            RuntimeExecStreamEvent::Done {
                 exec_id: 9,
-                state: WardenExecState::Exited { exit_code: 0, .. },
+                state: RuntimeExecState::Exited { exit_code: 0, .. },
             } => saw_done = true,
             _ => {}
         }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{
-    BlobId, JobId, PlacementEpoch, PreemptionOutcome, SnapshotMode, SnapshotParts, WardenSnapshot,
+    BlobId, JobId, PlacementEpoch, PreemptionOutcome, RuntimeSnapshot, SnapshotMode, SnapshotParts,
     WorkerId,
 };
 
@@ -490,7 +490,7 @@ impl SnapshotBackend for WardenSnapshotBackend {
             task.timeout
         };
         let committed = task.warden.request_snapshot(
-            WardenSnapshot {
+            RuntimeSnapshot {
                 epoch: task.epoch,
                 mode: task.mode,
                 parts: task.parts,

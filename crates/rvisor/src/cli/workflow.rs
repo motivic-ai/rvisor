@@ -89,7 +89,7 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         let parsed = parse_job_runtime(&raw).map_err(CliExit::from_sdk)?;
                         if parsed == rvisor_sdk::JobRuntime::Vivid {
                             return Err(CliExit::usage(
-                                "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`",
+                                "runtime `vivid` is not supported for workflows: expected `warden` or `bare`",
                             ));
                         }
                         runtime = Some(parsed);
@@ -331,7 +331,7 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         let parsed = parse_job_runtime(&raw).map_err(CliExit::from_sdk)?;
                         if parsed == rvisor_sdk::JobRuntime::Vivid {
                             return Err(CliExit::usage(
-                                "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`",
+                                "runtime `vivid` is not supported for workflows: expected `warden` or `bare`",
                             ));
                         }
                         req.runtime = Some(parsed);

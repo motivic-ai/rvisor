@@ -88,7 +88,7 @@ pub(crate) fn sample_job_request() -> JobCreateRequest {
         policy_id: 1,
         shape_class: 1,
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         flags: CreateFlags::new(
             CreateMode::Create,
             JobTier::OnDemand,

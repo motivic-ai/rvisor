@@ -109,19 +109,19 @@ pub struct WorkerConfig {
     pub cgroup_root: Option<PathBuf>,
     /// Optional worker-only pager admin Unix socket (`--pager-admin-sock`). When `Some`,
     /// `worker::run` installs a [`crate::PagerLifecycleHook`] registering each
-    /// `JobRuntime::Rvisor` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
+    /// `JobRuntime::Warden` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
     /// unregistering it on `on_exit_committed`.
     pub pager_admin_sock: Option<PathBuf>,
     /// Optional pager sandbox Unix socket (`--pager-socket`). When `Some`,
     /// `rvisor-worker` passes `--pager-socket <path>` to every spawned
-    /// `JobRuntime::Rvisor` warden (including pre-started pool wardens).
+    /// `JobRuntime::Warden` warden (including pre-started pool wardens).
     pub pager_sock: Option<PathBuf>,
     /// Optional host Unix socket (`--data-socket <path>`) forwarded into each
-    /// `JobRuntime::Rvisor` sandbox's `/run/rvisor/data` with per-tenant
+    /// `JobRuntime::Warden` sandbox's `/run/rvisor/data` with per-tenant
     /// `--data-namespace`. Mutually exclusive with `data_worker_socket`.
     pub data_socket: Option<PathBuf>,
     /// Optional local `WorkerDataDaemon` / `rvisor-worker --personality data` relay
-    /// socket (`--data-worker-socket <path>`) wired into each `JobRuntime::Rvisor`
+    /// socket (`--data-worker-socket <path>`) wired into each `JobRuntime::Warden`
     /// sandbox's `/run/rvisor/data` over `rvisor-ring` shared memory with per-tenant
     /// `--data-namespace`. Mutually exclusive with `data_socket`.
     pub data_worker_socket: Option<PathBuf>,

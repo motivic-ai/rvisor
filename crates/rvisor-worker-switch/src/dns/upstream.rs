@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::RwLock;
 use std::time::Duration;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::api_alias::AliasAnswer;
 use crate::policy::normalize_domain;
@@ -24,7 +24,7 @@ pub trait AliasDirectory: Send + Sync {
     /// `(tenant_id, environment_id, network_id)`.
     fn resolve_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -37,7 +37,7 @@ pub trait AliasDirectory: Send + Sync {
     /// delegating to [`Self::resolve_alias`].
     fn resolve_alias_or_pending(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -53,7 +53,7 @@ pub trait AliasDirectory: Send + Sync {
 /// Thread-safe in-memory [`AliasDirectory`] implementation.
 #[derive(Default)]
 pub struct InMemoryAliasDirectory {
-    aliases: RwLock<HashMap<(TenantId, u32, u64, String), JobId>>,
+    aliases: RwLock<HashMap<(ProjectId, u32, u64, String), JobId>>,
 }
 
 impl InMemoryAliasDirectory {
@@ -64,7 +64,7 @@ impl InMemoryAliasDirectory {
     /// Register or overwrite an alias within `(tenant_id, environment_id, network_id)`.
     pub fn set_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -84,7 +84,7 @@ impl InMemoryAliasDirectory {
     /// Remove an alias.
     pub fn remove_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -101,7 +101,7 @@ impl InMemoryAliasDirectory {
 impl AliasDirectory for InMemoryAliasDirectory {
     fn resolve_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,

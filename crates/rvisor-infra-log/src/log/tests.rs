@@ -280,7 +280,7 @@ fn test_create_request(kind: JobKind, seed: u8) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: SNAPSHOT_MANIFEST_BLOB_TAG,
         kind,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 1,
         request_id: [seed; 16],

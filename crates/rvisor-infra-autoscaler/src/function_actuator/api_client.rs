@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::function_discovery::{
     DiscoveredFunction, FUNCTIONS_DISCOVERY_PATH, FunctionDiscoveryConfig, FunctionDiscoveryError,
@@ -56,7 +56,7 @@ pub struct ScaleQueueSample {
 /// Request payload for `POST /internal/v1/functions/scale`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScaleFunctionRequest {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub revision: u64,
     pub desired_replicas: u32,
@@ -120,7 +120,7 @@ pub trait FunctionApiClient {
     /// Fetch per-revision replica counts for one function (`GET /internal/v1/functions/<name>/status`).
     fn function_status(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError>;
 
@@ -133,7 +133,7 @@ pub trait FunctionApiClient {
     /// Retire a drained non-current revision (`DELETE /internal/v1/functions/<name>/revisions/<rev>`).
     fn retire_revision(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionApiError>;
@@ -204,7 +204,7 @@ impl FunctionApiClient for HttpFunctionApiClient {
 
     fn function_status(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError> {
         validate_path_function_name(name)?;
@@ -259,7 +259,7 @@ impl FunctionApiClient for HttpFunctionApiClient {
 
     fn retire_revision(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionApiError> {

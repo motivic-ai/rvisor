@@ -21,9 +21,9 @@ use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_image::BuildCacheStore;
 use rvisor_infra_registry::ManifestRegistry;
 use rvisor_protocol::{
-    BlobClass, ExitReason, ExitRecord, RECORD_VERSION, TenantId, WardenStartColdBoot,
+    BlobClass, ExitReason, ExitRecord, ProjectId, RECORD_VERSION, RuntimeStartColdBoot,
 };
-use rvisor_warden_control::{ControlCommand, ExitJournal, WardenControlServer, WardenTerminate};
+use rvisor_warden_control::{ControlCommand, ExitJournal, RuntimeTerminate, WardenControlServer};
 
 use crate::image_build::{
     ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildOutcome,
@@ -56,13 +56,13 @@ struct SupervisorArgs {
     job_dir: PathBuf,
     build_cache_dir: Option<PathBuf>,
     registry_dir: Option<PathBuf>,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
 }
 
 fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
     let (mut sock, mut blob, mut journal, mut dir) = (None, None, None, None);
     let (mut build_cache_dir, mut registry_dir) = (None, None);
-    let mut tenant_id: TenantId = 0;
+    let mut tenant_id: ProjectId = 0;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} requires a value"));
@@ -76,7 +76,7 @@ fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
             "--tenant-id" => {
                 let raw = value()?;
                 tenant_id = raw
-                    .parse::<TenantId>()
+                    .parse::<ProjectId>()
                     .map_err(|e| format!("invalid --tenant-id `{raw}`: {e}"))?;
             }
             other => return Err(format!("unknown argument `{other}`")),
@@ -99,8 +99,8 @@ fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
 fn await_start<T>(
     server: &WardenControlServer,
     role: &str,
-    mut start_fn: impl FnMut(&WardenStartColdBoot) -> Result<T, String>,
-) -> Option<(WardenStartColdBoot, T)> {
+    mut start_fn: impl FnMut(&RuntimeStartColdBoot) -> Result<T, String>,
+) -> Option<(RuntimeStartColdBoot, T)> {
     loop {
         match server.recv_command_timeout(POLL * 5) {
             Ok(Some(ControlCommand::StartColdBoot(req))) => match start_fn(&req) {
@@ -272,7 +272,7 @@ fn build_image_build_runner(
 #[allow(clippy::type_complexity)]
 fn launch_image_build(
     args: &SupervisorArgs,
-    start: &WardenStartColdBoot,
+    start: &RuntimeStartColdBoot,
 ) -> Result<
     (
         mpsc::Receiver<Result<ImageBuildOutcome, ImageBuildError>>,
@@ -328,7 +328,7 @@ fn supervise_image_build(
             None => POLL,
         };
         match server.recv_command_timeout(wait) {
-            Ok(Some(ControlCommand::Terminate(WardenTerminate { grace_ms }))) => {
+            Ok(Some(ControlCommand::Terminate(RuntimeTerminate { grace_ms }))) => {
                 cancel.store(true, Ordering::Release);
                 if grace_ms == 0 {
                     return BuildSuperviseOutcome::FencedOrKilled;
@@ -372,7 +372,7 @@ fn supervise(
             signal(Signal::KILL);
         }
         match server.recv_command_timeout(POLL) {
-            Ok(Some(ControlCommand::Terminate(WardenTerminate { grace_ms }))) if !forced => {
+            Ok(Some(ControlCommand::Terminate(RuntimeTerminate { grace_ms }))) if !forced => {
                 if grace_ms == 0 {
                     forced = true;
                     signal(Signal::KILL);
@@ -391,7 +391,7 @@ fn supervise(
     }
 }
 
-fn exit_record(start: &WardenStartColdBoot, status: ExitStatus, forced: bool) -> ExitRecord {
+fn exit_record(start: &RuntimeStartColdBoot, status: ExitStatus, forced: bool) -> ExitRecord {
     let (reason, exit_code) = match (status.code(), status.signal()) {
         (Some(code), _) => (ExitReason::Exited, code),
         (None, Some(SIGKILL)) if forced => (ExitReason::Killed, SIGKILL),
@@ -414,7 +414,7 @@ fn exit_record(start: &WardenStartColdBoot, status: ExitStatus, forced: bool) ->
 
 /// Materialise the job's executable from its spec blob into the job directory and start it
 /// through the trampoline, with only the spec's environment and the job directory as its cwd.
-fn launch(args: &SupervisorArgs, start: &WardenStartColdBoot) -> Result<Child, String> {
+fn launch(args: &SupervisorArgs, start: &RuntimeStartColdBoot) -> Result<Child, String> {
     let store = LocalDirStore::open(&args.blob_dir).map_err(|e| format!("blob dir: {e}"))?;
     let spec = store
         .get_cold_boot_spec(&start.spec_blob)

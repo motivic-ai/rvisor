@@ -128,7 +128,7 @@ fn pass_scheduler_fires_hook_on_commit_and_suppresses_on_lease_expiry_or_shutdow
                     deadline_unix_ms: 4_000_000_000_000,
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
-                    runtime: JobRuntime::Rvisor,
+                    runtime: JobRuntime::Warden,
                     is_image_build: false,
                     process_pid: 0,
                     process_start_ticks: 0,
@@ -237,7 +237,7 @@ fn spawn_phase_check_refuses_with_draining_during_shutdown() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         mode: rvisor_protocol::SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

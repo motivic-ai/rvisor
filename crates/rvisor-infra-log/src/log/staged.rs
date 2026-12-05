@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rvisor_protocol::{
     BlobId, CreateMode, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
-    LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, RequestId, ShardId, TenantId,
+    LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, ProjectId, RequestId, ShardId,
     WireError, is_supported_record_version,
 };
 
@@ -303,7 +303,7 @@ pub(super) fn apply_exit_to_entry(
     log_index: u64,
     record: ExitRecord,
     result: Option<BlobId>,
-) -> Option<(TenantId, Digest)> {
+) -> Option<(ProjectId, Digest)> {
     entry.state = JobState::Exited;
     entry.current_placement = None;
     if entry.exit_count == 0 {

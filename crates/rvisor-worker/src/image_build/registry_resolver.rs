@@ -9,7 +9,7 @@ use rvisor_image::{
     ResolvedBaseImage, TargetPlatform,
 };
 use rvisor_infra_registry::ManifestRegistry;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 const MAX_OBJECT_NAME_LEN: usize = 128;
 
@@ -32,7 +32,7 @@ const IMAGE_PREFIX: &str = "image:";
 ///   `fallback` when configured, otherwise rejected.
 pub struct NamedRegistryBaseResolver {
     registry: Arc<ManifestRegistry>,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     fallback: Option<Arc<dyn BaseImageResolver + Send + Sync>>,
 }
 
@@ -47,7 +47,7 @@ impl std::fmt::Debug for NamedRegistryBaseResolver {
 
 impl NamedRegistryBaseResolver {
     /// Construct a resolver scoped strictly to `tenant_id` over `registry`.
-    pub fn new(registry: Arc<ManifestRegistry>, tenant_id: TenantId) -> Self {
+    pub fn new(registry: Arc<ManifestRegistry>, tenant_id: ProjectId) -> Self {
         Self {
             registry,
             tenant_id,
@@ -62,8 +62,8 @@ impl NamedRegistryBaseResolver {
         self
     }
 
-    /// Return the [`TenantId`] enforced by this resolver.
-    pub fn tenant_id(&self) -> TenantId {
+    /// Return the [`ProjectId`] enforced by this resolver.
+    pub fn tenant_id(&self) -> ProjectId {
         self.tenant_id
     }
 

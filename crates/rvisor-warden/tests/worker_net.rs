@@ -26,9 +26,9 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
     JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, MESH_ID_BIT,
-    PlacementEpoch, ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage,
-    WardenStartColdBoot, WorkerMessage,
+    PlacementEpoch, ReadyOutcome, RuntimeControlMessage, RuntimeStartColdBoot, SnapshotMode,
+    SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TerminateRequest, WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::{AddressConfig, IpCidr, SharedMemNicPort, format_sandbox_internal_name};
@@ -836,7 +836,7 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -1760,7 +1760,7 @@ fn the_warden_takes_a_nic_only_from_its_parent() {
 
     let worker_side = UnixStream::connect(&nic).expect("connect NIC socket");
     let _port = SharedMemNicPort::send_to_peer_default(&worker_side).expect("send NIC");
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(12, 1),
         worker_id: 41,
         attempt: Attempt(1),
@@ -1777,9 +1777,9 @@ fn the_warden_takes_a_nic_only_from_its_parent() {
         frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
         conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .unwrap();
-        match WardenControlMessage::decode_frame(&frame).unwrap().1 {
-            WardenControlMessage::Ready => break,
-            WardenControlMessage::Error { message, .. } => panic!("start failed: {message}"),
+        match RuntimeControlMessage::decode_frame(&frame).unwrap().1 {
+            RuntimeControlMessage::Ready => break,
+            RuntimeControlMessage::Error { message, .. } => panic!("start failed: {message}"),
             _ => {}
         }
     }

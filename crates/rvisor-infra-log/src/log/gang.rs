@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rvisor_protocol::{
     ExitReason, GroupFateSharing, JobGroupSpec, JobId, LeaderTerm, PlacementKind, PlacementRecord,
-    TenantId,
+    ProjectId,
 };
 
 use crate::error::LogError;
@@ -431,7 +431,7 @@ impl ShardLog {
     }
 
     /// List all registered `JobGroup`s in ascending `group_id` order, optionally filtered by tenant.
-    pub fn list_groups(&self, tenant_id: Option<TenantId>) -> Vec<JobGroupState> {
+    pub fn list_groups(&self, tenant_id: Option<ProjectId>) -> Vec<JobGroupState> {
         self.groups
             .sorted_groups()
             .into_iter()

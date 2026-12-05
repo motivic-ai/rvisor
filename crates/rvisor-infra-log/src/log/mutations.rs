@@ -1,6 +1,6 @@
 use rvisor_protocol::{
     Attempt, BlobId, CreateMode, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId,
-    LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, TenantId,
+    LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord, ProjectId, RECORD_VERSION,
     WireError, WorkerId,
 };
 
@@ -70,7 +70,7 @@ impl ShardLog {
     pub(crate) fn apply_record_manifest_owner_committed(
         &mut self,
         log_index: u64,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
         job_id: JobId,
         capture_incarnation: u64,
@@ -124,7 +124,7 @@ impl ShardLog {
     pub(crate) fn prepare_remove_manifest_owner(
         &self,
         leader_term: LeaderTerm,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<Option<WalRecord>, LogError> {
         self.check_leader_term(leader_term)?;
@@ -161,7 +161,7 @@ impl ShardLog {
     pub fn remove_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, LogError> {
         let Some(rec) = self.prepare_remove_manifest_owner(leader_term, tenant_id, manifest)?
@@ -178,7 +178,7 @@ impl ShardLog {
 
     pub(crate) fn apply_remove_manifest_owner_committed(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) {
         self.manifest_owners.remove(&(tenant_id, manifest));

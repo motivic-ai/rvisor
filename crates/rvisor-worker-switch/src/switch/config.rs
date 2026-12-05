@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 
 use crate::address::{AddressConfig, IPPROTO_ICMP, IPPROTO_ICMPV6, TransportMeta};
 use crate::nic::{NicFrame, NicPort};
@@ -73,7 +73,7 @@ pub trait EgressUplink: Send + Sync {
     /// One frame from `job_id` of `tenant_id` that passed source validation and egress
     /// policy. It may be a TCP GSO frame. Called on the dataplane thread with the switch's
     /// state lock held: it must not block or call back into the switch.
-    fn send(&self, job_id: JobId, tenant_id: TenantId, frame: NicFrame);
+    fn send(&self, job_id: JobId, tenant_id: ProjectId, frame: NicFrame);
 
     /// `job_id` left this switch (unregistered or moved out). Same calling rules as `send`;
     /// no `send` for `job_id` follows unless it registers again.
@@ -309,7 +309,7 @@ pub enum ImportedSandboxState {
 /// and spec blob; the warden supplies nothing the switch trusts.
 pub struct SandboxRegistration {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub network_id: u64,
     pub epoch: PlacementEpoch,
     /// Monotonic lease deadline in milliseconds; switch fences immediately once `now_ms >= deadline`.

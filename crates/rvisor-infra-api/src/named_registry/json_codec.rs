@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rvisor_blob::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 use rvisor_common::id::{ID_PREFIX_IMAGE, ID_PREFIX_SNAP, validate_opaque_id};
 use rvisor_infra_registry::{NamedImageEntry, NamedSnapshotEntry};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::HttpResponse;
 use crate::image_builds::format_image_id;
@@ -92,7 +92,7 @@ pub(crate) struct PutNamedImageInput {
     pub(crate) image_ref: ImageRefInput,
     pub(crate) description: Option<String>,
     pub(crate) labels: BTreeMap<String, String>,
-    pub(crate) tenant_id: Option<TenantId>,
+    pub(crate) tenant_id: Option<ProjectId>,
 }
 
 /// Snapshot reference parsed from `PUT /v1/snapshots/<name>`.
@@ -122,7 +122,7 @@ pub(crate) struct PutNamedSnapshotInput {
     pub(crate) expiry: Option<SnapshotExpiryInput>,
     pub(crate) description: Option<String>,
     pub(crate) labels: BTreeMap<String, String>,
-    pub(crate) tenant_id: Option<TenantId>,
+    pub(crate) tenant_id: Option<ProjectId>,
 }
 
 pub(crate) fn parse_put_named_image(obj: &JsonObject) -> Result<PutNamedImageInput, String> {
@@ -379,7 +379,7 @@ fn parse_opt_labels(obj: &JsonObject) -> Result<BTreeMap<String, String>, String
     Ok(out)
 }
 
-fn parse_opt_tenant_id(obj: &JsonObject) -> Result<Option<TenantId>, String> {
+fn parse_opt_tenant_id(obj: &JsonObject) -> Result<Option<ProjectId>, String> {
     let Some(val) = get_non_null(obj, "tenant_id") else {
         return Ok(None);
     };

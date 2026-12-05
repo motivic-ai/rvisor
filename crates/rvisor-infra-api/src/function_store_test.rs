@@ -84,7 +84,7 @@ fn sample_entry() -> FunctionPoolEntry {
     current.cpu_millis = 2000;
     current.memory_mib = 4096;
     current.tier = JobTier::OnDemand;
-    current.runtime = JobRuntime::Rvisor;
+    current.runtime = JobRuntime::Warden;
     current.target_concurrency = 4;
     current.max_concurrency = 8;
     current.min_replicas = 1;

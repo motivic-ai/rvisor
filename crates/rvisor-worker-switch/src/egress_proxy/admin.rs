@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_common::json::{self, JsonError, Map, Number, Value};
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::server::EgressProxyServer;
 use super::types::{
@@ -160,7 +160,7 @@ pub struct AdminHealth {
 #[derive(Clone)]
 pub struct AdminRegisteredSandbox {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub ca_cert_pem: String,
     pub proxy_token: String,
     pub proxy_url: String,
@@ -920,7 +920,7 @@ impl EgressProxyAdminClient {
     pub fn register_sandbox(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         ca_bundle_path: Option<&str>,
         rules: &[AdminRuleSpec],
     ) -> Result<AdminRegisteredSandbox, EgressProxyAdminError> {

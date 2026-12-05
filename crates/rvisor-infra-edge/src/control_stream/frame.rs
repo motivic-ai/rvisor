@@ -8,7 +8,7 @@ use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::crypto::{hmac_sha256, verify_hmac_sha256};
 
@@ -123,7 +123,7 @@ impl From<io::Error> for ControlStreamError {
 pub struct ControlAuthToken {
     pub session_id: u128,
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub expires_at_unix_ms: u64,
     pub kind: ControlStreamKind,
     pub mac: [u8; 32],
@@ -138,7 +138,7 @@ impl ControlAuthToken {
         auth_key: &[u8],
         session_id: u128,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         expires_at_unix_ms: u64,
         kind: ControlStreamKind,
     ) -> Self {

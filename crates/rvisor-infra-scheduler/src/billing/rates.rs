@@ -1,7 +1,7 @@
 //! Rate card arithmetic, tenant account key formatting, and deterministic exact-once
 //! heartbeat debit ID generation.
 
-use rvisor_protocol::{Attempt, JobId, TenantId};
+use rvisor_protocol::{Attempt, JobId, ProjectId};
 use sha2::{Digest as _, Sha256};
 
 const HEARTBEAT_DEBIT_ID_DOMAIN: &[u8] = b"rvisor.billing.heartbeat.v1";
@@ -83,14 +83,14 @@ pub fn compute_heartbeat_debit(
 }
 
 /// Canonical `Dict` account key for a tenant's quota balance (`"tenant:<id>"`).
-pub fn tenant_account_key(tenant_id: TenantId) -> Vec<u8> {
+pub fn tenant_account_key(tenant_id: ProjectId) -> Vec<u8> {
     format!("tenant:{tenant_id}").into_bytes()
 }
 
 /// Deterministic, non-zero `u128` idempotency key for a job's heartbeat billing window,
 /// allowing `Opcode::DictDebit` to deduplicate replayed heartbeats exact-once.
 pub fn heartbeat_debit_id(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     job_id: JobId,
     attempt: Attempt,
     window_end_ms: u64,

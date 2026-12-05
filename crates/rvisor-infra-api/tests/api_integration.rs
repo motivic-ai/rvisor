@@ -324,7 +324,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(r1.header("content-type"), Some("application/json"));
     assert_eq!(
         r1.body.trim(),
-        r#"{"job_id":"job-0000000000000001","preemption_outcome":"stop","runtime":"rvisor","state":"pending","tier":"spot"}"#
+        r#"{"job_id":"job-0000000000000001","preemption_outcome":"stop","runtime":"warden","state":"pending","tier":"spot"}"#
     );
 
     // Idempotent retry returns 200 with exact same JSON body

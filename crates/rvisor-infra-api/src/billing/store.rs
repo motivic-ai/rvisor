@@ -9,7 +9,7 @@ use rvisor_infra_data::{
     CreateOrOpenReq, DICT_DEBIT_FLAG_CREATE_IF_MISSING, DICT_DEBIT_FLAG_SATURATING, DataClient,
     DictDebitItem, DictDebitOutcome, DictDebitStatus, ObjectKind, QuotaAccountValue,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::model::{
     BillingDebitEntry, BillingDebitInput, BillingLedgerResponse, BillingStoreConfig,
@@ -29,7 +29,7 @@ pub const DEFAULT_MAX_LEDGER_ENTRIES_PER_TENANT: usize = 4096;
 ///
 /// Matches `rvisor_infra_scheduler::billing::tenant_account_key` verbatim so API admission
 /// checks, internal top-ups/debits, and scheduler heartbeat enforcement share one ledger key.
-pub fn tenant_account_key(tenant_id: TenantId) -> Vec<u8> {
+pub fn tenant_account_key(tenant_id: ProjectId) -> Vec<u8> {
     format!("tenant:{tenant_id}").into_bytes()
 }
 
@@ -55,7 +55,7 @@ pub trait BillingStoreBackend: Send + Sync {
     /// Credit `amount_micros > 0` micro-credits to `tenant_id` (creating the account if absent).
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount_micros: i64,
         credit_id: u128,
         now_ms: u64,
@@ -65,7 +65,7 @@ pub trait BillingStoreBackend: Send + Sync {
     /// bounded debit ledger and usage counters when newly applied.
     fn record_debit(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         entry: BillingDebitInput,
         debit_id: u128,
     ) -> Result<DictDebitOutcome, BillingStoreError>;
@@ -73,13 +73,13 @@ pub trait BillingStoreBackend: Send + Sync {
     /// Query the live quota account balance for `tenant_id`, if an account exists.
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, BillingStoreError>;
 
     /// Compute a tenant usage summary over `[start_unix_ms, end_unix_ms]`.
     fn usage_summary(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         now_ms: u64,
@@ -88,7 +88,7 @@ pub trait BillingStoreBackend: Send + Sync {
     /// List paginated debit/credit ledger entries for `tenant_id`.
     fn list_ledger(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         cursor: Option<&str>,
@@ -158,7 +158,7 @@ impl BillingStoreHandle {
     /// Returns `Ok(())` when enforcement is disabled or the tenant has `balance > 0`.
     /// Returns `Err(Some(balance))` when enforced and `balance <= 0`, or `Err(None)` when
     /// enforced and the tenant has no account yet (or the backend is unavailable, fail-closed).
-    pub fn check_credit_admission(&self, tenant_id: TenantId) -> Result<(), Option<i64>> {
+    pub fn check_credit_admission(&self, tenant_id: ProjectId) -> Result<(), Option<i64>> {
         if !self.config.enforce_credit_admission {
             return Ok(());
         }
@@ -171,7 +171,7 @@ impl BillingStoreHandle {
 
     pub fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount_micros: i64,
         credit_id: u128,
         now_ms: u64,
@@ -182,7 +182,7 @@ impl BillingStoreHandle {
 
     pub fn record_debit(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         entry: BillingDebitInput,
         debit_id: u128,
     ) -> Result<DictDebitOutcome, BillingStoreError> {
@@ -191,14 +191,14 @@ impl BillingStoreHandle {
 
     pub fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, BillingStoreError> {
         self.backend.query_balance(tenant_id)
     }
 
     pub fn usage_summary(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         now_ms: u64,
@@ -209,7 +209,7 @@ impl BillingStoreHandle {
 
     pub fn list_ledger(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         cursor: Option<&str>,
@@ -253,7 +253,7 @@ struct TenantLedger {
 
 struct LedgerBook {
     max_entries_per_tenant: usize,
-    tenants: HashMap<TenantId, TenantLedger>,
+    tenants: HashMap<ProjectId, TenantLedger>,
 }
 
 impl LedgerBook {
@@ -264,7 +264,7 @@ impl LedgerBook {
         }
     }
 
-    fn append_credit(&mut self, tenant_id: TenantId, amount_micros: i64, now_ms: u64) {
+    fn append_credit(&mut self, tenant_id: ProjectId, amount_micros: i64, now_ms: u64) {
         let ledger = self.tenants.entry(tenant_id).or_default();
         ledger.next_seq = ledger.next_seq.saturating_add(1);
         let seq = ledger.next_seq;
@@ -291,7 +291,12 @@ impl LedgerBook {
         ledger.records.push_back(rec);
     }
 
-    fn append_debit(&mut self, tenant_id: TenantId, input: BillingDebitInput, actual_debited: i64) {
+    fn append_debit(
+        &mut self,
+        tenant_id: ProjectId,
+        input: BillingDebitInput,
+        actual_debited: i64,
+    ) {
         let ledger = self.tenants.entry(tenant_id).or_default();
         ledger.next_seq = ledger.next_seq.saturating_add(1);
         let seq = ledger.next_seq;
@@ -320,7 +325,7 @@ impl LedgerBook {
 
     fn usage_summary(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         now_ms: u64,
@@ -367,7 +372,7 @@ impl LedgerBook {
 
     fn list_ledger(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         cursor: Option<&str>,
@@ -424,7 +429,7 @@ impl LedgerBook {
     }
 }
 
-fn validate_tenant_id(tenant_id: TenantId) -> Result<(), BillingStoreError> {
+fn validate_tenant_id(tenant_id: ProjectId) -> Result<(), BillingStoreError> {
     if tenant_id == 0 {
         return Err(BillingStoreError::InvalidArgument(
             "`tenant_id` must be non-zero".to_owned(),
@@ -545,7 +550,7 @@ impl fmt::Debug for InMemoryBillingStore {
 impl BillingStoreBackend for InMemoryBillingStore {
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount_micros: i64,
         credit_id: u128,
         now_ms: u64,
@@ -590,7 +595,7 @@ impl BillingStoreBackend for InMemoryBillingStore {
 
     fn record_debit(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         entry: BillingDebitInput,
         debit_id: u128,
     ) -> Result<DictDebitOutcome, BillingStoreError> {
@@ -652,7 +657,7 @@ impl BillingStoreBackend for InMemoryBillingStore {
 
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, BillingStoreError> {
         let key = tenant_account_key(tenant_id);
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -661,7 +666,7 @@ impl BillingStoreBackend for InMemoryBillingStore {
 
     fn usage_summary(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         now_ms: u64,
@@ -676,7 +681,7 @@ impl BillingStoreBackend for InMemoryBillingStore {
 
     fn list_ledger(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         cursor: Option<&str>,
@@ -770,7 +775,7 @@ impl fmt::Debug for DataClientBillingStore {
 impl BillingStoreBackend for DataClientBillingStore {
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount_micros: i64,
         credit_id: u128,
         now_ms: u64,
@@ -808,7 +813,7 @@ impl BillingStoreBackend for DataClientBillingStore {
 
     fn record_debit(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         entry: BillingDebitInput,
         debit_id: u128,
     ) -> Result<DictDebitOutcome, BillingStoreError> {
@@ -832,7 +837,7 @@ impl BillingStoreBackend for DataClientBillingStore {
 
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, BillingStoreError> {
         let item = DictDebitItem {
             account_key: tenant_account_key(tenant_id),
@@ -853,7 +858,7 @@ impl BillingStoreBackend for DataClientBillingStore {
 
     fn usage_summary(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         now_ms: u64,
@@ -866,7 +871,7 @@ impl BillingStoreBackend for DataClientBillingStore {
 
     fn list_ledger(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         start_unix_ms: Option<u64>,
         end_unix_ms: Option<u64>,
         cursor: Option<&str>,

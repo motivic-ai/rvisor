@@ -78,7 +78,7 @@ pub(crate) fn make_create(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 7,
         request_id,

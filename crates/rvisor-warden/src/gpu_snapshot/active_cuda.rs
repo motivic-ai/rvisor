@@ -45,7 +45,7 @@ pub enum SnapshotValidationError {
 }
 
 impl SnapshotValidationError {
-    /// Wire error code for `WardenControlMessage::Error`.
+    /// Wire error code for `RuntimeControlMessage::Error`.
     pub const fn error_code(&self) -> i32 {
         match self {
             Self::ActiveCudaContext(_) => error_codes::ACTIVE_CUDA_CONTEXT,

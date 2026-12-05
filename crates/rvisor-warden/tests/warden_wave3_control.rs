@@ -24,10 +24,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, WardenControlMessage, WardenExec,
-    WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenExecStreamKind,
-    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenMaintenanceKind,
-    WardenMaintenanceNotice, WardenStartColdBoot, WardenTerminate,
+    Attempt, ExitReason, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeExec,
+    RuntimeExecStart, RuntimeExecState, RuntimeExecStreamEvent, RuntimeExecStreamKind,
+    RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeMaintenanceKind,
+    RuntimeMaintenanceNotice, RuntimeStartColdBoot, RuntimeTerminate,
 };
 use rvisor_warden::cli::ControlSocketArgs;
 use rvisor_warden::control::run_control_socket;
@@ -61,12 +61,12 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &WardenControlMessage) {
+fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &RuntimeControlMessage) {
     let frame = msg.encode_frame(corr_id).expect("encode control frame");
     stream.write_all(&frame).expect("write control frame");
 }
 
-fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -77,7 +77,7 @@ fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+    RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
 type WardenThreadHandle = thread::JoinHandle<
@@ -144,7 +144,7 @@ fn start_busybox_warden(
     send_msg(
         &mut conn,
         1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, 300),
             worker_id: 1,
             attempt: Attempt(1),
@@ -155,7 +155,7 @@ fn start_busybox_warden(
     );
     let (hdr, ready) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 1);
-    assert_eq!(ready, WardenControlMessage::Ready);
+    assert_eq!(ready, RuntimeControlMessage::Ready);
 
     Some((server_thread, conn, sock_path))
 }
@@ -176,7 +176,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         10,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Mkdir {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Mkdir {
             path: "/tmp/w3/sub".into(),
             mode: 0o755,
             parents: true,
@@ -185,14 +185,17 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 10);
-    assert_eq!(msg, WardenControlMessage::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(
+        msg,
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok)
+    );
 
     // 2. Open a live watch on /tmp/w3 using a dedicated connection.
     let mut watch_conn = connect_with_retry(&sock_path, SOCKET_CONNECT_TIMEOUT);
     send_msg(
         &mut watch_conn,
         20,
-        &WardenControlMessage::FsRequest(WardenFsRequest::WatchOpen {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::WatchOpen {
             path: "/tmp/w3".into(),
             recursive: true,
             as_root: false,
@@ -200,7 +203,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut watch_conn);
     assert_eq!(hdr.correlation_id, 20);
-    let WardenControlMessage::FsResponse(WardenFsResponse::WatchOpened { watch_id }) = msg else {
+    let RuntimeControlMessage::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }) = msg else {
         panic!("expected WatchOpened, got {msg:?}");
     };
 
@@ -208,7 +211,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         11,
-        &WardenControlMessage::FsRequest(WardenFsRequest::WriteOpen {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::WriteOpen {
             path: "/tmp/w3/sub/data.txt".into(),
             atomic: true,
             mode: 0o644,
@@ -218,13 +221,14 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 11);
-    let WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { stream_id }) = msg else {
+    let RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }) = msg
+    else {
         panic!("expected StreamOpened, got {msg:?}");
     };
     send_msg(
         &mut conn,
         12,
-        &WardenControlMessage::FsWriteChunk {
+        &RuntimeControlMessage::FsWriteChunk {
             stream_id,
             data: b"hello ".to_vec(),
             finish: false,
@@ -233,7 +237,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         13,
-        &WardenControlMessage::FsWriteChunk {
+        &RuntimeControlMessage::FsWriteChunk {
             stream_id,
             data: b"wave3!".to_vec(),
             finish: true,
@@ -241,13 +245,16 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 13);
-    assert_eq!(msg, WardenControlMessage::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(
+        msg,
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok)
+    );
 
     // 4. Stat
     send_msg(
         &mut conn,
         14,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
             path: "/tmp/w3/sub/data.txt".into(),
             follow_symlinks: true,
             as_root: false,
@@ -255,24 +262,24 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 14);
-    let WardenControlMessage::FsResponse(WardenFsResponse::Stat(st)) = msg else {
+    let RuntimeControlMessage::FsResponse(RuntimeFsResponse::Stat(st)) = msg else {
         panic!("expected Stat, got {msg:?}");
     };
-    assert_eq!(st.kind, WardenFsFileKind::Regular);
+    assert_eq!(st.kind, RuntimeFsFileKind::Regular);
     assert_eq!(st.size, 12);
 
     // 5. Ls
     send_msg(
         &mut conn,
         15,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Ls {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Ls {
             path: "/tmp/w3/sub".into(),
             as_root: false,
         }),
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 15);
-    let WardenControlMessage::FsResponse(WardenFsResponse::Entries(entries)) = msg else {
+    let RuntimeControlMessage::FsResponse(RuntimeFsResponse::Entries(entries)) = msg else {
         panic!("expected Entries, got {msg:?}");
     };
     assert_eq!(entries.len(), 1);
@@ -282,7 +289,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         16,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Read {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Read {
             path: "/tmp/w3/sub/data.txt".into(),
             offset: 0,
             max_bytes: 0,
@@ -291,7 +298,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 16);
-    let WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened {
+    let RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened {
         stream_id: read_sid,
     }) = msg
     else {
@@ -301,7 +308,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     loop {
         let (hdr, msg) = recv_msg(&mut conn);
         assert_eq!(hdr.correlation_id, 16);
-        let WardenControlMessage::FsDataChunk {
+        let RuntimeControlMessage::FsDataChunk {
             stream_id,
             data,
             eof,
@@ -321,7 +328,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         17,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Read {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Read {
             path: "/tmp/w3/sub/data.txt".into(),
             offset: 6,
             max_bytes: 5,
@@ -331,12 +338,12 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     let (_, msg) = recv_msg(&mut conn);
     assert!(matches!(
         msg,
-        WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { .. })
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened { .. })
     ));
     let mut slice_bytes = Vec::new();
     loop {
         let (_, msg) = recv_msg(&mut conn);
-        let WardenControlMessage::FsDataChunk { data, eof, .. } = msg else {
+        let RuntimeControlMessage::FsDataChunk { data, eof, .. } = msg else {
             panic!("expected FsDataChunk, got {msg:?}");
         };
         slice_bytes.extend_from_slice(&data);
@@ -350,7 +357,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         18,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Mv {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Mv {
             src: "/tmp/w3/sub/data.txt".into(),
             dst: "/tmp/w3/sub/moved.txt".into(),
             replace: true,
@@ -359,12 +366,15 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 18);
-    assert_eq!(msg, WardenControlMessage::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(
+        msg,
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok)
+    );
 
     // 9. Verify live watch received an event under /tmp/w3 and close watch
     let (hdr, ev_msg) = recv_msg(&mut watch_conn);
     assert_eq!(hdr.correlation_id, 20);
-    let WardenControlMessage::FsWatchEvent(ev) = ev_msg else {
+    let RuntimeControlMessage::FsWatchEvent(ev) = ev_msg else {
         panic!("expected FsWatchEvent, got {ev_msg:?}");
     };
     assert_eq!(ev.watch_id, watch_id);
@@ -375,14 +385,14 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut watch_conn,
         21,
-        &WardenControlMessage::FsWatchClose { watch_id },
+        &RuntimeControlMessage::FsWatchClose { watch_id },
     );
 
     // 10. Rm(recursive=true) and verify negative POSIX -ENOENT on Stat
     send_msg(
         &mut conn,
         19,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Rm {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Rm {
             path: "/tmp/w3".into(),
             recursive: true,
             force: false,
@@ -391,12 +401,15 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 19);
-    assert_eq!(msg, WardenControlMessage::FsResponse(WardenFsResponse::Ok));
+    assert_eq!(
+        msg,
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok)
+    );
 
     send_msg(
         &mut conn,
         22,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
             path: "/tmp/w3".into(),
             follow_symlinks: true,
             as_root: false,
@@ -405,7 +418,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 22);
     assert!(
-        matches!(msg, WardenControlMessage::Error { code: -2, .. }),
+        matches!(msg, RuntimeControlMessage::Error { code: -2, .. }),
         "expected -ENOENT (-2), got {msg:?}"
     );
 
@@ -413,7 +426,7 @@ fn control_socket_direct_fs_crud_streaming_and_watch() {
     send_msg(
         &mut conn,
         99,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let outcome = server_thread.join().unwrap().unwrap();
     assert_eq!(outcome.live_frames_after_teardown, 0);
@@ -435,8 +448,8 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut conn,
         10,
-        &WardenControlMessage::ExecStart(WardenExecStart {
-            exec: WardenExec {
+        &RuntimeControlMessage::ExecStart(RuntimeExecStart {
+            exec: RuntimeExec {
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -454,7 +467,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 10);
-    let WardenControlMessage::ExecStarted { exec_id, .. } = msg else {
+    let RuntimeControlMessage::ExecStarted { exec_id, .. } = msg else {
         panic!("expected ExecStarted, got {msg:?}");
     };
 
@@ -466,14 +479,18 @@ fn control_socket_managed_exec_handle_lifecycle() {
             Instant::now() < deadline,
             "timed out polling exec {exec_id}"
         );
-        send_msg(&mut conn, corr, &WardenControlMessage::ExecPoll { exec_id });
+        send_msg(
+            &mut conn,
+            corr,
+            &RuntimeControlMessage::ExecPoll { exec_id },
+        );
         let (hdr, msg) = recv_msg(&mut conn);
         assert_eq!(hdr.correlation_id, corr);
         corr += 1;
-        let WardenControlMessage::ExecStatus(status) = msg else {
+        let RuntimeControlMessage::ExecStatus(status) = msg else {
             panic!("expected ExecStatus, got {msg:?}");
         };
-        if let WardenExecState::Exited { exit_code, signal } = status.state {
+        if let RuntimeExecState::Exited { exit_code, signal } = status.state {
             assert_eq!(exit_code, 7);
             assert_eq!(signal, None);
             break;
@@ -485,7 +502,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut conn,
         corr,
-        &WardenControlMessage::ExecOutput {
+        &RuntimeControlMessage::ExecOutput {
             exec_id,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -495,7 +512,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, corr);
     corr += 1;
-    let WardenControlMessage::ExecOutputSlice(slice) = msg else {
+    let RuntimeControlMessage::ExecOutputSlice(slice) = msg else {
         panic!("expected ExecOutputSlice, got {msg:?}");
     };
     assert_eq!(slice.exec_id, exec_id);
@@ -507,7 +524,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut conn,
         corr,
-        &WardenControlMessage::ExecOutput {
+        &RuntimeControlMessage::ExecOutput {
             exec_id,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -517,7 +534,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, corr);
     corr += 1;
-    let WardenControlMessage::ExecOutputSlice(default_slice) = msg else {
+    let RuntimeControlMessage::ExecOutputSlice(default_slice) = msg else {
         panic!("expected ExecOutputSlice for max_bytes=0, got {msg:?}");
     };
     assert_eq!(default_slice.stdout, b"out-line\n");
@@ -529,7 +546,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut sub_conn,
         50,
-        &WardenControlMessage::ExecSubscribe {
+        &RuntimeControlMessage::ExecSubscribe {
             exec_id,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -540,25 +557,25 @@ fn control_socket_managed_exec_handle_lifecycle() {
     loop {
         let (hdr, msg) = recv_msg(&mut sub_conn);
         assert_eq!(hdr.correlation_id, 50);
-        let WardenControlMessage::ExecStreamEvent(ev) = msg else {
+        let RuntimeControlMessage::ExecStreamEvent(ev) = msg else {
             panic!("expected ExecStreamEvent, got {msg:?}");
         };
         match ev {
-            WardenExecStreamEvent::Chunk {
-                stream: WardenExecStreamKind::Stdout,
+            RuntimeExecStreamEvent::Chunk {
+                stream: RuntimeExecStreamKind::Stdout,
                 data,
                 ..
             } => sub_stdout.extend_from_slice(&data),
-            WardenExecStreamEvent::Chunk {
-                stream: WardenExecStreamKind::Stderr,
+            RuntimeExecStreamEvent::Chunk {
+                stream: RuntimeExecStreamKind::Stderr,
                 data,
                 ..
             } => sub_stderr.extend_from_slice(&data),
-            WardenExecStreamEvent::Truncated { .. } => {}
-            WardenExecStreamEvent::Done { state, .. } => {
+            RuntimeExecStreamEvent::Truncated { .. } => {}
+            RuntimeExecStreamEvent::Done { state, .. } => {
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 7,
                         signal: None,
                     }
@@ -575,8 +592,8 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut live_conn,
         60,
-        &WardenControlMessage::ExecStart(WardenExecStart {
-            exec: WardenExec {
+        &RuntimeControlMessage::ExecStart(RuntimeExecStart {
+            exec: RuntimeExec {
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -594,7 +611,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
     );
     let (hdr, msg) = recv_msg(&mut live_conn);
     assert_eq!(hdr.correlation_id, 60);
-    let WardenControlMessage::ExecStarted {
+    let RuntimeControlMessage::ExecStarted {
         exec_id: sleep_id, ..
     } = msg
     else {
@@ -606,7 +623,8 @@ fn control_socket_managed_exec_handle_lifecycle() {
     while !live_out.ends_with(b"live-msg\n") {
         let (hdr, msg) = recv_msg(&mut live_conn);
         assert_eq!(hdr.correlation_id, 60);
-        let WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Chunk { data, .. }) = msg
+        let RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Chunk { data, .. }) =
+            msg
         else {
             panic!("expected live Chunk, got {msg:?}");
         };
@@ -616,27 +634,27 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut conn,
         corr,
-        &WardenControlMessage::ExecKill {
+        &RuntimeControlMessage::ExecKill {
             exec_id: sleep_id,
             signo: 9,
         },
     );
     let (hdr, msg) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, corr);
-    assert_eq!(msg, WardenControlMessage::ExecKillAck);
+    assert_eq!(msg, RuntimeControlMessage::ExecKillAck);
 
     // Streaming connection must observe Done after SIGKILL.
     loop {
         let (hdr, msg) = recv_msg(&mut live_conn);
         assert_eq!(hdr.correlation_id, 60);
-        let WardenControlMessage::ExecStreamEvent(ev) = msg else {
+        let RuntimeControlMessage::ExecStreamEvent(ev) = msg else {
             panic!("expected ExecStreamEvent, got {msg:?}");
         };
-        if let WardenExecStreamEvent::Done { state, .. } = ev {
+        if let RuntimeExecStreamEvent::Done { state, .. } = ev {
             assert!(
                 matches!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         signal: Some(9),
                         ..
                     }
@@ -651,18 +669,18 @@ fn control_socket_managed_exec_handle_lifecycle() {
     send_msg(
         &mut conn,
         corr + 1,
-        &WardenControlMessage::ExecPoll { exec_id: 999_999 },
+        &RuntimeControlMessage::ExecPoll { exec_id: 999_999 },
     );
     let (_, msg) = recv_msg(&mut conn);
     assert!(
-        matches!(msg, WardenControlMessage::Error { code: -2, .. }),
+        matches!(msg, RuntimeControlMessage::Error { code: -2, .. }),
         "expected -ENOENT (-2), got {msg:?}"
     );
 
     send_msg(
         &mut conn,
         99,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let outcome = server_thread.join().unwrap().unwrap();
     assert_eq!(outcome.live_frames_after_teardown, 0);
@@ -699,7 +717,7 @@ exit 1
         send_msg(
             &mut conn,
             corr,
-            &WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+            &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
                 path: "/tmp/guest_ready".into(),
                 follow_symlinks: true,
                 as_root: false,
@@ -709,7 +727,7 @@ exit 1
         corr += 1;
         if matches!(
             msg,
-            WardenControlMessage::FsResponse(WardenFsResponse::Stat(_))
+            RuntimeControlMessage::FsResponse(RuntimeFsResponse::Stat(_))
         ) {
             break;
         }
@@ -720,20 +738,20 @@ exit 1
     send_msg(
         &mut conn,
         corr,
-        &WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+        &RuntimeControlMessage::NotifyMaintenance(RuntimeMaintenanceNotice {
             id: "quota-1".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 5_000,
             reason: Some("quota_exhausted".into()),
         }),
     );
     let (hdr, ack) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, corr);
-    assert_eq!(ack, WardenControlMessage::NotifyMaintenanceAck);
+    assert_eq!(ack, RuntimeControlMessage::NotifyMaintenanceAck);
 
     // Wait for Exited with code 42 confirming the guest observed the exact maintenance notice.
     let (_, exited) = recv_msg(&mut conn);
-    let WardenControlMessage::Exited(record) = exited else {
+    let RuntimeControlMessage::Exited(record) = exited else {
         panic!("expected Exited after maintenance trap, got {exited:?}");
     };
     assert_eq!(record.reason, ExitReason::Exited);

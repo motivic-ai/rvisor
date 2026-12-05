@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec};
+use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, RuntimeExec};
 
 /// Minimum per-stream retained output ring buffer size (4 KiB).
 pub const MIN_OUTPUT_BUFFER_BYTES: usize = 4 * 1024;
@@ -109,7 +109,7 @@ impl ExecStartOptions {
     }
 
     /// Resolve the effective wall-clock timeout for `req`.
-    pub fn effective_timeout(&self, req: &WardenExec) -> Option<Duration> {
+    pub fn effective_timeout(&self, req: &RuntimeExec) -> Option<Duration> {
         if self.timeout.is_some() {
             self.timeout
         } else if self.detached {

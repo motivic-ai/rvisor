@@ -8,7 +8,7 @@
 //! 1. Host-side `O(dirty_inodes)` `RunningSandbox::fs_diff` (with and without unified patch)
 //!    on a live RVIM-backed guest with ZERO guest exec.
 //! 2. Live `sb.image()` over the real Unix control socket
-//!    (`WardenControlMessage::Snapshot { mode: SnapshotMode::Fork, parts: SnapshotParts::FILESYSTEM }`),
+//!    (`RuntimeControlMessage::Snapshot { mode: SnapshotMode::Fork, parts: SnapshotParts::FILESYSTEM }`),
 //!    verifying guest stays alive and a fresh cold-boot sandbox from the returned `RVIM` `BlobId`
 //!    sees the guest's written files.
 //! 3. Stopped `sb.image()` via BOTH `SnapshotMode::Stop + SnapshotParts::FILESYSTEM` AND
@@ -28,8 +28,8 @@ use rvisor_blob::{BlobId, BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStor
 use rvisor_image::{ImageConfig, ImageReader, IngestOptions, ingest_dir};
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, WardenControlMessage,
-    WardenSnapshot, WardenStartColdBoot, WardenTerminate,
+    Attempt, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeSnapshot,
+    RuntimeStartColdBoot, RuntimeTerminate, SnapshotMode, SnapshotParts,
 };
 use rvisor_warden::cli::ControlSocketArgs;
 use rvisor_warden::control::run_control_socket;
@@ -67,12 +67,12 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &WardenControlMessage) {
+fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &RuntimeControlMessage) {
     let frame = msg.encode_frame(corr_id).expect("encode control frame");
     stream.write_all(&frame).expect("write control frame");
 }
 
-fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -83,18 +83,18 @@ fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+    RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
 /// Receive frames until one matches `corr_id` (skipping async `GuestReady` broadcasts).
-fn recv_for_corr(stream: &mut UnixStream, corr_id: u64) -> WardenControlMessage {
+fn recv_for_corr(stream: &mut UnixStream, corr_id: u64) -> RuntimeControlMessage {
     loop {
         let (hdr, msg) = recv_msg(stream);
         if hdr.correlation_id == corr_id {
             return msg;
         }
         assert!(
-            matches!(msg, WardenControlMessage::GuestReady),
+            matches!(msg, RuntimeControlMessage::GuestReady),
             "unexpected out-of-band frame (corr {}): {msg:?}",
             hdr.correlation_id
         );
@@ -287,7 +287,7 @@ fn wave4_live_image_export_over_control_socket_fork_mode() {
     send_msg(
         &mut conn,
         1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(4, 1),
             worker_id: 1,
             attempt: Attempt(1),
@@ -298,24 +298,24 @@ fn wave4_live_image_export_over_control_socket_fork_mode() {
     );
     let (hdr, ready) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 1);
-    assert_eq!(ready, WardenControlMessage::Ready);
+    assert_eq!(ready, RuntimeControlMessage::Ready);
 
     // Wait for GuestReady broadcast so `/etc/live_export.txt` is written.
     let (_hdr, gr) = recv_msg(&mut conn);
-    assert_eq!(gr, WardenControlMessage::GuestReady);
+    assert_eq!(gr, RuntimeControlMessage::GuestReady);
 
     // Request live portable image export (`SnapshotMode::Fork`, `SnapshotParts::FILESYSTEM`).
     send_msg(
         &mut conn,
         2,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FILESYSTEM,
         }),
     );
     let committed = match recv_for_corr(&mut conn, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
     assert_eq!(committed.captured_parts, SnapshotParts::FILESYSTEM);
@@ -325,11 +325,11 @@ fn wave4_live_image_export_over_control_socket_fork_mode() {
     send_msg(
         &mut conn,
         3,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 100 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 100 }),
     );
     loop {
         let (_hdr, msg) = recv_msg(&mut conn);
-        if matches!(msg, WardenControlMessage::Exited(_)) {
+        if matches!(msg, RuntimeControlMessage::Exited(_)) {
             break;
         }
     }
@@ -400,7 +400,7 @@ fn wave4_stopped_image_export_via_control_stop_and_manifest_extract() {
     send_msg(
         &mut conn_a,
         1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(4, 2),
             worker_id: 1,
             attempt: Attempt(1),
@@ -409,27 +409,27 @@ fn wave4_stopped_image_export_via_control_stop_and_manifest_extract() {
             lease_deadline_ms: 60_000,
         }),
     );
-    assert_eq!(recv_for_corr(&mut conn_a, 1), WardenControlMessage::Ready);
-    assert_eq!(recv_msg(&mut conn_a).1, WardenControlMessage::GuestReady);
+    assert_eq!(recv_for_corr(&mut conn_a, 1), RuntimeControlMessage::Ready);
+    assert_eq!(recv_msg(&mut conn_a).1, RuntimeControlMessage::GuestReady);
 
     send_msg(
         &mut conn_a,
         2,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FILESYSTEM,
         }),
     );
     let committed_a = match recv_for_corr(&mut conn_a, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
     assert_eq!(committed_a.captured_parts, SnapshotParts::FILESYSTEM);
     // Stop mode must terminate the sandbox without needing a separate Terminate.
     loop {
         let (_hdr, msg) = recv_msg(&mut conn_a);
-        if matches!(msg, WardenControlMessage::Exited(_)) {
+        if matches!(msg, RuntimeControlMessage::Exited(_)) {
             break;
         }
     }
@@ -487,7 +487,7 @@ fn wave4_stopped_image_export_via_control_stop_and_manifest_extract() {
     send_msg(
         &mut conn_b,
         1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(4, 3),
             worker_id: 1,
             attempt: Attempt(1),
@@ -496,25 +496,25 @@ fn wave4_stopped_image_export_via_control_stop_and_manifest_extract() {
             lease_deadline_ms: 60_000,
         }),
     );
-    assert_eq!(recv_for_corr(&mut conn_b, 1), WardenControlMessage::Ready);
-    assert_eq!(recv_msg(&mut conn_b).1, WardenControlMessage::GuestReady);
+    assert_eq!(recv_for_corr(&mut conn_b, 1), RuntimeControlMessage::Ready);
+    assert_eq!(recv_msg(&mut conn_b).1, RuntimeControlMessage::GuestReady);
 
     send_msg(
         &mut conn_b,
         2,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
         }),
     );
     let committed_b = match recv_for_corr(&mut conn_b, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
     loop {
         let (_hdr, msg) = recv_msg(&mut conn_b);
-        if matches!(msg, WardenControlMessage::Exited(_)) {
+        if matches!(msg, RuntimeControlMessage::Exited(_)) {
             break;
         }
     }

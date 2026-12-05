@@ -23,7 +23,7 @@ use rvisor_blob::{
     BlobClass, BlobId, BlobMeta, BlobStore, DEFAULT_LEAF_SIZE, ExtentSource, ExtentTree,
     IndexEnvelope, IndexKind, LeafManifest,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::cache::{PagerBlobStore, PagerCache};
 use crate::error::PagerError;
@@ -78,11 +78,11 @@ pub struct BlobProfileKey {
     /// Workload / function / entrypoint discriminator (allows multiple profiles per base image).
     pub workload_key: String,
     /// Owning tenant (profiles are NEVER shared across tenants, even on shared base images).
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
 }
 
 impl BlobProfileKey {
-    pub fn new(target_blob: BlobId, workload_key: impl Into<String>, tenant_id: TenantId) -> Self {
+    pub fn new(target_blob: BlobId, workload_key: impl Into<String>, tenant_id: ProjectId) -> Self {
         Self {
             target_blob,
             workload_key: workload_key.into(),
@@ -570,7 +570,7 @@ pub struct HotSetMapping {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HotSetHintIndex {
     pub target_snapshot: BlobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub hint_data_blob: BlobId,
     pub total_hint_bytes: u32,
     pub mappings: Vec<HotSetMapping>,
@@ -813,7 +813,7 @@ impl HotSetHintIndex {
     pub fn validate_for(
         &self,
         expected_snapshot: BlobId,
-        expected_tenant: TenantId,
+        expected_tenant: ProjectId,
         memory_size: u64,
     ) -> Result<(), PagerError> {
         if self.tenant_id != expected_tenant {

@@ -135,7 +135,7 @@ fn full_crud_lifecycle_and_defaults() {
     assert!(body.contains(r#""vcpus":1"#), "body={body}");
     assert!(body.contains(r#""ram_mib":512"#), "body={body}");
     assert!(body.contains(r#""tier":"spot""#), "body={body}");
-    assert!(body.contains(r#""runtime":"rvisor""#), "body={body}");
+    assert!(body.contains(r#""runtime":"warden""#), "body={body}");
     assert!(body.contains(r#""target_concurrency":1"#), "body={body}");
     assert!(body.contains(r#""max_concurrency":1"#), "body={body}");
     assert!(body.contains(r#""min_replicas":0"#), "body={body}");
@@ -605,9 +605,9 @@ fn exhaustive_tier_and_runtime_round_trips() {
     let addr = api.local_addr();
 
     for (idx, (tier, runtime)) in [
-        ("on-demand", "rvisor"),
-        ("spot", "rvisor"),
-        ("batch", "rvisor"),
+        ("on-demand", "warden"),
+        ("spot", "warden"),
+        ("batch", "warden"),
         ("spot", "bare"),
         ("on-demand", "bare"),
         ("batch", "bare"),
@@ -1390,7 +1390,7 @@ fn scale_creates_function_jobs_reports_status_and_is_idempotent() {
                 "vcpus":1.5,
                 "ram_mib":1024,
                 "tier":"on-demand",
-                "runtime":"rvisor",
+                "runtime":"warden",
                 "target_concurrency":2,
                 "max_concurrency":6,
                 "min_replicas":0,
@@ -1465,7 +1465,7 @@ fn scale_creates_function_jobs_reports_status_and_is_idempotent() {
         assert_eq!(req.kind, JobKind::Function);
         assert_eq!(req.tenant_id, 1);
         assert_eq!(req.flags.tier(), Ok(JobTier::OnDemand));
-        assert_eq!(req.runtime, JobRuntime::Rvisor);
+        assert_eq!(req.runtime, JobRuntime::Warden);
         assert_eq!(req.shape_class, 0);
         assert_eq!(req.cpu_millis, 1500);
         assert_eq!(req.memory_mib, 1024);

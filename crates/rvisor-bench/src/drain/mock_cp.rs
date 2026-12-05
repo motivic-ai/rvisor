@@ -193,7 +193,7 @@ pub(super) fn run_mock_drain_cp(
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
@@ -320,7 +320,7 @@ pub(super) fn run_mock_drain_cp(
                 epoch: PlacementEpoch(1),
                 source: SpawnSource::ColdBoot { spec: spec_blob },
                 mode: SpawnMode::Resume,
-                runtime: JobRuntime::Rvisor,
+                runtime: JobRuntime::Warden,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,

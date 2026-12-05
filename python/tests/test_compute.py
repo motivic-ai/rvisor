@@ -76,7 +76,7 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
         )
 
     def test_job_runtime_validation(self) -> None:
-        self.assertEqual(JobRuntime.coerce("rvisor"), JobRuntime.RVISOR)
+        self.assertEqual(JobRuntime.coerce("warden"), JobRuntime.WARDEN)
         self.assertEqual(JobRuntime.coerce("vivid"), JobRuntime.VIVID)
         self.assertEqual(JobRuntime.coerce("bare"), JobRuntime.BARE)
         for bad in ("vm", "docker"):
@@ -218,7 +218,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
     def test_function_remote_spawn_await_map_bytes_and_external_worker(self) -> None:
         app = rvisor.App("fn-suite")
 
-        @app.function(runtime="rvisor")
+        @app.function(runtime="warden")
         def square(x: int, *, add: int = 0) -> int:
             return x * x + add
 

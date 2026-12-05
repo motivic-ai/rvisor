@@ -204,7 +204,7 @@ class _MockFunctionsCronServer:
                             "vcpus": float(body.get("vcpus", 1.0)),
                             "ram_mib": int(body.get("ram_mib", 512)),
                             "tier": body.get("tier", "spot"),
-                            "runtime": body.get("runtime", "rvisor"),
+                            "runtime": body.get("runtime", "warden"),
                             "target_concurrency": tc,
                             "max_concurrency": mc,
                             "min_replicas": int(body.get("min_replicas", 0)),
@@ -713,7 +713,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
             "vcpus": 1.0,
             "ram_mib": 512,
             "tier": "spot",
-            "runtime": "rvisor",
+            "runtime": "warden",
             "target_concurrency": 2,
             "max_concurrency": 6,
             "min_replicas": 0,
@@ -925,7 +925,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
             "vcpus": 1.0,
             "ram_mib": 512,
             "tier": "spot",
-            "runtime": "rvisor",
+            "runtime": "warden",
             "target_concurrency": 2,
             "max_concurrency": 4,
             "min_replicas": 0,
@@ -1016,7 +1016,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 self.assertEqual(fn.max_concurrency, 8)
                 self.assertIsNone(fn.queue_object_id)
                 self.assertEqual(fn.tier, JobTier.SPOT)
-                self.assertEqual(fn.runtime, JobRuntime.RVISOR)
+                self.assertEqual(fn.runtime, JobRuntime.WARDEN)
                 self.assertEqual(fn.queue_age_target_ms, 250)
                 assert fn.revisions is not None
                 self.assertEqual(len(fn.revisions), 1)

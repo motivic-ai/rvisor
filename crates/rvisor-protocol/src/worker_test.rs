@@ -1,5 +1,5 @@
 use super::*;
-use crate::warden::{MAX_MAINTENANCE_TOKEN_LEN, WardenMaintenanceKind, WardenMaintenanceNotice};
+use crate::runtime::{MAX_MAINTENANCE_TOKEN_LEN, RuntimeMaintenanceKind, RuntimeMaintenanceNotice};
 
 #[test]
 fn maintenance_notice_request_and_response_roundtrip() {
@@ -7,9 +7,9 @@ fn maintenance_notice_request_and_response_roundtrip() {
         job_id: JobId::new(3, 42),
         attempt: Attempt(2),
         epoch: PlacementEpoch(9),
-        notice: WardenMaintenanceNotice {
+        notice: RuntimeMaintenanceNotice {
             id: "quota-42-2".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 5_000,
             reason: Some("quota_exhausted".into()),
         },
@@ -25,9 +25,9 @@ fn maintenance_notice_request_and_response_roundtrip() {
         job_id: JobId::new(1, 7),
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
-        notice: WardenMaintenanceNotice {
+        notice: RuntimeMaintenanceNotice {
             id: "maint-1".into(),
-            kind: WardenMaintenanceKind::Migrate,
+            kind: RuntimeMaintenanceKind::Migrate,
             grace_ms: 0,
             reason: None,
         },
@@ -62,9 +62,9 @@ fn maintenance_notice_rejects_malformed_frames() {
         job_id: JobId::new(1, 1),
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
-        notice: WardenMaintenanceNotice {
+        notice: RuntimeMaintenanceNotice {
             id: "bad id".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 1_000,
             reason: Some("quota_exhausted".into()),
         },
@@ -79,9 +79,9 @@ fn maintenance_notice_rejects_malformed_frames() {
         job_id: JobId::new(1, 1),
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
-        notice: WardenMaintenanceNotice {
+        notice: RuntimeMaintenanceNotice {
             id: "ok".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 1_000,
             reason: Some("x".repeat(MAX_MAINTENANCE_TOKEN_LEN + 1)),
         },
@@ -112,9 +112,9 @@ fn maintenance_notice_rejects_malformed_frames() {
         job_id: JobId::new(1, 1),
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
-        notice: WardenMaintenanceNotice {
+        notice: RuntimeMaintenanceNotice {
             id: "ok".into(),
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 500,
             reason: Some("quota_exhausted".into()),
         },
@@ -140,8 +140,8 @@ fn maintenance_notice_rejects_malformed_frames() {
 
 #[test]
 fn exec_handle_messages_roundtrip_and_peer_auth() {
-    use crate::exec::WardenExec;
-    use crate::warden_exec_handle::{WardenExecState, WardenExecStreamKind};
+    use crate::exec::RuntimeExec;
+    use crate::runtime_exec_handle::{RuntimeExecState, RuntimeExecStreamKind};
 
     let job_id = JobId::new(2, 99);
     let epoch = PlacementEpoch(7);
@@ -151,8 +151,8 @@ fn exec_handle_messages_roundtrip_and_peer_auth() {
         WorkerExecHandleRequest {
             job_id,
             epoch,
-            op: WorkerExecHandleOp::Start(WardenExecStart {
-                exec: WardenExec {
+            op: WorkerExecHandleOp::Start(RuntimeExecStart {
+                exec: RuntimeExec {
                     argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
                     env: vec![("K".into(), "V".into())],
                     workdir: Some("/tmp".into()),
@@ -221,9 +221,9 @@ fn exec_handle_messages_roundtrip_and_peer_auth() {
             exec_id: 42,
             pid: 1234,
         },
-        WorkerExecHandleResult::Status(WardenExecStatus {
+        WorkerExecHandleResult::Status(RuntimeExecStatus {
             exec_id: 42,
-            state: WardenExecState::Exited {
+            state: RuntimeExecState::Exited {
                 exit_code: 0,
                 signal: Some(15),
             },
@@ -232,7 +232,7 @@ fn exec_handle_messages_roundtrip_and_peer_auth() {
             stdout_dropped_bytes: 4,
             stderr_dropped_bytes: 0,
         }),
-        WorkerExecHandleResult::Output(WardenExecOutputSlice {
+        WorkerExecHandleResult::Output(RuntimeExecOutputSlice {
             exec_id: 42,
             stdout: b"hello".to_vec(),
             stdout_offset: 0,
@@ -262,20 +262,20 @@ fn exec_handle_messages_roundtrip_and_peer_auth() {
     }
 
     let events = [
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id: 42,
-            stream: WardenExecStreamKind::Stdout,
+            stream: RuntimeExecStreamKind::Stdout,
             offset: 0,
             data: b"chunk-1".to_vec(),
         },
-        WardenExecStreamEvent::Truncated {
+        RuntimeExecStreamEvent::Truncated {
             exec_id: 42,
-            stream: WardenExecStreamKind::Stderr,
+            stream: RuntimeExecStreamKind::Stderr,
             dropped_until: 512,
         },
-        WardenExecStreamEvent::Done {
+        RuntimeExecStreamEvent::Done {
             exec_id: 42,
-            state: WardenExecState::Failed {
+            state: RuntimeExecState::Failed {
                 code: -13,
                 message: "permission denied".into(),
             },
@@ -406,8 +406,8 @@ fn exec_handle_rejects_malformed_frames() {
 
 #[test]
 fn worker_fs_messages_roundtrip_and_peer_auth() {
-    use crate::warden_fs::{
-        WardenFsDirEntry, WardenFsFileKind, WardenFsStat, WardenFsWatchEventKind,
+    use crate::runtime_fs::{
+        RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsStat, RuntimeFsWatchEventKind,
     };
 
     let req = WorkerMessage::FsRequest(WorkerFsRequest {
@@ -415,7 +415,7 @@ fn worker_fs_messages_roundtrip_and_peer_auth() {
         lease_term: LeaseTerm(12),
         job_id: JobId::new(2, 99),
         epoch: PlacementEpoch(4),
-        request: WardenFsRequest::Stat {
+        request: RuntimeFsRequest::Stat {
             path: "/workspace/hello.txt".into(),
             follow_symlinks: true,
             as_root: false,
@@ -435,8 +435,8 @@ fn worker_fs_messages_roundtrip_and_peer_auth() {
 
     let resp_ok = WorkerMessage::FsResponse(WorkerFsResponse {
         job_id: JobId::new(2, 99),
-        outcome: WorkerFsOutcome::Response(WardenFsResponse::Stat(WardenFsStat {
-            kind: WardenFsFileKind::Regular,
+        outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Stat(RuntimeFsStat {
+            kind: RuntimeFsFileKind::Regular,
             size: 1234,
             mode: 0o644,
             uid: 1000,
@@ -456,9 +456,9 @@ fn worker_fs_messages_roundtrip_and_peer_auth() {
 
     let resp_entries = WorkerMessage::FsResponse(WorkerFsResponse {
         job_id: JobId::new(2, 99),
-        outcome: WorkerFsOutcome::Response(WardenFsResponse::Entries(vec![WardenFsDirEntry {
+        outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Entries(vec![RuntimeFsDirEntry {
             name: "a.txt".into(),
-            kind: WardenFsFileKind::Regular,
+            kind: RuntimeFsFileKind::Regular,
             ino: 7,
             size: 5,
             mode: 0o600,
@@ -505,10 +505,10 @@ fn worker_fs_messages_roundtrip_and_peer_auth() {
     assert_eq!(hdr.msg_type, 32);
     assert_eq!(decoded, write_chunk);
 
-    let watch_event = WorkerMessage::FsWatchEvent(WardenFsWatchEvent {
+    let watch_event = WorkerMessage::FsWatchEvent(RuntimeFsWatchEvent {
         watch_id: 9,
         seq: 1,
-        kind: WardenFsWatchEventKind::Renamed,
+        kind: RuntimeFsWatchEventKind::Renamed,
         path: "/workspace/new.txt".into(),
         old_path: Some("/workspace/old.txt".into()),
         is_dir: false,
@@ -553,7 +553,7 @@ fn worker_fs_rejects_malformed_frames() {
 
     let resp = WorkerMessage::FsResponse(WorkerFsResponse {
         job_id: JobId::new(1, 1),
-        outcome: WorkerFsOutcome::Response(WardenFsResponse::Ok),
+        outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
     });
     let mut bad_outcome = resp.encode_frame(1).unwrap();
     // Outcome discriminant sits right after 20-byte header + 10-byte job_id.
@@ -668,7 +668,7 @@ fn vivid_probe_spawn_snapshot_and_job_series_roundtrip() {
     let (_, decoded_batch) = WorkerMessage::decode_frame(&batch.encode_frame(14).unwrap()).unwrap();
     assert_eq!(decoded_batch, batch);
 
-    item.runtime = JobRuntime::Rvisor;
+    item.runtime = JobRuntime::Warden;
     assert_eq!(
         WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::internal::IngressWakeupError;
 use crate::tenancy::AuthIdentity;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -313,7 +313,7 @@ fn scale_ok_response(
 /// `ReplicaPool` route not backed by [`crate::functions::FunctionPoolStore`].
 pub(crate) fn scale_function_pool_for_wakeup(
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     desired_replicas: u32,
 ) -> Result<u64, IngressWakeupError> {

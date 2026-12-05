@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::ServerName;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use rvisor_ring::MemfdRegion;
 
 use crate::error::{ErrorCode, PagerError};
@@ -152,7 +152,7 @@ pub struct PeerTransferStats {
 #[derive(Debug)]
 struct PeerEntry {
     owner_job: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     auth_token: Option<PeerTransferToken>,
     region: MemfdRegion,
     total_len: u64,
@@ -177,7 +177,7 @@ impl PeerRegistry {
     pub fn serve(
         &self,
         owner_job: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         transfer_key: String,
         fd: OwnedFd,
         total_len: u64,
@@ -223,7 +223,7 @@ impl PeerRegistry {
     pub fn serve_remote(
         &self,
         owner_job: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         transfer_key: String,
         auth_token: PeerTransferToken,
         fd: OwnedFd,
@@ -273,7 +273,7 @@ impl PeerRegistry {
     /// mismatches, and token mismatches so callers cannot probe key existence across tenants.
     pub fn verify_remote_entry(
         &self,
-        caller_tenant: TenantId,
+        caller_tenant: ProjectId,
         transfer_key: &str,
         auth_token: &PeerTransferToken,
     ) -> Result<(), PagerError> {
@@ -283,7 +283,7 @@ impl PeerRegistry {
 
     fn get_remote_entry(
         &self,
-        caller_tenant: TenantId,
+        caller_tenant: ProjectId,
         transfer_key: &str,
         auth_token: &PeerTransferToken,
     ) -> Result<Arc<PeerEntry>, PagerError> {
@@ -316,7 +316,7 @@ impl PeerRegistry {
 
     fn release_remote(
         &self,
-        caller_tenant: TenantId,
+        caller_tenant: ProjectId,
         transfer_key: &str,
         auth_token: &PeerTransferToken,
     ) -> Result<(), PagerError> {
@@ -346,7 +346,7 @@ impl PeerRegistry {
     /// Never writes bytes to disk or caches them in the blob cache.
     pub fn pull(
         &self,
-        caller_tenant: TenantId,
+        caller_tenant: ProjectId,
         transfer_key: &str,
         src_offset: u64,
         dst_fd: OwnedFd,
@@ -424,7 +424,7 @@ impl PeerRegistry {
     }
 
     /// Release `transfer_key` and drop its source memfd.
-    pub fn release(&self, caller_tenant: TenantId, transfer_key: &str) -> Result<(), PagerError> {
+    pub fn release(&self, caller_tenant: ProjectId, transfer_key: &str) -> Result<(), PagerError> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let Some(existing) = guard.get(transfer_key) else {
             return Err(PagerError::NotFound(format!(
@@ -637,7 +637,7 @@ impl PeerStreamClient {
     /// sandbox from it.
     pub fn pull_ranges_into_memfd(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         transfer_key: &str,
         auth_token: &PeerTransferToken,
         ranges: &[DirtyExtentRange],
@@ -758,7 +758,7 @@ impl PeerStreamClient {
     /// Release `transfer_key` on the remote [`PeerStreamServer`] once migration finishes.
     pub fn release(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         transfer_key: &str,
         auth_token: &PeerTransferToken,
     ) -> Result<(), PagerError> {

@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use rvisor_protocol::{
-    MAX_FS_CHUNK_BYTES, WardenControlMessage as Msg, WardenFsRequest, WardenFsResponse,
-    WardenMaintenanceKind, WardenMaintenanceNotice,
+    MAX_FS_CHUNK_BYTES, RuntimeControlMessage as Msg, RuntimeFsRequest, RuntimeFsResponse,
+    RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
 };
 
 use super::{AgentError, FrameWriter};
@@ -54,10 +54,10 @@ impl<'scope> FsManager<'scope> {
         id
     }
 
-    /// Dispatch a [`WardenFsRequest`] and write its reply frame(s) on `corr_id`.
+    /// Dispatch a [`RuntimeFsRequest`] and write its reply frame(s) on `corr_id`.
     pub(crate) fn handle_request<'env, W: Write + Send>(
         &mut self,
-        req: WardenFsRequest,
+        req: RuntimeFsRequest,
         ver: u16,
         corr_id: u64,
         writer: &'env FrameWriter<W>,
@@ -65,56 +65,56 @@ impl<'scope> FsManager<'scope> {
     ) -> Result<(), AgentError> {
         let root = self.fs_root.as_deref();
         match req {
-            WardenFsRequest::Stat {
+            RuntimeFsRequest::Stat {
                 path,
                 follow_symlinks,
                 as_root: _,
             } => match ops::stat(root, &path, follow_symlinks) {
-                Ok(st) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Stat(st))),
+                Ok(st) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Stat(st))),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             },
-            WardenFsRequest::Ls { path, as_root: _ } => match ops::ls(root, &path) {
+            RuntimeFsRequest::Ls { path, as_root: _ } => match ops::ls(root, &path) {
                 Ok(entries) => writer.send(
                     ver,
                     corr_id,
-                    &Msg::FsResponse(WardenFsResponse::Entries(entries)),
+                    &Msg::FsResponse(RuntimeFsResponse::Entries(entries)),
                 ),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             },
-            WardenFsRequest::Mkdir {
+            RuntimeFsRequest::Mkdir {
                 path,
                 mode,
                 parents,
                 as_root: _,
             } => match ops::mkdir(root, &path, mode, parents) {
-                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok)),
+                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok)),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             },
-            WardenFsRequest::Rm {
+            RuntimeFsRequest::Rm {
                 path,
                 recursive,
                 force,
                 as_root: _,
             } => match ops::rm(root, &path, recursive, force) {
-                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok)),
+                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok)),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             },
-            WardenFsRequest::Mv {
+            RuntimeFsRequest::Mv {
                 src,
                 dst,
                 replace,
                 as_root: _,
             } => match ops::mv(root, &src, &dst, replace) {
-                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok)),
+                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok)),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             },
-            WardenFsRequest::Read {
+            RuntimeFsRequest::Read {
                 path,
                 offset,
                 max_bytes,
                 as_root: _,
             } => self.handle_read(&path, offset, max_bytes, ver, corr_id, writer),
-            WardenFsRequest::WriteOpen {
+            RuntimeFsRequest::WriteOpen {
                 path,
                 atomic,
                 mode,
@@ -135,13 +135,13 @@ impl<'scope> FsManager<'scope> {
                         writer.send(
                             ver,
                             corr_id,
-                            &Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id }),
+                            &Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }),
                         )
                     }
                     Err(e) => writer.send_error(corr_id, e.code, e.message),
                 }
             }
-            WardenFsRequest::WatchOpen {
+            RuntimeFsRequest::WatchOpen {
                 path,
                 recursive,
                 as_root: _,
@@ -162,7 +162,7 @@ impl<'scope> FsManager<'scope> {
                     Ok(watch_id) => writer.send(
                         ver,
                         corr_id,
-                        &Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id }),
+                        &Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }),
                     ),
                     Err(e) => writer.send_error(corr_id, e.code, e.message),
                 }
@@ -187,7 +187,7 @@ impl<'scope> FsManager<'scope> {
         writer.send(
             ver,
             corr_id,
-            &Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id }),
+            &Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }),
         )?;
 
         let mut remaining = if max_bytes == 0 {
@@ -285,7 +285,7 @@ impl<'scope> FsManager<'scope> {
                 .remove(&stream_id)
                 .expect("stream present");
             match stream.finish() {
-                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok)),
+                Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok)),
                 Err(e) => writer.send_error(corr_id, e.code, e.message),
             }
         } else {
@@ -304,7 +304,7 @@ impl<'scope> FsManager<'scope> {
         match self.write_streams.remove(&stream_id) {
             Some(stream) => {
                 stream.abort();
-                writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok))
+                writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok))
             }
             None => writer.send_error(
                 corr_id,
@@ -323,7 +323,7 @@ impl<'scope> FsManager<'scope> {
         writer: &FrameWriter<W>,
     ) -> Result<(), AgentError> {
         match self.watches.close_watch(watch_id) {
-            Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(WardenFsResponse::Ok)),
+            Ok(()) => writer.send(ver, corr_id, &Msg::FsResponse(RuntimeFsResponse::Ok)),
             Err(e) => writer.send_error(corr_id, e.code, e.message),
         }
     }
@@ -343,7 +343,7 @@ impl<'scope> FsManager<'scope> {
 /// Write a maintenance notice atomically to `path` in `<id> <kind> <grace_ms>[ <reason>]\n` format.
 pub(crate) fn write_maintenance_notice(
     path: Option<&Path>,
-    notice: &WardenMaintenanceNotice,
+    notice: &RuntimeMaintenanceNotice,
 ) -> Result<(), FsError> {
     notice
         .validate()
@@ -356,10 +356,10 @@ pub(crate) fn write_maintenance_notice(
         fs::create_dir_all(dir)?;
     }
     let kind = match notice.kind {
-        WardenMaintenanceKind::Migrate => "migrate",
-        WardenMaintenanceKind::Pause => "pause",
-        WardenMaintenanceKind::Terminate => "terminate",
-        WardenMaintenanceKind::Renumber => "renumber",
+        RuntimeMaintenanceKind::Migrate => "migrate",
+        RuntimeMaintenanceKind::Pause => "pause",
+        RuntimeMaintenanceKind::Terminate => "terminate",
+        RuntimeMaintenanceKind::Renumber => "renumber",
     };
     let content = match notice.reason.as_deref() {
         Some(reason) => format!("{} {} {} {}\n", notice.id, kind, notice.grace_ms, reason),

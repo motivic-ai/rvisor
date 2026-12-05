@@ -120,7 +120,7 @@ impl RevocationEvent {
         }
     }
 
-    /// Return the owning `ProjectId` (`TenantId`) of this event.
+    /// Return the owning `ProjectId` (`ProjectId`) of this event.
     pub const fn project_id(&self) -> ProjectId {
         match self {
             Self::TenantApiKey { project_id, .. }

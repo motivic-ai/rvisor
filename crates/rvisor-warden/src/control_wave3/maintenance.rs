@@ -1,6 +1,6 @@
 //! Maintenance and graceful-exit notice control-socket dispatch (`#2903`).
 
-use rvisor_protocol::{WardenMaintenanceKind, WardenMaintenanceNotice};
+use rvisor_protocol::{RuntimeMaintenanceKind, RuntimeMaintenanceNotice};
 use rvisor_warden_control::ControlHandle;
 use rvisor_warden_guestfs::MaintenanceKind;
 
@@ -8,14 +8,14 @@ use crate::runtime::{RunningSandbox, monotonic_nanos};
 
 use super::errno_code;
 
-/// Map wire [`WardenMaintenanceKind`] to guestfs [`MaintenanceKind`].
+/// Map wire [`RuntimeMaintenanceKind`] to guestfs [`MaintenanceKind`].
 #[inline]
-pub(crate) const fn convert_maintenance_kind(kind: WardenMaintenanceKind) -> MaintenanceKind {
+pub(crate) const fn convert_maintenance_kind(kind: RuntimeMaintenanceKind) -> MaintenanceKind {
     match kind {
-        WardenMaintenanceKind::Migrate => MaintenanceKind::Migrate,
-        WardenMaintenanceKind::Pause => MaintenanceKind::Pause,
-        WardenMaintenanceKind::Terminate => MaintenanceKind::Terminate,
-        WardenMaintenanceKind::Renumber => MaintenanceKind::Renumber,
+        RuntimeMaintenanceKind::Migrate => MaintenanceKind::Migrate,
+        RuntimeMaintenanceKind::Pause => MaintenanceKind::Pause,
+        RuntimeMaintenanceKind::Terminate => MaintenanceKind::Terminate,
+        RuntimeMaintenanceKind::Renumber => MaintenanceKind::Renumber,
     }
 }
 
@@ -24,7 +24,7 @@ pub(crate) const fn convert_maintenance_kind(kind: WardenMaintenanceKind) -> Mai
 pub(crate) fn handle_notify_maintenance(
     sandbox: &RunningSandbox,
     server: &ControlHandle,
-    notice: WardenMaintenanceNotice,
+    notice: RuntimeMaintenanceNotice,
     client_id: u64,
     correlation_id: u64,
 ) {

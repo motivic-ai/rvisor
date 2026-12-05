@@ -635,7 +635,7 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 1000,
                 memory_mib: 512,

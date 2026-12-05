@@ -18,9 +18,9 @@ use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm, MAX_FS_CHUNK_BYTES,
-    PlacementEpoch, PlacementRecord, WardenFsDirEntry, WardenFsFileKind, WardenFsRequest,
-    WardenFsResponse, WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind, WorkerFsOutcome,
-    WorkerFsResponse, WorkerMessage,
+    PlacementEpoch, PlacementRecord, RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsRequest,
+    RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent, RuntimeFsWatchEventKind,
+    WorkerFsOutcome, WorkerFsResponse, WorkerMessage,
 };
 use tempfile::TempDir;
 
@@ -33,7 +33,7 @@ const WAIT: Duration = Duration::from_secs(10);
 struct MockFsState {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeMap<String, u32>,
-    watch_events: Vec<WardenFsWatchEvent>,
+    watch_events: Vec<RuntimeFsWatchEvent>,
     fs_requests: usize,
 }
 
@@ -123,10 +123,10 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
     st.fs_requests += 1;
 
     match req.request {
-        WardenFsRequest::Stat { path, .. } => {
+        RuntimeFsRequest::Stat { path, .. } => {
             let outcome = if let Some(data) = st.files.get(&path) {
-                WorkerFsOutcome::Response(WardenFsResponse::Stat(WardenFsStat {
-                    kind: WardenFsFileKind::Regular,
+                WorkerFsOutcome::Response(RuntimeFsResponse::Stat(RuntimeFsStat {
+                    kind: RuntimeFsFileKind::Regular,
                     size: data.len() as u64,
                     mode: 0o644,
                     uid: 1000,
@@ -139,8 +139,8 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                     symlink_target: None,
                 }))
             } else if let Some(&mode) = st.dirs.get(&path) {
-                WorkerFsOutcome::Response(WardenFsResponse::Stat(WardenFsStat {
-                    kind: WardenFsFileKind::Directory,
+                WorkerFsOutcome::Response(RuntimeFsResponse::Stat(RuntimeFsStat {
+                    kind: RuntimeFsFileKind::Directory,
                     size: 0,
                     mode,
                     uid: 0,
@@ -165,7 +165,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 &WorkerMessage::FsResponse(WorkerFsResponse { job_id, outcome }),
             );
         }
-        WardenFsRequest::Ls { path, .. } => {
+        RuntimeFsRequest::Ls { path, .. } => {
             let prefix = if path == "/" {
                 "/".to_owned()
             } else {
@@ -176,9 +176,9 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 if let Some(name) = fpath.strip_prefix(&prefix)
                     && !name.contains('/')
                 {
-                    entries.push(WardenFsDirEntry {
+                    entries.push(RuntimeFsDirEntry {
                         name: name.to_owned(),
-                        kind: WardenFsFileKind::Regular,
+                        kind: RuntimeFsFileKind::Regular,
                         ino: 200,
                         size: data.len() as u64,
                         mode: 0o644,
@@ -192,11 +192,11 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::Entries(entries)),
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Entries(entries)),
                 }),
             );
         }
-        WardenFsRequest::Mkdir { path, mode, .. } => {
+        RuntimeFsRequest::Mkdir { path, mode, .. } => {
             st.dirs.insert(path, mode);
             drop(st);
             write_worker_frame(
@@ -204,14 +204,14 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::Ok),
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
                 }),
             );
         }
-        WardenFsRequest::Mv { src, dst, .. } => {
+        RuntimeFsRequest::Mv { src, dst, .. } => {
             let outcome = if let Some(data) = st.files.remove(&src) {
                 st.files.insert(dst, data);
-                WorkerFsOutcome::Response(WardenFsResponse::Ok)
+                WorkerFsOutcome::Response(RuntimeFsResponse::Ok)
             } else {
                 WorkerFsOutcome::Error {
                     code: -2,
@@ -225,10 +225,10 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 &WorkerMessage::FsResponse(WorkerFsResponse { job_id, outcome }),
             );
         }
-        WardenFsRequest::Rm { path, force, .. } => {
+        RuntimeFsRequest::Rm { path, force, .. } => {
             let removed = st.files.remove(&path).is_some() || st.dirs.remove(&path).is_some();
             let outcome = if removed || force {
-                WorkerFsOutcome::Response(WardenFsResponse::Ok)
+                WorkerFsOutcome::Response(RuntimeFsResponse::Ok)
             } else {
                 WorkerFsOutcome::Error {
                     code: -2,
@@ -242,7 +242,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 &WorkerMessage::FsResponse(WorkerFsResponse { job_id, outcome }),
             );
         }
-        WardenFsRequest::Read {
+        RuntimeFsRequest::Read {
             path,
             offset,
             max_bytes,
@@ -270,7 +270,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened {
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened {
                         stream_id,
                     }),
                 }),
@@ -310,7 +310,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 }
             }
         }
-        WardenFsRequest::WriteOpen { path, .. } => {
+        RuntimeFsRequest::WriteOpen { path, .. } => {
             drop(st);
             let stream_id = 23;
             write_worker_frame(
@@ -318,7 +318,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened {
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened {
                         stream_id,
                     }),
                 }),
@@ -348,11 +348,11 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::Ok),
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::Ok),
                 }),
             );
         }
-        WardenFsRequest::WatchOpen { .. } => {
+        RuntimeFsRequest::WatchOpen { .. } => {
             let events = st.watch_events.clone();
             drop(st);
             let watch_id = 91;
@@ -361,7 +361,7 @@ fn serve_fs_peer(mut stream: TcpStream, state: &Mutex<MockFsState>) {
                 corr,
                 &WorkerMessage::FsResponse(WorkerFsResponse {
                     job_id,
-                    outcome: WorkerFsOutcome::Response(WardenFsResponse::WatchOpened { watch_id }),
+                    outcome: WorkerFsOutcome::Response(RuntimeFsResponse::WatchOpened { watch_id }),
                 }),
             );
             for mut ev in events {
@@ -654,18 +654,18 @@ fn sandbox_fs_crud_binary_io_and_watch_ndjson() {
 
     // 8. GET /fs/watch NDJSON stream
     stack.worker.state.lock().unwrap().watch_events = vec![
-        WardenFsWatchEvent {
+        RuntimeFsWatchEvent {
             watch_id: 0,
             seq: 1,
-            kind: WardenFsWatchEventKind::Created,
+            kind: RuntimeFsWatchEventKind::Created,
             path: "/workspace/a.txt".into(),
             old_path: None,
             is_dir: false,
         },
-        WardenFsWatchEvent {
+        RuntimeFsWatchEvent {
             watch_id: 0,
             seq: 2,
-            kind: WardenFsWatchEventKind::Renamed,
+            kind: RuntimeFsWatchEventKind::Renamed,
             path: "/workspace/b.txt".into(),
             old_path: Some("/workspace/a.txt".into()),
             is_dir: false,

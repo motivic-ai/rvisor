@@ -16,7 +16,7 @@ use std::thread;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::{Errno, read as fd_read, write as fd_write};
-use rvisor_protocol::{WardenFsWatchEvent, WardenFsWatchEventKind};
+use rvisor_protocol::{RuntimeFsWatchEvent, RuntimeFsWatchEventKind};
 
 use super::ops::{ERRNO_ENOENT, FsError, guest_path_from_host, resolve_path};
 
@@ -235,7 +235,7 @@ impl<'scope> WatchManager<'scope> {
         emit: F,
     ) -> Result<u64, FsError>
     where
-        F: Fn(u16, u64, WardenFsWatchEvent) -> bool + Send + 'scope,
+        F: Fn(u16, u64, RuntimeFsWatchEvent) -> bool + Send + 'scope,
     {
         let resolved = resolve_path(self.fs_root.as_deref(), path)?;
         let meta = fs::metadata(&resolved)?;
@@ -344,7 +344,7 @@ impl Drop for WatchManager<'_> {
 
 fn run_watch_loop<F>(core: Arc<WatchCore>, emit: F)
 where
-    F: Fn(u16, u64, WardenFsWatchEvent) -> bool,
+    F: Fn(u16, u64, RuntimeFsWatchEvent) -> bool,
 {
     let mut raw_buf = [MaybeUninit::<u8>::uninit(); INOTIFY_READ_BUF_BYTES];
 
@@ -417,7 +417,7 @@ fn drain_inotify_events(
     out
 }
 
-fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, WardenFsWatchEvent)> {
+fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, RuntimeFsWatchEvent)> {
     let mut outbound = Vec::new();
     let mut new_dirs_to_watch: Vec<(u64, PathBuf)> = Vec::new();
 
@@ -458,10 +458,10 @@ fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, Warde
                     outbound.push((
                         lw.ver,
                         lw.asked_in,
-                        WardenFsWatchEvent {
+                        RuntimeFsWatchEvent {
                             watch_id,
                             seq,
-                            kind: WardenFsWatchEventKind::Overflow,
+                            kind: RuntimeFsWatchEventKind::Overflow,
                             path,
                             old_path: None,
                             is_dir: lw.is_dir,
@@ -492,7 +492,7 @@ fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, Warde
                     if ev.cookie != 0 && moved_to_cookies.contains(&(watch_id, ev.cookie)) {
                         continue;
                     }
-                    (WardenFsWatchEventKind::Deleted, None)
+                    (RuntimeFsWatchEventKind::Deleted, None)
                 } else if ev.flags.contains(ReadFlags::MOVED_TO) {
                     if ev.cookie != 0
                         && let Some(old_path) =
@@ -501,22 +501,22 @@ fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, Warde
                         if is_dir && renamed_dir_old_path.is_none() {
                             renamed_dir_old_path = Some(old_path.clone());
                         }
-                        (WardenFsWatchEventKind::Renamed, Some(old_path))
+                        (RuntimeFsWatchEventKind::Renamed, Some(old_path))
                     } else {
-                        (WardenFsWatchEventKind::Created, None)
+                        (RuntimeFsWatchEventKind::Created, None)
                     }
                 } else if ev.flags.contains(ReadFlags::CREATE) {
-                    (WardenFsWatchEventKind::Created, None)
+                    (RuntimeFsWatchEventKind::Created, None)
                 } else if ev.flags.contains(ReadFlags::MODIFY)
                     || ev.flags.contains(ReadFlags::CLOSE_WRITE)
                 {
-                    (WardenFsWatchEventKind::Modified, None)
+                    (RuntimeFsWatchEventKind::Modified, None)
                 } else if ev.flags.contains(ReadFlags::DELETE)
                     || ev.flags.contains(ReadFlags::DELETE_SELF)
                 {
-                    (WardenFsWatchEventKind::Deleted, None)
+                    (RuntimeFsWatchEventKind::Deleted, None)
                 } else if ev.flags.contains(ReadFlags::ATTRIB) {
-                    (WardenFsWatchEventKind::AttrChanged, None)
+                    (RuntimeFsWatchEventKind::AttrChanged, None)
                 } else {
                     continue;
                 };
@@ -526,7 +526,7 @@ fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, Warde
                     .map(|p| guest_path_from_host(core.fs_root.as_deref(), p));
 
                 if let Some(lw) = g.watches.get_mut(&watch_id) {
-                    if is_dir && lw.recursive && kind == WardenFsWatchEventKind::Created {
+                    if is_dir && lw.recursive && kind == RuntimeFsWatchEventKind::Created {
                         new_dirs_to_watch.push((watch_id, host_path.clone()));
                     }
                     let seq = lw.next_seq;
@@ -534,7 +534,7 @@ fn translate_batch(core: &WatchCore, batch: &[RawEvent]) -> Vec<(u16, u64, Warde
                     outbound.push((
                         lw.ver,
                         lw.asked_in,
-                        WardenFsWatchEvent {
+                        RuntimeFsWatchEvent {
                             watch_id,
                             seq,
                             kind,

@@ -30,10 +30,10 @@ pub use placement_spec::{
     PLACEMENT_SPEC_VERSION, PlacementSpec,
 };
 pub mod records;
+pub mod runtime;
+pub mod runtime_exec_handle;
+pub mod runtime_fs;
 pub mod vivid_agent;
-pub mod warden;
-pub mod warden_exec_handle;
-pub mod warden_fs;
 pub mod wire;
 pub mod worker;
 
@@ -56,13 +56,13 @@ pub use data_grant::{
 
 pub use exec::{
     DEFAULT_EXEC_TIMEOUT_MS, EXEC_REQUEST_WINDOW_MS, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
-    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
+    MAX_EXEC_TIMEOUT_MS, RuntimeExec, RuntimeExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, FencingToken,
     HashAlgorithm, IdTextError, JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK,
     JOB_ID_REGION_BITS, JobId, LeaderTerm, LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID,
-    PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId, WORKER_ID_TEXT_LEN,
+    PlacementEpoch, PolicyId, ProjectId, RequestId, ShapeClassId, ShardId, WORKER_ID_TEXT_LEN,
     WORKER_ID_TEXT_PREFIX, WorkerId, WorkerIdText, deterministic_cron_firing_id, format_worker_id,
     pack_shard_id, parse_worker_id, shard_local_id, shard_region_id,
 };
@@ -71,21 +71,21 @@ pub use records::{
     JobRuntime, JobTier, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, PlacementKind, PlacementRecord,
     PreemptionOutcome, canonical_mesh_ids, validate_mesh_ids,
 };
-pub use warden::{
+pub use runtime::{
     LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_MAINTENANCE_TOKEN_LEN, MAX_QUIESCE_TIMEOUT_MS,
-    WardenControlMessage, WardenMaintenanceKind, WardenMaintenanceNotice, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate,
+    RuntimeControlMessage, RuntimeMaintenanceKind, RuntimeMaintenanceNotice, RuntimeSnapshot,
+    RuntimeSnapshotCommitted, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeStatus,
+    RuntimeTerminate,
 };
-pub use warden_exec_handle::{
+pub use runtime_exec_handle::{
     MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STDIN_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES,
-    WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
-    WardenExecStreamEvent, WardenExecStreamKind,
+    RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecState, RuntimeExecStatus,
+    RuntimeExecStreamEvent, RuntimeExecStreamKind,
 };
-pub use warden_fs::{
-    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES, WardenFsDirEntry,
-    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
-    WardenFsWatchEventKind, validate_fs_path,
+pub use runtime_fs::{
+    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES,
+    RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsStat,
+    RuntimeFsWatchEvent, RuntimeFsWatchEventKind, validate_fs_path,
 };
 pub use worker::{
     AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,

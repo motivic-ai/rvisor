@@ -3,7 +3,7 @@
 //! Comprehensive integration tests for M5 Package C6 (`rvisor-worker` at scale):
 //! - Wire v1 (`N-1`) vs v2 (`N`) protocol negotiation
 //! - Periodic `TelemetryBatch` with monotonic sorted per-shard `ShardWatermark`s
-//! - Monotonic lease renewal forwarding `WardenControlMessage::RenewLease` to real
+//! - Monotonic lease renewal forwarding `RuntimeControlMessage::RenewLease` to real
 //!   `rvisor-warden-control::WardenControlServer` instances
 //! - Self-fencing on lease renewal refusal and on control-plane partition expiry
 //! - Spot exposure budget enforcement & `SnapshotRequest`/`SnapshotResponse` fencing

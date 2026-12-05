@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_worker_switch::egress_proxy::{
     AdminRuleSpec, EgressProxyAdminClient, EgressProxyServer, PROXY_AUTH_USERNAME,
 };
@@ -59,7 +59,7 @@ impl fmt::Debug for EgressProxyBackend {
 /// direct-env secrets can leak into logs.
 pub struct PreparedSandboxEgress {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub attempt: u32,
     pub epoch: PlacementEpoch,
     /// Host path to the staged per-sandbox ephemeral CA PEM file, present whenever
@@ -226,7 +226,7 @@ impl EgressSecretProxyHook {
     pub fn prepare_sandbox(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         attempt: u32,
         epoch: PlacementEpoch,
         bindings: &[EgressSecretBinding],

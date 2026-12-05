@@ -807,7 +807,7 @@ fn handle_submit_image_build(
         record_version: RECORD_VERSION,
         blob_tag: hash_index(&[]).tag,
         kind: JobKind::ImageBuild,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id: effective_tenant_id,
         request_id,

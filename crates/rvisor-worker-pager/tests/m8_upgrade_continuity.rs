@@ -19,7 +19,7 @@ use rvisor_blob::split::{
     WardenBuildMetadata, WardenBuildSigner, WardenBuildTrustStore, package_signed_warden_build,
 };
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_ring::{MemfdRegion, RingPair, recv_all_fds, send_all_fds};
 use rvisor_worker_pager::peer::{
     DirtyExtentRange, PEER_STREAM_MAGIC, PEER_STREAM_VERSION, PeerRegistry, PeerStreamClient,
@@ -214,7 +214,7 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
 fn rvpm_protocol_version_compat_and_server_resilience() {
     assert_eq!(PEER_STREAM_VERSION, 1);
 
-    let tenant: TenantId = 77;
+    let tenant: ProjectId = 77;
     let job = JobId::new(8, 2);
     let key = "m8-rvpm-compat";
     let token = PeerTransferToken::new([0x3Cu8; 32]);

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    WardenExecState, WardenExecStreamEvent, WardenExecStreamKind, WorkerExecHandleOp,
+    RuntimeExecState, RuntimeExecStreamEvent, RuntimeExecStreamKind, WorkerExecHandleOp,
     WorkerExecHandleRequest, WorkerExecHandleResult,
 };
 
@@ -79,7 +79,7 @@ pub(super) fn handle_stream(
     }
 }
 
-/// Relay every [`WardenExecStreamEvent`] from the worker as an HTTP/1.1 chunked
+/// Relay every [`RuntimeExecStreamEvent`] from the worker as an HTTP/1.1 chunked
 /// NDJSON line until `Done`, worker EOF, client disconnect, or server shutdown.
 pub(crate) fn relay_stream(mut relay: ExecStreamRelay, mut client: TcpStream, stop: &AtomicBool) {
     let _ = client.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
@@ -98,7 +98,7 @@ pub(crate) fn relay_stream(mut relay: ExecStreamRelay, mut client: TcpStream, st
             Ok(ExecStreamRead::Eof) => break,
             Err(_) => return,
         };
-        let is_done = matches!(ev, WardenExecStreamEvent::Done { .. });
+        let is_done = matches!(ev, RuntimeExecStreamEvent::Done { .. });
         let mut line = format_stream_event_json(&ev);
         line.push('\n');
         if write_chunk(&mut client, line.as_bytes()).is_err() {
@@ -134,10 +134,10 @@ fn client_disconnected(client: &TcpStream) -> bool {
     disconnected
 }
 
-pub(super) fn format_stream_event_json(ev: &WardenExecStreamEvent) -> String {
+pub(super) fn format_stream_event_json(ev: &RuntimeExecStreamEvent) -> String {
     let mut obj = JsonObject::new();
     match ev {
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id,
             stream,
             offset,
@@ -152,7 +152,7 @@ pub(super) fn format_stream_event_json(ev: &WardenExecStreamEvent) -> String {
                 JsonValue::from(String::from_utf8_lossy(data).into_owned()),
             );
         }
-        WardenExecStreamEvent::Truncated {
+        RuntimeExecStreamEvent::Truncated {
             exec_id,
             stream,
             dropped_until,
@@ -162,21 +162,21 @@ pub(super) fn format_stream_event_json(ev: &WardenExecStreamEvent) -> String {
             obj.insert("stream".into(), JsonValue::from(stream_kind_str(*stream)));
             obj.insert("dropped_until".into(), JsonValue::from(*dropped_until));
         }
-        WardenExecStreamEvent::Done { exec_id, state } => {
+        RuntimeExecStreamEvent::Done { exec_id, state } => {
             obj.insert("type".into(), JsonValue::from("done"));
             obj.insert("exec_id".into(), JsonValue::from(exec_id.to_string()));
             match state {
-                WardenExecState::Running { .. } => {
+                RuntimeExecState::Running { .. } => {
                     obj.insert("state".into(), JsonValue::from("running"));
                 }
-                WardenExecState::Exited { exit_code, signal } => {
+                RuntimeExecState::Exited { exit_code, signal } => {
                     obj.insert("state".into(), JsonValue::from("exited"));
                     obj.insert("exit_code".into(), JsonValue::from(*exit_code));
                     if let Some(sig) = signal {
                         obj.insert("signal".into(), JsonValue::from(*sig));
                     }
                 }
-                WardenExecState::Failed { code, message } => {
+                RuntimeExecState::Failed { code, message } => {
                     obj.insert("state".into(), JsonValue::from("failed"));
                     obj.insert("error_code".into(), JsonValue::from(*code));
                     obj.insert("error_message".into(), JsonValue::from(message.clone()));
@@ -187,10 +187,10 @@ pub(super) fn format_stream_event_json(ev: &WardenExecStreamEvent) -> String {
     JsonValue::Object(obj).to_json_string()
 }
 
-fn stream_kind_str(kind: WardenExecStreamKind) -> &'static str {
+fn stream_kind_str(kind: RuntimeExecStreamKind) -> &'static str {
     match kind {
-        WardenExecStreamKind::Stdout => "stdout",
-        WardenExecStreamKind::Stderr => "stderr",
+        RuntimeExecStreamKind::Stdout => "stdout",
+        RuntimeExecStreamKind::Stderr => "stderr",
     }
 }
 

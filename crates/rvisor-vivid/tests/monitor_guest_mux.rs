@@ -16,10 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, JobId, PlacementEpoch, WardenControlMessage as Msg, WardenExec,
-    WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenFsFileKind, WardenFsRequest,
-    WardenFsResponse, WardenMaintenanceKind, WardenMaintenanceNotice, WardenStartColdBoot,
-    WardenTerminate,
+    Attempt, BlobId, ExitReason, JobId, PlacementEpoch, RuntimeControlMessage as Msg, RuntimeExec,
+    RuntimeExecStart, RuntimeExecState, RuntimeExecStreamEvent, RuntimeFsFileKind,
+    RuntimeFsRequest, RuntimeFsResponse, RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
+    RuntimeStartColdBoot, RuntimeTerminate,
 };
 use rvisor_vivid::monitor::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, run_monitor};
 use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
@@ -157,7 +157,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         1,
-        &Msg::StartColdBoot(WardenStartColdBoot {
+        &Msg::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, 9001),
             worker_id: 7,
             attempt: Attempt(1),
@@ -172,7 +172,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         10,
-        &Msg::FsRequest(WardenFsRequest::Mkdir {
+        &Msg::FsRequest(RuntimeFsRequest::Mkdir {
             path: "/tmp/mux-e2e".into(),
             mode: 0o755,
             parents: true,
@@ -181,13 +181,13 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     );
     assert_eq!(
         recv_msg(&mut client, CONTROL_TIMEOUT),
-        (10, Msg::FsResponse(WardenFsResponse::Ok))
+        (10, Msg::FsResponse(RuntimeFsResponse::Ok))
     );
 
     send_msg(
         &mut client,
         11,
-        &Msg::FsRequest(WardenFsRequest::WriteOpen {
+        &Msg::FsRequest(RuntimeFsRequest::WriteOpen {
             path: "/tmp/mux-e2e/hello.txt".into(),
             atomic: true,
             mode: 0o644,
@@ -197,7 +197,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(id, 11);
-    let Msg::FsResponse(WardenFsResponse::StreamOpened { stream_id }) = msg else {
+    let Msg::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }) = msg else {
         panic!("expected StreamOpened, got {msg:?}");
     };
     send_msg(
@@ -220,13 +220,13 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     );
     assert_eq!(
         recv_msg(&mut client, CONTROL_TIMEOUT),
-        (13, Msg::FsResponse(WardenFsResponse::Ok))
+        (13, Msg::FsResponse(RuntimeFsResponse::Ok))
     );
 
     send_msg(
         &mut client,
         14,
-        &Msg::FsRequest(WardenFsRequest::Stat {
+        &Msg::FsRequest(RuntimeFsRequest::Stat {
             path: "/tmp/mux-e2e/hello.txt".into(),
             follow_symlinks: true,
             as_root: false,
@@ -234,16 +234,16 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(id, 14);
-    let Msg::FsResponse(WardenFsResponse::Stat(st)) = msg else {
+    let Msg::FsResponse(RuntimeFsResponse::Stat(st)) = msg else {
         panic!("expected Stat, got {msg:?}");
     };
-    assert_eq!(st.kind, WardenFsFileKind::Regular);
+    assert_eq!(st.kind, RuntimeFsFileKind::Regular);
     assert_eq!(st.size, 12);
 
     send_msg(
         &mut client,
         15,
-        &Msg::FsRequest(WardenFsRequest::Read {
+        &Msg::FsRequest(RuntimeFsRequest::Read {
             path: "/tmp/mux-e2e/hello.txt".into(),
             offset: 0,
             max_bytes: 0,
@@ -254,7 +254,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     assert_eq!(id, 15);
     assert!(matches!(
         msg,
-        Msg::FsResponse(WardenFsResponse::StreamOpened { .. })
+        Msg::FsResponse(RuntimeFsResponse::StreamOpened { .. })
     ));
     let mut read_buf = Vec::new();
     loop {
@@ -275,14 +275,14 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         16,
-        &Msg::FsRequest(WardenFsRequest::Ls {
+        &Msg::FsRequest(RuntimeFsRequest::Ls {
             path: "/tmp/mux-e2e".into(),
             as_root: false,
         }),
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(id, 16);
-    let Msg::FsResponse(WardenFsResponse::Entries(entries)) = msg else {
+    let Msg::FsResponse(RuntimeFsResponse::Entries(entries)) = msg else {
         panic!("expected Entries, got {msg:?}");
     };
     assert!(entries.iter().any(|e| e.name == "hello.txt"));
@@ -290,7 +290,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         17,
-        &Msg::FsRequest(WardenFsRequest::Rm {
+        &Msg::FsRequest(RuntimeFsRequest::Rm {
             path: "/tmp/mux-e2e".into(),
             recursive: true,
             force: false,
@@ -299,15 +299,15 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     );
     assert_eq!(
         recv_msg(&mut client, CONTROL_TIMEOUT),
-        (17, Msg::FsResponse(WardenFsResponse::Ok))
+        (17, Msg::FsResponse(RuntimeFsResponse::Ok))
     );
 
     // 2. Managed ExecStart (streaming) + ExecStart/ExecPoll/ExecOutput/ExecKill.
     send_msg(
         &mut client,
         20,
-        &Msg::ExecStart(WardenExecStart {
-            exec: WardenExec {
+        &Msg::ExecStart(RuntimeExecStart {
+            exec: RuntimeExec {
                 argv: vec!["/bin/sh".into(), "-c".into(), "printf streaming-ok".into()],
                 env: vec![],
                 workdir: None,
@@ -327,13 +327,13 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
         let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(id, 20);
         match msg {
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk { data, .. }) => {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk { data, .. }) => {
                 streamed.extend_from_slice(&data);
             }
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Done { state, .. }) => {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { state, .. }) => {
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 0,
                         signal: None,
                     }
@@ -348,8 +348,8 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         21,
-        &Msg::ExecStart(WardenExecStart {
-            exec: WardenExec {
+        &Msg::ExecStart(RuntimeExecStart {
+            exec: RuntimeExec {
                 argv: vec!["/bin/sleep".into(), "60".into()],
                 env: vec![],
                 workdir: None,
@@ -396,9 +396,9 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         30,
-        &Msg::NotifyMaintenance(WardenMaintenanceNotice {
+        &Msg::NotifyMaintenance(RuntimeMaintenanceNotice {
             id: "maint-e2e-1".into(),
-            kind: WardenMaintenanceKind::Migrate,
+            kind: RuntimeMaintenanceKind::Migrate,
             grace_ms: 5_000,
             reason: Some("test_drain".into()),
         }),
@@ -412,7 +412,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
     send_msg(
         &mut client,
         99,
-        &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+        &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(id, 99);

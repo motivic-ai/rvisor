@@ -90,7 +90,7 @@ fn make_placed_job(log: &SharedShardLog, worker_id: WorkerId) -> JobId {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id: 42,
         request_id: [0x6b; 16],

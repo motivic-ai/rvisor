@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, hex_encode};
 use rvisor_image::vivid_disk::RootLower;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::error::RegistryError;
 use crate::http::{HttpRequest, HttpResponse};
@@ -328,10 +328,10 @@ pub struct OciManifestRecord {
 
 #[derive(Default)]
 pub(crate) struct OciMetadataStore {
-    pub(crate) blobs: HashMap<(TenantId, String), OciBlobRecord>,
-    pub(crate) repo_blobs: HashSet<(TenantId, String, String)>,
-    pub(crate) manifests_by_digest: HashMap<(TenantId, String, String), OciManifestRecord>,
-    pub(crate) tags: HashMap<(TenantId, String), BTreeMap<String, String>>,
+    pub(crate) blobs: HashMap<(ProjectId, String), OciBlobRecord>,
+    pub(crate) repo_blobs: HashSet<(ProjectId, String, String)>,
+    pub(crate) manifests_by_digest: HashMap<(ProjectId, String, String), OciManifestRecord>,
+    pub(crate) tags: HashMap<(ProjectId, String), BTreeMap<String, String>>,
 }
 
 /// Standard OCI Distribution v2 registry service backed by `rvisor-blob` and [`ManifestRegistry`].
@@ -388,7 +388,7 @@ impl OciRegistry {
     /// is either a tag or a `sha256:<hex>` digest.
     pub fn lookup_manifest(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         reference: &str,
     ) -> Option<OciManifestRecord> {
@@ -411,7 +411,7 @@ impl OciRegistry {
     /// Lazily build or return the cached read-only EROFS lower image for `(tenant_id, repo, reference)`.
     pub fn ensure_erofs_lower(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         reference: &str,
     ) -> Result<RootLower, OciError> {
@@ -428,7 +428,7 @@ impl OciRegistry {
     /// Lazily build or return the cached ext4 root disk image for `(tenant_id, repo, reference)`.
     pub fn ensure_ext4_disk(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         reference: &str,
         size_bytes: u64,
@@ -445,7 +445,7 @@ impl OciRegistry {
 
     fn resolve_ingested_image_blob(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         reference: &str,
     ) -> Result<BlobId, OciError> {

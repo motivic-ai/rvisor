@@ -273,7 +273,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                 epoch: EPOCH,
                 source: SpawnSource::ColdBoot { spec },
                 mode: SpawnMode::Clone,
-                runtime: JobRuntime::Rvisor,
+                runtime: JobRuntime::Warden,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,

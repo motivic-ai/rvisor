@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     Digest, ExitReason, HostArch, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome,
-    RequestId, TenantId,
+    ProjectId, RequestId,
 };
 
 use crate::directory::{
@@ -65,7 +65,7 @@ pub(crate) fn parse_idempotency_key_header(
 
 /// Deterministically derive a 16-byte log `RequestId` from `(tenant_id, route, idempotency_key)`.
 pub(crate) fn derive_request_id_from_idempotency_key(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     route: &str,
     key: &str,
 ) -> RequestId {
@@ -141,11 +141,11 @@ pub(super) fn parse_job_kind(s: &str, runtime: JobRuntime) -> Result<JobKind, Cr
 
 pub(super) fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
+        "warden" => Ok(JobRuntime::Warden),
         "bare" => Ok(JobRuntime::Bare),
         "vivid" => Ok(JobRuntime::Vivid),
         other => Err(CreateParseError::InvalidRequest(format!(
-            "invalid runtime `{other}`: expected `rvisor`, `vivid`, or `bare`"
+            "invalid runtime `{other}`: expected `warden`, `vivid`, or `bare`"
         ))),
     }
 }
@@ -174,7 +174,7 @@ pub(super) fn parse_preemption_outcome(s: &str) -> Result<PreemptionOutcome, Str
 
 pub(crate) const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
-        JobRuntime::Rvisor => "rvisor",
+        JobRuntime::Warden => "warden",
         JobRuntime::Bare => "bare",
         JobRuntime::Vivid => "vivid",
     }
@@ -322,7 +322,7 @@ pub(super) enum ParsedIngressTarget {
 
 pub(super) fn parse_ingress_target_json(
     root: &JsonObject,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
 ) -> Result<ParsedIngressTarget, String> {
     let target_obj = match get_non_null(root, "target") {
         Some(v) => v

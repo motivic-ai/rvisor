@@ -5,7 +5,7 @@ use rvisor_guest::agent::{
     AgentConfig, AgentError, CONTROL_ERR_MALFORMED_FRAME, CONTROL_ERR_PAYLOAD_TOO_LARGE,
     CONTROL_ERR_UNEXPECTED_MESSAGE, serve,
 };
-use rvisor_protocol::{FrameHeader, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, WardenControlMessage};
+use rvisor_protocol::{FrameHeader, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, RuntimeControlMessage};
 
 use crate::harness::{
     AgentSession, LONG_TIMEOUT_MS, exited, require_sh, send_default_frame, sh_exec,
@@ -42,7 +42,7 @@ fn hello_negotiation_second_hello_and_unsupported_messages() {
         send_default_frame(
             session.client(),
             corr,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: min_v,
                 max_protocol_version: max_v,
             },
@@ -54,7 +54,7 @@ fn hello_negotiation_second_hello_and_unsupported_messages() {
     }
 
     // Known message not supported by the Vivid agent gets UNEXPECTED_MESSAGE and keeps open.
-    session.send(ver, 6, &WardenControlMessage::QueryStatus);
+    session.send(ver, 6, &RuntimeControlMessage::QueryStatus);
     assert_eq!(session.recv_error_code(6), CONTROL_ERR_UNEXPECTED_MESSAGE);
 
     // Unknown msg_type with intact frame boundaries gets MALFORMED_FRAME (matching warden) and keeps open.
@@ -87,7 +87,7 @@ fn messages_before_hello_match_warden() {
     let mut session = AgentSession::start(AgentConfig::default());
 
     // Unsupported control message before Hello returns UNEXPECTED_MESSAGE and keeps open.
-    send_default_frame(session.client(), 10, &WardenControlMessage::QueryStatus);
+    send_default_frame(session.client(), 10, &RuntimeControlMessage::QueryStatus);
     assert_eq!(session.recv_error_code(10), CONTROL_ERR_UNEXPECTED_MESSAGE);
 
     // Valid v3 Exec before Hello runs and keeps session open, matching warden where Hello is optional.
@@ -114,7 +114,7 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     let mut session = AgentSession::start(AgentConfig::default());
     let ver = session.handshake(1);
 
-    // 1. Exec with argc == 0 (fails WardenExec::decode with InvalidField).
+    // 1. Exec with argc == 0 (fails RuntimeExec::decode with InvalidField).
     let empty_argv_payload = [0u8, 0u8];
     let mut raw1 = FrameHeader {
         version: ver,
@@ -129,7 +129,7 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     assert_eq!(session.recv_error_code(20), CONTROL_ERR_MALFORMED_FRAME);
 
     // 2. Valid Exec bytes plus trailing garbage bytes (fails decode with TrailingBytes).
-    let mut valid_frame = WardenControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
+    let mut valid_frame = RuntimeControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
         .encode_frame_with_version(ver, 21)
         .unwrap();
     let orig_len = u32::from_le_bytes(valid_frame[8..12].try_into().unwrap());
@@ -138,9 +138,9 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     session.send_raw(&valid_frame);
     assert_eq!(session.recv_error_code(21), CONTROL_ERR_MALFORMED_FRAME);
 
-    // 3. Exec with timeout_ms == 0 or timeout_ms > MAX_EXEC_TIMEOUT_MS (fails WardenExec::decode).
+    // 3. Exec with timeout_ms == 0 or timeout_ms > MAX_EXEC_TIMEOUT_MS (fails RuntimeExec::decode).
     for (corr, bad_timeout) in [(22u64, 0u64), (23u64, MAX_EXEC_TIMEOUT_MS + 1)] {
-        let mut frame = WardenControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
+        let mut frame = RuntimeControlMessage::Exec(sh_exec("true", LONG_TIMEOUT_MS))
             .encode_frame_with_version(ver, corr)
             .unwrap();
         let start = frame.len() - 8;

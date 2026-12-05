@@ -587,7 +587,7 @@ impl Client {
 /// auto-pause/resume settings, secrets, or bucket mounts.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     req.runtime
-        .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
+        .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Warden)
         && req.image.is_none()
         && req.egress_kbps.is_none()
         && req.deadline_unix_ms.is_none()

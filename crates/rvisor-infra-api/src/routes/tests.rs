@@ -15,7 +15,7 @@ use rvisor_protocol::{
 
 #[test]
 fn vivid_is_resumable_and_bare_jobs_have_no_checkpoint_to_resume() {
-    assert_eq!(runtime_resumable(JobRuntime::Rvisor), Ok(()));
+    assert_eq!(runtime_resumable(JobRuntime::Warden), Ok(()));
     assert_eq!(runtime_resumable(JobRuntime::Vivid), Ok(()));
 
     let bare = runtime_resumable(JobRuntime::Bare).unwrap_err();
@@ -217,7 +217,7 @@ fn resume_target_apply_preserves_environment_and_mesh_ids() {
         record_version: rvisor_protocol::RECORD_VERSION,
         blob_tag: rvisor_protocol::BlobTag::default(),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,
         shape_class: 0,
@@ -272,7 +272,7 @@ fn gpu_snapshot_and_resume_wait_timeouts_scale_while_cpu_defaults_stay_unchanged
         record_version: rvisor_protocol::RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id: 1,
         request_id: [1; 16],
@@ -415,7 +415,7 @@ fn vivid_cpu_tag_is_parsed_validated_and_rejected_on_non_vivid() {
     // cpu_tag is rejected on rvisor runtime.
     assert!(matches!(
         parse_create_json(
-            r#"{"runtime":"rvisor","cpu_tag":"intel-icelake-v1"}"#,
+            r#"{"runtime":"warden","cpu_tag":"intel-icelake-v1"}"#,
             &mut ParsedCreate::default()
         ),
         Err(CreateParseError::InvalidRequest(_))

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rvisor_blob::BucketMountGrant;
 use rvisor_protocol::{JobRuntime, ReadyOutcome, SpawnReadyEvent, SpawnSource, WorkerMessage};
 use rvisor_warden_control::{
-    WardenControlMessage, WardenStartColdBoot, WardenStartFromManifest, error_codes,
+    RuntimeControlMessage, RuntimeStartColdBoot, RuntimeStartFromManifest, error_codes,
 };
 
 use crate::console;
@@ -106,7 +106,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                     message: "this worker has no vivid monitor".into(),
                 };
             }
-            (JobRuntime::Bare | JobRuntime::Rvisor, _) => {
+            (JobRuntime::Bare | JobRuntime::Warden, _) => {
                 if let Some(ref dir) = spec.job_dir {
                     let is_image_build = matches!(spec.item.source, SpawnSource::ImageBuild { .. });
                     let personality = if is_image_build {
@@ -120,7 +120,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                         cmd.args(["--tenant-id", &spec.item.tenant_id.to_string()]);
                     }
                 }
-                if runtime == JobRuntime::Rvisor
+                if runtime == JobRuntime::Warden
                     && let Some(ref pager_sock) = spec.pager_sock
                 {
                     cmd.arg("--pager-socket").arg(pager_sock);
@@ -268,7 +268,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
         SpawnSource::ColdBoot { spec: spec_blob }
         | SpawnSource::Bare { spec: spec_blob }
         | SpawnSource::ImageBuild { spec: spec_blob } => {
-            WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: spec.item.job_id,
                 worker_id: spec.worker_id,
                 attempt: spec.item.attempt,
@@ -280,7 +280,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
         SpawnSource::Manifest {
             manifest,
             spec: spec_blob,
-        } => WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        } => RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id: spec.item.job_id,
             worker_id: spec.worker_id,
             attempt: spec.item.attempt,
@@ -357,7 +357,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
             };
         }
         match reader.read_once(&mut stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Ready)) => {
                 seen_ready = true;
                 stage_trace::emit("warden_ready", spec.item.job_id);
                 if !spec.wait_for_guest_ready || seen_guest_ready {
@@ -365,7 +365,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 }
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::GuestReady)) => {
                 seen_guest_ready = true;
                 spec.control.mark_guest_ready();
                 stage_trace::emit("guest_ready", spec.item.job_id);
@@ -374,10 +374,10 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 }
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Error { code, message })) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Error { code, message })) => {
                 return classify_warden_start_error(Some(child), code, message);
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Exited(rec)))
                 if rec.job_id == spec.item.job_id
                     && rec.attempt == spec.item.attempt
                     && rec.epoch == spec.item.epoch =>
@@ -392,7 +392,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 }
                 return LaunchAttemptOutcome::ExitedBeforeReady { child, record: rec };
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(_))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Exited(_))) => {
                 return LaunchAttemptOutcome::RetryableFailure {
                     child: Some(child),
                     code: -1,
@@ -400,11 +400,11 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                     after_spawn_ran: true,
                 };
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::RenewLeaseAck)) => {
                 spec.control.record_renew_ack();
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::NotifyMaintenanceAck)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::NotifyMaintenanceAck)) => {
                 spec.control.note_maintenance_ack();
                 continue;
             }
@@ -544,7 +544,7 @@ fn connect_warden_socket(
     }
 }
 
-/// Classify a `WardenControlMessage::Error` received before `Ready` (#1778).
+/// Classify a `RuntimeControlMessage::Error` received before `Ready` (#1778).
 ///
 /// `GPU_HARDWARE_MISMATCH` (`-17`) is a deterministic host/snapshot incompatibility that cannot
 /// succeed by restarting the gpuio broker on the same worker, so it fails terminally with a

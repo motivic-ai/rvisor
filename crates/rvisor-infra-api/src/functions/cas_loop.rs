@@ -1,7 +1,7 @@
 use rvisor_infra_log::JobState;
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
-    JobCreateRequest, JobId, JobKind, JobTier, RECORD_VERSION, RequestId, TenantId,
+    JobCreateRequest, JobId, JobKind, JobTier, ProjectId, RECORD_VERSION, RequestId,
     TerminateStatus,
 };
 
@@ -176,7 +176,7 @@ pub(super) enum StepCas {
 
 pub(super) fn try_cas_step(
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     expected_raw: &[u8],
     new_value: Option<&FunctionPoolEntry>,
@@ -200,7 +200,7 @@ pub(super) enum HandlerStep {
 
 pub(super) fn run_handler_cas_loop<F>(
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     conflict_msg: &str,
     mut step: F,
@@ -364,7 +364,7 @@ pub(super) fn cleanup_unwanted_created_jobs(
 /// re-read entry neither tracks nor keeps pending.
 pub(super) fn resolve_intents(
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
 ) -> Result<Option<LoadedEntry>, HttpResponse> {
     let mut current = state
@@ -603,7 +603,7 @@ pub(super) struct SpawnCommitOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reserve_and_spawn_slots<F>(
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     revision: u64,
     loaded: &LoadedEntry,

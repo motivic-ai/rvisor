@@ -94,7 +94,7 @@ fn read_cgroup_telemetry_and_hook_sample_telemetry() {
         uid: 1000,
         cpu_millis: 1000,
         memory_mib: 128,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     })
     .expect("after_spawn");
@@ -321,7 +321,7 @@ fn live_linux_cgroup_v2_memory_peak_interval_reset_per_fd() {
             uid: 0,
             cpu_millis: 1000,
             memory_mib: 512,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_prestarted_pool: false,
         })
         .expect("move helper child into live cgroup v2");

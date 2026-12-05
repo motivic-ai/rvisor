@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode,
-    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WardenTerminate,
+    Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeSnapshot,
+    RuntimeSnapshotCommitted, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeTerminate,
+    SnapshotMode, SnapshotParts, SpawnMode,
 };
 
 use crate::drain::ChildGuard;
@@ -122,12 +122,12 @@ pub(super) fn snapshot(
     ctx: &WardenCtx<'_>,
     mode: SnapshotMode,
     seq: u64,
-) -> Result<(WardenSnapshotCommitted, Taken), String> {
+) -> Result<(RuntimeSnapshotCommitted, Taken), String> {
     let blob_dir = &ctx.image.blob_dir;
     let before = list_files(blob_dir)?;
     let request = realtime_ns();
     session.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode,
             parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -135,8 +135,8 @@ pub(super) fn snapshot(
         seq,
     )?;
     let committed = match session.recv()? {
-        WardenControlMessage::SnapshotCommitted(c) => c,
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::Error { code, message } => {
             return Err(format!(
                 "{mode:?} snapshot refused ({code}): {message} (stderr: {})",
                 session.stderr_summary()
@@ -517,7 +517,7 @@ pub(super) fn send_restore(
     mode: SpawnMode,
 ) -> Result<(), String> {
     session.send(
-        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: u64::from(n),
             attempt: Attempt(n),
@@ -567,8 +567,8 @@ pub(super) fn restore_warden(
     let sent = Instant::now();
     send_restore(&mut session, n, job_id, manifest, mode)?;
     match session.recv()? {
-        WardenControlMessage::Ready => {}
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Ready => {}
+        RuntimeControlMessage::Error { code, message } => {
             let reply_ms = sent.elapsed().as_millis();
             session.wait_resume_failure_lines();
             return Err(format!(
@@ -607,7 +607,7 @@ pub(super) fn restore_warden(
         STEP_TIMEOUT,
     )?;
     session.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         2,
     )?;
     let exit = session.wait_exited()?;
@@ -745,7 +745,7 @@ pub(super) fn set_restore_scores(row: &mut RunRow, stop: &Restored, live: &Resto
 pub(super) fn fault_verdict(
     fault: RestoreFault,
     job_id: JobId,
-    reply: &Result<(u64, WardenControlMessage), String>,
+    reply: &Result<(u64, RuntimeControlMessage), String>,
     elapsed: Option<Duration>,
     limit: Option<Duration>,
 ) -> Result<(), String> {
@@ -756,8 +756,8 @@ pub(super) fn fault_verdict(
         ));
     };
     match message {
-        WardenControlMessage::Error { .. } if *id == RESTORE_START_ID => {}
-        WardenControlMessage::Exited(record)
+        RuntimeControlMessage::Error { .. } if *id == RESTORE_START_ID => {}
+        RuntimeControlMessage::Exited(record)
             if fault == RestoreFault::Terminate && record.job_id == job_id => {}
         _ => {
             return Err(format!(
@@ -810,7 +810,7 @@ pub(super) fn fault_restore_warden(
                 RestoreFault::StallBroker => signal(broker_pid, "-STOP"),
                 RestoreFault::Terminate => ControlWardenSession::send_on(
                     &mut writer,
-                    &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                    &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
                     2,
                 ),
             };
@@ -849,7 +849,7 @@ pub(super) fn fault_restore_warden(
     };
     if fault == RestoreFault::StallBroker {
         let _ = session.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             3,
         );
     }
@@ -915,7 +915,7 @@ pub(super) fn run_warden(
     let (clock, source_start, (mut broker1, mut s1)) =
         start_watched(ctx.config.clone_live, || spawn_warden(ctx, tmp.path(), 1))?;
     s1.send(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -926,7 +926,7 @@ pub(super) fn run_warden(
         1,
     )?;
     match s1.recv()? {
-        WardenControlMessage::Ready => {}
+        RuntimeControlMessage::Ready => {}
         other => {
             return Err(format!(
                 "StartColdBoot expected Ready, got {other:?} (stderr: {})",
@@ -986,7 +986,7 @@ pub(super) fn run_warden(
     }
     // The warden ends by itself 5 s after the reply, so a large fsync leaves nobody to terminate.
     let _ = s1.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         4,
     );
     let exit = s1.wait_exited()?;

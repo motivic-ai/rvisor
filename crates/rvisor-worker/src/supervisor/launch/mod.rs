@@ -55,7 +55,7 @@ pub struct FreshLaunchSpec {
     pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
     /// Optional pager sandbox Unix socket forwarded via `--pager-socket <path>` to
-    /// `JobRuntime::Rvisor` wardens.
+    /// `JobRuntime::Warden` wardens.
     pub pager_sock: Option<PathBuf>,
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
@@ -208,7 +208,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     let start_deadline = Instant::now()
         + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
     let runtime = spec.runtime;
-    let data_warden_args: Vec<String> = if runtime == JobRuntime::Rvisor {
+    let data_warden_args: Vec<String> = if runtime == JobRuntime::Warden {
         shared.warden_data_args(spec.item.tenant_id)
     } else {
         Vec::new()
@@ -230,7 +230,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
-    if runtime == JobRuntime::Rvisor
+    if runtime == JobRuntime::Warden
         && matches!(spec.item.source, SpawnSource::ColdBoot { spec: s } if s.is_zero())
     {
         drop(spec.prestarted.take());
@@ -261,7 +261,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
 
     // Read cold-boot options once per launch attempt sequence for `rvisor` jobs, before
     // spawning or attaching a NIC. Bare jobs leave spec reading to their own supervisor.
-    let spec_options = if runtime == JobRuntime::Rvisor {
+    let spec_options = if runtime == JobRuntime::Warden {
         match load_job_spec_options(
             &spec.blob_dir,
             spec.item.source,
@@ -280,7 +280,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
 
     // Resolve credential-free cloud bucket mounts into signed `BucketMountGrant`s out-of-guest
     // before spawning/registering the sandbox, failing closed on missing or invalid mounts (#2898).
-    let bucket_grants = if runtime == JobRuntime::Rvisor && !spec_options.bucket_mounts.is_empty() {
+    let bucket_grants = if runtime == JobRuntime::Warden && !spec_options.bucket_mounts.is_empty() {
         match shared.resolve_job_bucket_grants(spec.item.tenant_id, &spec_options.bucket_mounts) {
             Ok(grants) => grants,
             Err(message) => {
@@ -299,7 +299,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     let mut gpu_slots = None;
     let mut gpu_warden_args: Vec<String> = Vec::new();
     if spec.item.gpu_count > 0
-        && runtime == JobRuntime::Rvisor
+        && runtime == JobRuntime::Warden
         && let Some(broker_mgr) = shared.gpu_broker()
     {
         let slots = match shared.hooks().gpu_cleanup.acquire_clean_slots(
@@ -481,7 +481,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
 
     // Negotiate up to max_warden_protocol_version via Hello when above the initial
     // session frame version.
-    if active_rec.runtime == JobRuntime::Rvisor
+    if active_rec.runtime == JobRuntime::Warden
         && spec.max_warden_protocol_version > spec.warden_protocol_version
     {
         spec.control
@@ -500,7 +500,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
 
 /// The worker's switch, for a job that gets a NIC: every warden job and no other.
 fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
-    shared.net().filter(|_| spec.runtime == JobRuntime::Rvisor)
+    shared.net().filter(|_| spec.runtime == JobRuntime::Warden)
 }
 
 fn fail_startup(

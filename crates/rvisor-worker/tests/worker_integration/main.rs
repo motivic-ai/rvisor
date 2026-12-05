@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Black-box integration tests for Package N4 (`rvisor-worker` bundle) using a
-//! self-reexecing fake warden helper speaking real `WardenControlMessage` frames
+//! self-reexecing fake warden helper speaking real `RuntimeControlMessage` frames
 //! over Unix domain sockets.
 
 mod fencing_and_outbox;

@@ -11,7 +11,7 @@ use crate::harness::{
 fn chunked_content_length_and_close_delimited_bodies_decode_cleanly() {
     let body = format!(
         r#"{{"functions": [{}]}}"#,
-        fn_json("img-proc", 9, 5555, 1, "on-demand", "rvisor", 2, 0, 10, 0),
+        fn_json("img-proc", 9, 5555, 1, "on-demand", "warden", 2, 0, 10, 0),
     );
     let mid = body.len() / 2;
     let (part1, part2) = body.split_at(mid);
@@ -69,7 +69,7 @@ fn rejects_header_injection_unknown_tier_runtime_and_duplicates() {
 
     let bad_tier = format!(
         r#"{{"functions": [{}]}}"#,
-        fn_json("f1", 1, 100, 1, "preemptible", "rvisor", 1, 0, 4, 0),
+        fn_json("f1", 1, 100, 1, "preemptible", "warden", 1, 0, 4, 0),
     );
     let bad_runtime = format!(
         r#"{{"functions": [{}]}}"#,
@@ -77,8 +77,8 @@ fn rejects_header_injection_unknown_tier_runtime_and_duplicates() {
     );
     let duplicate_fn = format!(
         r#"{{"functions": [{}, {}]}}"#,
-        fn_json("dup", 7, 100, 1, "on-demand", "rvisor", 1, 0, 4, 0),
-        fn_json("dup", 7, 200, 1, "spot", "rvisor", 2, 0, 8, 0),
+        fn_json("dup", 7, 100, 1, "on-demand", "warden", 1, 0, 4, 0),
+        fn_json("dup", 7, 200, 1, "spot", "warden", 2, 0, 8, 0),
     );
 
     let server = MockApiServer::start(vec![
@@ -113,7 +113,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,
@@ -141,7 +141,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,
@@ -168,7 +168,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,
@@ -195,7 +195,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,
@@ -255,7 +255,7 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,
@@ -284,7 +284,7 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
                 "cpu_millis": 500,
                 "memory_mib": 256,
                 "tier": "on-demand",
-                "runtime": "rvisor",
+                "runtime": "warden",
                 "target_concurrency": 1,
                 "max_concurrency": 1,
                 "min_replicas": 0,

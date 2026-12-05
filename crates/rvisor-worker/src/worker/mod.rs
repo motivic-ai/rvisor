@@ -37,7 +37,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{Attempt, HostProbe, JobId, PROTOCOL_VERSION, PlacementEpoch, TenantId};
+use rvisor_protocol::{Attempt, HostProbe, JobId, PROTOCOL_VERSION, PlacementEpoch, ProjectId};
 
 use state::WorkerState;
 
@@ -130,7 +130,7 @@ pub fn validate_data_namespace_prefix(prefix: &str) -> Result<(), String> {
 /// Format the per-tenant `--data-namespace` passed to `rvisor-warden`.
 ///
 /// `tenant_id` MUST come from `SpawnItem::tenant_id` (never from the guest spec).
-pub fn format_data_namespace(prefix: Option<&str>, tenant_id: TenantId) -> String {
+pub fn format_data_namespace(prefix: Option<&str>, tenant_id: ProjectId) -> String {
     let prefix = prefix.unwrap_or(DEFAULT_DATA_NAMESPACE_PREFIX);
     format!("{prefix}-{tenant_id}")
 }
@@ -144,7 +144,7 @@ pub enum WardenDataEndpoint {
     DataWorkerSocket(PathBuf),
 }
 
-/// Validated worker-wide `/run/rvisor/data` configuration for `JobRuntime::Rvisor` sandboxes.
+/// Validated worker-wide `/run/rvisor/data` configuration for `JobRuntime::Warden` sandboxes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WardenDataConfig {
     pub endpoint: WardenDataEndpoint,
@@ -202,12 +202,12 @@ impl WardenDataConfig {
     }
 
     /// Format the per-tenant `--data-namespace` for `tenant_id`.
-    pub fn namespace_for_tenant(&self, tenant_id: TenantId) -> String {
+    pub fn namespace_for_tenant(&self, tenant_id: ProjectId) -> String {
         format_data_namespace(Some(&self.namespace_prefix), tenant_id)
     }
 
     /// Build the exact `rvisor-warden` CLI flags for `tenant_id`.
-    pub fn to_warden_args(&self, tenant_id: TenantId) -> Vec<String> {
+    pub fn to_warden_args(&self, tenant_id: ProjectId) -> Vec<String> {
         let (flag, path) = match &self.endpoint {
             WardenDataEndpoint::DataSocket(p) => ("--data-socket", p),
             WardenDataEndpoint::DataWorkerSocket(p) => ("--data-worker-socket", p),
@@ -230,7 +230,7 @@ pub fn warden_data_args(
     data_socket: Option<&Path>,
     data_worker_socket: Option<&Path>,
     namespace_prefix: Option<&str>,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
 ) -> Result<Vec<String>, String> {
     let cfg = WardenDataConfig::from_options(
         data_socket.map(Path::to_path_buf),

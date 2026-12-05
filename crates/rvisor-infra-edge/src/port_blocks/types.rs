@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use rvisor_protocol::{JobId, RequestId, TenantId, WorkerId};
+use rvisor_protocol::{JobId, ProjectId, RequestId, WorkerId};
 
 /// Default first usable port in an egress IPv4 address (`1024..65536` = 64,512 ports).
 pub const DEFAULT_PORT_START: u16 = 1024;
@@ -19,7 +19,7 @@ pub enum PoolId {
     /// Regional shared public IPv4 egress pool.
     Shared,
     /// Tenant-reserved static public IPv4 egress pool.
-    Tenant(TenantId),
+    Tenant(ProjectId),
 }
 
 impl PoolId {
@@ -29,7 +29,7 @@ impl PoolId {
     }
 
     /// Alias constructor for a tenant-reserved static public IPv4 egress pool.
-    pub const fn tenant_reserved(tenant_id: TenantId) -> Self {
+    pub const fn tenant_reserved(tenant_id: ProjectId) -> Self {
         Self::Tenant(tenant_id)
     }
 }

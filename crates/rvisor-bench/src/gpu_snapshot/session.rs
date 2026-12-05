@@ -6,11 +6,11 @@ use rvisor_blob::IndexKind;
 use rvisor_protocol::ExitRecord;
 use rvisor_protocol::FrameHeader;
 use rvisor_protocol::PROTOCOL_VERSION;
+use rvisor_protocol::RuntimeControlMessage;
+use rvisor_protocol::RuntimeExec;
+use rvisor_protocol::RuntimeExecResult;
+use rvisor_protocol::RuntimeSnapshotCommitted;
 use rvisor_protocol::SnapshotParts as ProtoParts;
-use rvisor_protocol::WardenControlMessage;
-use rvisor_protocol::WardenExec;
-use rvisor_protocol::WardenExecResult;
-use rvisor_protocol::WardenSnapshotCommitted;
 use rvisor_warden_gpu::snapshot::GPU_SNAPSHOT_MAGIC;
 use rvisor_warden_gpu::snapshot::GpuSnapshotImage;
 use std::io::BufRead;
@@ -334,14 +334,14 @@ impl ControlWardenSession {
             stdout_log,
         };
         session.send(
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
             0,
         )?;
         match session.recv()? {
-            WardenControlMessage::HelloAck { .. } => Ok(session),
+            RuntimeControlMessage::HelloAck { .. } => Ok(session),
             other => Err(format!("control Hello expected HelloAck, got {other:?}")),
         }
     }
@@ -442,13 +442,13 @@ impl ControlWardenSession {
         }
     }
 
-    pub(crate) fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+    pub(crate) fn send(&mut self, msg: &RuntimeControlMessage, seq: u64) -> Result<(), String> {
         Self::send_on(&mut self.conn, msg, seq)
     }
 
     pub(crate) fn send_on(
         conn: &mut std::os::unix::net::UnixStream,
-        msg: &WardenControlMessage,
+        msg: &RuntimeControlMessage,
         seq: u64,
     ) -> Result<(), String> {
         let frame = msg
@@ -458,11 +458,11 @@ impl ControlWardenSession {
             .map_err(|e| format!("write control frame: {e}"))
     }
 
-    pub(crate) fn recv(&mut self) -> Result<WardenControlMessage, String> {
+    pub(crate) fn recv(&mut self) -> Result<RuntimeControlMessage, String> {
         self.recv_frame().map(|(_, message)| message)
     }
 
-    pub(crate) fn recv_frame(&mut self) -> Result<(u64, WardenControlMessage), String> {
+    pub(crate) fn recv_frame(&mut self) -> Result<(u64, RuntimeControlMessage), String> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         self.conn.read_exact(&mut hdr).map_err(|e| {
             format!(
@@ -483,7 +483,7 @@ impl ControlWardenSession {
                     self.stderr_summary()
                 )
             })?;
-        WardenControlMessage::decode_frame(&full)
+        RuntimeControlMessage::decode_frame(&full)
             .map(|(header, message)| (header.correlation_id, message))
             .map_err(|e| format!("decode control message: {e}"))
     }
@@ -539,9 +539,9 @@ impl ControlWardenSession {
             .map_err(|e| format!("write warden stdin: {e}"))
     }
 
-    fn exec(&mut self, seq: u64, argv: Vec<String>) -> Result<WardenExecResult, String> {
+    fn exec(&mut self, seq: u64, argv: Vec<String>) -> Result<RuntimeExecResult, String> {
         self.send(
-            &WardenControlMessage::Exec(WardenExec {
+            &RuntimeControlMessage::Exec(RuntimeExec {
                 argv,
                 env: Vec::new(),
                 workdir: None,
@@ -550,8 +550,8 @@ impl ControlWardenSession {
             seq,
         )?;
         match self.recv()? {
-            WardenControlMessage::ExecResult(res) => Ok(res),
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::ExecResult(res) => Ok(res),
+            RuntimeControlMessage::Error { code, message } => {
                 Err(format!("warden Exec error ({code}): {message}"))
             }
             other => Err(format!("unexpected response to Exec: {other:?}")),
@@ -561,8 +561,8 @@ impl ControlWardenSession {
     pub(crate) fn wait_exited(&mut self) -> Result<ExitRecord, String> {
         loop {
             match self.recv()? {
-                WardenControlMessage::Exited(rec) => return Ok(rec),
-                WardenControlMessage::Error { code, message } => {
+                RuntimeControlMessage::Exited(rec) => return Ok(rec),
+                RuntimeControlMessage::Error { code, message } => {
                     return Err(format!("warden error before Exited ({code}): {message}"));
                 }
                 _ => {}
@@ -618,7 +618,7 @@ pub(super) fn check_guest_state_running(
             vec!["/bench/ckpt".into(), "state".into(), pid.to_string()],
         )?;
         match res {
-            WardenExecResult::Exited {
+            RuntimeExecResult::Exited {
                 exit_code: 0,
                 stdout,
                 ..
@@ -631,7 +631,7 @@ pub(super) fn check_guest_state_running(
                 }
                 Ok(line)
             }
-            WardenExecResult::Exited {
+            RuntimeExecResult::Exited {
                 exit_code,
                 stdout,
                 stderr,
@@ -640,7 +640,7 @@ pub(super) fn check_guest_state_running(
                 String::from_utf8_lossy(&stdout).trim(),
                 String::from_utf8_lossy(&stderr).trim()
             )),
-            WardenExecResult::Failed { code, message } => {
+            RuntimeExecResult::Failed { code, message } => {
                 Err(format!("ckpt state {pid} exec failed ({code}): {message}"))
             }
         }
@@ -663,7 +663,7 @@ pub(super) fn spec_visible_uuid(gpu_spec: &str) -> Option<&str> {
 /// and references a valid `GpuSnapshotImage` data blob for the UUID `gpu_spec`'s guest sees.
 pub(crate) fn verify_committed_gpu_manifest(
     store: &dyn BlobStore,
-    committed: &WardenSnapshotCommitted,
+    committed: &RuntimeSnapshotCommitted,
     gpu_spec: &str,
 ) -> Result<(), String> {
     if committed.bytes_written == 0 {

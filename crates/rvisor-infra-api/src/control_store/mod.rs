@@ -10,11 +10,9 @@ pub mod history;
 pub mod revocation;
 pub mod singleton;
 
-use rvisor_protocol::TenantId;
-
-/// Project identifier unifying multi-tenant control-plane records and per-project
-/// Parquet history partitions (`ProjectId = TenantId`).
-pub type ProjectId = TenantId;
+/// Project identifier unifying multi-project control-plane records and per-project
+/// Parquet history partitions.
+pub use rvisor_protocol::ProjectId;
 
 /// Reserved `rvisor-infra-data` namespace owned by the control plane (`SvidRoleKind::Api`
 /// read/write, `SvidRoleKind::Autoscaler` read-only).

@@ -13,7 +13,7 @@ use rvisor_image::vivid_disk::{
     RootDiskOptions, RootDiskWriter, RootLower, RootLowerCacheOptions, build_root_disk,
     ensure_root_lower_with_options, root_disk_key,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 use sha2::{Digest, Sha256};
 
 use crate::state::{NamedImageEntry, validate_object_name};
@@ -189,7 +189,7 @@ impl OciDiskCache {
 /// `PUT /v2/<repo>/manifests/<reference>`.
 pub(crate) fn put_and_ingest_manifest(
     registry: &OciRegistry,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: &str,
     reference: &str,
     content_type: Option<&str>,
@@ -404,7 +404,7 @@ fn is_index_media_type(mt: &str, obj: &JsonMap<String, JsonValue>) -> bool {
 
 fn verify_and_resolve_index(
     registry: &OciRegistry,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: &str,
     obj: &JsonMap<String, JsonValue>,
 ) -> Result<Option<BlobId>, OciError> {
@@ -489,7 +489,7 @@ fn verify_and_resolve_index(
 
 fn verify_image_manifest_blobs(
     registry: &OciRegistry,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: &str,
     obj: &JsonMap<String, JsonValue>,
 ) -> Result<(String, Vec<String>, BlobId, Vec<BlobId>), OciError> {

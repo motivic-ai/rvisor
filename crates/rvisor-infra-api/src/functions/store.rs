@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{RequestId, TenantId};
+use rvisor_protocol::{ProjectId, RequestId};
 
 use crate::function_store::{
     EntryCodecError, FunctionBackingError, FunctionStoreBacking, MemoryFunctionBacking,
@@ -120,12 +120,12 @@ pub(super) fn sync_cache_from_backing(
     last_samples: &RwLock<RevisionSampleMap>,
     admission_counters: &RwLock<RevisionCounterMap>,
     mode: SyncMode,
-) -> Result<Option<Vec<(TenantId, String)>>, String> {
+) -> Result<Option<Vec<(ProjectId, String)>>, String> {
     let start_epoch = cache.read().unwrap_or_else(|e| e.into_inner()).write_epoch;
     match backing.load_all() {
         Ok(items) => {
             let mut loaded = BTreeMap::new();
-            let mut bad_entries: BTreeMap<(TenantId, String), (String, String)> = BTreeMap::new();
+            let mut bad_entries: BTreeMap<(ProjectId, String), (String, String)> = BTreeMap::new();
             for (raw_key, raw_bytes) in items {
                 let Some((tid, name)) = parse_function_store_key(&raw_key) else {
                     continue;
@@ -144,7 +144,7 @@ pub(super) fn sync_cache_from_backing(
                 }
             }
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-            let newer_keys: Vec<(TenantId, String)> = guard
+            let newer_keys: Vec<(ProjectId, String)> = guard
                 .key_epochs
                 .iter()
                 .filter(|&(_, &epoch)| epoch > start_epoch)
@@ -161,7 +161,7 @@ pub(super) fn sync_cache_from_backing(
                     }
                 }
             }
-            let pending_keys: Vec<(TenantId, String)> = loaded
+            let pending_keys: Vec<(ProjectId, String)> = loaded
                 .iter()
                 .filter(|(_, entry)| entry.has_unresolved_intents())
                 .map(|(k, _)| k.clone())
@@ -194,7 +194,7 @@ pub(super) fn sync_cache_from_backing(
 
             // Prune process-local maps to live (tenant, name, revision) keys in strict lock
             // order: `cache` (already write-locked) -> `last_samples` -> `admission_counters`.
-            let is_live_rev = |tid: TenantId, name: &str, rev: u64| -> bool {
+            let is_live_rev = |tid: ProjectId, name: &str, rev: u64| -> bool {
                 let key = (tid, name.to_owned());
                 let Some(entry) = guard.entries.get(&key) else {
                     return false;
@@ -224,7 +224,7 @@ pub(super) fn sync_cache_from_backing(
 
 /// Deterministically compute the opaque public function ID (`func-<20 Crockford base32>`)
 /// from `(tenant_id, name, slot_seed)`.
-pub fn function_id(tenant_id: TenantId, name: &str, slot_seed: &[u8; 16]) -> String {
+pub fn function_id(tenant_id: ProjectId, name: &str, slot_seed: &[u8; 16]) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(b"rvisor.func-id.v1\0");
     ctx.update(&tenant_id.to_le_bytes());
@@ -239,7 +239,7 @@ pub fn function_id(tenant_id: TenantId, name: &str, slot_seed: &[u8; 16]) -> Str
 
 /// Deterministically derive a non-zero `u64` queue object ID for a function revision.
 pub(super) fn derive_queue_object_id(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     slot_seed: &[u8; 16],
     revision: u64,
@@ -270,7 +270,7 @@ pub fn function_queue_name(name: &str, revision: u64) -> String {
 pub(super) fn compute_replica_request_id(
     slot_seed: RequestId,
     pool_gen: u64,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     revision: u64,
     slot: u64,
@@ -647,7 +647,7 @@ impl FunctionPoolStore {
     #[cfg(test)]
     pub(super) fn has_admission_counter(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> bool {
@@ -658,7 +658,7 @@ impl FunctionPoolStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_any_admission_counter(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub(super) fn has_any_admission_counter(&self, tenant_id: ProjectId, name: &str) -> bool {
         self.admission_counters
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -667,7 +667,7 @@ impl FunctionPoolStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) -> bool {
+    pub(super) fn has_last_sample(&self, tenant_id: ProjectId, name: &str, revision: u64) -> bool {
         self.last_samples
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -675,7 +675,7 @@ impl FunctionPoolStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_any_last_sample(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub(super) fn has_any_last_sample(&self, tenant_id: ProjectId, name: &str) -> bool {
         self.last_samples
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -692,7 +692,7 @@ impl FunctionPoolStore {
             .then(|| guard.last_sync_ok.elapsed().as_millis() as u64)
     }
 
-    pub(super) fn cache_key_epoch(&self, tenant_id: TenantId, name: &str) -> u64 {
+    pub(super) fn cache_key_epoch(&self, tenant_id: ProjectId, name: &str) -> u64 {
         let key = (tenant_id, name.to_owned());
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         guard.effective_key_epoch(&key)
@@ -706,7 +706,7 @@ impl FunctionPoolStore {
     /// dropped under the same cache write lock.
     pub(super) fn cache_apply_if_unmodified(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         read_epoch: u64,
         entry: Option<&FunctionPoolEntry>,
@@ -765,7 +765,7 @@ impl FunctionPoolStore {
 
     pub(super) fn record_undecodable(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         raw_key: &str,
         cause: String,
@@ -776,7 +776,7 @@ impl FunctionPoolStore {
 
     pub(super) fn load_entry_fresh(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<Option<LoadedEntry>, FunctionPoolError> {
         let read_epoch = self.cache_key_epoch(tenant_id, name);
@@ -813,7 +813,7 @@ impl FunctionPoolStore {
 
     pub(super) fn cas_entry(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         expected_raw: Option<&[u8]>,
         new_value: Option<&FunctionPoolEntry>,
@@ -864,7 +864,7 @@ impl FunctionPoolStore {
     /// (or skip/abort), and commit via compare-and-set with up to `max_retries` attempts.
     pub(super) fn cas_modify<T, E, F>(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         max_retries: usize,
         conflict_msg: &str,

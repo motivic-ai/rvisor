@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::api_http::{ActiveStreams, json, validate_http_client_config};
 use crate::dns::AliasDirectory;
@@ -91,7 +91,7 @@ impl std::error::Error for AliasFetchError {}
 /// Resolved alias ownership and target job returned by [`AliasFetch::fetch`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AliasRecord {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub job_id: JobId,
 }
 
@@ -518,7 +518,7 @@ impl ResolvingAliasDirectory {
     /// or [`AliasAnswer::Absent`].
     pub fn resolve_alias_or_pending(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -530,7 +530,7 @@ impl ResolvingAliasDirectory {
     /// `requester`'s `max_pending_per_requester` quota.
     pub fn resolve_alias_or_pending_for(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -583,7 +583,7 @@ impl ResolvingAliasDirectory {
 
     fn answer(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         _environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -607,7 +607,7 @@ impl ResolvingAliasDirectory {
 impl AliasDirectory for ResolvingAliasDirectory {
     fn resolve_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,
@@ -620,7 +620,7 @@ impl AliasDirectory for ResolvingAliasDirectory {
 
     fn resolve_alias_or_pending(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,

@@ -12,7 +12,7 @@
 //! 3. **Bounded `Dict(capacity, ttl_ms)` hot cache + cold Parquet fallback:** recent records
 //!    are cached in `rvisor.control` / `history.hot` (`Dict(capacity, ttl_ms)`), while older
 //!    or evicted records are seamlessly read from per-project Parquet segments with
-//!    deduplication and strict `ProjectId` (`TenantId`) isolation.
+//!    deduplication and strict `ProjectId` (`ProjectId`) isolation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};

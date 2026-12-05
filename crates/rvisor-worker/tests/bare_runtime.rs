@@ -22,9 +22,9 @@ use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
     JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
+    PlacementEpoch, ReadyOutcome, RefusalReason, RuntimeControlMessage, RuntimeTerminate,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::ExitJournal;
 
@@ -80,7 +80,7 @@ fn stop_supervisor(sock: &Path) {
     let Ok(mut conn) = UnixStream::connect(sock) else {
         return;
     };
-    let terminate = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let terminate = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     let _ = conn.write_all(&terminate.encode_frame(1).unwrap());
     // It answers with the exit record and closes once the job's group is dead.
     let _ = conn.set_read_timeout(Some(STOP_WAIT));
@@ -648,7 +648,7 @@ fn inbound_listen_peer_cannot_spawn_cold_boot_or_bare_jobs() {
     let bare = stack.item(6);
     let mut cold = stack.item(7);
     cold.source = SpawnSource::ColdBoot { spec: stack.spec };
-    cold.runtime = JobRuntime::Rvisor;
+    cold.runtime = JobRuntime::Warden;
     let mut peer = TcpStream::connect(stack.listen_addr()).expect("connect to worker --listen");
     peer.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -796,7 +796,7 @@ fn an_item_whose_runtime_and_source_disagree_or_is_not_run_here_is_refused() {
     let mut conn = stack.join(1, 30_000, 5_000);
 
     let bare_as_rvisor = SpawnItem {
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ..stack.item(30)
     };
     let cold_as_bare = SpawnItem {

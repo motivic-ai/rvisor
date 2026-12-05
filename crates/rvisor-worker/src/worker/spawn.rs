@@ -444,7 +444,7 @@ pub(super) fn admit_fresh_item(
         item.runtime
     };
     let console = match runtime {
-        JobRuntime::Rvisor => match &prestarted {
+        JobRuntime::Warden => match &prestarted {
             Some(pre) => pre.console(),
             None => shared.consoles.as_ref().map(|_| Console::new()),
         },

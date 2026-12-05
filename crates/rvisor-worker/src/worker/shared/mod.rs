@@ -16,7 +16,7 @@ use rvisor_blob::{BucketMountGrant, BucketMountSpec};
 use rvisor_infra_svid::{SEALED_SECRETS_KEY_LEN, SvidRoleKind};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, HashAlgorithm, JobId, JobRuntime,
-    PROTOCOL_VERSION, PlacementEpoch, SpawnItem, TenantId, WorkerMessage,
+    PROTOCOL_VERSION, PlacementEpoch, ProjectId, SpawnItem, WorkerMessage,
 };
 
 use crate::bare;
@@ -195,7 +195,7 @@ impl WorkerShared {
 
     pub(crate) fn resolve_job_bucket_grants(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         mounts: &[BucketMountSpec],
     ) -> Result<Vec<BucketMountGrant>, String> {
         if mounts.is_empty() {
@@ -458,7 +458,7 @@ impl WorkerShared {
         self.vivid.as_ref()
     }
 
-    pub(crate) fn warden_data_args(&self, tenant_id: TenantId) -> Vec<String> {
+    pub(crate) fn warden_data_args(&self, tenant_id: ProjectId) -> Vec<String> {
         self.data_config
             .as_ref()
             .map(|cfg| cfg.to_warden_args(tenant_id))
@@ -466,7 +466,7 @@ impl WorkerShared {
     }
 
     /// The tenant the spawn push names, on a control-plane session new enough to carry one.
-    pub(crate) fn pushed_tenant(&self, item: &SpawnItem) -> Option<TenantId> {
+    pub(crate) fn pushed_tenant(&self, item: &SpawnItem) -> Option<ProjectId> {
         (self.negotiated_protocol_version >= PROTOCOL_VERSION).then_some(item.tenant_id)
     }
 
@@ -496,7 +496,7 @@ impl WorkerShared {
         self.lease_cv.notify_all();
     }
 
-    /// Enqueue a `WardenControlMessage::RenewLease` fan-out batch onto the
+    /// Enqueue a `RuntimeControlMessage::RenewLease` fan-out batch onto the
     /// dedicated `"warden-renew"` worker so a slow or wedged warden socket
     /// can never block the control-plane read loop.
     pub(super) fn enqueue_warden_renew(

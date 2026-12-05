@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
     HostProbe, JobId, JobLimits, JobRuntime, JoinResponse, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, SpawnItem, SpawnMode, SpawnSource, WardenControlMessage,
-    WardenStatus, WorkerMessage,
+    PlacementEpoch, RECORD_VERSION, RuntimeControlMessage, RuntimeStatus, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
 
 pub(crate) struct TempDir(pub(crate) PathBuf);
@@ -222,7 +222,7 @@ pub(crate) fn make_spawn_item_with_epoch(
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis,
             memory_mib,
@@ -327,7 +327,7 @@ pub(crate) fn fake_warden_helper_mode() {
     run_fake_warden(Path::new(&sock_path), &blob_dir, &exit_journal, &mode);
 }
 
-pub(crate) fn read_warden_frame(stream: &mut UnixStream) -> Option<WardenControlMessage> {
+pub(crate) fn read_warden_frame(stream: &mut UnixStream) -> Option<RuntimeControlMessage> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     let mut read = 0;
     while read < hdr_buf.len() {
@@ -344,12 +344,12 @@ pub(crate) fn read_warden_frame(stream: &mut UnixStream) -> Option<WardenControl
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload).ok()?;
     full.extend_from_slice(&payload);
-    WardenControlMessage::decode_frame(&full)
+    RuntimeControlMessage::decode_frame(&full)
         .ok()
         .map(|(_, m)| m)
 }
 
-pub(crate) fn write_warden_msg(stream: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+pub(crate) fn write_warden_msg(stream: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
     let _ = stream.write_all(&msg.encode_frame(corr).unwrap());
 }
 
@@ -396,7 +396,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
 
     // Expect StartColdBoot.
     let start = match read_warden_frame(&mut conn) {
-        Some(WardenControlMessage::StartColdBoot(s)) => s,
+        Some(RuntimeControlMessage::StartColdBoot(s)) => s,
         other => panic!("fake warden expected StartColdBoot, got {other:?}"),
     };
     // Record observed fenced lease_deadline_ms and append a launch line for idempotency checks.
@@ -416,7 +416,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
     if mode == "boot_error" {
         write_warden_msg(
             &mut conn,
-            &WardenControlMessage::Error {
+            &RuntimeControlMessage::Error {
                 code: 77,
                 message: "simulated cold-boot failure".into(),
             },
@@ -429,7 +429,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
         thread::sleep(Duration::from_millis(450));
     }
 
-    write_warden_msg(&mut conn, &WardenControlMessage::Ready, 1);
+    write_warden_msg(&mut conn, &RuntimeControlMessage::Ready, 1);
 
     if mode == "ignore_terminate" {
         // Wait for Terminate, ignore it, and let the worker's grace-period kill reap us.
@@ -511,9 +511,9 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                     let mut payload = vec![0u8; hdr.payload_len as usize];
                     s.read_exact(&mut payload).unwrap();
                     full.extend_from_slice(&payload);
-                    let (_, msg) = WardenControlMessage::decode_frame(&full).unwrap();
+                    let (_, msg) = RuntimeControlMessage::decode_frame(&full).unwrap();
                     match msg {
-                        WardenControlMessage::QueryStatus => {
+                        RuntimeControlMessage::QueryStatus => {
                             if mode == "status_exited_followup_on_reattach" {
                                 let info = start_info;
                                 let rec = ExitRecord {
@@ -530,12 +530,12 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                 };
                                 write_warden_msg(
                                     &mut s,
-                                    &WardenControlMessage::Status(WardenStatus::Exited),
+                                    &RuntimeControlMessage::Status(RuntimeStatus::Exited),
                                     hdr.correlation_id,
                                 );
                                 write_warden_msg(
                                     &mut s,
-                                    &WardenControlMessage::Exited(rec),
+                                    &RuntimeControlMessage::Exited(rec),
                                     hdr.correlation_id,
                                 );
                                 return;
@@ -543,18 +543,18 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                             if mode == "status_idle_on_reattach" {
                                 write_warden_msg(
                                     &mut s,
-                                    &WardenControlMessage::Status(WardenStatus::Idle),
+                                    &RuntimeControlMessage::Status(RuntimeStatus::Idle),
                                     hdr.correlation_id,
                                 );
                                 continue;
                             }
                             write_warden_msg(
                                 &mut s,
-                                &WardenControlMessage::Status(WardenStatus::Running),
+                                &RuntimeControlMessage::Status(RuntimeStatus::Running),
                                 hdr.correlation_id,
                             );
                         }
-                        WardenControlMessage::Terminate(term) => {
+                        RuntimeControlMessage::Terminate(term) => {
                             let info = start_info;
                             let _ = fs::write(
                                 blob_dir.join(format!("terminated-{}.txt", info.job_id.sequence)),
@@ -579,7 +579,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                             write_exit_journal_atomic(exit_journal, &rec);
                             write_warden_msg(
                                 &mut s,
-                                &WardenControlMessage::Exited(rec),
+                                &RuntimeControlMessage::Exited(rec),
                                 hdr.correlation_id,
                             );
                             return;

@@ -11,7 +11,7 @@ fn dummy_create_request() -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id: 1,
         request_id: [0u8; 16],
@@ -119,7 +119,7 @@ fn gpu_constraint_requires_supported_runtime_kind_and_length() {
                 .contains("gpu")
         );
     }
-    req.runtime = rvisor_protocol::JobRuntime::Rvisor;
+    req.runtime = rvisor_protocol::JobRuntime::Warden;
     for kind in [
         rvisor_protocol::JobKind::ImageBuild,
         rvisor_protocol::JobKind::Workflow,

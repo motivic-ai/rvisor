@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_worker_switch::{
     EgressPolicy, EgressUplink, IPPROTO_ICMPV6, IPPROTO_TCP, ImportedSandboxState,
     InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, MAX_EDGE_INGRESS_PEERS,
@@ -93,7 +93,7 @@ struct CountingUplink {
 }
 
 impl EgressUplink for CountingUplink {
-    fn send(&self, _job_id: JobId, _tenant_id: TenantId, _frame: NicFrame) {
+    fn send(&self, _job_id: JobId, _tenant_id: ProjectId, _frame: NicFrame) {
         self.sent.fetch_add(1, Ordering::Relaxed);
     }
 

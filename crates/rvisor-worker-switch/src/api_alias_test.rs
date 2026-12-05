@@ -19,7 +19,7 @@ fn sample_job() -> JobId {
     JobId::new(3, 42)
 }
 
-fn valid_alias_json(network_id: u64, alias: &str, tenant_id: TenantId, job_id: JobId) -> String {
+fn valid_alias_json(network_id: u64, alias: &str, tenant_id: ProjectId, job_id: JobId) -> String {
     format!(
         r#"{{"network_id":{network_id},"alias":"{alias}","tenant_id":{tenant_id},"job_id":"{job_id}"}}"#
     )

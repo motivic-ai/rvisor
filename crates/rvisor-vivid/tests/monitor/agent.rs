@@ -11,8 +11,8 @@ use std::time::Instant;
 use rvisor_blob::MemoryStore;
 use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
 use rvisor_protocol::{
-    ExitReason, PlacementEpoch, SnapshotMode, SnapshotParts, WardenControlMessage as Msg,
-    WardenExec, WardenExecResult as ResultMsg, WardenSnapshot, WardenTerminate,
+    ExitReason, PlacementEpoch, RuntimeControlMessage as Msg, RuntimeExec,
+    RuntimeExecResult as ResultMsg, RuntimeSnapshot, RuntimeTerminate, SnapshotMode, SnapshotParts,
 };
 use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, error_codes, read_frame};
 
@@ -76,7 +76,7 @@ impl Monitor {
         send_msg(
             &mut self.client,
             99,
-            &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+            &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
     }
 
@@ -123,7 +123,7 @@ fn send_exec(client: &mut UnixStream, id: u64, argv: &[&str], timeout_ms: u64) {
     send_msg(
         client,
         id,
-        &Msg::Exec(WardenExec {
+        &Msg::Exec(RuntimeExec {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             env: vec![],
             workdir: None,
@@ -208,7 +208,7 @@ fn a_client_that_stops_reading_holds_up_no_other() {
     sh(&mut stalled, 10, FILL);
     sh(&mut stalled, 11, "echo 1 >/first");
     await_file(&mut vm, 20, "/first");
-    let snapshot = WardenSnapshot {
+    let snapshot = RuntimeSnapshot {
         epoch: PlacementEpoch(3),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts::FS_AND_MEMORY,
@@ -408,7 +408,7 @@ fn interrupted(guest_reboot: bool) {
     send_msg(&mut other, 8, &Msg::QueryStatus);
     assert_eq!(
         recv_msg(&mut other, CONTROL_TIMEOUT).1,
-        Msg::Status(rvisor_protocol::WardenStatus::Running)
+        Msg::Status(rvisor_protocol::RuntimeStatus::Running)
     );
     if !guest_reboot {
         let deadline = Instant::now() + CONTROL_TIMEOUT;
@@ -449,10 +449,10 @@ fn an_exec_admitted_behind_terminate_is_failed_before_exited() {
     vm.ready();
     // One write: the server either admits the Exec before `close_admission` (so it fails
     // before `Exited`) or refuses it with `INVALID_STATE` once admission is closed.
-    let mut frames = Msg::Terminate(WardenTerminate { grace_ms: 0 })
+    let mut frames = Msg::Terminate(RuntimeTerminate { grace_ms: 0 })
         .encode_frame(99)
         .unwrap();
-    let exec = Msg::Exec(WardenExec {
+    let exec = Msg::Exec(RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,

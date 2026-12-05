@@ -90,7 +90,7 @@ fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
             0x11,
             sock_path.clone(),
             exit_journal_path.clone(),
-            JobRuntime::Rvisor,
+            JobRuntime::Warden,
             Arc::clone(&control),
         ),
         (
@@ -98,7 +98,7 @@ fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
             0x33,
             sampled_sock.clone(),
             sampled_exit.clone(),
-            JobRuntime::Rvisor,
+            JobRuntime::Warden,
             Arc::clone(&sampled_control),
         ),
         (
@@ -416,7 +416,7 @@ fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
             uid: 1000,
             cpu_millis: 1000,
             memory_mib: 128,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_prestarted_pool: false,
         })
         .expect("after_spawn with partial cgroup files");

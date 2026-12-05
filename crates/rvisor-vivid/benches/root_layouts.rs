@@ -43,7 +43,7 @@ mod bench {
         ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
     };
     use rvisor_protocol::vivid_agent::Client;
-    use rvisor_protocol::{JobId, PlacementEpoch, WardenExec, WardenExecResult};
+    use rvisor_protocol::{JobId, PlacementEpoch, RuntimeExec, RuntimeExecResult};
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::x86_64::{
         ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine,
@@ -516,7 +516,7 @@ mod bench {
         label: &str,
         argv: Vec<String>,
     ) -> Result<(f64, Vec<u8>)> {
-        let request = WardenExec {
+        let request = RuntimeExec {
             argv,
             env: Vec::new(),
             workdir: None,
@@ -526,7 +526,7 @@ mod bench {
         let result = client.exec(request);
         let elapsed = ms(start);
         match result {
-            Ok(WardenExecResult::Exited {
+            Ok(RuntimeExecResult::Exited {
                 exit_code: 0,
                 stdout,
                 stderr,

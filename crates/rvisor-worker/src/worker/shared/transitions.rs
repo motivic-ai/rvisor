@@ -211,7 +211,7 @@ impl WorkerShared {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let cleaning = self.hooks.gpu_cleanup.begin_cleanup(job_id);
             let mut console = None;
-            let mut runtime = JobRuntime::Rvisor;
+            let mut runtime = JobRuntime::Warden;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
                 state.release(entry.record.limits);
                 console = entry.console;
@@ -357,7 +357,7 @@ impl WorkerShared {
                         entry.record.runtime,
                     )
                 } else {
-                    (0, false, JobRuntime::Rvisor)
+                    (0, false, JobRuntime::Warden)
                 };
             let result = resolve_exit_result(
                 is_image_build,

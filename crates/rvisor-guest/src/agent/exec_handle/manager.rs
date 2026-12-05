@@ -14,8 +14,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, kill_process_group, pidfd_open};
 use rvisor_protocol::{
-    MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExecOutputSlice, WardenExecStart,
-    WardenExecState, WardenExecStatus, WardenExecStreamEvent, WardenExecStreamKind,
+    MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, RuntimeExecOutputSlice, RuntimeExecStart,
+    RuntimeExecState, RuntimeExecStatus, RuntimeExecStreamEvent, RuntimeExecStreamKind,
 };
 
 use super::output_ring::{OutputRing, clamp_buffer_bytes};
@@ -46,13 +46,13 @@ pub(crate) struct StartedExec {
 
 struct StreamSubscriber {
     exec_id: u64,
-    tx: mpsc::SyncSender<WardenExecStreamEvent>,
+    tx: mpsc::SyncSender<RuntimeExecStreamEvent>,
     stdout_lagged_until: Option<u64>,
     stderr_lagged_until: Option<u64>,
 }
 
 impl StreamSubscriber {
-    fn new(exec_id: u64, tx: mpsc::SyncSender<WardenExecStreamEvent>) -> Self {
+    fn new(exec_id: u64, tx: mpsc::SyncSender<RuntimeExecStreamEvent>) -> Self {
         Self {
             exec_id,
             tx,
@@ -61,17 +61,17 @@ impl StreamSubscriber {
         }
     }
 
-    fn lag_slot(&mut self, stream: WardenExecStreamKind) -> &mut Option<u64> {
+    fn lag_slot(&mut self, stream: RuntimeExecStreamKind) -> &mut Option<u64> {
         match stream {
-            WardenExecStreamKind::Stdout => &mut self.stdout_lagged_until,
-            WardenExecStreamKind::Stderr => &mut self.stderr_lagged_until,
+            RuntimeExecStreamKind::Stdout => &mut self.stdout_lagged_until,
+            RuntimeExecStreamKind::Stderr => &mut self.stderr_lagged_until,
         }
     }
 
-    fn deliver_chunk(&mut self, stream: WardenExecStreamKind, offset: u64, data: &[u8]) -> bool {
+    fn deliver_chunk(&mut self, stream: RuntimeExecStreamKind, offset: u64, data: &[u8]) -> bool {
         let end_offset = offset.saturating_add(data.len() as u64);
         if let Some(dropped_until) = *self.lag_slot(stream) {
-            match self.tx.try_send(WardenExecStreamEvent::Truncated {
+            match self.tx.try_send(RuntimeExecStreamEvent::Truncated {
                 exec_id: self.exec_id,
                 stream,
                 dropped_until,
@@ -84,7 +84,7 @@ impl StreamSubscriber {
                 Err(mpsc::TrySendError::Disconnected(_)) => return false,
             }
         }
-        match self.tx.try_send(WardenExecStreamEvent::Chunk {
+        match self.tx.try_send(RuntimeExecStreamEvent::Chunk {
             exec_id: self.exec_id,
             stream,
             offset,
@@ -99,22 +99,22 @@ impl StreamSubscriber {
         }
     }
 
-    fn deliver_terminal(mut self, state: WardenExecState) {
+    fn deliver_terminal(mut self, state: RuntimeExecState) {
         if let Some(dropped_until) = self.stdout_lagged_until.take() {
-            let _ = self.tx.try_send(WardenExecStreamEvent::Truncated {
+            let _ = self.tx.try_send(RuntimeExecStreamEvent::Truncated {
                 exec_id: self.exec_id,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 dropped_until,
             });
         }
         if let Some(dropped_until) = self.stderr_lagged_until.take() {
-            let _ = self.tx.try_send(WardenExecStreamEvent::Truncated {
+            let _ = self.tx.try_send(RuntimeExecStreamEvent::Truncated {
                 exec_id: self.exec_id,
-                stream: WardenExecStreamKind::Stderr,
+                stream: RuntimeExecStreamKind::Stderr,
                 dropped_until,
             });
         }
-        let _ = self.tx.try_send(WardenExecStreamEvent::Done {
+        let _ = self.tx.try_send(RuntimeExecStreamEvent::Done {
             exec_id: self.exec_id,
             state,
         });
@@ -123,7 +123,7 @@ impl StreamSubscriber {
 
 struct SessionState {
     exec_id: u64,
-    state: WardenExecState,
+    state: RuntimeExecState,
     pgid: Option<Pid>,
     stdout: OutputRing,
     stderr: OutputRing,
@@ -135,7 +135,7 @@ impl SessionState {
     fn new(exec_id: u64, pid: u32, pgid: Pid, ring_capacity: usize) -> Self {
         Self {
             exec_id,
-            state: WardenExecState::Running { pid },
+            state: RuntimeExecState::Running { pid },
             pgid: Some(pgid),
             stdout: OutputRing::new(ring_capacity),
             stderr: OutputRing::new(ring_capacity),
@@ -144,8 +144,8 @@ impl SessionState {
         }
     }
 
-    fn status(&self) -> WardenExecStatus {
-        WardenExecStatus {
+    fn status(&self) -> RuntimeExecStatus {
+        RuntimeExecStatus {
             exec_id: self.exec_id,
             state: self.state.clone(),
             stdout_bytes: self.stdout.total_written(),
@@ -155,21 +155,21 @@ impl SessionState {
         }
     }
 
-    fn push_chunk(&mut self, stream: WardenExecStreamKind, data: &[u8]) {
+    fn push_chunk(&mut self, stream: RuntimeExecStreamKind, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         for piece in data.chunks(MAX_EXEC_STREAM_CHUNK_BYTES) {
             let offset = match stream {
-                WardenExecStreamKind::Stdout => self.stdout.push(piece),
-                WardenExecStreamKind::Stderr => self.stderr.push(piece),
+                RuntimeExecStreamKind::Stdout => self.stdout.push(piece),
+                RuntimeExecStreamKind::Stderr => self.stderr.push(piece),
             };
             self.subscribers
                 .retain_mut(|sub| sub.deliver_chunk(stream, offset, piece));
         }
     }
 
-    fn finish(&mut self, state: WardenExecState) {
+    fn finish(&mut self, state: RuntimeExecState) {
         if self.done {
             return;
         }
@@ -197,17 +197,17 @@ impl ExecSession {
         }
     }
 
-    fn push_chunk(&self, stream: WardenExecStreamKind, data: &[u8]) {
+    fn push_chunk(&self, stream: RuntimeExecStreamKind, data: &[u8]) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.push_chunk(stream, data);
     }
 
-    fn finish(&self, state: WardenExecState) {
+    fn finish(&self, state: RuntimeExecState) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.finish(state);
     }
 
-    fn status(&self) -> WardenExecStatus {
+    fn status(&self) -> RuntimeExecStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.status()
     }
@@ -217,11 +217,11 @@ impl ExecSession {
         stdout_offset: u64,
         stderr_offset: u64,
         max_bytes: usize,
-    ) -> WardenExecOutputSlice {
+    ) -> RuntimeExecOutputSlice {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (stdout_off, stdout, stdout_next) = guard.stdout.read_from(stdout_offset, max_bytes);
         let (stderr_off, stderr, stderr_next) = guard.stderr.read_from(stderr_offset, max_bytes);
-        WardenExecOutputSlice {
+        RuntimeExecOutputSlice {
             exec_id: self.exec_id,
             stdout,
             stdout_offset: stdout_off,
@@ -282,18 +282,18 @@ impl ExecSession {
         let mut replay = VecDeque::new();
         for (stream, ring, from_off) in [
             (
-                WardenExecStreamKind::Stdout,
+                RuntimeExecStreamKind::Stdout,
                 &guard.stdout,
                 from_stdout_offset,
             ),
             (
-                WardenExecStreamKind::Stderr,
+                RuntimeExecStreamKind::Stderr,
                 &guard.stderr,
                 from_stderr_offset,
             ),
         ] {
             if from_off < ring.base_offset() {
-                replay.push_back(WardenExecStreamEvent::Truncated {
+                replay.push_back(RuntimeExecStreamEvent::Truncated {
                     exec_id: self.exec_id,
                     stream,
                     dropped_until: ring.base_offset(),
@@ -306,7 +306,7 @@ impl ExecSession {
                 if data.is_empty() {
                     break;
                 }
-                replay.push_back(WardenExecStreamEvent::Chunk {
+                replay.push_back(RuntimeExecStreamEvent::Chunk {
                     exec_id: self.exec_id,
                     stream,
                     offset: actual_start,
@@ -316,7 +316,7 @@ impl ExecSession {
             }
         }
         if guard.done {
-            replay.push_back(WardenExecStreamEvent::Done {
+            replay.push_back(RuntimeExecStreamEvent::Done {
                 exec_id: self.exec_id,
                 state: guard.state.clone(),
             });
@@ -346,11 +346,11 @@ impl ExecSession {
     }
 }
 
-/// Receiver for replayed and live [`WardenExecStreamEvent`]s from a managed exec session.
+/// Receiver for replayed and live [`RuntimeExecStreamEvent`]s from a managed exec session.
 pub(crate) struct ExecStreamReceiver {
     exec_id: u64,
-    replay: VecDeque<WardenExecStreamEvent>,
-    live: Option<mpsc::Receiver<WardenExecStreamEvent>>,
+    replay: VecDeque<RuntimeExecStreamEvent>,
+    live: Option<mpsc::Receiver<RuntimeExecStreamEvent>>,
     session: Option<Arc<ExecSession>>,
     last_stdout_end: u64,
     last_stderr_end: u64,
@@ -358,9 +358,9 @@ pub(crate) struct ExecStreamReceiver {
 }
 
 impl ExecStreamReceiver {
-    fn record_progress(&mut self, ev: &WardenExecStreamEvent) {
+    fn record_progress(&mut self, ev: &RuntimeExecStreamEvent) {
         match ev {
-            WardenExecStreamEvent::Chunk {
+            RuntimeExecStreamEvent::Chunk {
                 stream,
                 offset,
                 data,
@@ -368,31 +368,34 @@ impl ExecStreamReceiver {
             } => {
                 let end = offset.saturating_add(data.len() as u64);
                 match stream {
-                    WardenExecStreamKind::Stdout => {
+                    RuntimeExecStreamKind::Stdout => {
                         self.last_stdout_end = self.last_stdout_end.max(end);
                     }
-                    WardenExecStreamKind::Stderr => {
+                    RuntimeExecStreamKind::Stderr => {
                         self.last_stderr_end = self.last_stderr_end.max(end);
                     }
                 }
             }
-            WardenExecStreamEvent::Truncated {
+            RuntimeExecStreamEvent::Truncated {
                 stream,
                 dropped_until,
                 ..
             } => match stream {
-                WardenExecStreamKind::Stdout => {
+                RuntimeExecStreamKind::Stdout => {
                     self.last_stdout_end = self.last_stdout_end.max(*dropped_until);
                 }
-                WardenExecStreamKind::Stderr => {
+                RuntimeExecStreamKind::Stderr => {
                     self.last_stderr_end = self.last_stderr_end.max(*dropped_until);
                 }
             },
-            WardenExecStreamEvent::Done { .. } => {}
+            RuntimeExecStreamEvent::Done { .. } => {}
         }
     }
 
-    fn finalize_with_terminal(&mut self, terminal: WardenExecStreamEvent) -> WardenExecStreamEvent {
+    fn finalize_with_terminal(
+        &mut self,
+        terminal: RuntimeExecStreamEvent,
+    ) -> RuntimeExecStreamEvent {
         self.live = None;
         if let Some(session) = self.session.take() {
             let guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,17 +405,17 @@ impl ExecStreamReceiver {
             let mut pending = VecDeque::new();
             if self.last_stdout_end < stdout_total {
                 self.last_stdout_end = stdout_total;
-                pending.push_back(WardenExecStreamEvent::Truncated {
+                pending.push_back(RuntimeExecStreamEvent::Truncated {
                     exec_id: self.exec_id,
-                    stream: WardenExecStreamKind::Stdout,
+                    stream: RuntimeExecStreamKind::Stdout,
                     dropped_until: stdout_total,
                 });
             }
             if self.last_stderr_end < stderr_total {
                 self.last_stderr_end = stderr_total;
-                pending.push_back(WardenExecStreamEvent::Truncated {
+                pending.push_back(RuntimeExecStreamEvent::Truncated {
                     exec_id: self.exec_id,
-                    stream: WardenExecStreamKind::Stderr,
+                    stream: RuntimeExecStreamKind::Stderr,
                     dropped_until: stderr_total,
                 });
             }
@@ -428,15 +431,15 @@ impl ExecStreamReceiver {
         terminal
     }
 
-    fn on_event(&mut self, ev: WardenExecStreamEvent) -> WardenExecStreamEvent {
-        if matches!(ev, WardenExecStreamEvent::Done { .. }) {
+    fn on_event(&mut self, ev: RuntimeExecStreamEvent) -> RuntimeExecStreamEvent {
+        if matches!(ev, RuntimeExecStreamEvent::Done { .. }) {
             return self.finalize_with_terminal(ev);
         }
         self.record_progress(&ev);
         ev
     }
 
-    fn fallback_terminal(&mut self) -> Option<WardenExecStreamEvent> {
+    fn fallback_terminal(&mut self) -> Option<RuntimeExecStreamEvent> {
         self.live = None;
         if self.terminal_seen {
             return None;
@@ -449,14 +452,14 @@ impl ExecStreamReceiver {
             }
             guard.state.clone()
         };
-        Some(self.finalize_with_terminal(WardenExecStreamEvent::Done {
+        Some(self.finalize_with_terminal(RuntimeExecStreamEvent::Done {
             exec_id: self.exec_id,
             state,
         }))
     }
 
     /// Block until the next stream event arrives, returning `None` after `Done`.
-    pub(crate) fn recv(&mut self) -> Option<WardenExecStreamEvent> {
+    pub(crate) fn recv(&mut self) -> Option<RuntimeExecStreamEvent> {
         if let Some(ev) = self.replay.pop_front() {
             return Some(self.on_event(ev));
         }
@@ -521,7 +524,7 @@ impl ManagerInner {
     }
 }
 
-/// Manages guest child processes spawned via `WardenControlMessage::ExecStart`.
+/// Manages guest child processes spawned via `RuntimeControlMessage::ExecStart`.
 pub(crate) struct ManagedExecManager {
     inner: Arc<ManagerInner>,
 }
@@ -542,7 +545,7 @@ impl ManagedExecManager {
     /// Start a managed guest exec session and return its assigned ID, PID, and optional live stream.
     pub(crate) fn start(
         &self,
-        req: WardenExecStart,
+        req: RuntimeExecStart,
         config: &AgentConfig,
     ) -> Result<StartedExec, (i32, String)> {
         if let Err(err) = req.validate() {
@@ -678,7 +681,7 @@ impl ManagedExecManager {
     }
 
     /// Return the current status snapshot of `exec_id`.
-    pub(crate) fn poll(&self, exec_id: u64) -> Result<WardenExecStatus, (i32, String)> {
+    pub(crate) fn poll(&self, exec_id: u64) -> Result<RuntimeExecStatus, (i32, String)> {
         Ok(self.inner.session(exec_id)?.status())
     }
 
@@ -689,7 +692,7 @@ impl ManagedExecManager {
         stdout_offset: u64,
         stderr_offset: u64,
         max_bytes: u32,
-    ) -> Result<WardenExecOutputSlice, (i32, String)> {
+    ) -> Result<RuntimeExecOutputSlice, (i32, String)> {
         let limit = if max_bytes == 0 {
             MAX_EXEC_OUTPUT_BYTES
         } else {
@@ -831,7 +834,7 @@ struct CompletionGuard {
 }
 
 impl CompletionGuard {
-    fn complete(mut self, state: WardenExecState) {
+    fn complete(mut self, state: RuntimeExecState) {
         self.completed = true;
         self.inner.mark_completed(self.exec_id);
         self.session.finish(state);
@@ -953,7 +956,7 @@ fn run_managed_exec(
         if ready.stdout
             && let Some(pipe) = stdout_pipe.as_mut()
         {
-            match read_pipe_once(pipe, WardenExecStreamKind::Stdout, &session, &mut tmp) {
+            match read_pipe_once(pipe, RuntimeExecStreamKind::Stdout, &session, &mut tmp) {
                 Ok(ReadStep::More) => {}
                 Ok(ReadStep::Eof) => stdout_pipe = None,
                 Err(e) => break Err(ManagedExecFail::Io(e)),
@@ -962,7 +965,7 @@ fn run_managed_exec(
         if ready.stderr
             && let Some(pipe) = stderr_pipe.as_mut()
         {
-            match read_pipe_once(pipe, WardenExecStreamKind::Stderr, &session, &mut tmp) {
+            match read_pipe_once(pipe, RuntimeExecStreamKind::Stderr, &session, &mut tmp) {
                 Ok(ReadStep::More) => {}
                 Ok(ReadStep::Eof) => stderr_pipe = None,
                 Err(e) => break Err(ManagedExecFail::Io(e)),
@@ -1072,7 +1075,7 @@ fn poll_fds(
 
 fn read_pipe_once<R: Read>(
     pipe: &mut R,
-    stream: WardenExecStreamKind,
+    stream: RuntimeExecStreamKind,
     session: &ExecSession,
     tmp: &mut [u8],
 ) -> io::Result<ReadStep> {
@@ -1087,30 +1090,30 @@ fn read_pipe_once<R: Read>(
     }
 }
 
-fn exit_status_to_state(status: ExitStatus) -> WardenExecState {
+fn exit_status_to_state(status: ExitStatus) -> RuntimeExecState {
     match (status.code(), status.signal()) {
-        (Some(code), _) => WardenExecState::Exited {
+        (Some(code), _) => RuntimeExecState::Exited {
             exit_code: code,
             signal: None,
         },
         (None, Some(sig)) => {
             let valid_sig = (1..=64).contains(&sig).then_some(sig);
-            WardenExecState::Exited {
+            RuntimeExecState::Exited {
                 exit_code: 128 + sig,
                 signal: valid_sig,
             }
         }
-        (None, None) => WardenExecState::Exited {
+        (None, None) => RuntimeExecState::Exited {
             exit_code: -1,
             signal: None,
         },
     }
 }
 
-fn failed_state(code: i32, message: impl Into<String>) -> WardenExecState {
+fn failed_state(code: i32, message: impl Into<String>) -> RuntimeExecState {
     let mut message = message.into();
     message.truncate(message.floor_char_boundary(MAX_ERROR_MESSAGE_BYTES));
-    WardenExecState::Failed { code, message }
+    RuntimeExecState::Failed { code, message }
 }
 
 fn io_errno(err: &io::Error) -> i32 {

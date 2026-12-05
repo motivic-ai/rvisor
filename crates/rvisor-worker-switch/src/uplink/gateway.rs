@@ -27,7 +27,7 @@ use rvisor_kernel_net::tcp::TcpSocketId;
 use rvisor_kernel_net::wire::nic::{
     NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::admission::{Admission, Holdings, admits};
 use super::tcp::{Phase, TcpFlow, stack_config};
@@ -64,7 +64,7 @@ pub(super) struct Sandbox {
     pub(super) waits: HashMap<WaitToken, FlowKey>,
     pub(super) udp: HashMap<SocketAddrV4, UdpFlow>,
     /// Set from every frame the switch hands over for this sandbox.
-    pub(super) tenant: TenantId,
+    pub(super) tenant: ProjectId,
     pub(super) touched: bool,
     /// This sandbox's flows waiting for a turn; the sandbox is on the gateway's `ready` while
     /// `scheduled`.

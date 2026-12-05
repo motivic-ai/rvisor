@@ -9,7 +9,7 @@ use rvisor_protocol::{
     Attempt, BlobId, ExitReason, ExitRecord, JobId, JobLimits, JobRuntime, PROTOCOL_VERSION,
     PlacementEpoch, RECORD_VERSION, SpawnItem, SpawnSource,
 };
-use rvisor_warden_control::WardenControlMessage;
+use rvisor_warden_control::RuntimeControlMessage;
 
 use crate::PrestartedWarden;
 use crate::journal::now_unix_ms;
@@ -68,7 +68,7 @@ fn make_test_launch_spec(
             memory_mib: 64,
         },
         mode: rvisor_protocol::SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         deadline_unix_ms: now_unix_ms() + 30_000,
         environment_id: 0,
@@ -92,7 +92,7 @@ fn make_test_launch_spec(
         exit_journal_path,
         blob_dir: tmp.join("blobs"),
         pager_sock: None,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         warden_bin: PathBuf::from("/nonexistent/warden"),
         inherit_warden_stdout: false,
         warden_protocol_version: PROTOCOL_VERSION,
@@ -106,7 +106,7 @@ fn make_test_launch_spec(
     (spec, cp_server)
 }
 
-fn encode_warden_msg(msg: &WardenControlMessage, corr: u64) -> Vec<u8> {
+fn encode_warden_msg(msg: &RuntimeControlMessage, corr: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     write_warden_frame_with_version(&mut bytes, PROTOCOL_VERSION, msg, corr).unwrap();
     bytes
@@ -138,7 +138,7 @@ fn try_read_followup_exited_decodes_reply_split_across_two_reads() {
         cpu_usec_total: 100,
         mem_byte_ms_total: 200,
     };
-    let frame = encode_warden_msg(&WardenControlMessage::Exited(expected), 9);
+    let frame = encode_warden_msg(&RuntimeControlMessage::Exited(expected), 9);
     let split = frame.len() / 2;
 
     let sender = thread::spawn(move || {
@@ -164,7 +164,7 @@ fn split_error_and_ready_frames_across_create_deadline_fail_at_deadline() {
         (
             101u64,
             "split-error",
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: -5,
                 message: "x".repeat(96),
             },
@@ -173,7 +173,7 @@ fn split_error_and_ready_frames_across_create_deadline_fail_at_deadline() {
         (
             102u64,
             "split-ready",
-            WardenControlMessage::Ready,
+            RuntimeControlMessage::Ready,
             Duration::from_millis(10),
         ),
     ] {
@@ -207,7 +207,7 @@ fn split_error_and_ready_frames_across_create_deadline_fail_at_deadline() {
         let outcome = try_launch_warden_until_ready(
             &shared,
             &mut spec,
-            JobRuntime::Rvisor,
+            JobRuntime::Warden,
             None,
             &[],
             &[],
@@ -255,7 +255,7 @@ fn split_ready_decoded_after_create_deadline_is_rejected_by_post_decode_check() 
     let control = Arc::new(SandboxControl::new());
     let (mut spec, _cp_server) = make_test_launch_spec(&tmp.0, 103, control, child, worker_stream);
 
-    let frame = encode_warden_msg(&WardenControlMessage::Ready, 103);
+    let frame = encode_warden_msg(&RuntimeControlMessage::Ready, 103);
     let split = frame.len() / 2;
     let start_deadline = Instant::now() + Duration::from_millis(120);
 
@@ -283,7 +283,7 @@ fn split_ready_decoded_after_create_deadline_is_rejected_by_post_decode_check() 
     let outcome = try_launch_warden_until_ready(
         &shared,
         &mut spec,
-        JobRuntime::Rvisor,
+        JobRuntime::Warden,
         None,
         &[],
         &[],
@@ -316,7 +316,7 @@ fn terminate_before_ready_with_split_frame_across_grace_fails_at_grace() {
         (
             104u64,
             "term-split-error",
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: -5,
                 message: "y".repeat(96),
             },
@@ -325,7 +325,7 @@ fn terminate_before_ready_with_split_frame_across_grace_fails_at_grace() {
         (
             105u64,
             "term-split-ready",
-            WardenControlMessage::Ready,
+            RuntimeControlMessage::Ready,
             Duration::from_millis(25),
         ),
     ] {
@@ -358,7 +358,7 @@ fn terminate_before_ready_with_split_frame_across_grace_fails_at_grace() {
         let outcome = try_launch_warden_until_ready(
             &shared,
             &mut spec,
-            JobRuntime::Rvisor,
+            JobRuntime::Warden,
             None,
             &[],
             &[],
@@ -420,7 +420,7 @@ fn running_job_split_frame_across_terminate_grace_is_killed_promptly() {
     );
 
     let frame = encode_warden_msg(
-        &WardenControlMessage::Error {
+        &RuntimeControlMessage::Error {
             code: -1,
             message: "z".repeat(120),
         },
@@ -658,7 +658,7 @@ fn guest_ready_recorded_when_wait_for_guest_ready_is_false() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Ready,
+            &RuntimeControlMessage::Ready,
             1,
         )
         .unwrap();
@@ -666,14 +666,14 @@ fn guest_ready_recorded_when_wait_for_guest_ready_is_false() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::GuestReady,
+            &RuntimeControlMessage::GuestReady,
             2,
         )
         .unwrap();
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Exited(expected_exit),
+            &RuntimeControlMessage::Exited(expected_exit),
             3,
         )
         .unwrap();
@@ -682,7 +682,7 @@ fn guest_ready_recorded_when_wait_for_guest_ready_is_false() {
     let outcome = try_launch_warden_until_ready(
         &shared,
         &mut spec,
-        JobRuntime::Rvisor,
+        JobRuntime::Warden,
         None,
         &[],
         &[],
@@ -754,7 +754,7 @@ fn wait_for_guest_ready_holds_ready_until_guest_ready_arrives() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Ready,
+            &RuntimeControlMessage::Ready,
             1,
         )
         .unwrap();
@@ -763,7 +763,7 @@ fn wait_for_guest_ready_holds_ready_until_guest_ready_arrives() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::GuestReady,
+            &RuntimeControlMessage::GuestReady,
             2,
         )
         .unwrap();
@@ -774,7 +774,7 @@ fn wait_for_guest_ready_holds_ready_until_guest_ready_arrives() {
         try_launch_warden_until_ready(
             &shared_bg,
             &mut spec,
-            JobRuntime::Rvisor,
+            JobRuntime::Warden,
             None,
             &[],
             &[],
@@ -847,14 +847,14 @@ fn wait_for_guest_ready_handles_guest_ready_before_ready() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::GuestReady,
+            &RuntimeControlMessage::GuestReady,
             1,
         )
         .unwrap();
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Ready,
+            &RuntimeControlMessage::Ready,
             2,
         )
         .unwrap();
@@ -863,7 +863,7 @@ fn wait_for_guest_ready_handles_guest_ready_before_ready() {
     let outcome = try_launch_warden_until_ready(
         &shared,
         &mut spec,
-        JobRuntime::Rvisor,
+        JobRuntime::Warden,
         None,
         &[],
         &[],
@@ -930,14 +930,14 @@ fn wait_for_guest_ready_fails_cleanly_if_exited_before_guest_ready() {
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Ready,
+            &RuntimeControlMessage::Ready,
             1,
         )
         .unwrap();
         write_warden_frame_with_version(
             &mut peer_stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Exited(expected_exit),
+            &RuntimeControlMessage::Exited(expected_exit),
             2,
         )
         .unwrap();
@@ -946,7 +946,7 @@ fn wait_for_guest_ready_fails_cleanly_if_exited_before_guest_ready() {
     let outcome = try_launch_warden_until_ready(
         &shared,
         &mut spec,
-        JobRuntime::Rvisor,
+        JobRuntime::Warden,
         None,
         &[],
         &[],

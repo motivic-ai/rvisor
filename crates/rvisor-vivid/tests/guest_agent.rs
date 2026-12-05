@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::MemoryStore;
 use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
 use rvisor_protocol::vivid_agent::{Client, ClientError};
-use rvisor_protocol::{LifecycleEvent, WardenExec, WardenExecResult};
+use rvisor_protocol::{LifecycleEvent, RuntimeExec, RuntimeExecResult};
 #[cfg(target_arch = "aarch64")]
 use rvisor_vivid::arm64::{
     Arm64Machine as Machine, ConsoleConfig, ExtraDevices, MachineConfig, MachineExit,
@@ -46,8 +46,8 @@ fn temp_dir() -> TempDir {
         .expect("create temp dir")
 }
 
-fn command(argv: &[&str]) -> WardenExec {
-    WardenExec {
+fn command(argv: &[&str]) -> RuntimeExec {
+    RuntimeExec {
         argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
         env: Vec::new(),
         workdir: None,
@@ -55,8 +55,8 @@ fn command(argv: &[&str]) -> WardenExec {
     }
 }
 
-fn exited(code: i32, stdout: &[u8], stderr: &[u8]) -> WardenExecResult {
-    WardenExecResult::Exited {
+fn exited(code: i32, stdout: &[u8], stderr: &[u8]) -> RuntimeExecResult {
+    RuntimeExecResult::Exited {
         exit_code: code,
         stdout: stdout.to_vec(),
         stderr: stderr.to_vec(),
@@ -229,7 +229,7 @@ fn guest_agent_serves_on_the_second_console() {
     client.release(1).unwrap();
     let guest_time = |client: &mut Client<_, _>| {
         let result = client.exec(command(&["/bin/date", "+%s"])).unwrap();
-        let WardenExecResult::Exited {
+        let RuntimeExecResult::Exited {
             exit_code: 0,
             stdout,
             stderr,
@@ -297,7 +297,7 @@ fn pid_one_mounts_its_root_and_reaps_orphans() {
     let spawn =
         r#"(while [ ! -e /run/release ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & echo $!"#;
     let result = client.exec(command(&["/bin/sh", "-c", spawn])).unwrap();
-    let WardenExecResult::Exited {
+    let RuntimeExecResult::Exited {
         exit_code: 0,
         stdout,
         stderr,

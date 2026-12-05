@@ -1,6 +1,6 @@
 use super::*;
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
-use rvisor_warden_control::WardenControlMessage;
+use rvisor_warden_control::RuntimeControlMessage;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -288,9 +288,9 @@ fn vivid_image_monitor_peer() {
         .unwrap();
     assert!(matches!(
         start,
-        crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(_))
+        crate::wire::FrameRead::Frame(_, RuntimeControlMessage::StartColdBoot(_))
     ));
-    crate::wire::write_warden_frame(&mut stream, &WardenControlMessage::Ready, 1).unwrap();
+    crate::wire::write_warden_frame(&mut stream, &RuntimeControlMessage::Ready, 1).unwrap();
     let exit = dir.join("exit");
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
@@ -302,25 +302,25 @@ fn vivid_image_monitor_peer() {
         // agent would, with the command line for output.
         if let Ok((mut conn, _)) = listener.accept() {
             use crate::wire::{FrameRead, write_warden_frame_with_version as write};
-            use rvisor_protocol::{PROTOCOL_VERSION, WardenExecResult};
+            use rvisor_protocol::{PROTOCOL_VERSION, RuntimeExecResult};
             conn.set_nonblocking(false).unwrap();
             conn.set_read_timeout(Some(WAIT)).unwrap();
             let mut reader = crate::wire::WardenFrameReader::new();
             let hello = reader.read_next(&mut conn).unwrap();
             assert!(matches!(
                 hello,
-                FrameRead::Frame(_, WardenControlMessage::Hello { .. })
+                FrameRead::Frame(_, RuntimeControlMessage::Hello { .. })
             ));
-            let ack = WardenControlMessage::HelloAck {
+            let ack = RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             };
             write(&mut conn, PROTOCOL_VERSION, &ack, 1).unwrap();
-            let FrameRead::Frame(_, WardenControlMessage::Exec(exec)) =
+            let FrameRead::Frame(_, RuntimeControlMessage::Exec(exec)) =
                 reader.read_next(&mut conn).unwrap()
             else {
                 panic!("not an exec")
             };
-            let result = WardenControlMessage::ExecResult(WardenExecResult::Exited {
+            let result = RuntimeControlMessage::ExecResult(RuntimeExecResult::Exited {
                 exit_code: 7,
                 stdout: exec.argv.join(" ").into_bytes(),
                 stderr: Vec::new(),
@@ -381,7 +381,7 @@ fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
     };
     fs::write(
         ad.join("exit.tmp"),
-        WardenControlMessage::Exited(rec).encode_frame(2).unwrap(),
+        RuntimeControlMessage::Exited(rec).encode_frame(2).unwrap(),
     )
     .unwrap();
     fs::rename(ad.join("exit.tmp"), ad.join("exit")).unwrap();

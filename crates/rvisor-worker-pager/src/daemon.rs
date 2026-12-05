@@ -23,7 +23,7 @@ use rvisor_blob::{
 use rvisor_common::base64;
 use rvisor_common::fs::{atomic_write_file, write_addr_file as write_socket_addr_file};
 use rvisor_common::json;
-use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, ProjectId};
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy,
 };
@@ -2201,7 +2201,7 @@ impl PagerAdminClient {
     pub fn register_sandbox(
         &mut self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         placement_epoch: PlacementEpoch,
         volume_allowlist: &[u64],
     ) -> Result<(), PagerError> {
@@ -2306,7 +2306,7 @@ impl PagerAdminClient {
 
 fn register_line(
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     placement_epoch: PlacementEpoch,
     volume_allowlist: &[u64],
 ) -> String {

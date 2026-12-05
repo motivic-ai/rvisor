@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::crypto::{SHA256_LEN, hmac_sha256, verify_hmac_sha256};
 
@@ -18,7 +18,7 @@ pub const STATE_TOKEN_VERSION: u16 = 3;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportedSandboxState {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub network_id: u64,
     pub policy_digest: [u8; SHA256_LEN],
     pub learned_allowances: Vec<LearnedAllowance>,

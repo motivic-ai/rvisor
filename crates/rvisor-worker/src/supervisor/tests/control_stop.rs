@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use rvisor_protocol::{
     Attempt, BlobId, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION,
-    WardenMaintenanceKind, WardenMaintenanceNotice,
+    RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
 };
-use rvisor_warden_control::WardenControlMessage;
+use rvisor_warden_control::RuntimeControlMessage;
 
 use crate::supervisor::{MaintenanceDelivery, SandboxControl, TerminateDelivery};
 use crate::wire::{FrameRead, WardenFrameReader};
@@ -235,9 +235,9 @@ fn moved_exit_without_committed_stop_carries_no_manifest() {
 fn notify_maintenance_delivers_frame_tracks_acks_and_handles_closed_control() {
     let (worker_end, mut warden_end) = UnixStream::pair().expect("unix stream pair");
     let control = SandboxControl::with_stream(worker_end);
-    let notice = WardenMaintenanceNotice {
+    let notice = RuntimeMaintenanceNotice {
         id: "quota-1-1".into(),
-        kind: WardenMaintenanceKind::Terminate,
+        kind: RuntimeMaintenanceKind::Terminate,
         grace_ms: 5_000,
         reason: Some("quota_exhausted".into()),
     };
@@ -253,7 +253,7 @@ fn notify_maintenance_delivers_frame_tracks_acks_and_handles_closed_control() {
         .read_once(&mut warden_end)
         .expect("read warden frame")
     {
-        FrameRead::Frame(_, WardenControlMessage::NotifyMaintenance(got)) => {
+        FrameRead::Frame(_, RuntimeControlMessage::NotifyMaintenance(got)) => {
             assert_eq!(got, notice);
         }
         other => panic!("expected NotifyMaintenance frame, got {other:?}"),
@@ -265,9 +265,9 @@ fn notify_maintenance_delivers_frame_tracks_acks_and_handles_closed_control() {
     assert_eq!(control.maintenance_acks(), 2);
 
     // Invalid token fails validation without touching the socket.
-    let bad = WardenMaintenanceNotice {
+    let bad = RuntimeMaintenanceNotice {
         id: "bad id".into(),
-        kind: WardenMaintenanceKind::Terminate,
+        kind: RuntimeMaintenanceKind::Terminate,
         grace_ms: 1_000,
         reason: None,
     };

@@ -17,8 +17,8 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ConsoleAttachRequest, ConsoleReadRequest,
     ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits,
     JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    WardenControlMessage, WorkerMessage,
+    RECORD_VERSION, ReadyOutcome, RuntimeControlMessage, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
 
 pub(crate) const LEADER: LeaderTerm = LeaderTerm(3);
@@ -149,13 +149,13 @@ fn guest(mode: &str, bulk: usize, done: mpsc::Sender<i32>) {
 fn read_warden_msg(
     s: &mut UnixStream,
     buf: &mut Vec<u8>,
-) -> Result<(FrameHeader, WardenControlMessage), bool> {
+) -> Result<(FrameHeader, RuntimeControlMessage), bool> {
     loop {
         if buf.len() >= FrameHeader::WIRE_LEN {
             let hdr = FrameHeader::decode(&buf[..FrameHeader::WIRE_LEN]).unwrap();
             let total = FrameHeader::WIRE_LEN + hdr.payload_len as usize;
             if buf.len() >= total {
-                let (hdr, msg) = WardenControlMessage::decode_frame(&buf[..total]).unwrap();
+                let (hdr, msg) = RuntimeControlMessage::decode_frame(&buf[..total]).unwrap();
                 buf.drain(..total);
                 return Ok((hdr, msg));
             }
@@ -197,12 +197,12 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
     let start = loop {
         assert!(Instant::now() < deadline, "no StartColdBoot");
         match read_warden_msg(&mut conn, &mut buf) {
-            Ok((_, WardenControlMessage::StartColdBoot(s))) => break s,
+            Ok((_, RuntimeControlMessage::StartColdBoot(s))) => break s,
             Ok(_) | Err(false) => {}
             Err(true) => return,
         }
     };
-    let _ = conn.write_all(&WardenControlMessage::Ready.encode_frame(1).unwrap());
+    let _ = conn.write_all(&RuntimeControlMessage::Ready.encode_frame(1).unwrap());
     let (tx, rx) = mpsc::channel();
     let mode_owned = mode.to_owned();
     thread::spawn(move || guest(&mode_owned, bulk, tx));
@@ -226,7 +226,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
         let tmp = journal.with_extension("tmp");
         fs::write(&tmp, rec.encode().unwrap()).unwrap();
         fs::rename(&tmp, journal).unwrap();
-        let _ = conn.write_all(&WardenControlMessage::Exited(rec).encode_frame(2).unwrap());
+        let _ = conn.write_all(&RuntimeControlMessage::Exited(rec).encode_frame(2).unwrap());
     };
     while Instant::now() < deadline {
         if let Ok(code) = rx.try_recv() {
@@ -236,7 +236,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
         match read_warden_msg(&mut conn, &mut buf) {
             Ok((
                 hdr,
-                WardenControlMessage::Hello {
+                RuntimeControlMessage::Hello {
                     max_protocol_version,
                     ..
                 },
@@ -246,7 +246,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                     "resize_v2" => max_protocol_version.min(2),
                     _ => continue,
                 };
-                let ack = WardenControlMessage::HelloAck {
+                let ack = RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: negotiated,
                 };
                 let _ = conn.write_all(
@@ -254,7 +254,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                         .unwrap(),
                 );
             }
-            Ok((hdr, WardenControlMessage::ConsoleResize { rows, cols })) => {
+            Ok((hdr, RuntimeControlMessage::ConsoleResize { rows, cols })) => {
                 assert!(
                     mode != "resize_v2",
                     "v2-negotiated warden must never receive ConsoleResize"
@@ -267,12 +267,12 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                     .unwrap();
                 writeln!(f, "{rows}x{cols}").unwrap();
             }
-            Ok((_, WardenControlMessage::Terminate(_))) => {
+            Ok((_, RuntimeControlMessage::Terminate(_))) => {
                 exit(&mut conn, ExitReason::Killed, -9);
                 return;
             }
-            Ok((_, WardenControlMessage::QueryStatus)) => {
-                let msg = WardenControlMessage::Status(rvisor_protocol::WardenStatus::Running);
+            Ok((_, RuntimeControlMessage::QueryStatus)) => {
+                let msg = RuntimeControlMessage::Status(rvisor_protocol::RuntimeStatus::Running);
                 let _ = conn.write_all(&msg.encode_frame(3).unwrap());
             }
             Ok((hdr, _)) => {
@@ -457,7 +457,7 @@ impl Worker {
                 ),
             },
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,

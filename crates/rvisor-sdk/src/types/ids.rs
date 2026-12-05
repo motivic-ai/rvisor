@@ -136,14 +136,14 @@ pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     runtime.as_str()
 }
 
-/// Parse [`JobRuntime`] from its wire string (`"rvisor"`, `"bare"`, or `"vivid"`).
+/// Parse [`JobRuntime`] from its wire string (`"warden"`, `"bare"`, or `"vivid"`).
 pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
+        "warden" => Ok(JobRuntime::Warden),
         "bare" => Ok(JobRuntime::Bare),
         "vivid" => Ok(JobRuntime::Vivid),
         other => Err(Error::InvalidInput(format!(
-            "invalid runtime `{other}`: expected `rvisor`, `bare`, or `vivid`"
+            "invalid runtime `{other}`: expected `warden`, `bare`, or `vivid`"
         ))),
     }
 }

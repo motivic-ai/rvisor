@@ -178,18 +178,18 @@ pub(super) fn parse_workflow_runtime(raw: &str) -> Result<JobRuntime, String> {
         ));
     }
     match raw.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
+        "warden" => Ok(JobRuntime::Warden),
         "bare" => Ok(JobRuntime::Bare),
         "vivid" => Err(crate::routes::VIVID_SANDBOX_ONLY.to_owned()),
         other => Err(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
+            "invalid `runtime` `{other}`: expected `warden` or `bare`"
         )),
     }
 }
 
 pub(super) const fn job_runtime_to_str(runtime: JobRuntime) -> &'static str {
     match runtime {
-        JobRuntime::Rvisor => "rvisor",
+        JobRuntime::Warden => "warden",
         JobRuntime::Bare => "bare",
         JobRuntime::Vivid => "vivid",
     }

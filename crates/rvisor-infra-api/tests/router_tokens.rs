@@ -17,7 +17,7 @@ use rvisor_infra_api::{
     build_tls13_server_cert_verify_payload,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{JobId, LeaderTerm, TenantId};
+use rvisor_protocol::{JobId, LeaderTerm, ProjectId};
 
 const ADMIN_KEY: &str = "router-token-admin-key-01";
 const TENANT_A: u64 = 10;
@@ -107,7 +107,7 @@ fn sign_body(hostname: &str, tenant_id: u64, cert_id: u64) -> String {
     )
 }
 
-fn pool(service_id: &str, tid: TenantId) -> IngressTarget {
+fn pool(service_id: &str, tid: ProjectId) -> IngressTarget {
     IngressTarget::ReplicaPool {
         service_id: service_id.into(),
         tenant_id: tid,
@@ -121,7 +121,7 @@ fn pool(service_id: &str, tid: TenantId) -> IngressTarget {
     }
 }
 
-fn verify_domain(ingress: &IngressDirectory, tid: TenantId, host: &str) {
+fn verify_domain(ingress: &IngressDirectory, tid: ProjectId, host: &str) {
     let rec = ingress.register_custom_domain(tid, host).unwrap();
     let DomainOwnership::PendingOwnership { txt_token } = rec.ownership else {
         panic!("expected pending ownership");

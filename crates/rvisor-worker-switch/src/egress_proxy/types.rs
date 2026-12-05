@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rvisor_common::hex;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 /// Required prefix for every egress secret placeholder injected into a sandbox.
 pub const PLACEHOLDER_PREFIX: &str = "rvsec_ph_";
@@ -431,7 +431,7 @@ pub struct EgressProxyStats {
 #[derive(Clone)]
 pub struct SandboxProxyHandle {
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     ca_cert_pem: String,
     ca_cert_der: Vec<u8>,
     proxy_token: String,
@@ -453,7 +453,7 @@ impl fmt::Debug for SandboxProxyHandle {
 impl SandboxProxyHandle {
     pub(crate) fn new(
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         ca_cert_pem: String,
         ca_cert_der: Vec<u8>,
         proxy_token: String,
@@ -475,7 +475,7 @@ impl SandboxProxyHandle {
     }
 
     /// Owning tenant identifier.
-    pub fn tenant_id(&self) -> TenantId {
+    pub fn tenant_id(&self) -> ProjectId {
         self.tenant_id
     }
 

@@ -1,4 +1,4 @@
-use rvisor_protocol::{PlacementEpoch, TenantId};
+use rvisor_protocol::{PlacementEpoch, ProjectId};
 
 use crate::location::LocationAnswer;
 use crate::policy::EgressPolicy;
@@ -285,7 +285,7 @@ fn panic_during_alias_release_lookup_cleans_up_checked_out_item() {
     impl AliasDirectory for PanicOnSecondAliasLookup {
         fn resolve_alias(
             &self,
-            _tenant_id: TenantId,
+            _tenant_id: ProjectId,
             _environment_id: u32,
             _network_id: u64,
             _alias: &str,
@@ -294,7 +294,7 @@ fn panic_during_alias_release_lookup_cleans_up_checked_out_item() {
         }
         fn resolve_alias_or_pending(
             &self,
-            _tenant_id: TenantId,
+            _tenant_id: ProjectId,
             _environment_id: u32,
             _network_id: u64,
             _alias: &str,

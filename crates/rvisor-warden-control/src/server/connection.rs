@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rvisor_protocol::WardenControlMessage;
+use rvisor_protocol::RuntimeControlMessage;
 
 use crate::error::{FrameError, error_codes};
 use crate::frame::read_frame_cancellable;
@@ -233,7 +233,7 @@ fn mark_spoke(client_id: u64, conn: &ClientConn, shared: &Shared) -> bool {
             return true;
         }
         entry.guest_ready_sent = true;
-        WardenControlMessage::GuestReady.encode_frame(0)
+        RuntimeControlMessage::GuestReady.encode_frame(0)
     };
     frame.is_ok_and(|frame| conn.send_guest_ready_frame(&frame).is_ok())
 }

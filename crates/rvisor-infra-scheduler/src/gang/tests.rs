@@ -143,7 +143,7 @@ fn solver_enforces_unconstrained_atomic_virtual_capacity() {
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         })
         .collect();
@@ -199,7 +199,7 @@ fn solver_respects_gpu_affinity_on_worker_table() {
             gpu_count: 4,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         },
         GangMemberReq {
@@ -210,7 +210,7 @@ fn solver_respects_gpu_affinity_on_worker_table() {
             gpu_count: 4,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         },
     ];

@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use rvisor_protocol::{PROTOCOL_VERSION, WardenStatus, WardenTerminate};
+use rvisor_protocol::{PROTOCOL_VERSION, RuntimeStatus, RuntimeTerminate};
 
 use super::*;
 
@@ -32,7 +32,7 @@ impl Read for Slow {
 #[test]
 fn frame_deadline_holds_without_a_read_timeout() {
     let mut wire = Vec::new();
-    let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 2500 });
+    let msg = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 2500 });
     write_frame(&mut wire, 7, &msg).unwrap();
     assert!(wire.len() > FrameHeader::WIRE_LEN);
     let read = |fast, interrupts, limit| {
@@ -62,11 +62,11 @@ fn frame_deadline_holds_without_a_read_timeout() {
 #[test]
 fn roundtrip_and_clean_eof() {
     let mut wire = Vec::new();
-    write_frame(&mut wire, 42, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut wire, 42, &RuntimeControlMessage::QueryStatus).unwrap();
     write_frame(
         &mut wire,
         99,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 2500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 2500 }),
     )
     .unwrap();
 
@@ -75,7 +75,7 @@ fn roundtrip_and_clean_eof() {
         .unwrap()
         .unwrap();
     assert_eq!(h1.correlation_id, 42);
-    assert_eq!(m1, WardenControlMessage::QueryStatus);
+    assert_eq!(m1, RuntimeControlMessage::QueryStatus);
 
     let (h2, m2) = read_frame(&mut cursor, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
         .unwrap()
@@ -83,7 +83,7 @@ fn roundtrip_and_clean_eof() {
     assert_eq!(h2.correlation_id, 99);
     assert_eq!(
         m2,
-        WardenControlMessage::Terminate(WardenTerminate { grace_ms: 2500 })
+        RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 2500 })
     );
 
     assert!(
@@ -195,7 +195,7 @@ fn invalid_payload_keeps_framing_intact() {
     write_frame(
         &mut wire,
         89,
-        &WardenControlMessage::Status(WardenStatus::Running),
+        &RuntimeControlMessage::Status(RuntimeStatus::Running),
     )
     .unwrap();
 
@@ -206,27 +206,27 @@ fn invalid_payload_keeps_framing_intact() {
 
     let (hdr, msg) = read_frame(&mut cursor, 1024).unwrap().unwrap();
     assert_eq!(hdr.correlation_id, 89);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 }
 
 #[test]
 fn worst_case_wave2b_fs_entries_and_exec_output_fit_default_frame_limit() {
     use rvisor_protocol::{
-        MAX_EXEC_OUTPUT_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, WardenExecOutputSlice,
-        WardenFsDirEntry, WardenFsFileKind, WardenFsResponse,
+        MAX_EXEC_OUTPUT_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, RuntimeExecOutputSlice,
+        RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsResponse,
     };
 
-    let max_entries: Vec<WardenFsDirEntry> = (0..MAX_FS_DIR_ENTRIES)
-        .map(|i| WardenFsDirEntry {
+    let max_entries: Vec<RuntimeFsDirEntry> = (0..MAX_FS_DIR_ENTRIES)
+        .map(|i| RuntimeFsDirEntry {
             name: "a".repeat(MAX_FS_NAME_BYTES),
-            kind: WardenFsFileKind::Regular,
+            kind: RuntimeFsFileKind::Regular,
             ino: i as u64 + 1,
             size: 4096,
             mode: 0o644,
             mtime_ns: 1_700_000_000,
         })
         .collect();
-    let entries_msg = WardenControlMessage::FsResponse(WardenFsResponse::Entries(max_entries));
+    let entries_msg = RuntimeControlMessage::FsResponse(RuntimeFsResponse::Entries(max_entries));
     let mut wire = Vec::new();
     write_frame(&mut wire, 101, &entries_msg).unwrap();
     let mut cursor = Cursor::new(wire);
@@ -237,7 +237,7 @@ fn worst_case_wave2b_fs_entries_and_exec_output_fit_default_frame_limit() {
     assert!(hdr.payload_len as usize <= DEFAULT_MAX_FRAME_PAYLOAD_LEN);
     assert_eq!(decoded, entries_msg);
 
-    let max_slice = WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+    let max_slice = RuntimeControlMessage::ExecOutputSlice(RuntimeExecOutputSlice {
         exec_id: 7,
         stdout: vec![b'x'; MAX_EXEC_OUTPUT_BYTES],
         stdout_offset: 0,

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
     HostProbe, JobId, JobLimits, JobRuntime, JoinResponse, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnMode, SpawnSource,
-    WardenControlMessage, WorkerMessage,
+    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RuntimeControlMessage, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
 use rvisor_warden_gpu::inventory::parse_gpu_uuid;
 use rvisor_warden_gpu::scrub::GpuSlotKey;
@@ -394,7 +394,7 @@ pub(crate) fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> Spaw
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 1500,
             memory_mib: 128,
@@ -443,19 +443,19 @@ pub(crate) fn wait_for_exit_report(stream: &mut TcpStream, job_id: JobId) -> Exi
     panic!("timed out waiting for ExitReport for {job_id:?}");
 }
 
-fn send_warden_msg(stream: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+fn send_warden_msg(stream: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
     let frame = msg.encode_frame(corr).expect("encode warden msg");
     stream.write_all(&frame).expect("write warden frame");
     stream.flush().expect("flush warden");
 }
 
-fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, WardenControlMessage)> {
+fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf)?;
     let hdr = FrameHeader::decode(&hdr_buf).map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload)?;
-    let msg = WardenControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
+    let msg = RuntimeControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     Ok((hdr, msg))
 }
@@ -477,7 +477,7 @@ pub(crate) fn wait_until<F: Fn() -> bool>(timeout: Duration, f: F) -> bool {
 /// Controlled by env vars:
 /// - `RVISOR_GPU11_WARDEN_SOCKET`: control socket path
 /// - `RVISOR_GPU11_ATTEMPT_FILE`: path to a counter file; attempt 1 fails
-///   before `Ready` with `WardenControlMessage::Error`, attempt 2+ sends
+///   before `Ready` with `RuntimeControlMessage::Error`, attempt 2+ sends
 ///   `Ready` and then `Exited(Exited, 0)`.
 #[test]
 fn gpu_step11_fake_warden_helper() {
@@ -496,8 +496,8 @@ fn gpu_step11_fake_warden_helper() {
     };
 
     let (job_id, worker_id, attempt, epoch) = match first {
-        WardenControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
-        WardenControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
         _ => return,
     };
 
@@ -518,7 +518,7 @@ fn gpu_step11_fake_warden_helper() {
     if attempt_num == 1 {
         send_warden_msg(
             &mut stream,
-            &WardenControlMessage::Error {
+            &RuntimeControlMessage::Error {
                 code: 77,
                 message: "simulated transient warden launch failure before Ready".into(),
             },
@@ -527,11 +527,11 @@ fn gpu_step11_fake_warden_helper() {
         return;
     }
 
-    send_warden_msg(&mut stream, &WardenControlMessage::Ready, 1);
+    send_warden_msg(&mut stream, &RuntimeControlMessage::Ready, 1);
     thread::sleep(Duration::from_millis(30));
     send_warden_msg(
         &mut stream,
-        &WardenControlMessage::Exited(ExitRecord {
+        &RuntimeControlMessage::Exited(ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
             reason: ExitReason::Exited,

@@ -14,7 +14,7 @@ use rvisor_infra_volume::{
     BoundAddress, ListenEndpoint, LocalWalVolumeLog, SystemClock, VolumeConfig, VolumeServer,
     VolumeServerHandle, VolumeService, VolumeServiceConfig,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_ring::{RingConfig, RingEndpoint, RingPair, RingPairConfig};
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, DirLeaseConfig, InodeId, LockKind, LockResult, MountConfig,
@@ -194,7 +194,7 @@ impl FullStackHarness {
     ) -> RingRelayClient {
         let job_num = self.next_job_seq.fetch_add(1, Ordering::Relaxed);
         let job_id = JobId::new(1, job_num);
-        let tenant_id: TenantId = 7;
+        let tenant_id: ProjectId = 7;
         let epoch = PlacementEpoch(1);
         let volume_id = self.volume_id;
 
@@ -253,7 +253,7 @@ pub fn run_ring_to_socket_relay(
     mut peer_ep: RingEndpoint,
     backend: Arc<SocketVolumeRelayBackend>,
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     epoch: PlacementEpoch,
     volume_id: u64,
     stop: Arc<AtomicBool>,

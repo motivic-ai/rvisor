@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::address::{
     IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, ParsedIpPacket, TransportMeta,
@@ -674,7 +674,7 @@ impl SandboxPolicyEngine {
     pub fn export_state(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         network_id: u64,
         now_ms: u64,
     ) -> ExportedSandboxState {

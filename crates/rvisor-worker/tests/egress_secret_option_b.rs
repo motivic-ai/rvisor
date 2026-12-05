@@ -15,8 +15,8 @@ use rvisor_infra_svid::{
     SpawnSecretsBundle, seal_spawn_secrets,
 };
 use rvisor_protocol::{
-    Attempt, BlobId, GpuKind, JobId, JobLimits, JobRuntime, PlacementEpoch, RefusalReason,
-    SpawnItem, SpawnMode, SpawnSource, TenantId,
+    Attempt, BlobId, GpuKind, JobId, JobLimits, JobRuntime, PlacementEpoch, ProjectId,
+    RefusalReason, SpawnItem, SpawnMode, SpawnSource,
 };
 use rvisor_worker::{
     EgressSecretProxyHook, JobLifecycleHook, SealedSpawnSecretsError, parse_switch_ready_line,
@@ -78,7 +78,7 @@ impl LiveSwitchAdmin {
 
 fn make_spawn_item(
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     attempt: u32,
     epoch: u64,
     sealed_secrets: Vec<u8>,
@@ -92,7 +92,7 @@ fn make_spawn_item(
         epoch: PlacementEpoch(epoch),
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 256,

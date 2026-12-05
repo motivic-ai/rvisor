@@ -143,7 +143,7 @@ impl Default for RegionPlacementDemand {
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             sensitive: false,
         }
     }
@@ -158,7 +158,7 @@ impl RegionPlacementDemand {
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             sensitive: false,
         }
     }

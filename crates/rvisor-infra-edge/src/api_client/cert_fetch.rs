@@ -1,6 +1,6 @@
 use std::fmt;
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::codec::{base64_decode, json};
 use super::config::ApiClientConfig;
@@ -20,7 +20,7 @@ use super::types::ApiClientError;
 #[derive(Clone, Eq, PartialEq)]
 pub struct FetchedCertMaterial {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub cert_id: u64,
     pub cert_chain_pem: String,
     pub(super) private_key_bytes: Vec<u8>,
@@ -69,7 +69,7 @@ impl HttpCertFetchClient {
     pub fn fetch_cert(
         &self,
         hostname: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         cert_id: u64,
     ) -> Result<FetchedCertMaterial, ApiClientError> {
         let normalized_host = normalize_cache_key(hostname)

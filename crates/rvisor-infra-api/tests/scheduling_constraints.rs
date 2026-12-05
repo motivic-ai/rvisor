@@ -80,7 +80,7 @@ fn full_scheduling_constraints_payload_succeeds_and_logs_resources() {
     let addr = api.local_addr();
 
     let payload = r#"{
-        "runtime": "rvisor",
+        "runtime": "warden",
         "image": "test",
         "tty": true,
         "arch": "x86_64",
@@ -112,7 +112,7 @@ fn full_scheduling_constraints_payload_succeeds_and_logs_resources() {
             options: Default::default(),
         })
         .unwrap();
-    assert_eq!(rec.runtime, JobRuntime::Rvisor);
+    assert_eq!(rec.runtime, JobRuntime::Warden);
     assert_eq!(rec.spec_digest, spec.digest);
     assert_eq!(rec.cpu_millis, 250);
     assert_eq!(rec.memory_mib, 256);

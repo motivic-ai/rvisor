@@ -2,7 +2,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 
 use rvisor_guest::BINARY_VERSION_TAG;
-use rvisor_protocol::{PROTOCOL_VERSION, WardenControlMessage};
+use rvisor_protocol::{PROTOCOL_VERSION, RuntimeControlMessage};
 
 use crate::harness::{
     ChildGuard, LONG_TIMEOUT_MS, agent_info, exited, recv_frame, require_sh, send_default_frame,
@@ -42,7 +42,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
     send_default_frame(
         &mut stdin,
         1,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -50,7 +50,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
     let (hdr, msg) = recv_frame(&mut stdout).expect("HelloAck from binary");
     assert_eq!(hdr.correlation_id, 1);
     let ver = match msg {
-        WardenControlMessage::HelloAck {
+        RuntimeControlMessage::HelloAck {
             negotiated_protocol_version,
         } => negotiated_protocol_version,
         other => panic!("expected HelloAck, got {other:?}"),
@@ -63,7 +63,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
         &mut stdin,
         ver,
         2,
-        &WardenControlMessage::Exec(sh_exec("printf hello-vivid; exit 5", LONG_TIMEOUT_MS)),
+        &RuntimeControlMessage::Exec(sh_exec("printf hello-vivid; exit 5", LONG_TIMEOUT_MS)),
     );
     let (hdr, msg) = recv_frame(&mut stdout).expect("AgentInfo from binary");
     assert_eq!((hdr.correlation_id, msg), (0, agent_info()));
@@ -71,7 +71,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
     assert_eq!(hdr.correlation_id, 2);
     assert_eq!(
         msg,
-        WardenControlMessage::ExecResult(exited(5, b"hello-vivid", b""))
+        RuntimeControlMessage::ExecResult(exited(5, b"hello-vivid", b""))
     );
 
     drop(stdin);

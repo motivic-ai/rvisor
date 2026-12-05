@@ -13,9 +13,9 @@ use std::io::Read;
 use std::time::Duration;
 
 use rvisor_protocol::{
-    JobId, MAX_FS_CHUNK_BYTES, WardenFsDirEntry, WardenFsFileKind, WardenFsRequest,
-    WardenFsResponse, WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind, WorkerFsOutcome,
-    WorkerFsRequest, WorkerMessage, validate_fs_path,
+    JobId, MAX_FS_CHUNK_BYTES, RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsRequest,
+    RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent, RuntimeFsWatchEventKind,
+    WorkerFsOutcome, WorkerFsRequest, WorkerMessage, validate_fs_path,
 };
 
 use crate::console::{WorkerOperation, locate_worker};
@@ -143,7 +143,7 @@ fn handle_stat(
         job_id,
         auth,
         state,
-        WardenFsRequest::Stat {
+        RuntimeFsRequest::Stat {
             path,
             follow_symlinks,
             as_root,
@@ -153,7 +153,7 @@ fn handle_stat(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::Stat(stat)) => {
+        WorkerFsOutcome::Response(RuntimeFsResponse::Stat(stat)) => {
             HttpResponse::json(200, "OK", &stat_to_json(&stat))
         }
         WorkerFsOutcome::Error { code, message } => map_fs_errno(code, &message),
@@ -184,7 +184,7 @@ fn handle_ls(
         job_id,
         auth,
         state,
-        WardenFsRequest::Ls {
+        RuntimeFsRequest::Ls {
             path: path.clone(),
             as_root,
         },
@@ -193,7 +193,7 @@ fn handle_ls(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::Entries(entries)) => {
+        WorkerFsOutcome::Response(RuntimeFsResponse::Entries(entries)) => {
             let mut obj = JsonObject::new();
             obj.insert("path".into(), JsonValue::from(path));
             obj.insert(
@@ -242,7 +242,7 @@ fn handle_mkdir(
         job_id,
         auth,
         state,
-        WardenFsRequest::Mkdir {
+        RuntimeFsRequest::Mkdir {
             path: path.clone(),
             mode,
             parents,
@@ -253,7 +253,7 @@ fn handle_mkdir(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::Ok) => fs_op_ok_response(&path, None),
+        WorkerFsOutcome::Response(RuntimeFsResponse::Ok) => fs_op_ok_response(&path, None),
         WorkerFsOutcome::Error { code, message } => map_fs_errno(code, &message),
         WorkerFsOutcome::Response(_) => unexpected_worker_fs_response(),
     }
@@ -290,7 +290,7 @@ fn handle_rm(
         job_id,
         auth,
         state,
-        WardenFsRequest::Rm {
+        RuntimeFsRequest::Rm {
             path: path.clone(),
             recursive,
             force,
@@ -301,7 +301,7 @@ fn handle_rm(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::Ok) => deleted_response(&path),
+        WorkerFsOutcome::Response(RuntimeFsResponse::Ok) => deleted_response(&path),
         WorkerFsOutcome::Error { code, message } => map_fs_errno(code, &message),
         WorkerFsOutcome::Response(_) => unexpected_worker_fs_response(),
     }
@@ -342,7 +342,7 @@ fn handle_mv(
         job_id,
         auth,
         state,
-        WardenFsRequest::Mv {
+        RuntimeFsRequest::Mv {
             src,
             dst: dst.clone(),
             replace,
@@ -353,7 +353,7 @@ fn handle_mv(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::Ok) => fs_op_ok_response(&dst, None),
+        WorkerFsOutcome::Response(RuntimeFsResponse::Ok) => fs_op_ok_response(&dst, None),
         WorkerFsOutcome::Error { code, message } => map_fs_errno(code, &message),
         WorkerFsOutcome::Response(_) => unexpected_worker_fs_response(),
     }
@@ -390,7 +390,7 @@ fn handle_read_file(
         job_id,
         auth,
         state,
-        WardenFsRequest::Read {
+        RuntimeFsRequest::Read {
             path,
             offset,
             max_bytes,
@@ -401,7 +401,7 @@ fn handle_read_file(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id }) => {
+        WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id }) => {
             HttpResponse::chunked_stream(
                 "application/octet-stream",
                 ConnectionHandoff::FsRead(Box::new(FsReadStream::new(worker, stream_id))),
@@ -439,7 +439,7 @@ fn handle_watch(
         job_id,
         auth,
         state,
-        WardenFsRequest::WatchOpen {
+        RuntimeFsRequest::WatchOpen {
             path,
             recursive,
             as_root,
@@ -449,7 +449,7 @@ fn handle_watch(
         Err(resp) => return resp,
     };
     match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::WatchOpened { watch_id }) => {
+        WorkerFsOutcome::Response(RuntimeFsResponse::WatchOpened { watch_id }) => {
             HttpResponse::chunked_stream(
                 "application/x-ndjson",
                 ConnectionHandoff::FsWatch(Box::new(FsWatchStream::new(worker, watch_id, corr_id))),
@@ -531,7 +531,7 @@ pub(crate) fn handle_write_file(
         job_id,
         auth,
         state,
-        WardenFsRequest::WriteOpen {
+        RuntimeFsRequest::WriteOpen {
             path: path.clone(),
             atomic,
             mode,
@@ -544,7 +544,7 @@ pub(crate) fn handle_write_file(
     };
 
     let stream_id = match outcome {
-        WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id }) => stream_id,
+        WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id }) => stream_id,
         WorkerFsOutcome::Error { code, message } => {
             return Some((map_fs_errno(code, &message), StreamDisposition::Close));
         }
@@ -609,7 +609,7 @@ pub(crate) fn handle_write_file(
     match read_next_worker_message(&mut worker, FS_OP_TIMEOUT, &state.stop) {
         Ok(Some((_, WorkerMessage::FsResponse(resp)))) if resp.job_id == job_id => {
             match resp.outcome {
-                WorkerFsOutcome::Response(WardenFsResponse::Ok) => Some((
+                WorkerFsOutcome::Response(RuntimeFsResponse::Ok) => Some((
                     fs_op_ok_response(&path, Some(total_bytes)),
                     StreamDisposition::KeepAliveIfEof,
                 )),
@@ -630,7 +630,7 @@ fn send_fs_request(
     job_id: JobId,
     auth: AuthIdentity,
     state: &ApiState,
-    request: WardenFsRequest,
+    request: RuntimeFsRequest,
 ) -> Result<(WorkerStream, u64, WorkerFsOutcome), HttpResponse> {
     let target = locate_worker(job_id, auth, state, true, WorkerOperation::Fs)?;
     let req = WorkerFsRequest {
@@ -724,31 +724,31 @@ fn fs_op_ok_response(path: &str, bytes_written: Option<u64>) -> HttpResponse {
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
-fn file_kind_str(kind: WardenFsFileKind) -> &'static str {
+fn file_kind_str(kind: RuntimeFsFileKind) -> &'static str {
     match kind {
-        WardenFsFileKind::Regular => "regular",
-        WardenFsFileKind::Directory => "directory",
-        WardenFsFileKind::Symlink => "symlink",
-        WardenFsFileKind::Fifo => "fifo",
-        WardenFsFileKind::CharDev => "char_dev",
-        WardenFsFileKind::BlockDev => "block_dev",
-        WardenFsFileKind::Socket => "socket",
-        WardenFsFileKind::Other => "other",
+        RuntimeFsFileKind::Regular => "regular",
+        RuntimeFsFileKind::Directory => "directory",
+        RuntimeFsFileKind::Symlink => "symlink",
+        RuntimeFsFileKind::Fifo => "fifo",
+        RuntimeFsFileKind::CharDev => "char_dev",
+        RuntimeFsFileKind::BlockDev => "block_dev",
+        RuntimeFsFileKind::Socket => "socket",
+        RuntimeFsFileKind::Other => "other",
     }
 }
 
-pub(super) fn watch_event_kind_str(kind: WardenFsWatchEventKind) -> &'static str {
+pub(super) fn watch_event_kind_str(kind: RuntimeFsWatchEventKind) -> &'static str {
     match kind {
-        WardenFsWatchEventKind::Created => "created",
-        WardenFsWatchEventKind::Modified => "modified",
-        WardenFsWatchEventKind::Deleted => "deleted",
-        WardenFsWatchEventKind::Renamed => "renamed",
-        WardenFsWatchEventKind::AttrChanged => "attr_changed",
-        WardenFsWatchEventKind::Overflow => "overflow",
+        RuntimeFsWatchEventKind::Created => "created",
+        RuntimeFsWatchEventKind::Modified => "modified",
+        RuntimeFsWatchEventKind::Deleted => "deleted",
+        RuntimeFsWatchEventKind::Renamed => "renamed",
+        RuntimeFsWatchEventKind::AttrChanged => "attr_changed",
+        RuntimeFsWatchEventKind::Overflow => "overflow",
     }
 }
 
-pub(super) fn stat_to_json(stat: &WardenFsStat) -> JsonValue {
+pub(super) fn stat_to_json(stat: &RuntimeFsStat) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("kind".into(), JsonValue::from(file_kind_str(stat.kind)));
     obj.insert("size".into(), JsonValue::from(stat.size));
@@ -775,7 +775,7 @@ pub(super) fn stat_to_json(stat: &WardenFsStat) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(super) fn dir_entry_to_json(entry: &WardenFsDirEntry) -> JsonValue {
+pub(super) fn dir_entry_to_json(entry: &RuntimeFsDirEntry) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("name".into(), JsonValue::from(entry.name.clone()));
     obj.insert("kind".into(), JsonValue::from(file_kind_str(entry.kind)));
@@ -789,7 +789,7 @@ pub(super) fn dir_entry_to_json(entry: &WardenFsDirEntry) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(super) fn watch_event_to_json(event: &WardenFsWatchEvent) -> JsonValue {
+pub(super) fn watch_event_to_json(event: &RuntimeFsWatchEvent) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("watch_id".into(), JsonValue::from(event.watch_id));
     obj.insert("seq".into(), JsonValue::from(event.seq));

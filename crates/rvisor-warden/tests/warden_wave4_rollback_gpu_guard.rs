@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobId, BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_protocol::{
-    Attempt, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, WardenControlMessage,
-    WardenExec, WardenExecResult, WardenFsRequest, WardenFsResponse, WardenSnapshot,
-    WardenStartColdBoot, WardenStatus, WardenTerminate,
+    Attempt, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeExec,
+    RuntimeExecResult, RuntimeFsRequest, RuntimeFsResponse, RuntimeSnapshot, RuntimeStartColdBoot,
+    RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts,
 };
 use rvisor_warden::cli::ControlSocketArgs;
 use rvisor_warden::control::{ControlRuntimeOptions, run_control_socket_with_options};
@@ -75,12 +75,12 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &WardenControlMessage) {
+fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &RuntimeControlMessage) {
     let frame = msg.encode_frame(corr_id).expect("encode control frame");
     stream.write_all(&frame).expect("write control frame");
 }
 
-fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -91,14 +91,14 @@ fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+    RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
 fn exec_shell(conn: &mut UnixStream, corr_id: u64, script: &str) -> (i32, String) {
     send_msg(
         conn,
         corr_id,
-        &WardenControlMessage::Exec(WardenExec {
+        &RuntimeControlMessage::Exec(RuntimeExec {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![],
             workdir: None,
@@ -108,7 +108,7 @@ fn exec_shell(conn: &mut UnixStream, corr_id: u64, script: &str) -> (i32, String
     let (hdr, msg) = recv_msg(conn);
     assert_eq!(hdr.correlation_id, corr_id);
     match msg {
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
+        RuntimeControlMessage::ExecResult(RuntimeExecResult::Exited {
             exit_code, stdout, ..
         }) => (exit_code, String::from_utf8_lossy(&stdout).into_owned()),
         other => panic!("expected ExecResult::Exited, got {other:?}"),
@@ -197,7 +197,7 @@ fn start_busybox_warden_with_probe(
     send_msg(
         &mut conn,
         1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -208,7 +208,7 @@ fn start_busybox_warden_with_probe(
     );
     let (hdr, ready) = recv_msg(&mut conn);
     assert_eq!(hdr.correlation_id, 1);
-    assert_eq!(ready, WardenControlMessage::Ready);
+    assert_eq!(ready, RuntimeControlMessage::Ready);
 
     Some(RunningTestWarden {
         server_thread,
@@ -222,11 +222,11 @@ fn shutdown_warden(mut w: RunningTestWarden) {
     send_msg(
         &mut w.conn,
         999,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (_hdr, exited) = recv_msg(&mut w.conn);
     assert!(
-        matches!(exited, WardenControlMessage::Exited(_)),
+        matches!(exited, RuntimeControlMessage::Exited(_)),
         "expected Exited, got {exited:?}"
     );
     let outcome = w
@@ -260,7 +260,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     send_msg(
         &mut w.conn,
         12,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -269,7 +269,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     let (hdr, msg) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 12);
     let manifest_s1 = match msg {
-        WardenControlMessage::SnapshotCommitted(c) => c.manifest,
+        RuntimeControlMessage::SnapshotCommitted(c) => c.manifest,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
 
@@ -333,10 +333,13 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
         !w.journal_path.exists(),
         "in-place rollback must not write exit journal"
     );
-    send_msg(&mut w.conn, 16, &WardenControlMessage::QueryStatus);
+    send_msg(&mut w.conn, 16, &RuntimeControlMessage::QueryStatus);
     let (hdr, status) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 16);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(
+        status,
+        RuntimeControlMessage::Status(RuntimeStatus::Running)
+    );
 
     // Verify S1 filesystem & identity restored and post-S1 dirty file discarded!
     let (code, out) = exec_shell(&mut w.conn, 17, "cat /state.txt");
@@ -349,7 +352,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     send_msg(
         &mut w.conn,
         19,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
             path: "/post_s1_only.txt".into(),
             follow_symlinks: true,
             as_root: true,
@@ -358,7 +361,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     let (hdr, stat_reply) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 19);
     assert!(
-        matches!(stat_reply, WardenControlMessage::Error { code: -2, .. }),
+        matches!(stat_reply, RuntimeControlMessage::Error { code: -2, .. }),
         "expected ENOENT (-2) for post-S1 file after rollback, got {stat_reply:?}"
     );
 
@@ -382,7 +385,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     send_msg(
         &mut w.conn,
         21,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
             path: "/state.txt".into(),
             follow_symlinks: true,
             as_root: true,
@@ -392,7 +395,7 @@ fn in_place_rollback_preserves_job_id_control_socket_and_restores_state() {
     assert_eq!(hdr.correlation_id, 21);
     assert!(matches!(
         stat_ok,
-        WardenControlMessage::FsResponse(WardenFsResponse::Stat(_))
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Stat(_))
     ));
     let (code, out) = exec_shell(&mut w.conn, 22, "cat /state.txt");
     assert_eq!(code, 0);
@@ -418,7 +421,7 @@ fn opt_in_gpu_snapshot_guard_fails_closed_with_active_cuda_and_allows_pre_cuda()
     send_msg(
         &mut w.conn,
         30,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -427,7 +430,7 @@ fn opt_in_gpu_snapshot_guard_fails_closed_with_active_cuda_and_allows_pre_cuda()
     let (hdr, reply) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 30);
     match reply {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(
                 code,
                 error_codes::ACTIVE_CUDA_CONTEXT,
@@ -442,17 +445,20 @@ fn opt_in_gpu_snapshot_guard_fails_closed_with_active_cuda_and_allows_pre_cuda()
     }
 
     // Sandbox stays alive after active-CUDA refusal.
-    send_msg(&mut w.conn, 31, &WardenControlMessage::QueryStatus);
+    send_msg(&mut w.conn, 31, &RuntimeControlMessage::QueryStatus);
     let (hdr, status) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 31);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(
+        status,
+        RuntimeControlMessage::Status(RuntimeStatus::Running)
+    );
 
     // 2. Pre-CUDA (active_cuda == false) + gpu=False (FS_AND_MEMORY): MUST succeed cleanly!
     active_cuda.store(false, Ordering::Release);
     send_msg(
         &mut w.conn,
         32,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -461,7 +467,7 @@ fn opt_in_gpu_snapshot_guard_fails_closed_with_active_cuda_and_allows_pre_cuda()
     let (hdr, reply) = recv_msg(&mut w.conn);
     assert_eq!(hdr.correlation_id, 32);
     match reply {
-        WardenControlMessage::SnapshotCommitted(committed) => {
+        RuntimeControlMessage::SnapshotCommitted(committed) => {
             assert!(!committed.captured_parts.contains(SnapshotParts::GPU));
             assert!(committed.captured_parts.contains(SnapshotParts::MEMORY));
         }

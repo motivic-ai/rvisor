@@ -16,7 +16,7 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 #[cfg(unix)]
 use rvisor_protocol::{
     Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-    WardenControlMessage, WardenStartColdBoot, WardenTerminate, is_supported_version,
+    RuntimeControlMessage, RuntimeStartColdBoot, RuntimeTerminate, is_supported_version,
 };
 
 use super::proc_tree::ChildGuard;
@@ -264,7 +264,7 @@ pub(super) fn run_rvisor_control_socket(
         let deadline = Instant::now() + timeout;
 
         // 1. Negotiate wire protocol version via Hello / HelloAck (PR #44).
-        let hello = WardenControlMessage::Hello {
+        let hello = RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         };
@@ -276,7 +276,7 @@ pub(super) fn run_rvisor_control_socket(
             .map_err(|e| format!("write Hello: {e}"))?;
 
         let negotiated_version = match read_warden_frame_until(&mut stream, deadline)? {
-            Some(WardenControlMessage::HelloAck {
+            Some(RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version,
             }) => {
                 if !is_supported_version(negotiated_protocol_version) {
@@ -286,7 +286,7 @@ pub(super) fn run_rvisor_control_socket(
                 }
                 negotiated_protocol_version
             }
-            Some(WardenControlMessage::Error { code, message }) => {
+            Some(RuntimeControlMessage::Error { code, message }) => {
                 return Err(format!(
                     "warden rejected Hello with Error({code}): {message}"
                 ));
@@ -310,7 +310,7 @@ pub(super) fn run_rvisor_control_socket(
         // 2. Send spec-only StartColdBoot using the negotiated wire version.
         static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start_msg = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, seq),
             worker_id: 1,
             attempt: Attempt(1),
@@ -328,13 +328,13 @@ pub(super) fn run_rvisor_control_socket(
         // 3. Expect Ready (or immediate Exited/Error).
         let first = read_warden_frame_until(&mut stream, deadline)?;
         let exit_record = match first {
-            Some(WardenControlMessage::Ready) => {
+            Some(RuntimeControlMessage::Ready) => {
                 // 4. Wait for Exited (or Error) until deadline.
                 loop {
                     match read_warden_frame_until(&mut stream, deadline)? {
-                        Some(WardenControlMessage::GuestReady) => continue,
-                        Some(WardenControlMessage::Exited(rec)) => break Some(rec),
-                        Some(WardenControlMessage::Error { code, message }) => {
+                        Some(RuntimeControlMessage::GuestReady) => continue,
+                        Some(RuntimeControlMessage::Exited(rec)) => break Some(rec),
+                        Some(RuntimeControlMessage::Error { code, message }) => {
                             return Err(format!("warden returned Error({code}): {message}"));
                         }
                         Some(other) => {
@@ -346,8 +346,8 @@ pub(super) fn run_rvisor_control_socket(
                     }
                 }
             }
-            Some(WardenControlMessage::Exited(rec)) => Some(rec),
-            Some(WardenControlMessage::Error { code, message }) => {
+            Some(RuntimeControlMessage::Exited(rec)) => Some(rec),
+            Some(RuntimeControlMessage::Error { code, message }) => {
                 return Err(format!("warden returned Error({code}): {message}"));
             }
             Some(other) => {
@@ -388,7 +388,7 @@ pub(super) fn run_rvisor_control_socket(
         } else {
             // Timed out: politely ask warden to terminate, then RAII guard reaps.
             if let Ok(term_frame) =
-                WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 })
+                RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 })
                     .encode_frame_with_version(negotiated_version, 3)
             {
                 let _ = stream.write_all(&term_frame);
@@ -408,7 +408,7 @@ pub(super) fn run_rvisor_control_socket(
 fn read_warden_frame_until(
     stream: &mut std::os::unix::net::UnixStream,
     deadline: Instant,
-) -> Result<Option<WardenControlMessage>, String> {
+) -> Result<Option<RuntimeControlMessage>, String> {
     let now = Instant::now();
     if now >= deadline {
         return Ok(None);
@@ -445,7 +445,7 @@ fn read_warden_frame_until(
         }
         full.extend_from_slice(&payload);
     }
-    let (_, msg) = WardenControlMessage::decode_frame(&full)
+    let (_, msg) = RuntimeControlMessage::decode_frame(&full)
         .map_err(|e| format!("decode warden frame: {e}"))?;
     Ok(Some(msg))
 }

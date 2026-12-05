@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use rvisor_protocol::{
     Attempt, BlobId, Digest, ExitReason, ExitRecord, GpuClass, HostArch, JobCreateRequest,
     JobGroupSpec, JobId, JobRuntime, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, PreemptionOutcome, ShardId, TenantId, WireError, WorkerId,
+    PlacementRecord, PreemptionOutcome, ProjectId, ShardId, WireError, WorkerId,
 };
 
 use crate::log::{
@@ -162,7 +162,7 @@ pub struct PendingCreate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobSummary {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub runtime: JobRuntime,
     pub tier: JobTier,
     pub preemption_outcome: PreemptionOutcome,
@@ -320,7 +320,7 @@ pub enum ControlMessage {
         error: Option<String>,
     },
     ManifestOwned {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     },
     ManifestOwnedReply {
@@ -335,7 +335,7 @@ pub enum ControlMessage {
     /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs
     /// of `tenant_id` so the manifest stops being a registry GC root.
     RemoveManifestOwner {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     },
     RemoveManifestOwnerReply {
@@ -399,7 +399,7 @@ pub enum ControlMessage {
     },
     /// List registered `JobGroup`s, optionally filtered by `tenant_id` (`#2901`).
     ListGroups {
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     },
     ListGroupsReply {
         groups: Vec<JobGroupState>,

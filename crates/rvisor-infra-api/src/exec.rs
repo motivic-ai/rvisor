@@ -10,8 +10,8 @@ use crate::spec::parse_argv_with;
 use crate::tenancy::{AuthIdentity, fill_random_bytes};
 use crate::worker_rpc::{WorkerRpcError, exec_on_worker};
 use rvisor_protocol::{
-    DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_ENTRIES, MAX_EXEC_TIMEOUT_MS, SnapshotMode, WardenExec,
-    WardenExecResult, WorkerExecRequest,
+    DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_ENTRIES, MAX_EXEC_TIMEOUT_MS, RuntimeExec, RuntimeExecResult,
+    SnapshotMode, WorkerExecRequest,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,7 +59,7 @@ impl Drop for ExecSlot {
     }
 }
 
-fn parse(body: &[u8]) -> Result<(WardenExec, bool), String> {
+fn parse(body: &[u8]) -> Result<(RuntimeExec, bool), String> {
     let json = parse_json(std::str::from_utf8(body).map_err(|_| "exec body is not UTF-8")?)
         .map_err(|e| e.to_string())?;
     let obj = json.as_object().ok_or("exec body must be a JSON object")?;
@@ -109,7 +109,7 @@ fn parse(body: &[u8]) -> Result<(WardenExec, bool), String> {
         .map(|v| v.as_bool().ok_or("snapshot must be a boolean"))
         .transpose()?
         .unwrap_or(false);
-    let cmd = WardenExec {
+    let cmd = RuntimeExec {
         argv,
         env,
         workdir,
@@ -227,7 +227,7 @@ pub(crate) fn handle(
         }
     };
     match result {
-        WardenExecResult::Failed { code, message } => {
+        RuntimeExecResult::Failed { code, message } => {
             if code == -110 && json {
                 let mut obj = JsonObject::new();
                 obj.insert("error".into(), JsonValue::from("exec_timeout"));
@@ -248,7 +248,7 @@ pub(crate) fn handle(
             };
             HttpResponse::error(json, status, reason, kind, &message)
         }
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code,
             stdout,
             stderr,

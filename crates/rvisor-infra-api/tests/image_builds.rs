@@ -492,7 +492,7 @@ fn upload_submit_and_decode_image_build_spec() {
     assert!(queried.found);
     let req = queried.create_request.expect("create request on log");
     assert_eq!(req.kind, JobKind::ImageBuild);
-    assert_eq!(req.runtime, JobRuntime::Rvisor);
+    assert_eq!(req.runtime, JobRuntime::Warden);
     assert_eq!(
         req.flags.preemption_outcome(),
         Ok(PreemptionOutcome::Terminate)

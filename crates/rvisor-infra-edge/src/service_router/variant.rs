@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use http::header::HeaderName;
 use http::{HeaderMap, Uri};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::proxy_tier::ServicePool;
 
@@ -103,7 +103,7 @@ impl VariantRoutingConfig {
     }
 
     /// Validate all rules, variant names, and tenant ownership fail-closed.
-    pub fn validate(&self, expected_tenant_id: TenantId) -> Result<(), String> {
+    pub fn validate(&self, expected_tenant_id: ProjectId) -> Result<(), String> {
         for rule in &self.rules {
             compile_rule(rule)?;
         }
@@ -207,7 +207,7 @@ impl VariantTable {
 
     fn from_config(
         cfg: &VariantRoutingConfig,
-        expected_tenant_id: TenantId,
+        expected_tenant_id: ProjectId,
     ) -> Result<Self, String> {
         cfg.validate(expected_tenant_id)?;
         let mut rules = Vec::with_capacity(cfg.rules.len());
@@ -262,7 +262,7 @@ impl VariantRouterState {
 
     pub(super) fn from_config(
         cfg: &VariantRoutingConfig,
-        expected_tenant_id: TenantId,
+        expected_tenant_id: ProjectId,
     ) -> Result<Self, String> {
         let table = VariantTable::from_config(cfg, expected_tenant_id)?;
         Ok(Self {
@@ -337,7 +337,7 @@ impl VariantRouterState {
     pub(super) fn apply_config(
         &self,
         cfg: &VariantRoutingConfig,
-        expected_tenant_id: TenantId,
+        expected_tenant_id: ProjectId,
     ) -> Result<(), String> {
         cfg.validate(expected_tenant_id)?;
         let mut rules = Vec::with_capacity(cfg.rules.len());
@@ -377,7 +377,7 @@ impl VariantRouterState {
         &self,
         variant: String,
         pool: Arc<ServicePool>,
-        expected_tenant_id: TenantId,
+        expected_tenant_id: ProjectId,
     ) -> Result<(), String> {
         validate_variant_name(&variant)?;
         if pool.tenant_id() != expected_tenant_id {

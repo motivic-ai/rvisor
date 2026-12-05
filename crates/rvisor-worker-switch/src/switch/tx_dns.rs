@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::dns::{DnsProxy, build_udp_dns_reply};
 use crate::hold::{HeldItem, HeldPayload, HoldKey};
@@ -241,7 +241,7 @@ impl Switch {
     pub(super) fn handle_tcp_dns_packet(
         &self,
         src_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         network_id: u64,
         parsed: &crate::address::ParsedIpPacket,
         raw_pkt: &[u8],

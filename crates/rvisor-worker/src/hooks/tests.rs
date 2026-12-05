@@ -259,7 +259,7 @@ fn is_image_build_spec_envelope_distinguishes_rvbs_from_cold_boot_and_other_kind
         epoch: PlacementEpoch(1),
         source,
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,
@@ -408,7 +408,7 @@ fn blob_spec_validator_fails_closed_on_non_not_found_errors_and_uses_bounded_rea
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

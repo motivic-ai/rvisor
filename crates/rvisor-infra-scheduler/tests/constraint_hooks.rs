@@ -20,7 +20,7 @@ fn estimator() -> Arc<dyn UsageEstimator> {
 fn base_constraints() -> JobPlacementConstraints {
     JobPlacementConstraints {
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         vcpus_requested_millis: 1_000,
         vcpus_limit_millis: 1_000,
         ram_requested_mib: 1_024,

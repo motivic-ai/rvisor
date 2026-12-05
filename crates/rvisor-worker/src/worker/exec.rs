@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     EXEC_REQUEST_WINDOW_MS, JobId, JobRuntime, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RequestId, WardenControlMessage as Msg, WardenExecResult, WorkerExecRequest,
+    PlacementEpoch, RequestId, RuntimeControlMessage as Msg, RuntimeExecResult, WorkerExecRequest,
 };
 
 use rvisor_warden_control::error_codes;
@@ -115,8 +115,8 @@ impl Default for ExecReplayCache {
     }
 }
 
-fn failure(code: i32, message: impl Into<String>) -> WardenExecResult {
-    WardenExecResult::Failed {
+fn failure(code: i32, message: impl Into<String>) -> RuntimeExecResult {
+    RuntimeExecResult::Failed {
         code,
         message: message.into(),
     }
@@ -134,7 +134,7 @@ fn control_errno(code: i32) -> i32 {
     }
 }
 
-fn transport_error(err: io::Error) -> WardenExecResult {
+fn transport_error(err: io::Error) -> RuntimeExecResult {
     match err.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             failure(-110, "warden exec control timed out")
@@ -144,10 +144,10 @@ fn transport_error(err: io::Error) -> WardenExecResult {
 }
 
 fn classify_disconnect(
-    check_placement: &impl Fn() -> Result<(), WardenExecResult>,
+    check_placement: &impl Fn() -> Result<(), RuntimeExecResult>,
     control: &SandboxControl,
-    fallback: WardenExecResult,
-) -> WardenExecResult {
+    fallback: RuntimeExecResult,
+) -> RuntimeExecResult {
     if let Err(err) = check_placement() {
         return err;
     }
@@ -186,7 +186,7 @@ impl Placement {
     fn lookup(
         &self,
         shared: &WorkerShared,
-    ) -> Result<(PathBuf, Arc<SandboxControl>), WardenExecResult> {
+    ) -> Result<(PathBuf, Arc<SandboxControl>), RuntimeExecResult> {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let gone = || failure(-3, "sandbox not found");
         if self.lease_term != state.lease_term {
@@ -216,7 +216,7 @@ impl Placement {
         ))
     }
 
-    fn check(&self, shared: &WorkerShared) -> Result<(), WardenExecResult> {
+    fn check(&self, shared: &WorkerShared) -> Result<(), RuntimeExecResult> {
         self.lookup(shared).map(|_| ())
     }
 }
@@ -225,7 +225,7 @@ pub(super) fn run(
     shared: &WorkerShared,
     req: WorkerExecRequest,
     authorized: bool,
-) -> WardenExecResult {
+) -> RuntimeExecResult {
     run_at(shared, req, authorized, super::now_unix_ms())
 }
 
@@ -234,7 +234,7 @@ pub(super) fn run_at(
     req: WorkerExecRequest,
     authorized: bool,
     now_ms: u64,
-) -> WardenExecResult {
+) -> RuntimeExecResult {
     if !authorized {
         return failure(-3, "sandbox not found");
     }
@@ -299,7 +299,7 @@ fn execute(
     placement: Placement,
     path: PathBuf,
     control: Arc<SandboxControl>,
-) -> Result<WardenExecResult, WardenExecResult> {
+) -> Result<RuntimeExecResult, RuntimeExecResult> {
     let _job_slot = take_slot(control.in_flight_execs(), MAX_CONCURRENT_EXECS_PER_JOB)
         .ok_or_else(|| failure(-16, "too many concurrent execs for this sandbox"))?;
     let _worker_slot = take_slot(&shared.in_flight_execs, MAX_CONCURRENT_EXECS)
@@ -360,9 +360,9 @@ fn response(
     stream: &mut UnixStream,
     correlation: u64,
     timeout: Duration,
-    check_placement: &impl Fn() -> Result<(), WardenExecResult>,
+    check_placement: &impl Fn() -> Result<(), RuntimeExecResult>,
     control: &SandboxControl,
-) -> Result<Msg, WardenExecResult> {
+) -> Result<Msg, RuntimeExecResult> {
     let started = Instant::now();
     loop {
         if started.elapsed() >= timeout {

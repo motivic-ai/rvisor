@@ -30,9 +30,9 @@ use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_infra_volume::{VolumeClient, VolumeConfig, VolumeRequest, VolumeResponse};
 use rvisor_kernel_abi::signal::SIGTERM;
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, PlacementEpoch, SnapshotMode,
-    SnapshotParts as ProtoSnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, PlacementEpoch,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest,
+    RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts as ProtoSnapshotParts, SpawnMode,
 };
 use rvisor_warden::fs_mount::SandboxFsConfig;
 use rvisor_warden::image::resolve_image_boot;
@@ -990,7 +990,7 @@ fn connect_control_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn read_control_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+fn read_control_frame(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -1001,7 +1001,7 @@ fn read_control_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMes
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+    RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
 struct ControlWarden {
@@ -1089,7 +1089,7 @@ impl ControlWarden {
         }
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+    fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
         let frame = msg.encode_frame(corr).expect("encode control frame");
         self.conn
             .as_mut()
@@ -1098,13 +1098,13 @@ impl ControlWarden {
             .expect("write control frame");
     }
 
-    fn recv(&mut self) -> (FrameHeader, WardenControlMessage) {
+    fn recv(&mut self) -> (FrameHeader, RuntimeControlMessage) {
         read_control_frame(self.conn.as_mut().expect("control socket open"))
     }
 
     fn start_cold_boot(&mut self, job_id: JobId, spec_blob: BlobId, corr: u64) {
         self.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1116,7 +1116,7 @@ impl ControlWarden {
         );
         let (hdr, reply) = self.recv();
         assert_eq!(hdr.correlation_id, corr);
-        assert_eq!(reply, WardenControlMessage::Ready);
+        assert_eq!(reply, RuntimeControlMessage::Ready);
     }
 
     fn wait_guest_ready_line(&mut self) {
@@ -1152,9 +1152,9 @@ impl ControlWarden {
         manifest: BlobId,
         mode: SpawnMode,
         corr: u64,
-    ) -> WardenControlMessage {
+    ) -> RuntimeControlMessage {
         self.send(
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1176,9 +1176,9 @@ impl ControlWarden {
         epoch: PlacementEpoch,
         mode: SnapshotMode,
         corr: u64,
-    ) -> WardenControlMessage {
+    ) -> RuntimeControlMessage {
         self.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch,
                 mode,
                 parts: ProtoSnapshotParts::FS_AND_MEMORY,
@@ -1192,7 +1192,7 @@ impl ControlWarden {
 
     fn terminate(&mut self, corr: u64) {
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 1_000 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 1_000 }),
             corr,
         );
     }
@@ -1200,7 +1200,7 @@ impl ControlWarden {
     fn recv_exited_and_verify_journal(&mut self) -> ExitRecord {
         let (_, msg) = self.recv();
         let rec = match msg {
-            WardenControlMessage::Exited(rec) => rec,
+            RuntimeControlMessage::Exited(rec) => rec,
             other => panic!("expected Exited, got {other:?}"),
         };
         // Read the journal while the control socket is still connected to prove it was
@@ -1369,7 +1369,7 @@ fn control_socket_signaled_guest_with_publish_failure_reports_signaled() {
     // via Terminate with non-zero grace so the guest dies by signal while teardown publish fails.
     cluster.volume_proc.kill_and_reap();
     warden.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
         2,
     );
 
@@ -1434,7 +1434,7 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
 
     // 1. StartFromManifest with --volume is refused and leaves the warden Idle.
     warden.send(
-        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id: job_snap,
             worker_id: 1,
             attempt: Attempt(1),
@@ -1449,7 +1449,7 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
     let (hdr, reply) = warden.recv();
     assert_eq!(hdr.correlation_id, 1);
     match reply {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(
                 message.contains("mounted shared volumes"),
@@ -1459,10 +1459,10 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
         other => panic!("expected Error for StartFromManifest with volume, got {other:?}"),
     }
 
-    warden.send(&WardenControlMessage::QueryStatus, 2);
+    warden.send(&RuntimeControlMessage::QueryStatus, 2);
     let (hdr, status) = warden.recv();
     assert_eq!(hdr.correlation_id, 2);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(status, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     // 2. Cold boot with --volume, then refuse Fork/Pass (blanket) and Stop (open regular file).
     let boot_spec = cluster.put_spec(&["write-unclosed-wait", "/mnt/vol/alive.bin"]);
@@ -1484,7 +1484,7 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
     ] {
         let reply = warden.snapshot(PlacementEpoch(1), mode, corr);
         match reply {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_substr),
@@ -1502,10 +1502,13 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
     }
 
     // Sandbox stays Running and completes normally after the refused snapshots.
-    warden.send(&WardenControlMessage::QueryStatus, 7);
+    warden.send(&RuntimeControlMessage::QueryStatus, 7);
     let (hdr, status) = warden.recv();
     assert_eq!(hdr.correlation_id, 7);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(
+        status,
+        RuntimeControlMessage::Status(RuntimeStatus::Running)
+    );
 
     warden.send_stdin_go_and_close();
     let rec = warden.recv_exited_and_verify_journal();
@@ -1641,7 +1644,7 @@ fn run_volume_ending_snapshot_and_resume(label: &str, volume_id: u64, mode: Snap
     source.wait_guest_ready_line();
 
     let committed = match source.snapshot(PlacementEpoch(1), mode, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted for mode={mode:?}, got {other:?}"),
     };
 
@@ -1680,7 +1683,7 @@ fn run_volume_ending_snapshot_and_resume(label: &str, volume_id: u64, mode: Snap
         SpawnMode::Resume,
         10,
     );
-    assert_eq!(reply, WardenControlMessage::Ready);
+    assert_eq!(reply, RuntimeControlMessage::Ready);
 
     resumed.send_stdin_go_and_close();
     resumed.wait_guest_line("resumed-ok");
@@ -1743,7 +1746,7 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
 
         // First Stop snapshot must refuse and name both what is held and the mount path.
         match warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_reason) && message.contains("/mnt/vol"),
@@ -1754,10 +1757,13 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
         }
 
         // Sandbox must remain Running.
-        warden.send(&WardenControlMessage::QueryStatus, 3);
+        warden.send(&RuntimeControlMessage::QueryStatus, 3);
         let (hdr, status) = warden.recv();
         assert_eq!(hdr.correlation_id, 3);
-        assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+        assert_eq!(
+            status,
+            RuntimeControlMessage::Status(RuntimeStatus::Running)
+        );
 
         // Wake guest: it writes a new probe file on the volume, releases its hold, and signals.
         warden.send_stdin_line("go\n");
@@ -1765,7 +1771,7 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
 
         // Second Stop snapshot must now succeed.
         let committed = match warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 4) {
-            WardenControlMessage::SnapshotCommitted(c) => c,
+            RuntimeControlMessage::SnapshotCommitted(c) => c,
             other => panic!("kind={kind}: second Stop snapshot should succeed, got {other:?}"),
         };
         warden.terminate(5);
@@ -1784,7 +1790,7 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
             SpawnMode::Resume,
             10,
         );
-        assert_eq!(reply, WardenControlMessage::Ready);
+        assert_eq!(reply, RuntimeControlMessage::Ready);
         resumed.send_stdin_go_and_close();
         let rec2 = resumed.recv_exited_and_verify_journal();
         assert_eq!((rec2.reason, rec2.exit_code), (ExitReason::Exited, 0));
@@ -1805,7 +1811,7 @@ fn volume_stop_commits_with_a_symlink() {
     warden.wait_guest_ready_line();
     let result = warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2);
     assert!(
-        matches!(result, WardenControlMessage::SnapshotCommitted(_)),
+        matches!(result, RuntimeControlMessage::SnapshotCommitted(_)),
         "{result:?}"
     );
     warden.terminate(3);
@@ -1858,7 +1864,7 @@ fn volume_committed_stop_sends_zero_teardown_traffic_to_volume_service() {
     source.wait_guest_ready_line();
 
     let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
     assert_ne!(committed.manifest, BlobId::ZERO);
@@ -1925,7 +1931,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
 
     for (corr, mode) in [(2, SnapshotMode::Fork), (3, SnapshotMode::Pass)] {
         match source.snapshot(PlacementEpoch(1), mode, corr) {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains("the sandbox has mounted shared volumes"),
@@ -1937,7 +1943,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
     }
 
     let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 4) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected Stop SnapshotCommitted, got {other:?}"),
     };
     source.terminate(5);
@@ -1972,7 +1978,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
             SpawnMode::Resume,
             20,
         ) {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_substr),
@@ -1992,7 +1998,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
         SpawnMode::Clone,
         21,
     ) {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(
                 message.contains("cloning") && message.contains("mounted shared volumes"),
@@ -2025,7 +2031,7 @@ fn control_socket_refuses_a_spec_that_asks_for_a_root_export_with_a_volume() {
     let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
     let mut warden = ControlWarden::spawn(&cluster, "export-volume", &vol_spec);
     warden.send(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -2038,16 +2044,16 @@ fn control_socket_refuses_a_spec_that_asks_for_a_root_export_with_a_volume() {
     let (hdr, reply) = warden.recv();
     assert_eq!(hdr.correlation_id, 1);
     match reply {
-        WardenControlMessage::Error { message, .. } => assert!(
+        RuntimeControlMessage::Error { message, .. } => assert!(
             message.contains("cannot be combined with `--volume`"),
             "unexpected refusal: {message:?}"
         ),
         other => panic!("expected Error for a root export with a volume, got {other:?}"),
     }
-    warden.send(&WardenControlMessage::QueryStatus, 2);
+    warden.send(&RuntimeControlMessage::QueryStatus, 2);
     let (hdr, status) = warden.recv();
     assert_eq!(hdr.correlation_id, 2);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(status, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 }
 
 #[test]
@@ -2165,7 +2171,7 @@ fn control_socket_cold_boot_spec_volume_mounts_snapshot_manifest() {
     source.wait_guest_ready_line();
 
     let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
-        WardenControlMessage::SnapshotCommitted(c) => c,
+        RuntimeControlMessage::SnapshotCommitted(c) => c,
         other => panic!("expected SnapshotCommitted, got {other:?}"),
     };
     let manifest =
@@ -2208,7 +2214,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
     let send_expect_error =
         |warden: &mut ControlWarden, spec: BlobId, corr: u64| -> (i32, String) {
             warden.send(
-                &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                     job_id: job,
                     worker_id: 1,
                     attempt: Attempt(1),
@@ -2221,13 +2227,13 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
             let (hdr, reply) = warden.recv();
             assert_eq!(hdr.correlation_id, corr);
             let err = match reply {
-                WardenControlMessage::Error { code, message } => (code, message),
+                RuntimeControlMessage::Error { code, message } => (code, message),
                 other => panic!("expected Error, got {other:?}"),
             };
-            warden.send(&WardenControlMessage::QueryStatus, corr + 100);
+            warden.send(&RuntimeControlMessage::QueryStatus, corr + 100);
             let (hdr, status) = warden.recv();
             assert_eq!(hdr.correlation_id, corr + 100);
-            assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+            assert_eq!(status, RuntimeControlMessage::Status(RuntimeStatus::Idle));
             err
         };
 

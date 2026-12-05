@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::RwLock;
 
 use ring::signature::{ED25519, UnparsedPublicKey};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::base64url;
 use crate::ca::Ed25519KeyMaterial;
@@ -90,7 +90,7 @@ pub struct AttachTicketClaims {
     /// Target job identifier.
     pub job_id: JobId,
     /// Owning tenant identifier.
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Expected placement epoch fencing stale attachments after move/re-placement.
     pub epoch: PlacementEpoch,
     /// Interactive session kind (`Pty` or `Exec`).
@@ -109,7 +109,7 @@ impl AttachTicketClaims {
     /// Convenience constructor setting `exp_unix_ms = issued_at_unix_ms + DEFAULT_ATTACH_TICKET_TTL_MS`.
     pub fn with_default_ttl(
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
         kind: AttachTicketKind,
         session_id: u128,

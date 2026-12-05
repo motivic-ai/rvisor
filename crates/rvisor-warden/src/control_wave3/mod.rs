@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_protocol::WardenControlMessage;
+use rvisor_protocol::RuntimeControlMessage;
 use rvisor_warden_control::ControlHandle;
 
 use crate::direct_fs::SandboxWriteStream;
@@ -170,7 +170,7 @@ pub(crate) fn send_unary_reply(
     server: &ControlHandle,
     client_id: u64,
     correlation_id: u64,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
 ) {
     if let Err(err) = server.send_client_message(client_id, correlation_id, msg) {
         let _ = server.reply_error(

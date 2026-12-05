@@ -9,12 +9,12 @@ use rvisor_protocol::{
     CancelStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader,
     HashAlgorithm, HostArch, HostProbe, JobId, JobLimits, JobRuntime, JoinRequest, JoinResponse,
     LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
-    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
-    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, is_supported_version, negotiate_protocol_version,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, RuntimeControlMessage, RuntimeSnapshot,
+    RuntimeSnapshotCommitted, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeStatus,
+    RuntimeTerminate, ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest,
+    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
+    TerminateStatus, WireError, WorkerMessage, is_supported_version, negotiate_protocol_version,
 };
 
 const GOLDEN: &str = include_str!("golden/default_frames_v7.txt");
@@ -99,7 +99,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             spec: BlobId::new(index, [0xAA; 32]),
                         },
                         mode: SpawnMode::Clone,
-                        runtime: JobRuntime::Rvisor,
+                        runtime: JobRuntime::Warden,
                         limits: JobLimits {
                             cpu_millis: 1000,
                             memory_mib: 256,
@@ -123,7 +123,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             spec: BlobId::ZERO,
                         },
                         mode: SpawnMode::Resume,
-                        runtime: JobRuntime::Rvisor,
+                        runtime: JobRuntime::Warden,
                         limits: JobLimits {
                             cpu_millis: 2000,
                             memory_mib: 1024,
@@ -299,19 +299,19 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
     ]
 }
 
-fn warden_samples() -> Vec<(&'static str, WardenControlMessage)> {
+fn warden_samples() -> Vec<(&'static str, RuntimeControlMessage)> {
     let index = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     vec![
         (
             "warden_hello",
-            WardenControlMessage::Hello {
+            RuntimeControlMessage::Hello {
                 min_protocol_version: 1,
                 max_protocol_version: 2,
             },
         ),
         (
             "warden_start_cold_boot",
-            WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(2, 100),
                 worker_id: 77,
                 attempt: Attempt(1),
@@ -320,43 +320,46 @@ fn warden_samples() -> Vec<(&'static str, WardenControlMessage)> {
                 lease_deadline_ms: 12_000,
             }),
         ),
-        ("warden_ready", WardenControlMessage::Ready),
+        ("warden_ready", RuntimeControlMessage::Ready),
         (
             "warden_terminate",
-            WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+            RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
         ),
-        ("warden_query_status", WardenControlMessage::QueryStatus),
+        ("warden_query_status", RuntimeControlMessage::QueryStatus),
         (
             "warden_status",
-            WardenControlMessage::Status(WardenStatus::Running),
+            RuntimeControlMessage::Status(RuntimeStatus::Running),
         ),
-        ("warden_exited", WardenControlMessage::Exited(exit_record())),
+        (
+            "warden_exited",
+            RuntimeControlMessage::Exited(exit_record()),
+        ),
         (
             "warden_error",
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: -5,
                 message: "boom".into(),
             },
         ),
         (
             "warden_hello_ack",
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: 2,
             },
         ),
         (
             "warden_renew_lease",
-            WardenControlMessage::RenewLease {
+            RuntimeControlMessage::RenewLease {
                 lease_deadline_ms: 30_000,
             },
         ),
         (
             "warden_renew_lease_ack",
-            WardenControlMessage::RenewLeaseAck,
+            RuntimeControlMessage::RenewLeaseAck,
         ),
         (
             "warden_start_from_manifest",
-            WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::new(2, 101),
                 worker_id: 77,
                 attempt: Attempt(2),
@@ -369,7 +372,7 @@ fn warden_samples() -> Vec<(&'static str, WardenControlMessage)> {
         ),
         (
             "warden_snapshot",
-            WardenControlMessage::Snapshot(WardenSnapshot {
+            RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(4),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -377,7 +380,7 @@ fn warden_samples() -> Vec<(&'static str, WardenControlMessage)> {
         ),
         (
             "warden_snapshot_committed",
-            WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+            RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
                 manifest: BlobId::new(index, [0x5A; 32]),
                 captured_parts: SnapshotParts::FS_AND_MEMORY,
                 bytes_written: 16 * 1024 * 1024,
@@ -462,7 +465,7 @@ fn older_versions_1_to_6_are_refused_for_every_golden_frame() {
             );
             if name.starts_with("warden_") {
                 assert_eq!(
-                    WardenControlMessage::decode_payload(old_ver, msg_type, payload),
+                    RuntimeControlMessage::decode_payload(old_ver, msg_type, payload),
                     Err(err.clone()),
                     "{name} v{old_ver}"
                 );
@@ -498,7 +501,7 @@ fn frame_header_accepts_only_protocol_version_7() {
             if !supported {
                 assert_eq!(FrameHeader::decode(&header).err(), refused, "{at}");
                 assert_eq!(
-                    WardenControlMessage::decode_frame(&header).err(),
+                    RuntimeControlMessage::decode_frame(&header).err(),
                     refused,
                     "{at}"
                 );
@@ -533,7 +536,7 @@ fn hello_frame_with_non_current_header_version_is_rejected_before_dispatch() {
     );
 
     for (min_v, max_v) in [(4u16, 6u16), (4, PROTOCOL_VERSION + 1)] {
-        let mut frame = WardenControlMessage::Hello {
+        let mut frame = RuntimeControlMessage::Hello {
             min_protocol_version: min_v,
             max_protocol_version: max_v,
         }
@@ -546,7 +549,7 @@ fn hello_frame_with_non_current_header_version_is_rejected_before_dispatch() {
                 Err(WireError::UnsupportedVersion(bad_hdr_ver))
             );
             assert_eq!(
-                WardenControlMessage::decode_frame(&frame),
+                RuntimeControlMessage::decode_frame(&frame),
                 Err(WireError::UnsupportedVersion(bad_hdr_ver))
             );
         }

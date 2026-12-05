@@ -103,7 +103,7 @@ impl Default for JobPlacementConstraints {
     fn default() -> Self {
         Self {
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             vcpus_requested_millis: MIN_VCPUS_MILLIS,
             vcpus_limit_millis: MIN_VCPUS_MILLIS,
             ram_requested_mib: MIN_RAM_MIB,
@@ -142,7 +142,7 @@ impl JobPlacementConstraints {
     #[inline]
     pub const fn runtime_tag(&self) -> u8 {
         match self.runtime {
-            JobRuntime::Rvisor => 0,
+            JobRuntime::Warden => 0,
             JobRuntime::Bare => 1,
             JobRuntime::Vivid => 2,
         }
@@ -190,7 +190,7 @@ impl JobPlacementConstraints {
         }
         // Exhaustive validation touchpoint for runtime and tier enums.
         let _runtime_ok = match self.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => true,
+            JobRuntime::Warden | JobRuntime::Bare | JobRuntime::Vivid => true,
         };
         let _tier_ok = match self.tier {
             JobTier::OnDemand | JobTier::Spot | JobTier::Batch => true,

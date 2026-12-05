@@ -1,14 +1,14 @@
-use crate::exec::{MAX_EXEC_OUTPUT_BYTES, WardenExec};
-use crate::warden_exec_handle::{
+use crate::exec::{MAX_EXEC_OUTPUT_BYTES, RuntimeExec};
+use crate::runtime_exec_handle::{
     MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STDIN_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES,
-    WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
-    WardenExecStreamEvent, WardenExecStreamKind,
+    RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecState, RuntimeExecStatus,
+    RuntimeExecStreamEvent, RuntimeExecStreamKind,
 };
 use crate::worker::Cursor;
-use crate::{WardenControlMessage, WireError};
+use crate::{RuntimeControlMessage, WireError};
 
-fn sample_exec() -> WardenExec {
-    WardenExec {
+fn sample_exec() -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         workdir: Some("/work".into()),
@@ -18,7 +18,7 @@ fn sample_exec() -> WardenExec {
 
 #[test]
 fn exec_start_roundtrip_and_bounds() {
-    let valid = WardenExecStart {
+    let valid = RuntimeExecStart {
         exec: sample_exec(),
         detached: true,
         stream: true,
@@ -28,11 +28,11 @@ fn exec_start_roundtrip_and_bounds() {
     let mut buf = Vec::new();
     valid.encode(&mut buf).unwrap();
     let mut cur = Cursor::new(&buf);
-    assert_eq!(WardenExecStart::decode(&mut cur).unwrap(), valid);
+    assert_eq!(RuntimeExecStart::decode(&mut cur).unwrap(), valid);
     assert_eq!(cur.remaining(), 0);
 
     // Zero means warden default and `stdin: None` is valid.
-    let default_buf = WardenExecStart {
+    let default_buf = RuntimeExecStart {
         max_output_buffer_bytes: 0,
         stdin: None,
         ..valid.clone()
@@ -40,12 +40,12 @@ fn exec_start_roundtrip_and_bounds() {
     let mut buf = Vec::new();
     default_buf.encode(&mut buf).unwrap();
     assert_eq!(
-        WardenExecStart::decode(&mut Cursor::new(&buf)).unwrap(),
+        RuntimeExecStart::decode(&mut Cursor::new(&buf)).unwrap(),
         default_buf
     );
 
     // Oversized stdin is rejected on encode.
-    let oversized_stdin = WardenExecStart {
+    let oversized_stdin = RuntimeExecStart {
         stdin: Some(vec![b'x'; MAX_EXEC_STDIN_BYTES + 1]),
         ..valid.clone()
     };
@@ -55,7 +55,7 @@ fn exec_start_roundtrip_and_bounds() {
     );
 
     // Exceeding MAX_EXEC_BUFFER_BYTES is rejected on encode and decode.
-    let oversized = WardenExecStart {
+    let oversized = RuntimeExecStart {
         max_output_buffer_bytes: MAX_EXEC_BUFFER_BYTES + 1,
         ..valid
     };
@@ -68,7 +68,7 @@ fn exec_start_roundtrip_and_bounds() {
     let len = buf.len();
     buf[len - 5..len - 1].copy_from_slice(&(MAX_EXEC_BUFFER_BYTES + 1).to_le_bytes());
     assert_eq!(
-        WardenExecStart::decode(&mut Cursor::new(&buf)),
+        RuntimeExecStart::decode(&mut Cursor::new(&buf)),
         Err(WireError::InvalidField(
             "exec_start.max_output_buffer_bytes"
         ))
@@ -78,20 +78,20 @@ fn exec_start_roundtrip_and_bounds() {
 #[test]
 fn exec_state_roundtrip_and_validation() {
     let cases = [
-        WardenExecState::Running { pid: 42 },
-        WardenExecState::Exited {
+        RuntimeExecState::Running { pid: 42 },
+        RuntimeExecState::Exited {
             exit_code: 0,
             signal: None,
         },
-        WardenExecState::Exited {
+        RuntimeExecState::Exited {
             exit_code: 137,
             signal: Some(9),
         },
-        WardenExecState::Exited {
+        RuntimeExecState::Exited {
             exit_code: -1,
             signal: Some(64),
         },
-        WardenExecState::Failed {
+        RuntimeExecState::Failed {
             code: -2,
             message: "ENOENT".into(),
         },
@@ -100,13 +100,13 @@ fn exec_state_roundtrip_and_validation() {
         let mut buf = Vec::new();
         state.encode(&mut buf).unwrap();
         let mut cur = Cursor::new(&buf);
-        assert_eq!(WardenExecState::decode(&mut cur).unwrap(), state);
+        assert_eq!(RuntimeExecState::decode(&mut cur).unwrap(), state);
         assert_eq!(cur.remaining(), 0);
     }
 
     // Invalid signals rejected on encode and decode.
     for bad_sig in [0, -1, 65, 255] {
-        let state = WardenExecState::Exited {
+        let state = RuntimeExecState::Exited {
             exit_code: 1,
             signal: Some(bad_sig),
         };
@@ -117,12 +117,12 @@ fn exec_state_roundtrip_and_validation() {
     }
     let wire_bad_sig = [1u8, 0, 0, 0, 0, 65];
     assert_eq!(
-        WardenExecState::decode(&mut Cursor::new(&wire_bad_sig)),
+        RuntimeExecState::decode(&mut Cursor::new(&wire_bad_sig)),
         Err(WireError::InvalidField("exec_state.signal"))
     );
 
     // Oversized error message rejected on encode and decode.
-    let too_long = WardenExecState::Failed {
+    let too_long = RuntimeExecState::Failed {
         code: -5,
         message: "x".repeat(MAX_EXEC_ERROR_LEN + 1),
     };
@@ -133,13 +133,13 @@ fn exec_state_roundtrip_and_validation() {
     let mut wire_long = vec![2u8, 0, 0, 0, 0];
     wire_long.extend_from_slice(&((MAX_EXEC_ERROR_LEN + 1) as u16).to_le_bytes());
     assert_eq!(
-        WardenExecState::decode(&mut Cursor::new(&wire_long)),
+        RuntimeExecState::decode(&mut Cursor::new(&wire_long)),
         Err(WireError::InvalidField("exec_state.message"))
     );
 
     // Unknown state tag rejected.
     assert_eq!(
-        WardenExecState::decode(&mut Cursor::new(&[9u8])),
+        RuntimeExecState::decode(&mut Cursor::new(&[9u8])),
         Err(WireError::InvalidDiscriminant {
             field: "exec_state",
             value: 9,
@@ -149,9 +149,9 @@ fn exec_state_roundtrip_and_validation() {
 
 #[test]
 fn exec_status_output_slice_and_stream_events_roundtrip() {
-    let status = WardenExecStatus {
+    let status = RuntimeExecStatus {
         exec_id: 77,
-        state: WardenExecState::Running { pid: 123 },
+        state: RuntimeExecState::Running { pid: 123 },
         stdout_bytes: 1024,
         stderr_bytes: 512,
         stdout_dropped_bytes: 64,
@@ -160,11 +160,11 @@ fn exec_status_output_slice_and_stream_events_roundtrip() {
     let mut buf = Vec::new();
     status.encode(&mut buf).unwrap();
     assert_eq!(
-        WardenExecStatus::decode(&mut Cursor::new(&buf)).unwrap(),
+        RuntimeExecStatus::decode(&mut Cursor::new(&buf)).unwrap(),
         status
     );
 
-    let slice = WardenExecOutputSlice {
+    let slice = RuntimeExecOutputSlice {
         exec_id: 77,
         stdout: b"hello".to_vec(),
         stdout_offset: 10,
@@ -177,12 +177,12 @@ fn exec_status_output_slice_and_stream_events_roundtrip() {
     buf.clear();
     slice.encode(&mut buf).unwrap();
     assert_eq!(
-        WardenExecOutputSlice::decode(&mut Cursor::new(&buf)).unwrap(),
+        RuntimeExecOutputSlice::decode(&mut Cursor::new(&buf)).unwrap(),
         slice
     );
 
     // Oversized stdout/stderr in output slice rejected on encode and decode.
-    let bad_slice = WardenExecOutputSlice {
+    let bad_slice = RuntimeExecOutputSlice {
         stdout: vec![0u8; MAX_EXEC_OUTPUT_BYTES + 1],
         ..slice
     };
@@ -192,20 +192,20 @@ fn exec_status_output_slice_and_stream_events_roundtrip() {
     );
 
     for event in [
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id: 77,
-            stream: WardenExecStreamKind::Stdout,
+            stream: RuntimeExecStreamKind::Stdout,
             offset: 100,
             data: b"chunk".to_vec(),
         },
-        WardenExecStreamEvent::Truncated {
+        RuntimeExecStreamEvent::Truncated {
             exec_id: 77,
-            stream: WardenExecStreamKind::Stderr,
+            stream: RuntimeExecStreamKind::Stderr,
             dropped_until: 2048,
         },
-        WardenExecStreamEvent::Done {
+        RuntimeExecStreamEvent::Done {
             exec_id: 77,
-            state: WardenExecState::Exited {
+            state: RuntimeExecState::Exited {
                 exit_code: 0,
                 signal: None,
             },
@@ -214,14 +214,14 @@ fn exec_status_output_slice_and_stream_events_roundtrip() {
         buf.clear();
         event.encode(&mut buf).unwrap();
         let mut cur = Cursor::new(&buf);
-        assert_eq!(WardenExecStreamEvent::decode(&mut cur).unwrap(), event);
+        assert_eq!(RuntimeExecStreamEvent::decode(&mut cur).unwrap(), event);
         assert_eq!(cur.remaining(), 0);
     }
 
     // Oversized stream chunk rejected on encode and decode.
-    let bad_chunk = WardenExecStreamEvent::Chunk {
+    let bad_chunk = RuntimeExecStreamEvent::Chunk {
         exec_id: 1,
-        stream: WardenExecStreamKind::Stdout,
+        stream: RuntimeExecStreamKind::Stdout,
         offset: 0,
         data: vec![0u8; MAX_EXEC_STREAM_CHUNK_BYTES + 1],
     };
@@ -235,14 +235,14 @@ fn exec_status_output_slice_and_stream_events_roundtrip() {
     wire_bad_chunk.extend_from_slice(&0u64.to_le_bytes());
     wire_bad_chunk.extend_from_slice(&((MAX_EXEC_STREAM_CHUNK_BYTES + 1) as u32).to_le_bytes());
     assert_eq!(
-        WardenExecStreamEvent::decode(&mut Cursor::new(&wire_bad_chunk)),
+        RuntimeExecStreamEvent::decode(&mut Cursor::new(&wire_bad_chunk)),
         Err(WireError::InvalidField("exec_stream_event.data"))
     );
 }
 
 #[test]
 fn exec_control_message_bounds() {
-    let bad_output = WardenControlMessage::ExecOutput {
+    let bad_output = RuntimeControlMessage::ExecOutput {
         exec_id: 1,
         stdout_offset: 0,
         stderr_offset: 0,
@@ -254,7 +254,7 @@ fn exec_control_message_bounds() {
     );
 
     for bad_sig in [0, -9, 65] {
-        let bad_kill = WardenControlMessage::ExecKill {
+        let bad_kill = RuntimeControlMessage::ExecKill {
             exec_id: 1,
             signo: bad_sig,
         };

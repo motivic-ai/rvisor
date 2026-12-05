@@ -154,7 +154,7 @@ fn function_and_cron_json_roundtrips() {
         vcpus: 2.0,
         ram_mib: 1024,
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         target_concurrency: 4,
         max_concurrency: 8,
         min_replicas: 1,
@@ -697,7 +697,7 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         "vcpus": 1.0,
         "ram_mib": 512,
         "tier": "spot",
-        "runtime": "rvisor",
+        "runtime": "warden",
         "target_concurrency": 2,
         "max_concurrency": 4,
         "min_replicas": 0,
@@ -721,7 +721,7 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         "cpu_millis": 1000,
         "memory_mib": 512,
         "tier": "spot",
-        "runtime": "rvisor",
+        "runtime": "warden",
         "target_concurrency": 2,
         "max_concurrency": 4,
         "min_replicas": 0,
@@ -1035,7 +1035,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert_eq!(created.tenant_id, 10);
     assert_eq!(created.revision, 1);
     assert_eq!(created.tier, JobTier::Spot);
-    assert_eq!(created.runtime, JobRuntime::Rvisor);
+    assert_eq!(created.runtime, JobRuntime::Warden);
     assert_eq!(created.target_concurrency, 2);
     assert_eq!(created.max_concurrency, 6);
     assert_eq!(created.min_replicas, 0);

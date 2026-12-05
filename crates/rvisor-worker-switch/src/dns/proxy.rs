@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::address::{AddressConfig, INTERNAL_DNS_SUFFIX, parse_job_id_label};
 use crate::api_alias::AliasAnswer;
@@ -56,7 +56,7 @@ impl<'a> DnsProxy<'a> {
         &self,
         rest: &str,
         requester: Option<JobId>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
@@ -66,7 +66,7 @@ impl<'a> DnsProxy<'a> {
         on_alias_pending: &P,
     ) -> InternalLookup
     where
-        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(ProjectId, u32, u64, MeshSet)>,
         P: Fn(u64, &str),
     {
         if rest.is_empty() {
@@ -206,7 +206,7 @@ impl<'a> DnsProxy<'a> {
     pub fn handle_query<F>(
         &self,
         query_wire: &[u8],
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
@@ -216,7 +216,7 @@ impl<'a> DnsProxy<'a> {
         resolve_sandbox_network: F,
     ) -> DnsProxyOutcome
     where
-        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(ProjectId, u32, u64, MeshSet)>,
     {
         self.handle_query_with_pending(
             query_wire,
@@ -242,7 +242,7 @@ impl<'a> DnsProxy<'a> {
         &self,
         query_wire: &[u8],
         requester: Option<JobId>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
@@ -254,7 +254,7 @@ impl<'a> DnsProxy<'a> {
         on_alias_pending: P,
     ) -> DnsProxyOutcome
     where
-        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(ProjectId, u32, u64, MeshSet)>,
         P: Fn(u64, &str),
     {
         let Ok(req) = DnsMessage::parse(query_wire) else {

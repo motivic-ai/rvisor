@@ -1,7 +1,7 @@
 use crate::gpu::DiscoveredGpu;
 use rvisor_blob::{BlobStore, IndexKind};
+use rvisor_protocol::RuntimeSnapshotCommitted;
 use rvisor_protocol::SnapshotParts as ProtoParts;
-use rvisor_protocol::WardenSnapshotCommitted;
 use rvisor_warden_gpu::snapshot::GpuSnapshotImage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -658,7 +658,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
         .unwrap();
 
     let gpu_parts = ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0);
-    let ok_committed = WardenSnapshotCommitted {
+    let ok_committed = RuntimeSnapshotCommitted {
         manifest: manifest_id,
         captured_parts: gpu_parts,
         bytes_written: 4096,
@@ -696,7 +696,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
         .unwrap();
     let err = verify_committed_gpu_manifest(
         &store,
-        &WardenSnapshotCommitted {
+        &RuntimeSnapshotCommitted {
             manifest: no_gpu_manifest,
             captured_parts: gpu_parts,
             bytes_written: 4096,
@@ -709,7 +709,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
     // bytes_written == 0 must fail.
     let err = verify_committed_gpu_manifest(
         &store,
-        &WardenSnapshotCommitted {
+        &RuntimeSnapshotCommitted {
             manifest: manifest_id,
             captured_parts: gpu_parts,
             bytes_written: 0,
@@ -722,7 +722,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
     // Missing SnapshotParts::GPU must fail.
     let err = verify_committed_gpu_manifest(
         &store,
-        &WardenSnapshotCommitted {
+        &RuntimeSnapshotCommitted {
             manifest: manifest_id,
             captured_parts: ProtoParts::FS_AND_MEMORY,
             bytes_written: 4096,
@@ -742,7 +742,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
         .unwrap();
     let err = verify_committed_gpu_manifest(
         &store,
-        &WardenSnapshotCommitted {
+        &RuntimeSnapshotCommitted {
             manifest: spec_id,
             captured_parts: gpu_parts,
             bytes_written: 4096,
@@ -763,7 +763,7 @@ fn verify_committed_gpu_manifest_checks_gpu_image_and_bytes_written() {
         .unwrap();
     let err = verify_committed_gpu_manifest(
         &store,
-        &WardenSnapshotCommitted {
+        &RuntimeSnapshotCommitted {
             manifest: corrupt_manifest,
             captured_parts: gpu_parts,
             bytes_written: 4096,

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_data::DictDebitStatus;
-use rvisor_protocol::{Attempt, JobId, PlacementEpoch, WardenMaintenanceKind};
+use rvisor_protocol::{Attempt, JobId, PlacementEpoch, RuntimeMaintenanceKind};
 
 use super::*;
 
@@ -119,7 +119,7 @@ fn heartbeat_billing_zero_crossing_notifies_once_and_terminates_after_grace() {
     for action in &rep2.actions {
         match action {
             PreemptionAction::NotifyMaintenance { request, .. } => {
-                assert_eq!(request.notice.kind, WardenMaintenanceKind::Terminate);
+                assert_eq!(request.notice.kind, RuntimeMaintenanceKind::Terminate);
                 assert_eq!(request.notice.grace_ms, 5_000);
                 assert_eq!(
                     request.notice.reason.as_deref(),
@@ -218,7 +218,7 @@ fn check_admission_cached_never_invokes_backend_query_balance() {
 
         fn credit_tenant(
             &self,
-            tenant_id: rvisor_protocol::TenantId,
+            tenant_id: rvisor_protocol::ProjectId,
             amount: i64,
             credit_id: u128,
         ) -> Result<rvisor_infra_data::proto::DictDebitOutcome, QuotaDebitError> {
@@ -227,7 +227,7 @@ fn check_admission_cached_never_invokes_backend_query_balance() {
 
         fn query_balance(
             &self,
-            _tenant_id: rvisor_protocol::TenantId,
+            _tenant_id: rvisor_protocol::ProjectId,
         ) -> Result<Option<rvisor_infra_data::proto::QuotaAccountValue>, QuotaDebitError> {
             panic!("check_admission_cached must never invoke backend.query_balance");
         }
@@ -286,7 +286,7 @@ fn concurrent_job_exit_during_debit_batch_is_not_resurrected_or_preempted() {
 
         fn credit_tenant(
             &self,
-            tenant_id: rvisor_protocol::TenantId,
+            tenant_id: rvisor_protocol::ProjectId,
             amount: i64,
             credit_id: u128,
         ) -> Result<rvisor_infra_data::proto::DictDebitOutcome, QuotaDebitError> {
@@ -295,7 +295,7 @@ fn concurrent_job_exit_during_debit_batch_is_not_resurrected_or_preempted() {
 
         fn query_balance(
             &self,
-            tenant_id: rvisor_protocol::TenantId,
+            tenant_id: rvisor_protocol::ProjectId,
         ) -> Result<Option<rvisor_infra_data::proto::QuotaAccountValue>, QuotaDebitError> {
             self.inner.query_balance(tenant_id)
         }

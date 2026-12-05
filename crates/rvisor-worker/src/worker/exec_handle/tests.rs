@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rvisor_protocol::{
     Attempt, JobId, JobLimits, JobRuntime, PROTOCOL_VERSION, PlacementEpoch,
-    WardenControlMessage as WMsg, WardenExec, WardenExecOutputSlice, WardenExecStart,
-    WardenExecState, WardenExecStatus, WardenExecStreamEvent, WardenExecStreamKind,
+    RuntimeControlMessage as WMsg, RuntimeExec, RuntimeExecOutputSlice, RuntimeExecStart,
+    RuntimeExecState, RuntimeExecStatus, RuntimeExecStreamEvent, RuntimeExecStreamKind,
     WorkerExecHandleOp, WorkerExecHandleRequest, WorkerExecHandleResult, WorkerMessage,
 };
 use tempfile::TempDir;
@@ -138,9 +138,9 @@ fn run_mock_warden(
                     let _ = write_warden_frame_with_version(
                         &mut stream,
                         PROTOCOL_VERSION,
-                        &WMsg::ExecStatus(WardenExecStatus {
+                        &WMsg::ExecStatus(RuntimeExecStatus {
                             exec_id,
-                            state: WardenExecState::Running { pid: 4242 },
+                            state: RuntimeExecState::Running { pid: 4242 },
                             stdout_bytes: 12,
                             stderr_bytes: 3,
                             stdout_dropped_bytes: 0,
@@ -158,7 +158,7 @@ fn run_mock_warden(
                     let _ = write_warden_frame_with_version(
                         &mut stream,
                         PROTOCOL_VERSION,
-                        &WMsg::ExecOutputSlice(WardenExecOutputSlice {
+                        &WMsg::ExecOutputSlice(RuntimeExecOutputSlice {
                             exec_id,
                             stdout: b"hello\n".to_vec(),
                             stdout_offset,
@@ -200,20 +200,20 @@ fn run_mock_warden(
                 }
                 WMsg::ExecSubscribe { exec_id, .. } => {
                     let events = [
-                        WardenExecStreamEvent::Chunk {
+                        RuntimeExecStreamEvent::Chunk {
                             exec_id,
-                            stream: WardenExecStreamKind::Stdout,
+                            stream: RuntimeExecStreamKind::Stdout,
                             offset: 0,
                             data: b"line1\n".to_vec(),
                         },
-                        WardenExecStreamEvent::Truncated {
+                        RuntimeExecStreamEvent::Truncated {
                             exec_id,
-                            stream: WardenExecStreamKind::Stderr,
+                            stream: RuntimeExecStreamKind::Stderr,
                             dropped_until: 64,
                         },
-                        WardenExecStreamEvent::Done {
+                        RuntimeExecStreamEvent::Done {
                             exec_id,
-                            state: WardenExecState::Exited {
+                            state: RuntimeExecState::Exited {
                                 exit_code: 0,
                                 signal: None,
                             },
@@ -255,7 +255,7 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     );
     let job_id = JobId::new(1, 55);
     let epoch = PlacementEpoch(3);
-    register_sandbox(&shared, job_id, epoch, JobRuntime::Rvisor, sock_path);
+    register_sandbox(&shared, job_id, epoch, JobRuntime::Warden, sock_path);
 
     let call_unary = |op: WorkerExecHandleOp, corr: u64| -> WorkerExecHandleResult {
         let (mut client, server) = tcp_pair();
@@ -289,8 +289,8 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
 
     // 1. Start
     let start_res = call_unary(
-        WorkerExecHandleOp::Start(WardenExecStart {
-            exec: WardenExec {
+        WorkerExecHandleOp::Start(RuntimeExecStart {
+            exec: RuntimeExec {
                 argv: vec!["/bin/echo".into(), "hi".into()],
                 env: Vec::new(),
                 workdir: None,
@@ -319,9 +319,9 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     let poll_res = call_unary(WorkerExecHandleOp::Poll { exec_id: 77 }, 11);
     assert_eq!(
         poll_res,
-        WorkerExecHandleResult::Status(WardenExecStatus {
+        WorkerExecHandleResult::Status(RuntimeExecStatus {
             exec_id: 77,
-            state: WardenExecState::Running { pid: 4242 },
+            state: RuntimeExecState::Running { pid: 4242 },
             stdout_bytes: 12,
             stderr_bytes: 3,
             stdout_dropped_bytes: 0,
@@ -341,7 +341,7 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     );
     assert_eq!(
         out_res,
-        WorkerExecHandleResult::Output(WardenExecOutputSlice {
+        WorkerExecHandleResult::Output(RuntimeExecOutputSlice {
             exec_id: 77,
             stdout: b"hello\n".to_vec(),
             stdout_offset: 0,
@@ -400,7 +400,7 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     while let Some((_, msg)) = read_worker_frame(&mut client).unwrap() {
         match msg {
             WorkerMessage::ExecStreamEvent(ev) => {
-                let done = matches!(ev, WardenExecStreamEvent::Done { .. });
+                let done = matches!(ev, RuntimeExecStreamEvent::Done { .. });
                 streamed.push(ev);
                 if done {
                     break;
@@ -414,26 +414,26 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     assert_eq!(streamed.len(), 3);
     assert_eq!(
         streamed[0],
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id: 77,
-            stream: WardenExecStreamKind::Stdout,
+            stream: RuntimeExecStreamKind::Stdout,
             offset: 0,
             data: b"line1\n".to_vec(),
         }
     );
     assert_eq!(
         streamed[1],
-        WardenExecStreamEvent::Truncated {
+        RuntimeExecStreamEvent::Truncated {
             exec_id: 77,
-            stream: WardenExecStreamKind::Stderr,
+            stream: RuntimeExecStreamKind::Stderr,
             dropped_until: 64,
         }
     );
     assert_eq!(
         streamed[2],
-        WardenExecStreamEvent::Done {
+        RuntimeExecStreamEvent::Done {
             exec_id: 77,
-            state: WardenExecState::Exited {
+            state: RuntimeExecState::Exited {
                 exit_code: 0,
                 signal: None,
             },
@@ -526,7 +526,7 @@ fn exec_handle_subscribe_exits_promptly_when_peer_disconnects_on_quiet_stream() 
     );
     let job_id = JobId::new(1, 99);
     let epoch = PlacementEpoch(4);
-    register_sandbox(&shared, job_id, epoch, JobRuntime::Rvisor, sock_path);
+    register_sandbox(&shared, job_id, epoch, JobRuntime::Warden, sock_path);
 
     let (mut client, server) = tcp_pair();
     let writer = FrameWriter::with_protocol_version(server, PROTOCOL_VERSION);

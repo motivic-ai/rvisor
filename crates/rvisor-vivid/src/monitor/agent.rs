@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::vivid_agent::Client;
-use rvisor_protocol::{LifecycleEvent, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec};
+use rvisor_protocol::{
+    LifecycleEvent, PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExec,
+};
 use rvisor_warden_control::write_frame;
 
 use crate::output::ConsoleOutput;
@@ -294,7 +296,7 @@ impl Agent {
         }
     }
 
-    pub fn enqueue_exec(&mut self, dest: Destination, request: WardenExec, admitted_at: Instant) {
+    pub fn enqueue_exec(&mut self, dest: Destination, request: RuntimeExec, admitted_at: Instant) {
         self.mux.enqueue_exec(dest, request, admitted_at);
     }
 

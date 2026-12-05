@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 use rvisor_common::bin::BinReader;
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::error::PagerError;
 use crate::external::SandboxRegistration;
@@ -64,7 +64,7 @@ pub trait VolumeRelayBackend: Send + Sync {
     fn forward(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
         volume_id: u64,
         seq: u64,
@@ -1088,7 +1088,7 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
     fn forward(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
         volume_id: u64,
         seq: u64,

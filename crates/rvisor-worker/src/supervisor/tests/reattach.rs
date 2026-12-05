@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::{Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION};
-use rvisor_warden_control::{WardenControlMessage, WardenStatus};
+use rvisor_warden_control::{RuntimeControlMessage, RuntimeStatus};
 
 use crate::supervisor::{RecoveryOutcome, probe_and_reattach, probe_and_reattach_with_version};
 use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame};
@@ -35,7 +35,7 @@ fn probe_reattach_recovers_real_exit_code_after_status_exited() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = WardenFrameReader::new();
-        let FrameRead::Frame(hdr, WardenControlMessage::QueryStatus) =
+        let FrameRead::Frame(hdr, RuntimeControlMessage::QueryStatus) =
             reader.read_next(&mut stream).unwrap()
         else {
             panic!("expected QueryStatus");
@@ -43,13 +43,13 @@ fn probe_reattach_recovers_real_exit_code_after_status_exited() {
         // Match real rvisor-warden-control: Status(Exited) followed immediately by Exited(rec).
         write_warden_frame(
             &mut stream,
-            &WardenControlMessage::Status(WardenStatus::Exited),
+            &RuntimeControlMessage::Status(RuntimeStatus::Exited),
             hdr.correlation_id,
         )
         .unwrap();
         write_warden_frame(
             &mut stream,
-            &WardenControlMessage::Exited(expected),
+            &RuntimeControlMessage::Exited(expected),
             hdr.correlation_id,
         )
         .unwrap();
@@ -77,14 +77,14 @@ fn probe_reattach_status_exited_without_record_never_fabricates_zero() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = WardenFrameReader::new();
-        let FrameRead::Frame(hdr, WardenControlMessage::QueryStatus) =
+        let FrameRead::Frame(hdr, RuntimeControlMessage::QueryStatus) =
             reader.read_next(&mut stream).unwrap()
         else {
             panic!("expected QueryStatus");
         };
         write_warden_frame(
             &mut stream,
-            &WardenControlMessage::Status(WardenStatus::Exited),
+            &RuntimeControlMessage::Status(RuntimeStatus::Exited),
             hdr.correlation_id,
         )
         .unwrap();
@@ -122,18 +122,18 @@ fn probe_reattach_cleans_up_idle_warden_instead_of_marking_running() {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut reader = WardenFrameReader::new();
-        let FrameRead::Frame(hdr, WardenControlMessage::QueryStatus) =
+        let FrameRead::Frame(hdr, RuntimeControlMessage::QueryStatus) =
             reader.read_next(&mut stream).unwrap()
         else {
             panic!("expected QueryStatus");
         };
         write_warden_frame(
             &mut stream,
-            &WardenControlMessage::Status(WardenStatus::Idle),
+            &RuntimeControlMessage::Status(RuntimeStatus::Idle),
             hdr.correlation_id,
         )
         .unwrap();
-        if let Ok(FrameRead::Frame(_, WardenControlMessage::Terminate(term))) =
+        if let Ok(FrameRead::Frame(_, RuntimeControlMessage::Terminate(term))) =
             reader.read_next(&mut stream)
         {
             assert_eq!(term.grace_ms, 0);

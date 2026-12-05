@@ -1,5 +1,6 @@
 use rvisor_protocol::{
-    WardenFsDirEntry, WardenFsFileKind, WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind,
+    RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsStat, RuntimeFsWatchEvent,
+    RuntimeFsWatchEventKind,
 };
 
 use crate::http::HttpRequest;
@@ -60,8 +61,8 @@ fn errno_mapping_matches_http_status_contract() {
 
 #[test]
 fn json_schemas_match_rvisor_http_toml() {
-    let stat = WardenFsStat {
-        kind: WardenFsFileKind::Symlink,
+    let stat = RuntimeFsStat {
+        kind: RuntimeFsFileKind::Symlink,
         size: 11,
         mode: 0o777,
         uid: 1000,
@@ -80,9 +81,9 @@ fn json_schemas_match_rvisor_http_toml() {
     assert_eq!(obj.get("mtime_ns").unwrap().as_i64(), Some(200));
     assert_eq!(obj.get("symlink_target").unwrap().as_str(), Some("/target"));
 
-    let entry = WardenFsDirEntry {
+    let entry = RuntimeFsDirEntry {
         name: "notes.md".into(),
-        kind: WardenFsFileKind::Regular,
+        kind: RuntimeFsFileKind::Regular,
         ino: 55,
         size: 42,
         mode: 0o644,
@@ -94,10 +95,10 @@ fn json_schemas_match_rvisor_http_toml() {
     assert_eq!(eobj.get("kind").unwrap().as_str(), Some("regular"));
     assert_eq!(eobj.get("mtime_ns").unwrap().as_i64(), Some(500));
 
-    let event = WardenFsWatchEvent {
+    let event = RuntimeFsWatchEvent {
         watch_id: 7,
         seq: 3,
-        kind: WardenFsWatchEventKind::Renamed,
+        kind: RuntimeFsWatchEventKind::Renamed,
         path: "/a".into(),
         old_path: Some("/b".into()),
         is_dir: false,

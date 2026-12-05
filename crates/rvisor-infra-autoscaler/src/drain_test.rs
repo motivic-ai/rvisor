@@ -78,7 +78,7 @@ fn rvisor_runtime_effective_outcome_by_tier_and_checkpointability() {
     ] {
         for checkpointable in [true, false] {
             let job = sample_job(
-                JobRuntime::Rvisor,
+                JobRuntime::Warden,
                 JobTier::OnDemand,
                 outcome,
                 checkpointable,
@@ -94,10 +94,10 @@ fn rvisor_runtime_effective_outcome_by_tier_and_checkpointability() {
             PreemptionOutcome::Stop,
             PreemptionOutcome::Terminate,
         ] {
-            let cp = sample_job(JobRuntime::Rvisor, tier, outcome, true);
+            let cp = sample_job(JobRuntime::Warden, tier, outcome, true);
             assert_eq!(cp.effective_outcome(), outcome);
 
-            let non_cp = sample_job(JobRuntime::Rvisor, tier, outcome, false);
+            let non_cp = sample_job(JobRuntime::Warden, tier, outcome, false);
             assert_eq!(non_cp.effective_outcome(), PreemptionOutcome::Terminate);
         }
     }

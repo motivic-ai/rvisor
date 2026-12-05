@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use rvisor_protocol::{JobActivitySample, JobId, TenantId};
+use rvisor_protocol::{JobActivitySample, JobId, ProjectId};
 
 use super::policy::IdlePausePolicy;
 use crate::routes::now_unix_ms;
@@ -16,7 +16,7 @@ pub type JobActivitySinkFn = Arc<dyn Fn(&[JobActivitySample]) + Send + Sync>;
 
 #[derive(Copy, Clone, Debug)]
 struct IdleEntry {
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     policy: IdlePausePolicy,
     last_activity_ms: u64,
     in_flight_ops: usize,
@@ -79,7 +79,7 @@ impl IdleActivityTracker {
     pub fn register(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         policy: IdlePausePolicy,
         now_ms: u64,
     ) {
@@ -204,7 +204,7 @@ impl IdleActivityTracker {
     /// Each returned job has `pause_in_flight` set to `true` so concurrent sweeps cannot
     /// double-stop it. The caller MUST pair every claimed job with either
     /// [`Self::finish_pause_attempt`] or [`Self::unregister`].
-    pub fn claim_due_pauses(&self, now_ms: u64) -> Vec<(JobId, TenantId, u64)> {
+    pub fn claim_due_pauses(&self, now_ms: u64) -> Vec<(JobId, ProjectId, u64)> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for (&job_id, entry) in entries.iter_mut() {

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, GpuClass, JobCreateRequest, JobId, LeaderTerm, PlacementRecord,
-    ShardId, TenantId, WireError, WorkerId,
+    ProjectId, ShardId, WireError, WorkerId,
 };
 
 use super::listener::{LogClientIo, mtls_error_to_io};
@@ -560,7 +560,7 @@ impl LogClient {
     /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
     pub fn manifest_owned(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, RpcError> {
         match Self::check_error_reply(self.round_trip(&ControlMessage::ManifestOwned {
@@ -595,7 +595,7 @@ impl LogClient {
     /// or `Ok(Err(message))` if the shard log rejected the request.
     pub fn remove_manifest_owner(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<Result<bool, String>, RpcError> {
         match Self::check_error_reply(self.round_trip(&ControlMessage::RemoveManifestOwner {
@@ -650,7 +650,7 @@ impl LogClient {
     /// List registered `JobGroup`s, optionally filtered by `tenant_id` (`#2901`).
     pub fn list_groups(
         &mut self,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Result<Vec<crate::log::JobGroupState>, RpcError> {
         match Self::check_error_reply(self.round_trip(&ControlMessage::ListGroups { tenant_id })?)?
         {

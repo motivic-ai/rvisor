@@ -24,7 +24,7 @@ use std::sync::{Arc, RwLock};
 
 use ring::digest;
 use rvisor_common::id::{ID_PREFIX_ROUTER_TOK, format_opaque_id_from_bytes};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::directory::{IngressLookupRecord, IngressTarget};
 use crate::http::{HttpRequest, HttpResponse};
@@ -47,7 +47,7 @@ const ROUTER_TOKEN_PREFIX: &str = "rvrt_";
 /// Verified scope carried by a scoped router credential.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct RouterTokenScope {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub service_id: String,
 }
 
@@ -66,7 +66,7 @@ impl RouterTokenScope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouterTokenMetadata {
     pub token_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub service_id: String,
     pub label: String,
     pub created_at_unix_ms: u64,
@@ -116,7 +116,7 @@ struct StoredRouterToken {
 #[derive(Default)]
 struct StoreInner {
     tokens: HashMap<String, StoredRouterToken>,
-    by_scope: HashMap<(TenantId, String), HashSet<String>>,
+    by_scope: HashMap<(ProjectId, String), HashSet<String>>,
 }
 
 impl StoreInner {
@@ -184,7 +184,7 @@ impl RouterTokenStore {
     /// Mint a new router credential bound to `(tenant_id, service_id)`.
     pub fn issue(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         label: impl Into<String>,
         now_unix_ms: u64,
@@ -289,7 +289,7 @@ impl RouterTokenStore {
     }
 
     /// Revoke all router tokens bound to `(tenant_id, service_id)`. Returns count revoked.
-    pub fn revoke_all_for_service(&self, tenant_id: TenantId, service_id: &str) -> usize {
+    pub fn revoke_all_for_service(&self, tenant_id: ProjectId, service_id: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = (tenant_id, service_id.to_owned());
         let Some(ids) = guard.by_scope.remove(&key) else {
@@ -308,7 +308,7 @@ impl RouterTokenStore {
     pub fn list_for_service(
         &self,
         service_id: &str,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Vec<RouterTokenMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<RouterTokenMetadata> = guard

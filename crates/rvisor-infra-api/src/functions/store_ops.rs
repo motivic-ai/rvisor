@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::routes::{generate_request_id, now_unix_ms};
-use rvisor_protocol::{JobId, RequestId, TenantId};
+use rvisor_protocol::{JobId, ProjectId, RequestId};
 
 use crate::function_store::{FunctionBackingError, MAX_FUNCTION_CAS_RETRIES};
 use crate::variant_pools::{
@@ -26,7 +26,7 @@ use super::store::{
 impl FunctionPoolStore {
     pub(super) fn get_last_sample(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Option<QueueSample> {
@@ -38,7 +38,7 @@ impl FunctionPoolStore {
 
     pub(super) fn set_last_sample(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         sample: QueueSample,
@@ -64,7 +64,7 @@ impl FunctionPoolStore {
     /// and an admission racing a new sample (`set_last_sample`) may not be counted against it.
     pub(super) fn fresh_estimated_queued(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         now_ms: u64,
@@ -77,7 +77,7 @@ impl FunctionPoolStore {
 
     pub(super) fn record_admitted_since_sample(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         count: u64,
@@ -98,7 +98,7 @@ impl FunctionPoolStore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_record_warm_admission(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         generation: u64,
         slot_seed: RequestId,
@@ -163,7 +163,7 @@ impl FunctionPoolStore {
     /// generation/slot seed and current revision.
     pub(super) fn try_record_fast_rejected(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         generation: u64,
         slot_seed: RequestId,
@@ -194,7 +194,7 @@ impl FunctionPoolStore {
 
     pub(super) fn get_admission_counters(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> (u64, u64) {
@@ -209,7 +209,7 @@ impl FunctionPoolStore {
 
     pub(super) fn record_accepted(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         count: u64,
@@ -226,7 +226,7 @@ impl FunctionPoolStore {
 
     pub(super) fn record_rejected(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         count: u64,
@@ -241,7 +241,7 @@ impl FunctionPoolStore {
         entry.rejected = entry.rejected.saturating_add(count);
     }
 
-    pub(super) fn remove_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) {
+    pub(super) fn remove_last_sample(&self, tenant_id: ProjectId, name: &str, revision: u64) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, name.to_owned(), revision));
         drop(guard);
@@ -252,7 +252,7 @@ impl FunctionPoolStore {
         cguard.remove(&(tenant_id, name.to_owned(), revision));
     }
 
-    pub(super) fn remove_all_last_samples(&self, tenant_id: TenantId, name: &str) {
+    pub(super) fn remove_all_last_samples(&self, tenant_id: ProjectId, name: &str) {
         let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
         drop(guard);
@@ -353,7 +353,7 @@ impl FunctionPoolStore {
     }
 
     /// Look up one function pool owned by `tenant_id`.
-    pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
+    pub fn get(&self, tenant_id: ProjectId, name: &str) -> Option<FunctionPoolRecord> {
         match self.get_entry_cached(tenant_id, name).0 {
             CachedEntryLookup::Found(e) => Some(e.current),
             CachedEntryLookup::Missing | CachedEntryLookup::Undecodable => None,
@@ -362,7 +362,7 @@ impl FunctionPoolStore {
 
     pub(super) fn get_entry_cached(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> (CachedEntryLookup, Option<u64>) {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -381,7 +381,7 @@ impl FunctionPoolStore {
     }
 
     /// Return all retained revisions for `(tenant_id, name)` sorted ascending by revision number.
-    pub fn revisions(&self, tenant_id: TenantId, name: &str) -> Option<Vec<FunctionRevision>> {
+    pub fn revisions(&self, tenant_id: ProjectId, name: &str) -> Option<Vec<FunctionRevision>> {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         guard
             .entries
@@ -390,7 +390,7 @@ impl FunctionPoolStore {
     }
 
     /// List all function pools owned by `tenant_id`, sorted deterministically by name.
-    pub fn list_for_tenant(&self, tenant_id: TenantId) -> Vec<FunctionPoolRecord> {
+    pub fn list_for_tenant(&self, tenant_id: ProjectId) -> Vec<FunctionPoolRecord> {
         self.list_entries_for_tenant_cached(tenant_id)
             .0
             .into_iter()
@@ -400,7 +400,7 @@ impl FunctionPoolStore {
 
     pub(super) fn list_entries_for_tenant_cached(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> (Vec<FunctionPoolEntry>, Option<u64>) {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let age = guard
@@ -438,7 +438,7 @@ impl FunctionPoolStore {
     /// backing store, returning `Ok(None)` when running against the in-memory backing.
     pub(super) fn provision_revision_queue(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<Option<u64>, FunctionPoolError> {
@@ -456,7 +456,7 @@ impl FunctionPoolStore {
     /// `updated_at_unix_ms`. Leaves the existing record untouched if validation fails.
     pub fn update(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         patch: FunctionPoolUpdate,
     ) -> Result<FunctionPoolRecord, FunctionPoolError> {
@@ -465,7 +465,7 @@ impl FunctionPoolStore {
 
     pub(super) fn update_entry(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         patch: FunctionPoolUpdate,
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
@@ -531,7 +531,7 @@ impl FunctionPoolStore {
     /// revision is a no-op success.
     pub fn rollback(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<FunctionPoolRecord, FunctionPoolError> {
@@ -541,7 +541,7 @@ impl FunctionPoolStore {
 
     pub(super) fn rollback_entry(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
@@ -575,7 +575,7 @@ impl FunctionPoolStore {
     /// Forget a remembered non-current revision of `(tenant_id, name)`.
     pub fn retire_revision(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionPoolError> {
@@ -606,13 +606,13 @@ impl FunctionPoolStore {
     }
 
     /// Delete `(tenant_id, name)` and all its retained revisions. Returns `true` if removed.
-    pub fn delete(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub fn delete(&self, tenant_id: ProjectId, name: &str) -> bool {
         self.delete_entry(tenant_id, name).unwrap_or(false)
     }
 
     pub(super) fn delete_entry(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<bool, FunctionPoolError> {
         let removed = self.cas_modify(
@@ -635,7 +635,7 @@ impl FunctionPoolStore {
         Ok(removed)
     }
 
-    pub(super) fn lock_function(&self, tenant_id: TenantId, name: &str) -> Arc<Mutex<()>> {
+    pub(super) fn lock_function(&self, tenant_id: ProjectId, name: &str) -> Arc<Mutex<()>> {
         let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, w| w.strong_count() > 0);
         let key = (tenant_id, name.to_owned());
@@ -651,7 +651,7 @@ impl FunctionPoolStore {
     pub(super) fn replica_request_id(
         &self,
         pool_gen: u64,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         slot: u64,
@@ -661,7 +661,7 @@ impl FunctionPoolStore {
 
     pub(super) fn prune_exited_replicas_best_effort(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
         exited: &[JobId],
@@ -703,7 +703,7 @@ impl FunctionPoolStore {
 
     fn check_service_id_conflict(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         template_name: &str,
         service_id: &str,
     ) -> Result<(), VariantPoolError> {
@@ -826,7 +826,7 @@ impl FunctionPoolStore {
     /// for `tenant_id`.
     pub fn get_template(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Option<(ServerTemplateSpec, Vec<VariantPoolSpec>)> {
         let rec = self.get(tenant_id, name)?;
@@ -837,7 +837,7 @@ impl FunctionPoolStore {
     /// List all `ServerTemplate`s owned by `tenant_id`, sorted deterministically by name.
     pub fn list_templates(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Vec<(ServerTemplateSpec, Vec<VariantPoolSpec>)> {
         self.list_for_tenant(tenant_id)
             .into_iter()
@@ -852,7 +852,7 @@ impl FunctionPoolStore {
     /// Delete `(tenant_id, name)` and all of its attached variant pools.
     ///
     /// Returns `true` if a pool existed and was removed.
-    pub fn delete_template(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub fn delete_template(&self, tenant_id: ProjectId, name: &str) -> bool {
         self.delete(tenant_id, name)
     }
 
@@ -929,7 +929,7 @@ impl FunctionPoolStore {
     /// Look up one variant pool on `(tenant_id, template_name)`.
     pub fn get_variant_pool(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         template_name: &str,
         variant: &str,
     ) -> Option<VariantPoolSpec> {
@@ -944,7 +944,7 @@ impl FunctionPoolStore {
     /// Returns `None` if the pool/template does not exist for `tenant_id`.
     pub fn list_variant_pools(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         template_name: &str,
     ) -> Option<Vec<VariantPoolSpec>> {
         self.get(tenant_id, template_name).map(|rec| rec.variants)
@@ -953,7 +953,7 @@ impl FunctionPoolStore {
     /// Remove a variant pool from `(tenant_id, template_name)`.
     pub fn delete_variant_pool(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         template_name: &str,
         variant: &str,
     ) -> Result<(), VariantPoolError> {
@@ -998,7 +998,7 @@ impl FunctionPoolStore {
     /// has no variant pools, no rules, and no `default_variant` configured.
     pub fn lookup_variant_routing_for_service(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
     ) -> Option<ResolvedVariantRouting> {
         let trimmed = service_id.trim();
@@ -1025,7 +1025,7 @@ impl FunctionPoolStore {
     /// matches a [`VariantPoolSpec`] attached to any template owned by `tenant_id`.
     pub(crate) fn lookup_variant_init_snapshot_id(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
     ) -> Option<String> {
         let trimmed = service_id.trim();

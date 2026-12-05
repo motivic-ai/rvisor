@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use rvisor_ring::MemfdRegion;
 use rvisor_worker_pager::peer::{
     DirtyExtentRange, PeerRegistry, PeerStreamClient, PeerStreamServer, PeerTransferToken,
@@ -36,7 +36,7 @@ fn bench_cross_worker_dirty_extent_stream() {
     const DELTA_BYTES: usize = 1024 * 1024; // 1 MiB
     const TRIALS: usize = 3;
 
-    let tenant: TenantId = 999;
+    let tenant: ProjectId = 999;
     let job_id = JobId::new(1, 999);
     let transfer_key = "bench-live-move-16m";
     let token = test_token(42);

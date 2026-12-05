@@ -374,7 +374,7 @@ fn route_mock(
             "runtime".into(),
             obj.get("runtime")
                 .cloned()
-                .unwrap_or_else(|| JsonValue::from("rvisor")),
+                .unwrap_or_else(|| JsonValue::from("warden")),
         );
         rec.insert("target_concurrency".into(), JsonValue::from(tc));
         rec.insert("max_concurrency".into(), JsonValue::from(mc));

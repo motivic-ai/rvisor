@@ -150,7 +150,7 @@ fn busybox_script_as_init_runs_under_its_interpreter() {
 /// The supervisor must launch independent guest PIDs sharing the same filesystem.
 #[test]
 fn live_exec_preserves_guest_state_and_collects_separate_streams() {
-    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
     let Some(elf) = busybox() else { return };
     let root = RootDir::with_busybox(&elf, &["sh", "sleep", "cat", "yes"]);
     let boot = ResolvedColdBoot {
@@ -167,7 +167,7 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
         SandboxFsConfig::with_root(RootSource::HostDir(root.0.clone())),
     )
     .unwrap();
-    let request = |cmd: &str, timeout_ms| WardenExec {
+    let request = |cmd: &str, timeout_ms| RuntimeExec {
         argv: vec!["sh".into(), "-c".into(), cmd.into()],
         env: vec![("KEY".into(), "space $ and ;".into())],
         workdir: Some("/bin".into()),
@@ -205,8 +205,8 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
     checking.recv_timeout(Duration::from_secs(5)).unwrap();
     while !checkpoint.is_finished() {
         match sandbox.exec(request("sleep 0.15", 5000)) {
-            WardenExecResult::Failed { code: -16, .. } => std::thread::yield_now(),
-            WardenExecResult::Exited { exit_code: 0, .. } => {}
+            RuntimeExecResult::Failed { code: -16, .. } => std::thread::yield_now(),
+            RuntimeExecResult::Exited { exit_code: 0, .. } => {}
             other => panic!("sleep failed: {other:?}"),
         }
     }
@@ -217,7 +217,7 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
     ));
     assert_eq!(
         first,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 23,
             stdout: b"out\n".to_vec(),
             stderr: b"err\n".to_vec()
@@ -225,16 +225,16 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
     );
     assert!(matches!(
         sandbox.exec(request("sleep 20", 20)),
-        WardenExecResult::Failed { code: -110, .. }
+        RuntimeExecResult::Failed { code: -110, .. }
     ));
     assert!(matches!(
         sandbox.exec(request("yes Y", 5000)),
-        WardenExecResult::Failed { code: -7, .. }
+        RuntimeExecResult::Failed { code: -7, .. }
     ));
     let background = sandbox.exec(request("(sleep 0.05; echo late) & exit 4", 5000));
     assert_eq!(
         background,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 4,
             stdout: b"late\n".to_vec(),
             stderr: vec![],
@@ -242,12 +242,12 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
     );
     assert!(matches!(
         sandbox.exec(request("(sleep 0.3; echo leaked > /orphan) & exit 0", 60)),
-        WardenExecResult::Failed { code: -110, .. }
+        RuntimeExecResult::Failed { code: -110, .. }
     ));
     let second = sandbox.exec(request("sleep 0.4; test ! -e /orphan && cat /marker", 5000));
     assert_eq!(
         second,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: b"inherited:space $ and ;:/bin\n".to_vec(),
             stderr: vec![]
@@ -263,7 +263,7 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
 #[test]
 fn timed_out_exec_kills_guest_and_unblocks_immediate_snapshot() {
     use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
-    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
     use rvisor_warden::image::resolve_image_boot;
 
     let Some(elf) = busybox() else { return };
@@ -288,14 +288,14 @@ fn timed_out_exec_kills_guest_and_unblocks_immediate_snapshot() {
     .unwrap();
     let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
     let started = std::time::Instant::now();
-    let timed_out = sandbox.exec(WardenExec {
+    let timed_out = sandbox.exec(RuntimeExec {
         argv: vec!["/bin/sleep".into(), "30".into()],
         env: vec![],
         workdir: None,
         timeout_ms: 300,
     });
     assert!(
-        matches!(timed_out, WardenExecResult::Failed { code: -110, .. }),
+        matches!(timed_out, RuntimeExecResult::Failed { code: -110, .. }),
         "expected timeout failure, got {timed_out:?}"
     );
     assert!(
@@ -320,14 +320,14 @@ fn timed_out_exec_kills_guest_and_unblocks_immediate_snapshot() {
         .snapshot_live(&store, opts)
         .expect("snapshot immediately after timed-out exec must succeed");
 
-    let check = sandbox.exec(WardenExec {
+    let check = sandbox.exec(RuntimeExec {
         argv: vec!["sh".into(), "-c".into(), "ps".into()],
         env: vec![],
         workdir: None,
         timeout_ms: 5000,
     });
     match check {
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout,
             ..

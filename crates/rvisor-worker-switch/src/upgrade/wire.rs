@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ring::hmac;
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 
 use crate::location::{
     LocationEntry, MAX_DNS_LABEL_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshNames, MeshSet,
@@ -528,7 +528,7 @@ pub(super) fn read_location_entries(
         let worker_addr = r.read_socket_addr()?;
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
-        let tenant_id: TenantId = r.read_u64()?;
+        let tenant_id: ProjectId = r.read_u64()?;
         let environment_id = r.read_u32()?;
         let network_id = r.read_u64()?;
         if (network_id & MESH_ID_BIT) != 0 {
@@ -625,7 +625,7 @@ pub(super) fn open_envelope<'a>(
 pub(super) struct PreparedSandboxMeta {
     pub(super) job_id: JobId,
     pub(super) registration_gen: u64,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) network_id: u64,
     pub(super) epoch: PlacementEpoch,
     pub(super) egress_blocks: Vec<EgressBlock>,

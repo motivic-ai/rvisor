@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::tenancy::constant_time_eq;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::router_tokens::router_scope_forbidden;
@@ -164,7 +164,7 @@ pub(crate) fn require_authenticated(
     }
 }
 
-fn parse_tenant_id_allow_zero(raw: &str) -> Result<TenantId, String> {
+fn parse_tenant_id_allow_zero(raw: &str) -> Result<ProjectId, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid tenant_id `{raw}`"));
@@ -181,8 +181,8 @@ fn parse_tenant_id_allow_zero(raw: &str) -> Result<TenantId, String> {
 pub(crate) fn resolve_tenant_context(
     auth: AuthIdentity,
     req: &HttpRequest,
-    body_tenant_id: Option<TenantId>,
-) -> Result<TenantId, HttpResponse> {
+    body_tenant_id: Option<ProjectId>,
+) -> Result<ProjectId, HttpResponse> {
     let query_tid = match req.query_param("tenant_id") {
         Some(raw) => Some(parse_tenant_id(raw).map_err(|msg| {
             HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg)
@@ -231,7 +231,7 @@ pub(crate) fn resolve_tenant_context(
     }
 }
 
-pub(super) fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
+pub(super) fn parse_tenant_id(raw: &str) -> Result<ProjectId, String> {
     let tid = parse_tenant_id_allow_zero(raw)?;
     if tid == 0 {
         return Err("tenant_id must be non-zero".to_owned());

@@ -73,7 +73,7 @@ impl Default for ParsedCreate {
     fn default() -> Self {
         Self {
             kind: JobKind::Sandbox,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             tenant_id: DEFAULT_TENANT_ID,
             explicit_tenant_id: false,
             mode: CreateMode::Create,
@@ -211,7 +211,7 @@ fn set_wait_option<T: PartialEq>(
 
 pub(super) fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
-        JobRuntime::Rvisor | JobRuntime::Vivid => {}
+        JobRuntime::Warden | JobRuntime::Vivid => {}
         JobRuntime::Bare => {
             if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
                 return Err(
@@ -444,7 +444,7 @@ pub(super) fn parse_create_json(
 
     if let Some(v) = get_non_null(obj, "runtime") {
         let s = v.as_str().ok_or_else(|| {
-            "`runtime` must be a string (`rvisor`, `vivid`, or `bare`)".to_owned()
+            "`runtime` must be a string (`warden`, `vivid`, or `bare`)".to_owned()
         })?;
         out.runtime = parse_job_runtime(s)?;
     }
@@ -466,7 +466,7 @@ pub(super) fn parse_create_json(
                 .into());
         }
         for (field, allowed) in [
-            ("runtime", &["rvisor"][..]),
+            ("runtime", &["warden"][..]),
             ("kind", &["sandbox", "function"][..]),
         ] {
             if let Some(value) = get_non_null(obj, field).and_then(JsonValue::as_str)

@@ -12,9 +12,9 @@ enum MonitorStart {
 fn exercise_vivid_launch(
     source: SpawnSource,
     monitor: MonitorStart,
-    on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::WardenControlMessage),
+    on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::RuntimeControlMessage),
 ) -> JournalData {
-    use rvisor_warden_control::{ExitJournal, WardenControlMessage};
+    use rvisor_warden_control::{ExitJournal, RuntimeControlMessage};
     use std::os::unix::net::UnixListener;
 
     struct Seen(Arc<Mutex<Vec<JobRuntime>>>);
@@ -156,7 +156,7 @@ exec sleep 20"#,
                     while !failed.load(Ordering::Acquire)
                         && now_unix_ms() + 6 < item.deadline_unix_ms
                     {
-                        if try_send(WardenControlMessage::RenewLeaseAck, 1).is_ok() {
+                        if try_send(RuntimeControlMessage::RenewLeaseAck, 1).is_ok() {
                             sent += 1;
                         }
                         thread::sleep(Duration::from_millis(4));
@@ -166,7 +166,7 @@ exec sleep 20"#,
                     // right before `deadline` (20 ms timeout cannot expire until ~`deadline + 16 ms`).
                     if !failed.load(Ordering::Acquire)
                         && now_unix_ms() < item.deadline_unix_ms
-                        && try_send(WardenControlMessage::RenewLeaseAck, 1).is_ok()
+                        && try_send(RuntimeControlMessage::RenewLeaseAck, 1).is_ok()
                     {
                         sent += 1;
                     }
@@ -187,7 +187,7 @@ exec sleep 20"#,
                             gave_up.store(true, Ordering::Release);
                             break;
                         }
-                        if try_send(WardenControlMessage::RenewLeaseAck, 1).is_err() {
+                        if try_send(RuntimeControlMessage::RenewLeaseAck, 1).is_err() {
                             break;
                         }
                         thread::sleep(Duration::from_millis(2));
@@ -233,7 +233,7 @@ exec sleep 20"#,
         if monitor == MonitorStart::Refused {
             ExitJournal::write_atomic(&journal, &record).unwrap();
             send(
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: -95,
                     message: "start refused".into(),
                 },
@@ -242,13 +242,13 @@ exec sleep 20"#,
             assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
                 if matches!(&ev.outcome, ReadyOutcome::Failed { code: -95, message } if message == "start refused")));
         } else {
-            send(WardenControlMessage::Ready, 1);
+            send(RuntimeControlMessage::Ready, 1);
             assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
                 if matches!(ev.outcome, ReadyOutcome::Ready { .. })));
             assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
             on_ready(&shared, item, start);
             ExitJournal::write_atomic(&journal, &record).unwrap();
-            send(WardenControlMessage::Exited(record), 2);
+            send(RuntimeControlMessage::Exited(record), 2);
         }
     });
     assert!(!dir.exists(), "job directory survived");
@@ -274,7 +274,7 @@ fn vivid_cold_boot_carries_the_remaining_fenced_lease() {
         VIVID_COLD_BOOT,
         MonitorStart::Ready,
         |shared, item, start| {
-            let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start else {
+            let rvisor_warden_control::RuntimeControlMessage::StartColdBoot(start) = start else {
                 panic!("expected StartColdBoot")
             };
             assert_eq!(
@@ -295,7 +295,7 @@ fn vivid_manifest_start_carries_the_manifest_spec_and_mode() {
         SpawnSource::Manifest { manifest, spec },
         MonitorStart::Ready,
         |_, item, start| {
-            let rvisor_warden_control::WardenControlMessage::StartFromManifest(start) = start
+            let rvisor_warden_control::RuntimeControlMessage::StartFromManifest(start) = start
             else {
                 panic!("expected StartFromManifest")
             };

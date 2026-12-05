@@ -10,15 +10,15 @@ use rvisor_blob::{
     RustlsHttpTransport, S3Api, S3Config, S3RequestCounter, S3RequestCounts, S3Store, hash_data,
     hex_encode,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_worker_pager::{
     PagerBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon, PagerError,
     SandboxRegistration,
 };
 use tempfile::TempDir;
 
-pub const TENANT_A: TenantId = 1001;
-pub const TENANT_B: TenantId = 2002;
+pub const TENANT_A: ProjectId = 1001;
+pub const TENANT_B: ProjectId = 2002;
 pub const WORKLOAD_KEY: &str = "fn:cross-host-cold-start";
 pub const BENCH_TRIALS: usize = 3;
 pub const BENCH_PREFETCH_WORKERS: usize = 8;
@@ -60,7 +60,7 @@ impl WorkerDaemonGuard {
     pub fn connect_sandbox(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<PagerClientBlobStore, PagerError> {
         self.daemon.register_sandbox(SandboxRegistration::new(
             job_id,

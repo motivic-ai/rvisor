@@ -3,7 +3,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::location::{LocationEntry, MeshNames, MeshSet};
 use crate::nic::NicPort;
@@ -15,7 +15,7 @@ use super::Switch;
 pub(crate) struct UpgradeSandboxSnapshot {
     pub(crate) job_id: JobId,
     pub(crate) registration_gen: u64,
-    pub(crate) tenant_id: TenantId,
+    pub(crate) tenant_id: ProjectId,
     pub(crate) environment_id: u32,
     pub(crate) network_id: u64,
     pub(crate) mesh_ids: MeshSet,

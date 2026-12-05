@@ -17,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, TenantId, WorkerMessage,
+    PROTOCOL_VERSION, PlacementEpoch, ProjectId, RECORD_VERSION, ReadyOutcome, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
 };
-use rvisor_warden_control::WardenControlMessage;
+use rvisor_warden_control::RuntimeControlMessage;
 use rvisor_worker::wire::{
     FrameRead, WardenFrameReader, read_worker_frame, write_worker_frame_with_version,
 };
@@ -192,7 +192,7 @@ fn accept_and_join_with_version(listener: &TcpListener, negotiated_version: u16)
     stream
 }
 
-fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> SpawnItem {
+fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: ProjectId) -> SpawnItem {
     SpawnItem {
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,
@@ -207,7 +207,7 @@ fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> Spaw
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -296,10 +296,10 @@ fn data_wiring_1180_fake_warden_helper() {
     let (mut stream, _) = listener.accept().expect("accept worker connection");
     let mut reader = WardenFrameReader::new();
     match reader.read_next(&mut stream).expect("read start") {
-        FrameRead::Frame(_, WardenControlMessage::StartColdBoot(start)) => {
-            let ready = WardenControlMessage::Ready.encode_frame(1).unwrap();
+        FrameRead::Frame(_, RuntimeControlMessage::StartColdBoot(start)) => {
+            let ready = RuntimeControlMessage::Ready.encode_frame(1).unwrap();
             let _ = stream.write_all(&ready);
-            let exit = WardenControlMessage::Exited(ExitRecord {
+            let exit = RuntimeControlMessage::Exited(ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: start.job_id,
                 worker_id: start.worker_id,
@@ -315,7 +315,7 @@ fn data_wiring_1180_fake_warden_helper() {
             .unwrap();
             let _ = stream.write_all(&exit);
         }
-        FrameRead::Frame(_, WardenControlMessage::Terminate(_)) | FrameRead::Eof => {}
+        FrameRead::Frame(_, RuntimeControlMessage::Terminate(_)) | FrameRead::Eof => {}
         other => panic!("fake warden got unexpected frame: {other:?}"),
     }
     let _ = fs::remove_file(&sock_path);

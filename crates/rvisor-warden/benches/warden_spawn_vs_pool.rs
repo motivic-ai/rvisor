@@ -41,9 +41,9 @@ mod linux_x86_64 {
     use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
     use rvisor_protocol::{
         Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION,
-        PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
-        WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-        WardenTerminate,
+        PlacementEpoch, RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot,
+        RuntimeStartFromManifest, RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts,
+        SpawnMode,
     };
 
     const PAGE_SIZE: usize = 4096;
@@ -167,7 +167,7 @@ mod linux_x86_64 {
             let spawn_and_bind = t0.elapsed();
 
             let t_hs = Instant::now();
-            let hello = WardenControlMessage::Hello {
+            let hello = RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             };
@@ -176,7 +176,7 @@ mod linux_x86_64 {
             assert_eq!(corr, 1, "Hello correlation mismatch");
             assert_eq!(
                 reply,
-                WardenControlMessage::HelloAck {
+                RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 },
                 "unexpected Hello reply"
@@ -184,12 +184,12 @@ mod linux_x86_64 {
             let handshake = t_hs.elapsed();
 
             if verify_idle {
-                send_frame(&mut conn, &WardenControlMessage::QueryStatus, 2);
+                send_frame(&mut conn, &RuntimeControlMessage::QueryStatus, 2);
                 let (corr, reply) = recv_frame(&mut conn);
                 assert_eq!(corr, 2, "QueryStatus correlation mismatch");
                 assert_eq!(
                     reply,
-                    WardenControlMessage::Status(WardenStatus::Idle),
+                    RuntimeControlMessage::Status(RuntimeStatus::Idle),
                     "expected Idle status on pre-started warden"
                 );
             }
@@ -212,15 +212,15 @@ mod linux_x86_64 {
             )
         }
 
-        fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+        fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
             send_frame(&mut self.conn, msg, corr);
         }
 
-        fn recv(&mut self) -> (u64, WardenControlMessage) {
+        fn recv(&mut self) -> (u64, RuntimeControlMessage) {
             recv_frame(&mut self.conn)
         }
 
-        fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
+        fn try_recv(&mut self) -> Option<(u64, RuntimeControlMessage)> {
             try_recv_frame(&mut self.conn)
         }
 
@@ -270,11 +270,11 @@ mod linux_x86_64 {
 
         fn terminate_and_wait(&mut self, grace_ms: u32) {
             self.send(
-                &WardenControlMessage::Terminate(WardenTerminate { grace_ms }),
+                &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms }),
                 99,
             );
             while let Some((_, msg)) = self.try_recv() {
-                if matches!(msg, WardenControlMessage::Exited(_)) {
+                if matches!(msg, RuntimeControlMessage::Exited(_)) {
                     break;
                 }
             }
@@ -297,12 +297,12 @@ mod linux_x86_64 {
         }
     }
 
-    fn send_frame(conn: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+    fn send_frame(conn: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
         let encoded = msg.encode_frame(corr).expect("encode warden frame");
         conn.write_all(&encoded).expect("write warden frame");
     }
 
-    fn try_recv_frame(conn: &mut UnixStream) -> Option<(u64, WardenControlMessage)> {
+    fn try_recv_frame(conn: &mut UnixStream) -> Option<(u64, RuntimeControlMessage)> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         match conn.read_exact(&mut hdr) {
             Ok(()) => {}
@@ -318,11 +318,11 @@ mod linux_x86_64 {
                 .expect("read warden frame payload");
             full.extend_from_slice(&payload);
         }
-        let (hdr, msg) = WardenControlMessage::decode_frame(&full).expect("decode warden frame");
+        let (hdr, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode warden frame");
         Some((hdr.correlation_id, msg))
     }
 
-    fn recv_frame(conn: &mut UnixStream) -> (u64, WardenControlMessage) {
+    fn recv_frame(conn: &mut UnixStream) -> (u64, RuntimeControlMessage) {
         try_recv_frame(conn).expect("warden closed control socket unexpectedly")
     }
 
@@ -740,7 +740,7 @@ mod linux_x86_64 {
 
     fn drive_start_to_exit(
         warden: &mut WardenProcess,
-        start_msg: &WardenControlMessage,
+        start_msg: &RuntimeControlMessage,
         corr: u64,
     ) -> (Duration, Duration, ExitRecord) {
         let t_start = Instant::now();
@@ -748,13 +748,13 @@ mod linux_x86_64 {
 
         let (c, reply) = warden.recv();
         assert_eq!(c, corr, "Start correlation mismatch");
-        assert_eq!(reply, WardenControlMessage::Ready, "expected Ready");
+        assert_eq!(reply, RuntimeControlMessage::Ready, "expected Ready");
         let start_to_ready = t_start.elapsed();
 
         let rec = loop {
             match warden.recv() {
-                (_, WardenControlMessage::GuestReady) => continue,
-                (_, WardenControlMessage::Exited(rec)) => break rec,
+                (_, RuntimeControlMessage::GuestReady) => continue,
+                (_, RuntimeControlMessage::Exited(rec)) => break rec,
                 other => panic!("unexpected message waiting for Exited: {other:?}"),
             }
         };
@@ -772,7 +772,7 @@ mod linux_x86_64 {
         run_dir: &Path,
         name: &str,
         blob_dir: &Path,
-        start_msg: &WardenControlMessage,
+        start_msg: &RuntimeControlMessage,
     ) -> FreshTrial {
         let t0 = Instant::now();
         let (mut warden, timings) =
@@ -795,7 +795,7 @@ mod linux_x86_64 {
         run_dir: &Path,
         name: &str,
         blob_dir: &Path,
-        start_msg: &WardenControlMessage,
+        start_msg: &RuntimeControlMessage,
     ) -> PoolTrial {
         // Pre-start the warden outside the timed window: process spawned,
         // socket bound, Hello/HelloAck negotiated, QueryStatus == Idle verified.
@@ -830,7 +830,7 @@ mod linux_x86_64 {
         let job_id = JobId::new(1, 1);
         let epoch = PlacementEpoch(1);
         tmpl.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -840,11 +840,11 @@ mod linux_x86_64 {
             }),
             10,
         );
-        assert_eq!(tmpl.recv(), (10, WardenControlMessage::Ready));
+        assert_eq!(tmpl.recv(), (10, RuntimeControlMessage::Ready));
         tmpl.wait_stdout_contains("R\n", Duration::from_secs(10));
 
         tmpl.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch,
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -852,7 +852,7 @@ mod linux_x86_64 {
             11,
         );
         let (manifest, bytes_written) = match tmpl.recv() {
-            (11, WardenControlMessage::SnapshotCommitted(done)) => {
+            (11, RuntimeControlMessage::SnapshotCommitted(done)) => {
                 assert_eq!(done.captured_parts, SnapshotParts::FS_AND_MEMORY);
                 assert!(
                     done.bytes_written >= (CLONE_WORKING_SET_PAGES * PAGE_SIZE as u64),
@@ -967,7 +967,7 @@ mod linux_x86_64 {
         };
 
         let make_cold_msg = |seq: u64| {
-            WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(100, seq),
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1048,7 +1048,7 @@ mod linux_x86_64 {
         );
 
         let make_clone_msg = |seq: u64| {
-            WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::new(200, seq),
                 worker_id: 1,
                 attempt: Attempt(1),

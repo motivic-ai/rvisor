@@ -46,7 +46,7 @@ fn terminate_tombstones_bounded_fifo_eviction() {
 #[test]
 fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
     use rvisor_protocol::{
-        EXEC_REQUEST_WINDOW_MS, JobLimits, JobRuntime, WardenExec, WardenExecResult,
+        EXEC_REQUEST_WINDOW_MS, JobLimits, JobRuntime, RuntimeExec, RuntimeExecResult,
         WorkerExecRequest,
     };
     let tmp = TestTempDir::new("rvisor-unit-exec-replay");
@@ -66,7 +66,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
         epoch: PlacementEpoch(1),
         request_id: [id; 16],
         issued_unix_ms: issued,
-        exec: WardenExec {
+        exec: RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: vec![],
             workdir: None,
@@ -79,7 +79,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
     // Missing or unready sandboxes must fail placement lookup without consuming a replay entry.
     assert!(matches!(
         exec::run_at(&shared, make_req_for(JobId::new(0, 99), 9, t0), true, t0),
-        WardenExecResult::Failed { code: -3, .. }
+        RuntimeExecResult::Failed { code: -3, .. }
     ));
     assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
 
@@ -104,7 +104,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
                     deadline_unix_ms: u64::MAX,
                     control_socket_path: tmp.0.join(format!("no-{}.sock", job_id.sequence)),
                     exit_journal_path: tmp.0.join(format!("exit-{}.bin", job_id.sequence)),
-                    runtime: JobRuntime::Rvisor,
+                    runtime: JobRuntime::Warden,
                     is_image_build: false,
                     process_pid: 0,
                     process_start_ticks: 0,
@@ -122,7 +122,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
     add_sandbox(JobId::new(0, 2), false);
     assert!(matches!(
         exec::run_at(&shared, make_req_for(JobId::new(0, 2), 9, t0), true, t0),
-        WardenExecResult::Failed { code: -3, .. }
+        RuntimeExecResult::Failed { code: -3, .. }
     ));
     assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
 
@@ -134,7 +134,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
             true,
             t0,
         ),
-        WardenExecResult::Failed { code: -74, ref message }
+        RuntimeExecResult::Failed { code: -74, ref message }
             if message.contains("time window")
     ));
 
@@ -145,34 +145,34 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
     // Admitted into the replay cache (reaches warden connect, which fails with -5 on missing sock).
     assert!(matches!(
         exec::run_at(&shared, make_req(1, t0), true, t0),
-        WardenExecResult::Failed { code: -5, .. }
+        RuntimeExecResult::Failed { code: -5, .. }
     ));
     assert!(matches!(
         exec::run_at(&shared, make_req(2, t0), true, t0),
-        WardenExecResult::Failed { code: -5, .. }
+        RuntimeExecResult::Failed { code: -5, .. }
     ));
     // Cache is full of live entries -> refuses with -16 (busy) without evicting id 1 or 2.
     assert!(matches!(
         exec::run_at(&shared, make_req(3, t0), true, t0),
-        WardenExecResult::Failed { code: -16, .. }
+        RuntimeExecResult::Failed { code: -16, .. }
     ));
     // Live entries 1 and 2 are still present (duplicate -> -74, not -16).
     assert!(matches!(
         exec::run_at(&shared, make_req(1, t0), true, t0),
-        WardenExecResult::Failed { code: -74, ref message }
+        RuntimeExecResult::Failed { code: -74, ref message }
             if message.contains("duplicate")
     ));
     // At exact expiry boundary (t0 + window), entries are still live -> still busy (-16).
     let at_edge = t0 + EXEC_REQUEST_WINDOW_MS;
     assert!(matches!(
         exec::run_at(&shared, make_req(3, at_edge), true, at_edge),
-        WardenExecResult::Failed { code: -16, .. }
+        RuntimeExecResult::Failed { code: -16, .. }
     ));
     // One millisecond past expiry, entries 1 and 2 age out and id 3 is admitted.
     let after = at_edge + 1;
     assert!(matches!(
         exec::run_at(&shared, make_req(3, after), true, after),
-        WardenExecResult::Failed { code: -5, .. }
+        RuntimeExecResult::Failed { code: -5, .. }
     ));
     assert_eq!(shared.exec_replay.lock().unwrap().len(), 1);
 }
@@ -322,7 +322,7 @@ fn drain_for_reclaim_uncommitted_snapshot_terminates_as_killed() {
             deadline_unix_ms: u64::MAX,
             control_socket_path: tmp.0.join("ctrl.sock"),
             exit_journal_path: tmp.0.join("j.exit"),
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_image_build: false,
             process_pid: 0,
             process_start_ticks: 0,

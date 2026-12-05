@@ -40,7 +40,7 @@ fn base_request(tier: JobTier, cpu: u32, mem: u32) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 1,
         request_id: [1; 16],
@@ -355,7 +355,7 @@ fn vivid_placement_filters_capabilities_before_scoring_or_sticky_affinity() {
         PreemptionOutcome::Terminate,
         false,
     );
-    for runtime in [JobRuntime::Rvisor, JobRuntime::Bare] {
+    for runtime in [JobRuntime::Warden, JobRuntime::Bare] {
         req.runtime = runtime;
         for worker in &workers {
             assert_eq!(

@@ -36,7 +36,7 @@ use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::Kvm;
 use rvisor_protocol::{
     Attempt, BlobId, ExitReason, ExitRecord, JobId, LifecycleEvent, PlacementEpoch, RECORD_VERSION,
-    WardenExecResult, WardenStartColdBoot, WorkerId,
+    RuntimeExecResult, RuntimeStartColdBoot, WorkerId,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlConfig,
@@ -998,7 +998,7 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
     }
 }
 
-/// Validates every field of a [`WardenStartColdBoot`] payload before booting a machine.
+/// Validates every field of a [`RuntimeStartColdBoot`] payload before booting a machine.
 ///
 /// `job_id`, `worker_id`, `attempt`, and `epoch` are carried into the terminal [`ExitRecord`].
 /// `lease_deadline_ms` must be non-zero (enforced by [`WardenControlServer::lease_fence`]).
@@ -1007,9 +1007,9 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
 /// overlay disks.
 fn validate_start_cold_boot(
     config: &MonitorConfig,
-    req: &WardenStartColdBoot,
+    req: &RuntimeStartColdBoot,
 ) -> Result<(), StartFailure> {
-    let WardenStartColdBoot {
+    let RuntimeStartColdBoot {
         job_id: _,
         worker_id: _,
         attempt: _,
@@ -1277,7 +1277,7 @@ fn refuse_exec(control: &ControlHandle, client_id: u64, correlation_id: u64) {
     let _ = control.notify_exec_result(
         client_id,
         correlation_id,
-        WardenExecResult::Failed {
+        RuntimeExecResult::Failed {
             code: error_codes::EOPNOTSUPP,
             message: String::from("Exec is not supported by rvisor-vivid-monitor"),
         },

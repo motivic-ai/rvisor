@@ -12,7 +12,7 @@ use rvisor_image::{
     ImageInodeId, ImageReader, IngestOptions, InodeKind, RunMount, RunStepContext, TargetPlatform,
     ingest_dir,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 static CACHE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -112,7 +112,7 @@ impl StepMountSession {
     pub fn prepare(
         ctx: &RunStepContext<'_>,
         cache_store: Option<&BuildCacheStore>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         target_platform: &str,
     ) -> Result<Self, ImageError> {
         Self::prepare_with_context(
@@ -133,7 +133,7 @@ impl StepMountSession {
         ctx: &RunStepContext<'_>,
         cache_store: Option<&BuildCacheStore>,
         cache_blob_store: &dyn BlobStore,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         target_platform: &str,
         context_blob: Option<BlobId>,
         stage_base_blobs: Option<&BTreeMap<String, BlobId>>,
@@ -298,7 +298,7 @@ impl StepMountSession {
         Ok(())
     }
 
-    fn ensure_staging_root(&mut self, tenant_id: TenantId) -> Result<&Path, ImageError> {
+    fn ensure_staging_root(&mut self, tenant_id: ProjectId) -> Result<&Path, ImageError> {
         if self.staging_root.is_none() {
             let seq = CACHE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(

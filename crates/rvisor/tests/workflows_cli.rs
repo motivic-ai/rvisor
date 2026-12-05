@@ -124,8 +124,8 @@ impl Drop for MockApi {
 
 #[test]
 fn cli_workflow_commands_roundtrip_and_formatting() {
-    let wf_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"description":"etl job","entry_function":"etl-fn","steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":true,"tier":"spot","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1001}"#;
-    let wf_cleared_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":false,"tier":"batch","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1002}"#;
+    let wf_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"description":"etl job","entry_function":"etl-fn","steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":true,"tier":"spot","runtime":"warden","created_at_unix_ms":1000,"updated_at_unix_ms":1001}"#;
+    let wf_cleared_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":false,"tier":"batch","runtime":"warden","created_at_unix_ms":1000,"updated_at_unix_ms":1002}"#;
     let run_running_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"running","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1003,"steps":[]}"#;
     let run_cancelled_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"cancelled","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1004,"completed_at_unix_ms":1004,"steps":[]}"#;
     let step_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","run_status":"succeeded","completed_at_unix_ms":1005,"step":{"step_key":"extract","attempt":1,"status":"succeeded","output_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","updated_at_unix_ms":1005}}"#;

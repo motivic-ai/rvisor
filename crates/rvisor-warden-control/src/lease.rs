@@ -1,11 +1,11 @@
-//! Monotonic lease fence calculation from [`WardenStartColdBoot::lease_deadline_ms`].
+//! Monotonic lease fence calculation from [`RuntimeStartColdBoot::lease_deadline_ms`].
 //!
 //! Leases are strictly monotonic durations relative to receipt (never wall-clock
 //! timestamps) so clock adjustments cannot extend or prematurely trip a warden's fence.
 
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::WardenStartColdBoot;
+use rvisor_protocol::RuntimeStartColdBoot;
 
 /// Monotonic deadline tracking when a warden must fence itself if its lease is not renewed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -17,14 +17,14 @@ pub struct LeaseFence {
 
 impl LeaseFence {
     /// Compute a monotonic lease fence anchored at `Instant::now()` from a
-    /// [`WardenStartColdBoot`] instruction.
-    pub fn from_start(start: &WardenStartColdBoot) -> Self {
+    /// [`RuntimeStartColdBoot`] instruction.
+    pub fn from_start(start: &RuntimeStartColdBoot) -> Self {
         Self::from_start_at(start, Instant::now())
     }
 
     /// Compute a monotonic lease fence anchored at `received_at` from a
-    /// [`WardenStartColdBoot`] instruction.
-    pub fn from_start_at(start: &WardenStartColdBoot, received_at: Instant) -> Self {
+    /// [`RuntimeStartColdBoot`] instruction.
+    pub fn from_start_at(start: &RuntimeStartColdBoot, received_at: Instant) -> Self {
         Self::from_instant_and_ms(received_at, start.lease_deadline_ms)
     }
 
@@ -112,8 +112,8 @@ mod tests {
 
     use super::*;
 
-    fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
-        WardenStartColdBoot {
+    fn sample_start(lease_deadline_ms: u64) -> RuntimeStartColdBoot {
+        RuntimeStartColdBoot {
             job_id: JobId::new(1, 1),
             worker_id: 7,
             attempt: Attempt(1),

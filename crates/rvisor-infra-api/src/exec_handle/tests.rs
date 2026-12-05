@@ -1,6 +1,6 @@
 use rvisor_protocol::{
-    WardenExecOutputSlice, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-    WardenExecStreamKind,
+    RuntimeExecOutputSlice, RuntimeExecState, RuntimeExecStatus, RuntimeExecStreamEvent,
+    RuntimeExecStreamKind,
 };
 
 use crate::json::parse_json;
@@ -52,9 +52,9 @@ fn parse_kill_signal_defaults_to_sigterm_and_bounds_range() {
 
 #[test]
 fn format_status_output_and_stream_events_match_schema() {
-    let status = WardenExecStatus {
+    let status = RuntimeExecStatus {
         exec_id: 7,
-        state: WardenExecState::Exited {
+        state: RuntimeExecState::Exited {
             exit_code: 143,
             signal: Some(15),
         },
@@ -75,7 +75,7 @@ fn format_status_output_and_stream_events_match_schema() {
         Some(4)
     );
 
-    let slice = WardenExecOutputSlice {
+    let slice = RuntimeExecOutputSlice {
         exec_id: 7,
         stdout: b"out".to_vec(),
         stdout_offset: 0,
@@ -95,9 +95,9 @@ fn format_status_output_and_stream_events_match_schema() {
     );
     assert_eq!(o_obj.get("done").and_then(|v| v.as_bool()), Some(true));
 
-    let chunk_line = format_stream_event_json(&WardenExecStreamEvent::Chunk {
+    let chunk_line = format_stream_event_json(&RuntimeExecStreamEvent::Chunk {
         exec_id: 7,
-        stream: WardenExecStreamKind::Stdout,
+        stream: RuntimeExecStreamKind::Stdout,
         offset: 0,
         data: b"hi\n".to_vec(),
     });
@@ -109,9 +109,9 @@ fn format_status_output_and_stream_events_match_schema() {
     assert_eq!(c_obj.get("offset").and_then(|v| v.as_u64()), Some(0));
     assert_eq!(c_obj.get("data").and_then(|v| v.as_str()), Some("hi\n"));
 
-    let trunc_line = format_stream_event_json(&WardenExecStreamEvent::Truncated {
+    let trunc_line = format_stream_event_json(&RuntimeExecStreamEvent::Truncated {
         exec_id: 7,
-        stream: WardenExecStreamKind::Stderr,
+        stream: RuntimeExecStreamKind::Stderr,
         dropped_until: 512,
     });
     let trunc_val = parse_json(&trunc_line).unwrap();
@@ -126,9 +126,9 @@ fn format_status_output_and_stream_events_match_schema() {
         Some(512)
     );
 
-    let done_line = format_stream_event_json(&WardenExecStreamEvent::Done {
+    let done_line = format_stream_event_json(&RuntimeExecStreamEvent::Done {
         exec_id: 7,
-        state: WardenExecState::Failed {
+        state: RuntimeExecState::Failed {
             code: -2,
             message: "exec not found".into(),
         },

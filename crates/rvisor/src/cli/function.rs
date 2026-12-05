@@ -76,7 +76,7 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         let parsed = parse_job_runtime(&raw).map_err(CliExit::from_sdk)?;
                         if parsed == rvisor_sdk::JobRuntime::Vivid {
                             return Err(CliExit::usage(
-                                "runtime `vivid` is not supported for functions: expected `rvisor` or `bare`",
+                                "runtime `vivid` is not supported for functions: expected `warden` or `bare`",
                             ));
                         }
                         runtime = Some(parsed);

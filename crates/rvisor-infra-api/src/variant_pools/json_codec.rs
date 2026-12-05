@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::get_non_null;
@@ -121,7 +121,7 @@ pub(crate) fn variant_rules_to_json(rules: &[VariantRuleSpec]) -> JsonValue {
 /// Parse a `ServerTemplateSpec` from a JSON request body.
 pub(super) fn parse_template_json(
     obj: &JsonObject,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     path_name: Option<&str>,
 ) -> Result<ServerTemplateSpec, String> {
     let body_name = match get_non_null(obj, "name") {
@@ -205,7 +205,7 @@ pub(super) fn parse_template_json(
 /// `PUT /v1/server-templates/<template_name>/pools/<variant>`.
 pub(super) fn parse_variant_pool_json(
     obj: &JsonObject,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     template: &ServerTemplateSpec,
     variant: &str,
 ) -> Result<VariantPoolSpec, String> {

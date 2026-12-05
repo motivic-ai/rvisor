@@ -6,7 +6,7 @@ use rvisor_protocol::{
 };
 use std::collections::HashSet;
 
-fn dummy_create(tenant_id: TenantId, req_byte: u8) -> JobCreateRequest {
+fn dummy_create(tenant_id: ProjectId, req_byte: u8) -> JobCreateRequest {
     let mut req_id = [0u8; 16];
     req_id[0] = req_byte;
     req_id[15] = req_byte.wrapping_mul(17);
@@ -16,7 +16,7 @@ fn dummy_create(tenant_id: TenantId, req_byte: u8) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 0,
         tenant_id,
         request_id: req_id,

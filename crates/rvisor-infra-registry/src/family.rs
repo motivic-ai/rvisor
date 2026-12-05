@@ -40,7 +40,7 @@ use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobStore, FamilyArenaStore, FamilyId, IndexEnvelope,
     LocalDirStore, hash_data,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::clock::Clock;
 use crate::error::RegistryError;
@@ -231,7 +231,7 @@ impl FamilyRecord {
 pub struct ProfileHintKey {
     pub target_blob: BlobId,
     pub workload_key: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
 }
 
 /// Leased hint record attached beside an immutable image or snapshot.

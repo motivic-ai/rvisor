@@ -17,8 +17,8 @@ use rvisor_blob::{
     hash_index,
 };
 use rvisor_protocol::{
-    LifecycleEvent, SnapshotMode, SnapshotParts, SpawnMode, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartFromManifest,
+    LifecycleEvent, RuntimeSnapshot, RuntimeSnapshotCommitted, RuntimeStartFromManifest,
+    SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_worker_pager::{PagerClient, RamRegion, RamRestorePlan, RamRestoreResolver};
 
@@ -41,15 +41,15 @@ pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Result of a live [`capture_snapshot`] call.
 pub(super) struct SnapshotOutcome {
     /// Committed snapshot metadata to report in `SnapshotCommitted`.
-    pub committed: WardenSnapshotCommitted,
+    pub committed: RuntimeSnapshotCommitted,
     /// `true` for `Stop` / `Move` snapshots where the machine must exit after replying.
     pub should_stop: bool,
 }
 
-/// Validates a [`WardenStartFromManifest`] request before touching KVM or storage.
+/// Validates a [`RuntimeStartFromManifest`] request before touching KVM or storage.
 pub(super) fn validate_start_from_manifest(
     config: &MonitorConfig,
-    req: &WardenStartFromManifest,
+    req: &RuntimeStartFromManifest,
 ) -> Result<(), StartFailure> {
     if req.lease_deadline_ms == 0 {
         return Err(StartFailure {
@@ -88,7 +88,7 @@ pub(super) fn capture_snapshot(
     machine: &mut HostMachine,
     mut agent: Option<&mut Agent>,
     answers: &Answers<'_, '_>,
-    request: WardenSnapshot,
+    request: RuntimeSnapshot,
 ) -> Result<SnapshotOutcome, (i32, String)> {
     if request.parts.contains(SnapshotParts::GPU) {
         return Err((
@@ -199,7 +199,7 @@ fn capture_paused(
     machine: &HostMachine,
     ram_bytes: u64,
     parts: SnapshotParts,
-) -> Result<WardenSnapshotCommitted, (i32, String)> {
+) -> Result<RuntimeSnapshotCommitted, (i32, String)> {
     let snap_err = |msg: String| (error_codes::SNAPSHOT_FAILED, msg);
 
     let state = machine
@@ -274,7 +274,7 @@ fn capture_paused(
         .map_err(|err| snap_err(format!("failed to store snapshot manifest: {err}")))?;
     bytes_written = bytes_written.saturating_add(manifest_bytes.len() as u64);
 
-    Ok(WardenSnapshotCommitted {
+    Ok(RuntimeSnapshotCommitted {
         manifest: manifest_id,
         captured_parts: parts,
         bytes_written,
@@ -500,7 +500,7 @@ pub(super) fn build_ram_pieces<'a>(
 /// Restores a Vivid machine from `req.manifest` in `config.blob_dir` (or via `config.pager_socket`).
 pub(super) fn open_and_restore_machine(
     config: &MonitorConfig,
-    req: &WardenStartFromManifest,
+    req: &RuntimeStartFromManifest,
 ) -> Result<(HostMachine, Option<UnixStream>, LifecycleEvent), StartFailure> {
     let loaded = load_verified_snapshot(config, &req.manifest)?;
     let (machine, agent_socket) = start_from_loaded_snapshot(config, &loaded, req.job_id)?;

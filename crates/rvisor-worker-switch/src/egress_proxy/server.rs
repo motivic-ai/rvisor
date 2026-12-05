@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rvisor_common::base64;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
@@ -364,7 +364,7 @@ impl EgressProxyServer {
     pub fn register_sandbox(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         rules: Vec<EgressSecretRule>,
     ) -> Result<SandboxProxyHandle, EgressProxyError> {
         self.register_sandbox_inner(job_id, tenant_id, rules, false)
@@ -375,7 +375,7 @@ impl EgressProxyServer {
     pub fn register_sandbox_exclusive(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         rules: Vec<EgressSecretRule>,
     ) -> Result<SandboxProxyHandle, EgressProxyError> {
         self.register_sandbox_inner(job_id, tenant_id, rules, true)
@@ -384,7 +384,7 @@ impl EgressProxyServer {
     fn register_sandbox_inner(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         rules: Vec<EgressSecretRule>,
         exclusive: bool,
     ) -> Result<SandboxProxyHandle, EgressProxyError> {

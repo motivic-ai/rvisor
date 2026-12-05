@@ -846,7 +846,7 @@ fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
 
 /// Issue #694: control-socket cold boot with `ColdBootSpec { tty: true, .. }`
 /// attaches the guest to `/dev/pts/0` (24x80) over piped warden stdio, and
-/// `WardenControlMessage::ConsoleResize` updates `TIOCGWINSZ` and delivers `SIGWINCH`.
+/// `RuntimeControlMessage::ConsoleResize` updates `TIOCGWINSZ` and delivers `SIGWINCH`.
 #[test]
 fn control_socket_cold_boot_tty_and_console_resize() {
     use std::os::unix::net::UnixStream;
@@ -855,7 +855,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
     use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
     use rvisor_protocol::{
         Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-        WardenControlMessage, WardenStartColdBoot,
+        RuntimeControlMessage, RuntimeStartColdBoot,
     };
 
     let Some(elf) = busybox() else { return };
@@ -923,7 +923,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
         }
     };
 
-    let read_frame = |stream: &mut UnixStream| -> WardenControlMessage {
+    let read_frame = |stream: &mut UnixStream| -> RuntimeControlMessage {
         let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
         stream.read_exact(&mut hdr_buf).expect("read frame header");
         let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -934,13 +934,13 @@ fn control_socket_cold_boot_tty_and_console_resize() {
             stream.read_exact(&mut payload).expect("read frame payload");
             full.extend_from_slice(&payload);
         }
-        WardenControlMessage::decode_frame(&full)
+        RuntimeControlMessage::decode_frame(&full)
             .expect("decode warden frame")
             .1
     };
 
     conn.write_all(
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         }
@@ -950,11 +950,11 @@ fn control_socket_cold_boot_tty_and_console_resize() {
     .unwrap();
     assert!(matches!(
         read_frame(&mut conn),
-        WardenControlMessage::HelloAck { .. }
+        RuntimeControlMessage::HelloAck { .. }
     ));
 
     conn.write_all(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(694, 1),
             worker_id: 1,
             attempt: Attempt(1),
@@ -966,7 +966,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+    assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
 
     let stdin = warden.child.stdin.take().unwrap();
     let stdout = warden.child.stdout.take().unwrap();
@@ -988,7 +988,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
     // delivery (busybox line editing redraws its prompt on SIGWINCH) and the
     // updated TIOCGWINSZ dimensions.
     conn.write_all(
-        &WardenControlMessage::ConsoleResize {
+        &RuntimeControlMessage::ConsoleResize {
             rows: 42,
             cols: 132,
         }
@@ -1010,7 +1010,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
 
     sh.send(b"exit 0\n");
     match read_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => {
+        RuntimeControlMessage::Exited(rec) => {
             assert_eq!(rec.reason, ExitReason::Exited);
             assert_eq!(rec.exit_code, 0);
         }

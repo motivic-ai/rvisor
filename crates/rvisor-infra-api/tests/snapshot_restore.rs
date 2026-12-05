@@ -173,7 +173,7 @@ impl MockWorker {
                     WorkerMessage::ExecRequest(req) if req.exec.argv == ["hostname"] => {
                         WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
                             job_id: req.job_id,
-                            result: rvisor_protocol::WardenExecResult::Exited {
+                            result: rvisor_protocol::RuntimeExecResult::Exited {
                                 exit_code: 0,
                                 stdout: req.job_id.to_string().into_bytes(),
                                 stderr: Vec::new(),
@@ -3506,7 +3506,7 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: rvisor_protocol::JobKind::Sandbox,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             shape_class: 1,
             tenant_id: TENANT_A,
             request_id: [idx as u8 + 1; 16],
@@ -3864,7 +3864,7 @@ fn http_resume_preserves_environment_id_and_mesh_ids() {
             rvisor_protocol::BlobClass::Index,
         ),
         kind: rvisor_protocol::JobKind::Sandbox,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,
         shape_class: 0,
@@ -4109,7 +4109,7 @@ fn fork_and_resume_inherit_parent_net_policy() {
                 record_version: RECORD_VERSION,
                 blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 kind: rvisor_protocol::JobKind::Sandbox,
-                runtime: rvisor_protocol::JobRuntime::Rvisor,
+                runtime: rvisor_protocol::JobRuntime::Warden,
                 shape_class: 0,
                 tenant_id: 1,
                 request_id: [0x21; 16],

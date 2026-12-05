@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use rvisor_protocol::{
-    ExitRecord, WardenControlMessage, WardenExecResult, WardenSnapshotCommitted, WardenStatus,
+    ExitRecord, RuntimeControlMessage, RuntimeExecResult, RuntimeSnapshotCommitted, RuntimeStatus,
 };
 
 use crate::error::{ControlError, error_codes};
@@ -29,8 +29,8 @@ impl ControlHandle {
         Self { shared }
     }
 
-    /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
-    pub fn status(&self) -> WardenStatus {
+    /// Return the current [`RuntimeStatus`] (`Idle`, `Running`, or `Exited`).
+    pub fn status(&self) -> RuntimeStatus {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.lifecycle.status()
     }
@@ -78,8 +78,8 @@ impl ControlHandle {
         state.clients.contains_key(&client_id)
     }
 
-    /// Transition the warden from cold-boot startup to [`WardenStatus::Running`] and
-    /// reply [`WardenControlMessage::Ready`] to the client that sent `StartColdBoot`
+    /// Transition the warden from cold-boot startup to [`RuntimeStatus::Running`] and
+    /// reply [`RuntimeControlMessage::Ready`] to the client that sent `StartColdBoot`
     /// (preserving its `correlation_id`).
     pub fn notify_ready(&self) -> Result<(), ControlError> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,7 +96,7 @@ impl ControlHandle {
             }
         };
 
-        let frame = WardenControlMessage::Ready.encode_frame(start_correlation_id)?;
+        let frame = RuntimeControlMessage::Ready.encode_frame(start_correlation_id)?;
         state.lifecycle = LifecycleState::Running;
 
         // Write `Ready` while holding `state` so no later `Status` or `Exited` frame can
@@ -108,9 +108,9 @@ impl ControlHandle {
         Ok(())
     }
 
-    /// Report that cold-boot startup failed before reaching [`WardenStatus::Running`],
-    /// replying [`WardenControlMessage::Error`] to the client that sent `StartColdBoot`
-    /// (preserving its `correlation_id`) and returning to [`WardenStatus::Idle`].
+    /// Report that cold-boot startup failed before reaching [`RuntimeStatus::Running`],
+    /// replying [`RuntimeControlMessage::Error`] to the client that sent `StartColdBoot`
+    /// (preserving its `correlation_id`) and returning to [`RuntimeStatus::Idle`].
     pub fn notify_start_failed(
         &self,
         code: i32,
@@ -134,7 +134,7 @@ impl ControlHandle {
 
         // Encode before mutating state so an invalid error message cannot leave state broken.
         let frame =
-            WardenControlMessage::Error { code, message }.encode_frame(start_correlation_id)?;
+            RuntimeControlMessage::Error { code, message }.encode_frame(start_correlation_id)?;
         state.lifecycle = LifecycleState::Idle;
         state.lease_fence = None;
         state.guest_ready = false;
@@ -147,7 +147,7 @@ impl ControlHandle {
     }
 
     /// Record that the guest declared application readiness via `/run/rvisor/ready` and
-    /// broadcast [`WardenControlMessage::GuestReady`] (correlation id `0`) to every
+    /// broadcast [`RuntimeControlMessage::GuestReady`] (correlation id `0`) to every
     /// connected client that has sent a frame the server decoded and has not received
     /// it yet. A client that sends its first frame later gets it once, after the answer
     /// the handler writes to that frame. A result that is delivered later (`ExecResult`,
@@ -172,7 +172,7 @@ impl ControlHandle {
                 return Ok(());
             }
 
-            let frame: Arc<[u8]> = WardenControlMessage::GuestReady.encode_frame(0)?.into();
+            let frame: Arc<[u8]> = RuntimeControlMessage::GuestReady.encode_frame(0)?.into();
             state.guest_ready = true;
             if state.shutdown {
                 return Ok(());
@@ -229,11 +229,11 @@ impl ControlHandle {
         &self,
         client_id: u64,
         correlation_id: u64,
-        result: Result<WardenSnapshotCommitted, (i32, String)>,
+        result: Result<RuntimeSnapshotCommitted, (i32, String)>,
     ) -> Result<(), ControlError> {
         let msg = match result {
-            Ok(committed) => WardenControlMessage::SnapshotCommitted(committed),
-            Err((code, message)) => WardenControlMessage::Error { code, message },
+            Ok(committed) => RuntimeControlMessage::SnapshotCommitted(committed),
+            Err((code, message)) => RuntimeControlMessage::Error { code, message },
         };
         let frame = msg.encode_frame(correlation_id)?;
         let conn = {
@@ -251,7 +251,7 @@ impl ControlHandle {
         &self,
         client_id: u64,
         correlation_id: u64,
-        result: WardenExecResult,
+        result: RuntimeExecResult,
     ) -> Result<(), ControlError> {
         let conn = self
             .shared
@@ -262,14 +262,14 @@ impl ControlHandle {
             .get(&client_id)
             .map(|e| Arc::clone(&e.conn));
         if let Some(conn) = conn {
-            let frame = WardenControlMessage::ExecResult(result)
+            let frame = RuntimeControlMessage::ExecResult(result)
                 .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, correlation_id)?;
             let _ = conn.send_frame(&frame);
         }
         Ok(())
     }
 
-    /// Encode and send a [`WardenControlMessage`] to a specific connected client.
+    /// Encode and send a [`RuntimeControlMessage`] to a specific connected client.
     ///
     /// Returns `Ok(true)` if the client was connected and the frame was written, or `Ok(false)`
     /// if the client has disconnected or writing failed (allowing streaming producers such as
@@ -278,7 +278,7 @@ impl ControlHandle {
         &self,
         client_id: u64,
         correlation_id: u64,
-        msg: &WardenControlMessage,
+        msg: &RuntimeControlMessage,
     ) -> Result<bool, ControlError> {
         let frame = msg.encode_frame(correlation_id)?;
         let conn = {
@@ -291,7 +291,7 @@ impl ControlHandle {
         Ok(conn.send_frame(&frame).is_ok())
     }
 
-    /// Reply with [`WardenControlMessage::Error`] to a specific connected client.
+    /// Reply with [`RuntimeControlMessage::Error`] to a specific connected client.
     ///
     /// Returns `Ok(true)` if delivered, or `Ok(false)` if the client disconnected.
     pub fn reply_error(
@@ -304,7 +304,7 @@ impl ControlHandle {
         self.send_client_message(
             client_id,
             correlation_id,
-            &WardenControlMessage::Error {
+            &RuntimeControlMessage::Error {
                 code,
                 message: message.into(),
             },
@@ -322,7 +322,7 @@ impl ControlHandle {
         self.send_client_message(
             client_id,
             correlation_id,
-            &WardenControlMessage::NotifyMaintenanceAck,
+            &RuntimeControlMessage::NotifyMaintenanceAck,
         )
     }
 
@@ -377,8 +377,8 @@ impl ControlHandle {
             .unwrap_or_else(|_| Err((-3, "sandbox exited before completing fs_diff".into())))
     }
 
-    /// Record the terminal [`ExitRecord`], transition to [`WardenStatus::Exited`], and
-    /// broadcast [`WardenControlMessage::Exited`] to all currently connected clients.
+    /// Record the terminal [`ExitRecord`], transition to [`RuntimeStatus::Exited`], and
+    /// broadcast [`RuntimeControlMessage::Exited`] to all currently connected clients.
     ///
     /// Calling `notify_exited` after the warden has already exited is an idempotent no-op
     /// that preserves the first recorded [`ExitRecord`].
@@ -393,7 +393,7 @@ impl ControlHandle {
             }
 
             let corr_id = state.last_terminate_corr_id.unwrap_or(0);
-            let frame = WardenControlMessage::Exited(record).encode_frame(corr_id)?;
+            let frame = RuntimeControlMessage::Exited(record).encode_frame(corr_id)?;
             state.lifecycle = LifecycleState::Exited { record };
 
             let mut targets = Vec::with_capacity(state.clients.len());
@@ -436,7 +436,7 @@ impl ControlHandle {
     }
 
     /// Reset `guest_ready` state after an in-place rollback so the restored guest can
-    /// report readiness again while the control server remains [`WardenStatus::Running`].
+    /// report readiness again while the control server remains [`RuntimeStatus::Running`].
     pub fn reset_guest_ready_for_rollback(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(state.lifecycle, LifecycleState::Running) {

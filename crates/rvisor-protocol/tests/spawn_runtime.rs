@@ -77,7 +77,7 @@ fn spawn_item_carries_its_runtime_after_the_mode() {
         [0x5a; 32],
     );
     let cases = [
-        (SpawnSource::ColdBoot { spec }, JobRuntime::Rvisor),
+        (SpawnSource::ColdBoot { spec }, JobRuntime::Warden),
         (SpawnSource::Bare { spec }, JobRuntime::Bare),
         (SpawnSource::ColdBoot { spec }, JobRuntime::Vivid),
         (
@@ -112,7 +112,7 @@ fn spawn_item_carries_its_runtime_after_the_mode() {
 /// item, not the loss of the batch.
 #[test]
 fn a_source_and_runtime_that_disagree_still_cross_the_wire() {
-    let msg = batch(SpawnSource::Bare { spec: BlobId::ZERO }, JobRuntime::Rvisor);
+    let msg = batch(SpawnSource::Bare { spec: BlobId::ZERO }, JobRuntime::Warden);
     let frame = msg.encode_frame(1).unwrap();
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, msg);
 }

@@ -54,7 +54,7 @@ fn sample_active(dir: &Path, seq: u64) -> ActiveSandboxRecord {
         deadline_unix_ms: 4_000_000_000_000,
         control_socket_path: dir.join(format!("s-1-{seq:x}-3.sock")),
         exit_journal_path: dir.join(format!("s-1-{seq:x}-3.exit")),
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_image_build: false,
         process_pid: 0,
         process_start_ticks: 0,

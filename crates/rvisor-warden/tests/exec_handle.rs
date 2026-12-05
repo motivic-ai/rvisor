@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::WardenExec;
+use rvisor_protocol::RuntimeExec;
 use rvisor_warden::exec::{ExecOutputStream, ExecStartOptions, ExecState, ExecStreamEvent};
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::ResolvedColdBoot;
@@ -38,8 +38,8 @@ fn sandbox(init: &str) -> Option<(RunningSandbox, busybox::RootDir)> {
     Some((sandbox, root))
 }
 
-fn sh_cmd(script: &str) -> WardenExec {
-    WardenExec {
+fn sh_cmd(script: &str) -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![],
         workdir: None,

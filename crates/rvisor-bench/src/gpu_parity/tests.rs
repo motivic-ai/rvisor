@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, WardenControlMessage,
+    Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RuntimeControlMessage,
 };
 
 use crate::drain::ChildGuard;
@@ -461,7 +461,7 @@ fn restore_fault_requires_a_reply_after_injection() {
     let error = |id| {
         Ok((
             id,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: -1,
                 message: "resume failed".into(),
             },
@@ -469,7 +469,7 @@ fn restore_fault_requires_a_reply_after_injection() {
     };
     let exited = Ok((
         2,
-        WardenControlMessage::Exited(rvisor_protocol::ExitRecord {
+        RuntimeControlMessage::Exited(rvisor_protocol::ExitRecord {
             record_version: rvisor_protocol::RECORD_VERSION,
             job_id,
             reason: ExitReason::Killed,
@@ -518,8 +518,8 @@ fn restore_fault_requires_a_reply_after_injection() {
             "{early}"
         );
         for message in [
-            WardenControlMessage::Ready,
-            WardenControlMessage::GuestReady,
+            RuntimeControlMessage::Ready,
+            RuntimeControlMessage::GuestReady,
         ] {
             let name = format!("{message:?}");
             assert!(

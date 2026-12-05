@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, JobTier, RequestId, ShardId, TenantId};
+use rvisor_protocol::{JobId, JobTier, ProjectId, RequestId, ShardId};
 
 use super::model::{MAX_KNOWN_REQUEST_TTL_MS, MAX_KNOWN_REQUESTS, MICRO_TOKENS_PER_UNIT};
 
@@ -102,7 +102,7 @@ impl TokenBucket {
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct LiveJobCharge {
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) shard_id: ShardId,
     pub(super) tier: JobTier,
     pub(super) memory_mib: u64,
@@ -119,7 +119,7 @@ pub(super) struct KnownRequestEntry {
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct PendingReservation {
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) shard_id: ShardId,
     pub(super) request_id: RequestId,
     pub(super) tier: JobTier,
@@ -141,17 +141,17 @@ pub(super) struct QuotaAccountingState {
     pub(super) pending: HashMap<u64, PendingReservation>,
     /// In-flight `(shard_id, tenant_id, request_id)` refcounts so concurrent retries of an
     /// in-flight request are not falsely rejected with `403 quota_exceeded` (M5).
-    pub(super) pending_requests: HashMap<(ShardId, TenantId, RequestId), usize>,
+    pub(super) pending_requests: HashMap<(ShardId, ProjectId, RequestId), usize>,
     /// Seen `(shard_id, tenant_id, request_id)` entries so idempotent retries are
     /// never double-charged or rejected when the tenant is at its quota cap.
-    pub(super) known_requests: HashMap<(ShardId, TenantId, RequestId), KnownRequestEntry>,
+    pub(super) known_requests: HashMap<(ShardId, ProjectId, RequestId), KnownRequestEntry>,
 }
 
 impl QuotaAccountingState {
     pub(super) fn shard_usage(
         &self,
         shard_id: ShardId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         tier: JobTier,
     ) -> (u32, u64) {
         let mut jobs = 0u32;
@@ -174,7 +174,7 @@ impl QuotaAccountingState {
     pub(super) fn is_known_or_inflight(
         &self,
         shard_id: ShardId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         request_id: RequestId,
         now_unix_ms: u64,
     ) -> bool {
@@ -190,7 +190,7 @@ impl QuotaAccountingState {
     pub(super) fn insert_known_request(
         &mut self,
         shard_id: ShardId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         request_id: RequestId,
         job_id: JobId,
         raw_deadline_unix_ms: u64,
@@ -259,7 +259,7 @@ pub struct QuotaReservation {
 pub(super) struct ActiveReservation {
     pub(super) accounting: Arc<Mutex<QuotaAccountingState>>,
     pub(super) reservation_id: u64,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) shard_id: ShardId,
     pub(super) request_id: RequestId,
     pub(super) tier: JobTier,

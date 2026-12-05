@@ -17,9 +17,9 @@ use rvisor_infra_svid::{MtlsClientStream, MtlsTransportError};
 use rvisor_protocol::{
     AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, ConsoleAttachRequest,
     ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader, JobId,
-    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SnapshotRequest, SnapshotResponse, TerminateRequest,
-    TerminateResponse, WardenExecStreamEvent, WorkerExecHandleRequest, WorkerExecHandleResult,
-    WorkerMessage,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, RuntimeExecStreamEvent, SnapshotRequest,
+    SnapshotResponse, TerminateRequest, TerminateResponse, WorkerExecHandleRequest,
+    WorkerExecHandleResult, WorkerMessage,
 };
 
 use crate::mtls::{ApiMtlsConnector, ApiMtlsError};
@@ -288,7 +288,7 @@ pub(crate) fn exec_on_worker(
     key: Option<&hmac::Key>,
     worker_mtls: Option<&ApiMtlsConnector>,
     stop: &AtomicBool,
-) -> Result<rvisor_protocol::WardenExecResult, WorkerRpcError> {
+) -> Result<rvisor_protocol::RuntimeExecResult, WorkerRpcError> {
     let job_id = req.job_id;
     let (_, response) = call_with_read_timeout(
         addr,
@@ -362,12 +362,12 @@ pub(crate) fn open_exec_stream_on_worker(
 
 /// Result of polling one frame from an open exec stream connection.
 pub(crate) enum ExecStreamRead {
-    Event(WardenExecStreamEvent),
+    Event(RuntimeExecStreamEvent),
     Timeout,
     Eof,
 }
 
-/// Read the next [`WardenExecStreamEvent`] from an open exec stream connection.
+/// Read the next [`RuntimeExecStreamEvent`] from an open exec stream connection.
 /// Returns [`ExecStreamRead::Timeout`] after one poll interval with no bytes so
 /// callers can check for downstream client disconnect, and [`ExecStreamRead::Eof`]
 /// on clean EOF or server shutdown.

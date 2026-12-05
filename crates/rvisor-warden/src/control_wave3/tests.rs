@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
-    MAX_EXEC_ERROR_LEN, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExec,
-    WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenExecStreamKind,
-    WardenFsFileKind, WardenFsWatchEventKind, WardenMaintenanceKind,
+    MAX_EXEC_ERROR_LEN, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, RuntimeExec,
+    RuntimeExecStart, RuntimeExecState, RuntimeExecStreamEvent, RuntimeExecStreamKind,
+    RuntimeFsFileKind, RuntimeFsWatchEventKind, RuntimeMaintenanceKind,
 };
 use rvisor_warden_guestfs::MaintenanceKind;
 
@@ -32,19 +32,19 @@ use super::{Wave3ControlState, errno_code, truncate_error, try_acquire_slot};
 #[test]
 fn maintenance_kind_conversion_covers_all_variants() {
     assert_eq!(
-        convert_maintenance_kind(WardenMaintenanceKind::Migrate),
+        convert_maintenance_kind(RuntimeMaintenanceKind::Migrate),
         MaintenanceKind::Migrate
     );
     assert_eq!(
-        convert_maintenance_kind(WardenMaintenanceKind::Pause),
+        convert_maintenance_kind(RuntimeMaintenanceKind::Pause),
         MaintenanceKind::Pause
     );
     assert_eq!(
-        convert_maintenance_kind(WardenMaintenanceKind::Terminate),
+        convert_maintenance_kind(RuntimeMaintenanceKind::Terminate),
         MaintenanceKind::Terminate
     );
     assert_eq!(
-        convert_maintenance_kind(WardenMaintenanceKind::Renumber),
+        convert_maintenance_kind(RuntimeMaintenanceKind::Renumber),
         MaintenanceKind::Renumber
     );
 }
@@ -66,14 +66,14 @@ fn exec_error_codes_match_negative_posix_errnos() {
 
 #[test]
 fn exec_start_options_maps_detached_timeout_and_default_buffer() {
-    let base_exec = WardenExec {
+    let base_exec = RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
         timeout_ms: 4_500,
     };
 
-    let attached = build_start_options(&WardenExecStart {
+    let attached = build_start_options(&RuntimeExecStart {
         exec: base_exec.clone(),
         detached: false,
         stream: true,
@@ -87,7 +87,7 @@ fn exec_start_options_maps_detached_timeout_and_default_buffer() {
         ExecStartOptions::default().max_output_buffer_bytes
     );
 
-    let detached = build_start_options(&WardenExecStart {
+    let detached = build_start_options(&RuntimeExecStart {
         exec: base_exec,
         detached: true,
         stream: false,
@@ -107,7 +107,7 @@ fn exec_status_output_and_stream_event_conversions() {
         message: long_msg,
     });
     match state {
-        WardenExecState::Failed { code, message } => {
+        RuntimeExecState::Failed { code, message } => {
             assert_eq!(code, -5);
             assert!(message.len() <= MAX_EXEC_ERROR_LEN);
             assert!(message.ends_with("..."));
@@ -124,7 +124,7 @@ fn exec_status_output_and_stream_event_conversions() {
         stderr_dropped_bytes: 4,
     });
     assert_eq!(status.exec_id, 42);
-    assert_eq!(status.state, WardenExecState::Running { pid: 101 });
+    assert_eq!(status.state, RuntimeExecState::Running { pid: 101 });
     assert_eq!(status.stdout_bytes, 12);
     assert_eq!(status.stderr_bytes, 34);
     assert_eq!(status.stdout_dropped_bytes, 2);
@@ -162,18 +162,18 @@ fn exec_status_output_and_stream_event_conversions() {
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[0],
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id: 42,
-            stream: WardenExecStreamKind::Stdout,
+            stream: RuntimeExecStreamKind::Stdout,
             offset: 100,
             data: vec![0xAB; MAX_EXEC_STREAM_CHUNK_BYTES],
         }
     );
     assert_eq!(
         events[1],
-        WardenExecStreamEvent::Chunk {
+        RuntimeExecStreamEvent::Chunk {
             exec_id: 42,
-            stream: WardenExecStreamKind::Stdout,
+            stream: RuntimeExecStreamKind::Stdout,
             offset: 100 + MAX_EXEC_STREAM_CHUNK_BYTES as u64,
             data: vec![0xAB; 17],
         }
@@ -191,9 +191,9 @@ fn exec_status_output_and_stream_event_conversions() {
     assert!(done);
     assert_eq!(
         events,
-        vec![WardenExecStreamEvent::Done {
+        vec![RuntimeExecStreamEvent::Done {
             exec_id: 42,
-            state: WardenExecState::Exited {
+            state: RuntimeExecState::Exited {
                 exit_code: 0,
                 signal: None,
             },
@@ -205,35 +205,35 @@ fn exec_status_output_and_stream_event_conversions() {
 fn fs_stat_dir_entry_and_watch_conversions() {
     assert_eq!(
         convert_file_kind(DirectFileKind::Regular),
-        WardenFsFileKind::Regular
+        RuntimeFsFileKind::Regular
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::Directory),
-        WardenFsFileKind::Directory
+        RuntimeFsFileKind::Directory
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::Symlink),
-        WardenFsFileKind::Symlink
+        RuntimeFsFileKind::Symlink
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::Fifo),
-        WardenFsFileKind::Fifo
+        RuntimeFsFileKind::Fifo
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::CharDev),
-        WardenFsFileKind::CharDev
+        RuntimeFsFileKind::CharDev
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::BlockDev),
-        WardenFsFileKind::BlockDev
+        RuntimeFsFileKind::BlockDev
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::Socket),
-        WardenFsFileKind::Socket
+        RuntimeFsFileKind::Socket
     );
     assert_eq!(
         convert_file_kind(DirectFileKind::Other),
-        WardenFsFileKind::Other
+        RuntimeFsFileKind::Other
     );
 
     let st = convert_stat(DirectStat {
@@ -249,7 +249,7 @@ fn fs_stat_dir_entry_and_watch_conversions() {
         ctime_ns: 3,
         symlink_target: Some("/bin/busybox".into()),
     });
-    assert_eq!(st.kind, WardenFsFileKind::Symlink);
+    assert_eq!(st.kind, RuntimeFsFileKind::Symlink);
     assert_eq!(st.symlink_target.as_deref(), Some("/bin/busybox"));
 
     let entry = convert_dir_entry(DirectDirEntry {
@@ -261,7 +261,7 @@ fn fs_stat_dir_entry_and_watch_conversions() {
         mtime_ns: 123,
     });
     assert_eq!(entry.name, "hello.txt");
-    assert_eq!(entry.kind, WardenFsFileKind::Regular);
+    assert_eq!(entry.kind, RuntimeFsFileKind::Regular);
 
     let ev = convert_watch_event(
         5,
@@ -275,7 +275,7 @@ fn fs_stat_dir_entry_and_watch_conversions() {
     );
     assert_eq!(ev.watch_id, 5);
     assert_eq!(ev.seq, 11);
-    assert_eq!(ev.kind, WardenFsWatchEventKind::Renamed);
+    assert_eq!(ev.kind, RuntimeFsWatchEventKind::Renamed);
     assert_eq!(ev.path, "/tmp/b");
     assert_eq!(ev.old_path.as_deref(), Some("/tmp/a"));
     assert!(!ev.is_dir);

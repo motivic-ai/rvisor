@@ -5,7 +5,7 @@
 //!
 //! A warden binds one listening Unix domain socket (`--control-socket <path>`)
 //! and **never** connects out; the worker connects to it and speaks framed
-//! [`WardenControlMessage`] frames using [`FrameHeader`].
+//! [`RuntimeControlMessage`] frames using [`FrameHeader`].
 
 pub mod cgroup;
 pub mod error;
@@ -32,12 +32,12 @@ pub use layout::{
 };
 pub use lease::LeaseFence;
 pub use rvisor_protocol::{
-    ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenExecOutputSlice,
-    WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-    WardenExecStreamKind, WardenFsDirEntry, WardenFsFileKind, WardenFsRequest, WardenFsResponse,
-    WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind, WardenMaintenanceKind,
-    WardenMaintenanceNotice, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
+    ExitReason, ExitRecord, FrameHeader, RuntimeControlMessage, RuntimeExecOutputSlice,
+    RuntimeExecStart, RuntimeExecState, RuntimeExecStatus, RuntimeExecStreamEvent,
+    RuntimeExecStreamKind, RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsRequest,
+    RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent, RuntimeFsWatchEventKind,
+    RuntimeMaintenanceKind, RuntimeMaintenanceNotice, RuntimeSnapshot, RuntimeSnapshotCommitted,
+    RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeStatus, RuntimeTerminate, WireError,
 };
 pub use server::{
     ControlCommand, ControlHandle, PendingRollback, RollbackCommitted, RollbackReply,

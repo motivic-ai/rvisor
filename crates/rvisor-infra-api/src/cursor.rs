@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rvisor_infra_log::JobState;
 use rvisor_infra_log::rpc::JobSummary;
 use rvisor_infra_svid::base64url::{self, Base64UrlError};
-use rvisor_protocol::{ExitReason, JobId, ShardId, TenantId};
+use rvisor_protocol::{ExitReason, JobId, ProjectId, ShardId};
 
 use crate::http::MAX_REQUEST_LINE_BYTES;
 use crate::tenancy::AuthIdentity;
@@ -75,7 +75,7 @@ const TOO_MANY_SHARDS_ERR: &str = "cursor pagination is unavailable for this que
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CursorScope {
     All,
-    Tenant(TenantId),
+    Tenant(ProjectId),
 }
 
 impl From<AuthIdentity> for CursorScope {

@@ -27,7 +27,7 @@ use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
 use rvisor_kernel_sys::{ElfLoadSpec, Executable, Kernel, NewTask, TaskExit};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskHandleSet;
-use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
+use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, RuntimeExec, RuntimeExecResult};
 
 pub(crate) const EXEC_ENV_KIND: &str = "exec_env_v1";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -161,23 +161,27 @@ impl GuestExecutor {
         }
     }
 
-    pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
+    pub(crate) fn exec(&self, req: RuntimeExec) -> RuntimeExecResult {
         self.exec_at(req, Instant::now(), None)
     }
 
-    pub(crate) fn exec_watched(&self, req: WardenExec, watch: &ExecWatch<'_>) -> WardenExecResult {
+    pub(crate) fn exec_watched(
+        &self,
+        req: RuntimeExec,
+        watch: &ExecWatch<'_>,
+    ) -> RuntimeExecResult {
         self.exec_at(req, Instant::now(), Some(watch))
     }
 
     pub(crate) fn exec_at(
         &self,
-        req: WardenExec,
+        req: RuntimeExec,
         admitted_at: Instant,
         watch: Option<&ExecWatch<'_>>,
-    ) -> WardenExecResult {
+    ) -> RuntimeExecResult {
         match self.execute(req, admitted_at, watch) {
             Ok(out) => out,
-            Err(errno) => WardenExecResult::Failed {
+            Err(errno) => RuntimeExecResult::Failed {
                 code: -errno.raw(),
                 message: format!(
                     "sandbox exec: {}",
@@ -193,7 +197,7 @@ impl GuestExecutor {
         &self,
         k: &Arc<Kernel>,
         thread: &RegisteredThread,
-        req: WardenExec,
+        req: RuntimeExec,
     ) -> Result<SpawnedExec, Errno> {
         let vfs = k.vfs().ok_or(Errno::ENOSYS)?;
         let tasks = k.tasks();
@@ -330,10 +334,10 @@ impl GuestExecutor {
 
     fn execute(
         &self,
-        req: WardenExec,
+        req: RuntimeExec,
         admitted_at: Instant,
         watch: Option<&ExecWatch<'_>>,
-    ) -> Result<WardenExecResult, Errno> {
+    ) -> Result<RuntimeExecResult, Errno> {
         req.validate().map_err(|_| Errno::EINVAL)?;
         let timeout = Duration::from_millis(req.timeout_ms);
         let mut deadline = admitted_at + timeout;
@@ -480,7 +484,7 @@ fn collect(
     check_deadline: &mut impl FnMut() -> Result<(), Errno>,
     exited: &AtomicBool,
     thread: &mut RegisteredThread,
-) -> Result<WardenExecResult, Errno> {
+) -> Result<RuntimeExecResult, Errno> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit = None;
@@ -501,7 +505,7 @@ fn collect(
                     TaskExit::Exited(c) | TaskExit::GroupExited(c) => c,
                     TaskExit::Signaled { signo, .. } => 128 + signo,
                 };
-                return Ok(WardenExecResult::Exited {
+                return Ok(RuntimeExecResult::Exited {
                     exit_code: code,
                     stdout,
                     stderr,

@@ -13,10 +13,10 @@ use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDi
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
-    RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WardenControlMessage,
-    WardenStatus, WorkerMessage,
+    RefusalReason, RuntimeControlMessage, RuntimeStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
-use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
+use rvisor_warden_control::{ControlCommand, RuntimeSnapshotCommitted, WardenControlServer};
 use rvisor_worker::WorkerConfig;
 
 pub(crate) struct TempDir(pub(crate) PathBuf);
@@ -232,7 +232,7 @@ pub(crate) fn run_m5_warden_helper_mode() {
                 let _ = server.notify_snapshot_result(
                     client_id,
                     correlation_id,
-                    Ok(WardenSnapshotCommitted {
+                    Ok(RuntimeSnapshotCommitted {
                         manifest,
                         captured_parts: request.parts,
                         bytes_written: 0,
@@ -250,7 +250,7 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
     let listener = UnixListener::bind(sock_path).expect("bind v1 helper socket");
     listener.set_nonblocking(true).expect("nonblocking");
     let start_wall = Instant::now();
-    let mut active_start: Option<rvisor_protocol::WardenStartColdBoot> = None;
+    let mut active_start: Option<rvisor_protocol::RuntimeStartColdBoot> = None;
 
     while start_wall.elapsed() < Duration::from_secs(20) {
         let mut stream = match listener.accept() {
@@ -287,12 +287,12 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                         break;
                     }
                     full.extend_from_slice(&payload);
-                    let (_, msg) = WardenControlMessage::decode_frame(&full).expect("decode msg");
+                    let (_, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode msg");
 
                     // Record if a v2-only frame or v2 header version is ever sent after re-attach!
                     if active_start.is_some()
                         && (hdr.version >= 2
-                            || matches!(msg, WardenControlMessage::RenewLease { .. }))
+                            || matches!(msg, RuntimeControlMessage::RenewLease { .. }))
                     {
                         let _ = fs::write(
                             blob_dir.join("v1-unexpected-v2.txt"),
@@ -301,27 +301,27 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                     }
 
                     match msg {
-                        WardenControlMessage::StartColdBoot(s) => {
+                        RuntimeControlMessage::StartColdBoot(s) => {
                             let job_pid_file = blob_dir
                                 .join(format!("job-{}-{}.pid", s.job_id.shard, s.job_id.sequence));
                             let _ = fs::write(&job_pid_file, format!("{}\n", std::process::id()));
                             active_start = Some(s);
-                            let frame = WardenControlMessage::Ready
+                            let frame = RuntimeControlMessage::Ready
                                 .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                 .unwrap();
                             let _ = stream.write_all(&frame);
                         }
-                        WardenControlMessage::QueryStatus => {
-                            let frame = WardenControlMessage::Status(WardenStatus::Running)
+                        RuntimeControlMessage::QueryStatus => {
+                            let frame = RuntimeControlMessage::Status(RuntimeStatus::Running)
                                 .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                 .unwrap();
                             let _ = stream.write_all(&frame);
                         }
-                        WardenControlMessage::Hello { .. } => {
+                        RuntimeControlMessage::Hello { .. } => {
                             // Simulate a legacy v1-only warden that does not upgrade to v2
                             // (ignores Hello without sending HelloAck(2)).
                         }
-                        WardenControlMessage::Terminate(_) => {
+                        RuntimeControlMessage::Terminate(_) => {
                             if let Some(s) = active_start {
                                 let rec = ExitRecord {
                                     record_version: RECORD_VERSION,
@@ -336,7 +336,7 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                                     mem_byte_ms_total: 0,
                                 };
                                 write_exit_journal_atomic(exit_journal, &rec);
-                                let frame = WardenControlMessage::Exited(rec)
+                                let frame = RuntimeControlMessage::Exited(rec)
                                     .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                     .unwrap();
                                 let _ = stream.write_all(&frame);
@@ -508,7 +508,7 @@ pub(crate) fn make_item(
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis,
             memory_mib,

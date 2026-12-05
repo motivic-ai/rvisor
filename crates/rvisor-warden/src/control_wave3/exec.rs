@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
-    MAX_EXEC_ERROR_LEN, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, WardenControlMessage,
-    WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
-    WardenExecStreamEvent, WardenExecStreamKind,
+    MAX_EXEC_ERROR_LEN, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, RuntimeControlMessage,
+    RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecState, RuntimeExecStatus,
+    RuntimeExecStreamEvent, RuntimeExecStreamKind,
 };
 use rvisor_warden_control::ControlHandle;
 
@@ -55,8 +55,8 @@ pub(crate) fn exec_error_code(err: &ExecError) -> i32 {
     }
 }
 
-/// Build [`ExecStartOptions`] from a wire [`WardenExecStart`] request.
-pub(crate) fn build_start_options(request: &WardenExecStart) -> ExecStartOptions {
+/// Build [`ExecStartOptions`] from a wire [`RuntimeExecStart`] request.
+pub(crate) fn build_start_options(request: &RuntimeExecStart) -> ExecStartOptions {
     let default_opts = ExecStartOptions::default();
     let max_output_buffer_bytes = if request.max_output_buffer_bytes == 0 {
         default_opts.max_output_buffer_bytes
@@ -75,19 +75,19 @@ pub(crate) fn build_start_options(request: &WardenExecStart) -> ExecStartOptions
     }
 }
 
-pub(crate) fn convert_exec_state(state: ExecState) -> WardenExecState {
+pub(crate) fn convert_exec_state(state: ExecState) -> RuntimeExecState {
     match state {
-        ExecState::Running { pid } => WardenExecState::Running { pid },
-        ExecState::Exited { exit_code, signal } => WardenExecState::Exited { exit_code, signal },
-        ExecState::Failed { code, message } => WardenExecState::Failed {
+        ExecState::Running { pid } => RuntimeExecState::Running { pid },
+        ExecState::Exited { exit_code, signal } => RuntimeExecState::Exited { exit_code, signal },
+        ExecState::Failed { code, message } => RuntimeExecState::Failed {
             code,
             message: truncate_error(&message, MAX_EXEC_ERROR_LEN),
         },
     }
 }
 
-pub(crate) fn convert_exec_status(status: ExecStatus) -> WardenExecStatus {
-    WardenExecStatus {
+pub(crate) fn convert_exec_status(status: ExecStatus) -> RuntimeExecStatus {
+    RuntimeExecStatus {
         exec_id: status.id.as_u64(),
         state: convert_exec_state(status.state),
         stdout_bytes: status.stdout_bytes,
@@ -100,8 +100,8 @@ pub(crate) fn convert_exec_status(status: ExecStatus) -> WardenExecStatus {
 pub(crate) fn convert_exec_output_slice(
     exec_id: u64,
     slice: ExecOutputSlice,
-) -> WardenExecOutputSlice {
-    WardenExecOutputSlice {
+) -> RuntimeExecOutputSlice {
+    RuntimeExecOutputSlice {
         exec_id,
         stdout: slice.stdout,
         stdout_offset: slice.stdout_offset,
@@ -114,17 +114,17 @@ pub(crate) fn convert_exec_output_slice(
 }
 
 #[inline]
-pub(crate) const fn convert_stream_kind(stream: ExecOutputStream) -> WardenExecStreamKind {
+pub(crate) const fn convert_stream_kind(stream: ExecOutputStream) -> RuntimeExecStreamKind {
     match stream {
-        ExecOutputStream::Stdout => WardenExecStreamKind::Stdout,
-        ExecOutputStream::Stderr => WardenExecStreamKind::Stderr,
+        ExecOutputStream::Stdout => RuntimeExecStreamKind::Stdout,
+        ExecOutputStream::Stderr => RuntimeExecStreamKind::Stderr,
     }
 }
 
 pub(crate) fn convert_stream_events(
     exec_id: u64,
     ev: ExecStreamEvent,
-    out: &mut Vec<WardenExecStreamEvent>,
+    out: &mut Vec<RuntimeExecStreamEvent>,
 ) -> bool {
     match ev {
         ExecStreamEvent::Chunk {
@@ -134,7 +134,7 @@ pub(crate) fn convert_stream_events(
         } => {
             let wire_stream = convert_stream_kind(stream);
             if data.len() <= MAX_EXEC_STREAM_CHUNK_BYTES {
-                out.push(WardenExecStreamEvent::Chunk {
+                out.push(RuntimeExecStreamEvent::Chunk {
                     exec_id,
                     stream: wire_stream,
                     offset,
@@ -143,7 +143,7 @@ pub(crate) fn convert_stream_events(
             } else {
                 let mut cur_off = offset;
                 for part in data.chunks(MAX_EXEC_STREAM_CHUNK_BYTES) {
-                    out.push(WardenExecStreamEvent::Chunk {
+                    out.push(RuntimeExecStreamEvent::Chunk {
                         exec_id,
                         stream: wire_stream,
                         offset: cur_off,
@@ -158,7 +158,7 @@ pub(crate) fn convert_stream_events(
             stream,
             dropped_until,
         } => {
-            out.push(WardenExecStreamEvent::Truncated {
+            out.push(RuntimeExecStreamEvent::Truncated {
                 exec_id,
                 stream: convert_stream_kind(stream),
                 dropped_until,
@@ -166,16 +166,16 @@ pub(crate) fn convert_stream_events(
             false
         }
         ExecStreamEvent::Exited { exit_code, signal } => {
-            out.push(WardenExecStreamEvent::Done {
+            out.push(RuntimeExecStreamEvent::Done {
                 exec_id,
-                state: WardenExecState::Exited { exit_code, signal },
+                state: RuntimeExecState::Exited { exit_code, signal },
             });
             true
         }
         ExecStreamEvent::Failed { code, message } => {
-            out.push(WardenExecStreamEvent::Done {
+            out.push(RuntimeExecStreamEvent::Done {
                 exec_id,
-                state: WardenExecState::Failed {
+                state: RuntimeExecState::Failed {
                     code,
                     message: truncate_error(&message, MAX_EXEC_ERROR_LEN),
                 },
@@ -243,7 +243,7 @@ fn forward_exec_stream(
                     let sent = server.send_client_message(
                         client_id,
                         correlation_id,
-                        &WardenControlMessage::ExecStreamEvent(wire_ev),
+                        &RuntimeControlMessage::ExecStreamEvent(wire_ev),
                     );
                     if !matches!(sent, Ok(true)) {
                         return;
@@ -267,7 +267,7 @@ pub(crate) fn handle_exec_start(
     sandbox: &RunningSandbox,
     server: &ControlHandle,
     state: &mut Wave3ControlState,
-    request: WardenExecStart,
+    request: RuntimeExecStart,
     client_id: u64,
     correlation_id: u64,
 ) {
@@ -308,7 +308,7 @@ pub(crate) fn handle_exec_start(
             let sent = server.send_client_message(
                 client_id,
                 correlation_id,
-                &WardenControlMessage::ExecStarted { exec_id, pid },
+                &RuntimeControlMessage::ExecStarted { exec_id, pid },
             );
             if let (Some(slot), Some(rx_res)) = (stream_slot, stream_rx)
                 && matches!(sent, Ok(true))
@@ -324,9 +324,9 @@ pub(crate) fn handle_exec_start(
                             correlation_id,
                             rx,
                         ) {
-                            let done = WardenExecStreamEvent::Done {
+                            let done = RuntimeExecStreamEvent::Done {
                                 exec_id,
-                                state: WardenExecState::Failed {
+                                state: RuntimeExecState::Failed {
                                     code: errno_code(Errno::EAGAIN),
                                     message: truncate_error(
                                         &format!("failed to spawn exec stream thread: {err}"),
@@ -337,14 +337,14 @@ pub(crate) fn handle_exec_start(
                             let _ = server.send_client_message(
                                 client_id,
                                 correlation_id,
-                                &WardenControlMessage::ExecStreamEvent(done),
+                                &RuntimeControlMessage::ExecStreamEvent(done),
                             );
                         }
                     }
                     Err(err) => {
-                        let done = WardenExecStreamEvent::Done {
+                        let done = RuntimeExecStreamEvent::Done {
                             exec_id,
-                            state: WardenExecState::Failed {
+                            state: RuntimeExecState::Failed {
                                 code: exec_error_code(&err),
                                 message: truncate_error(&err.to_string(), MAX_EXEC_ERROR_LEN),
                             },
@@ -352,7 +352,7 @@ pub(crate) fn handle_exec_start(
                         let _ = server.send_client_message(
                             client_id,
                             correlation_id,
-                            &WardenControlMessage::ExecStreamEvent(done),
+                            &RuntimeControlMessage::ExecStreamEvent(done),
                         );
                     }
                 }
@@ -375,7 +375,7 @@ pub(crate) fn handle_exec_poll(
                 server,
                 client_id,
                 correlation_id,
-                &WardenControlMessage::ExecStatus(convert_exec_status(status)),
+                &RuntimeControlMessage::ExecStatus(convert_exec_status(status)),
             );
         }
         Err(err) => reply_exec_error(server, client_id, correlation_id, &err),
@@ -401,7 +401,7 @@ pub(crate) fn handle_exec_output(
                 server,
                 reply.client_id,
                 reply.correlation_id,
-                &WardenControlMessage::ExecOutputSlice(convert_exec_output_slice(exec_id, slice)),
+                &RuntimeControlMessage::ExecOutputSlice(convert_exec_output_slice(exec_id, slice)),
             );
         }
         Err(err) => reply_exec_error(server, reply.client_id, reply.correlation_id, &err),
@@ -421,7 +421,7 @@ pub(crate) fn handle_exec_kill(
             let _ = server.send_client_message(
                 client_id,
                 correlation_id,
-                &WardenControlMessage::ExecKillAck,
+                &RuntimeControlMessage::ExecKillAck,
             );
         }
         Err(err) => reply_exec_error(server, client_id, correlation_id, &err),

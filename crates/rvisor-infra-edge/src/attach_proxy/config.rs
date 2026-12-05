@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_infra_svid::AttachTicketKind;
-use rvisor_protocol::{PlacementEpoch, TenantId};
+use rvisor_protocol::{PlacementEpoch, ProjectId};
 
 use crate::control_stream::DEFAULT_CONTROL_PREFIX_48;
 
@@ -78,7 +78,7 @@ pub struct AttachProxyConfig {
     /// Optional expected `target_addr` enforced against `AttachTicketClaims::target_addr`.
     pub expected_target_addr: Option<String>,
     /// Optional expected `tenant_id` enforced against `AttachTicketClaims::tenant_id`.
-    pub expected_tenant_id: Option<TenantId>,
+    pub expected_tenant_id: Option<ProjectId>,
     /// Optional expected `kind` (`Pty` or `Exec`) enforced against `AttachTicketClaims::kind`.
     pub expected_kind: Option<AttachTicketKind>,
     /// When `true` (default), requires `claims.epoch == loc.epoch` (fences stale pre-move tickets).

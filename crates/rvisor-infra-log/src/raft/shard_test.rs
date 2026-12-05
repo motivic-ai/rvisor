@@ -13,7 +13,7 @@ fn make_req(shard: ShardId, seq: u64) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag(0),
         kind: JobKind::Sandbox,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 1,
         request_id,

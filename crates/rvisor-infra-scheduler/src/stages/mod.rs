@@ -181,7 +181,7 @@ pub(crate) use vivid::{check_runtime, check_vivid_view_compat};
 
 pub(crate) const fn supports_runtime(request: &JobCreateRequest) -> bool {
     match request.runtime {
-        JobRuntime::Rvisor | JobRuntime::Bare => true,
+        JobRuntime::Warden | JobRuntime::Bare => true,
         JobRuntime::Vivid => matches!(request.kind, JobKind::Sandbox),
     }
 }

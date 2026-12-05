@@ -7,7 +7,7 @@ use crate::directory::{
 };
 use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::AuthIdentity;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -53,14 +53,14 @@ fn json_req(method: &str, path: &str, body: &str) -> HttpRequest {
     }
 }
 
-fn seed_job(log: &SharedShardLog, tenant_id: TenantId, req_byte: u8) -> JobId {
+fn seed_job(log: &SharedShardLog, tenant_id: ProjectId, req_byte: u8) -> JobId {
     let req = JobCreateRequest {
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id,
         request_id: [req_byte; 16],
@@ -479,7 +479,7 @@ fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
     assert_eq!(replicas[0].address, ReplicaAddress::Port(8080));
 }
 
-fn seed_vivid_job(log: &SharedShardLog, tenant_id: TenantId, req_byte: u8) -> JobId {
+fn seed_vivid_job(log: &SharedShardLog, tenant_id: ProjectId, req_byte: u8) -> JobId {
     let req = JobCreateRequest {
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,

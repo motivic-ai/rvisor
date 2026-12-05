@@ -163,7 +163,7 @@ fn quotas_enforce_per_tier_skip_idempotent_retries_and_release_on_exit() {
         JobSummary {
             job_id: JobId::new(0, 1),
             tenant_id: 7,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             tier: JobTier::OnDemand,
             preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
             cpu_millis: 1000,
@@ -179,7 +179,7 @@ fn quotas_enforce_per_tier_skip_idempotent_retries_and_release_on_exit() {
         JobSummary {
             job_id: JobId::new(0, 2),
             tenant_id: 7,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             tier: JobTier::OnDemand,
             preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
             cpu_millis: 1000,
@@ -256,7 +256,7 @@ fn quotas_enforce_per_tier_skip_idempotent_retries_and_release_on_exit() {
         JobSummary {
             job_id: JobId::new(0, 1),
             tenant_id: 7,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             tier: JobTier::OnDemand,
             preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
             cpu_millis: 1000,
@@ -272,7 +272,7 @@ fn quotas_enforce_per_tier_skip_idempotent_retries_and_release_on_exit() {
         JobSummary {
             job_id: JobId::new(0, 2),
             tenant_id: 7,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             tier: JobTier::OnDemand,
             preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
             cpu_millis: 1000,
@@ -355,7 +355,7 @@ fn reconcile_shard_with_gen_preserves_newer_concurrent_commits_against_aba() {
     let stale_snapshot = vec![JobSummary {
         job_id: JobId::new(0, 1),
         tenant_id: 42,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         tier: JobTier::OnDemand,
         preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
         cpu_millis: 1000,
@@ -500,7 +500,7 @@ fn cold_start_reconciliation_inflight_retry_and_known_request_ttl_cap() {
     let preexisting = vec![JobSummary {
         job_id: JobId::new(0, 1),
         tenant_id: 66,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         tier: JobTier::OnDemand,
         preemption_outcome: rvisor_protocol::PreemptionOutcome::Move,
         cpu_millis: 1000,

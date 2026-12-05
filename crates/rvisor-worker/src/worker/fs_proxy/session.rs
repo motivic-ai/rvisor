@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WardenControlMessage as Msg,
-    WardenFsRequest, WardenFsResponse, WorkerFsOutcome, WorkerFsResponse, WorkerMessage,
+    FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, RuntimeControlMessage as Msg,
+    RuntimeFsRequest, RuntimeFsResponse, WorkerFsOutcome, WorkerFsResponse, WorkerMessage,
 };
 
 use crate::supervisor::SandboxControl;
@@ -36,16 +36,16 @@ enum FsOpKind {
 }
 
 impl FsOpKind {
-    fn from_request(req: &WardenFsRequest) -> Self {
+    fn from_request(req: &RuntimeFsRequest) -> Self {
         match req {
-            WardenFsRequest::Stat { .. }
-            | WardenFsRequest::Ls { .. }
-            | WardenFsRequest::Mkdir { .. }
-            | WardenFsRequest::Rm { .. }
-            | WardenFsRequest::Mv { .. } => Self::Unary,
-            WardenFsRequest::Read { .. } => Self::Read,
-            WardenFsRequest::WriteOpen { .. } => Self::Write,
-            WardenFsRequest::WatchOpen { .. } => Self::Watch,
+            RuntimeFsRequest::Stat { .. }
+            | RuntimeFsRequest::Ls { .. }
+            | RuntimeFsRequest::Mkdir { .. }
+            | RuntimeFsRequest::Rm { .. }
+            | RuntimeFsRequest::Mv { .. } => Self::Unary,
+            RuntimeFsRequest::Read { .. } => Self::Read,
+            RuntimeFsRequest::WriteOpen { .. } => Self::Write,
+            RuntimeFsRequest::WatchOpen { .. } => Self::Watch,
         }
     }
 }
@@ -80,7 +80,7 @@ fn transport_err(err: io::Error) -> (i32, String) {
 pub(super) fn proxy_fs_session<R: FsClientReader>(
     control_socket_path: &Path,
     job_id: JobId,
-    request: WardenFsRequest,
+    request: RuntimeFsRequest,
     client_corr_id: u64,
     writer: &FrameWriter,
     mut client_stream: R,
@@ -201,7 +201,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             let _ = writer.send_with_version(PROTOCOL_VERSION, &reply, client_corr_id);
         }
         FsOpKind::Read => {
-            let WardenFsResponse::StreamOpened { stream_id } = fs_resp else {
+            let RuntimeFsResponse::StreamOpened { stream_id } = fs_resp else {
                 send_error(
                     writer,
                     job_id,
@@ -213,7 +213,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             };
             let opened = WorkerMessage::FsResponse(WorkerFsResponse {
                 job_id,
-                outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id }),
+                outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id }),
             });
             if writer
                 .send_with_version(PROTOCOL_VERSION, &opened, client_corr_id)
@@ -234,7 +234,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             );
         }
         FsOpKind::Write => {
-            let WardenFsResponse::StreamOpened { stream_id } = fs_resp else {
+            let RuntimeFsResponse::StreamOpened { stream_id } = fs_resp else {
                 send_error(
                     writer,
                     job_id,
@@ -246,7 +246,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             };
             let opened = WorkerMessage::FsResponse(WorkerFsResponse {
                 job_id,
-                outcome: WorkerFsOutcome::Response(WardenFsResponse::StreamOpened { stream_id }),
+                outcome: WorkerFsOutcome::Response(RuntimeFsResponse::StreamOpened { stream_id }),
             });
             if writer
                 .send_with_version(PROTOCOL_VERSION, &opened, client_corr_id)
@@ -275,7 +275,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             );
         }
         FsOpKind::Watch => {
-            let WardenFsResponse::WatchOpened { watch_id } = fs_resp else {
+            let RuntimeFsResponse::WatchOpened { watch_id } = fs_resp else {
                 send_error(
                     writer,
                     job_id,
@@ -287,7 +287,7 @@ pub(super) fn proxy_fs_session<R: FsClientReader>(
             };
             let opened = WorkerMessage::FsResponse(WorkerFsResponse {
                 job_id,
-                outcome: WorkerFsOutcome::Response(WardenFsResponse::WatchOpened { watch_id }),
+                outcome: WorkerFsOutcome::Response(RuntimeFsResponse::WatchOpened { watch_id }),
             });
             if writer
                 .send_with_version(PROTOCOL_VERSION, &opened, client_corr_id)

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, ProjectId};
 
 use super::apply::apply_volume_mutation;
 use super::command::{LogCommand, has_lock_conflict, lock_range_inclusive, validate_name};
@@ -23,7 +23,7 @@ impl VolumeService {
     pub fn open_session(
         &self,
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         held_leases: Vec<HeldLease>,
@@ -44,7 +44,7 @@ impl VolumeService {
     pub fn open_session_with_instance(
         &self,
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
@@ -305,7 +305,7 @@ impl VolumeService {
         &self,
         state: &mut ServiceState,
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
@@ -409,7 +409,7 @@ impl VolumeService {
         &self,
         state: &mut ServiceState,
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,

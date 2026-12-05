@@ -447,7 +447,7 @@ fn inbound_peer_authorized_enforces_mtls_spiffe_role_matrix() {
         epoch: PlacementEpoch(1),
         request_id: [0; 16],
         issued_unix_ms: 1,
-        exec: rvisor_protocol::WardenExec {
+        exec: rvisor_protocol::RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: Vec::new(),
             workdir: None,

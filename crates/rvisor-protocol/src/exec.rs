@@ -11,14 +11,14 @@ pub const EXEC_REQUEST_WINDOW_MS: u64 = 60_000;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WardenExec {
+pub struct RuntimeExec {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub workdir: Option<String>,
     pub timeout_ms: u64,
 }
 
-impl WardenExec {
+impl RuntimeExec {
     pub fn validate(&self) -> Result<(), WireError> {
         if self.argv.is_empty()
             || self.argv[0].is_empty()
@@ -66,7 +66,8 @@ impl WardenExec {
         Ok(())
     }
     pub(crate) fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
-        if c.remaining() > MAX_INPUT_BYTES + crate::warden_exec_handle::MAX_EXEC_STDIN_BYTES + 128 {
+        if c.remaining() > MAX_INPUT_BYTES + crate::runtime_exec_handle::MAX_EXEC_STDIN_BYTES + 128
+        {
             return Err(WireError::InvalidField("exec argument bytes"));
         }
         let argc = usize::from(c.get_u16()?);
@@ -97,7 +98,7 @@ impl WardenExec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WardenExecResult {
+pub enum RuntimeExecResult {
     Exited {
         exit_code: i32,
         stdout: Vec<u8>,
@@ -108,7 +109,7 @@ pub enum WardenExecResult {
         message: String,
     },
 }
-impl WardenExecResult {
+impl RuntimeExecResult {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         match self {
             Self::Exited {
@@ -169,12 +170,12 @@ pub struct WorkerExecRequest {
     pub epoch: PlacementEpoch,
     pub request_id: RequestId,
     pub issued_unix_ms: u64,
-    pub exec: WardenExec,
+    pub exec: RuntimeExec,
     pub auth: PeerAuth,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerExecResponse {
     pub job_id: JobId,
-    pub result: WardenExecResult,
+    pub result: RuntimeExecResult,
 }

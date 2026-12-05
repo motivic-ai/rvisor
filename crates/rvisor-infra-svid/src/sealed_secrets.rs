@@ -16,7 +16,7 @@ use std::path::Path;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use rvisor_common::hex;
-use rvisor_protocol::{Attempt, JobId, MAX_SEALED_SECRETS_BYTES, PlacementEpoch, TenantId};
+use rvisor_protocol::{Attempt, JobId, MAX_SEALED_SECRETS_BYTES, PlacementEpoch, ProjectId};
 
 /// Current wire version byte for sealed spawn secrets blobs.
 pub const SEALED_SECRETS_VERSION: u8 = 1;
@@ -72,7 +72,7 @@ fn zeroize_bytes(buf: &mut Vec<u8>) {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SpawnSecretsAad {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
 }

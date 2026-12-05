@@ -88,7 +88,7 @@ pub(super) fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, Stri
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,

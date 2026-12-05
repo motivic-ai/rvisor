@@ -161,7 +161,7 @@ fn volume_relay_call_reconnects_without_resending_on_transport_error() {
     use std::sync::atomic::AtomicUsize;
 
     use rvisor_blob::LocalDirStore;
-    use rvisor_protocol::{PlacementEpoch, TenantId};
+    use rvisor_protocol::{PlacementEpoch, ProjectId};
     use rvisor_worker_pager::{PagerConfig, PagerDaemon, SandboxRegistration, VolumeRelayBackend};
 
     struct CountingRelay {
@@ -172,7 +172,7 @@ fn volume_relay_call_reconnects_without_resending_on_transport_error() {
         fn forward(
             &self,
             _job_id: JobId,
-            _tenant_id: TenantId,
+            _tenant_id: ProjectId,
             _epoch: PlacementEpoch,
             _volume_id: u64,
             _seq: u64,

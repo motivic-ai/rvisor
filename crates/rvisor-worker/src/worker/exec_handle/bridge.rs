@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExecState, WardenExecStreamEvent,
+    PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExecState, RuntimeExecStreamEvent,
     WorkerExecHandleOp, WorkerExecHandleResult, WorkerMessage,
 };
 use rvisor_warden_control::error_codes;
@@ -282,9 +282,9 @@ pub(super) fn run_subscribe(
                     return Ok(());
                 }
                 if let Err(WorkerExecHandleResult::Error { code, message }) = check_placement() {
-                    let done = WardenExecStreamEvent::Done {
+                    let done = RuntimeExecStreamEvent::Done {
                         exec_id,
-                        state: WardenExecState::Failed { code, message },
+                        state: RuntimeExecState::Failed { code, message },
                     };
                     let _ = writer.send_with_version(
                         PROTOCOL_VERSION,
@@ -299,9 +299,9 @@ pub(super) fn run_subscribe(
                 continue;
             }
             Ok(FrameRead::Frame(_, Msg::Exited(_))) => {
-                let done = WardenExecStreamEvent::Done {
+                let done = RuntimeExecStreamEvent::Done {
                     exec_id,
-                    state: WardenExecState::Failed {
+                    state: RuntimeExecState::Failed {
                         code: -3,
                         message: "sandbox exited".into(),
                     },
@@ -316,9 +316,9 @@ pub(super) fn run_subscribe(
             Ok(FrameRead::Frame(hdr, Msg::Error { code, message }))
                 if hdr.correlation_id == 2 || hdr.correlation_id == 0 =>
             {
-                let done = WardenExecStreamEvent::Done {
+                let done = RuntimeExecStreamEvent::Done {
                     exec_id,
-                    state: WardenExecState::Failed {
+                    state: RuntimeExecState::Failed {
                         code: exec_op_errno(code),
                         message,
                     },
@@ -331,7 +331,7 @@ pub(super) fn run_subscribe(
                 return Ok(());
             }
             Ok(FrameRead::Frame(_, Msg::ExecStreamEvent(ev))) => {
-                let is_done = matches!(ev, WardenExecStreamEvent::Done { .. });
+                let is_done = matches!(ev, RuntimeExecStreamEvent::Done { .. });
                 writer.send_with_version(
                     PROTOCOL_VERSION,
                     &WorkerMessage::ExecStreamEvent(ev),

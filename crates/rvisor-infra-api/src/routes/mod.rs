@@ -111,7 +111,7 @@ pub(super) const VIVID_NO_POLICY: &str =
 pub(crate) const fn default_preemption(runtime: JobRuntime) -> PreemptionOutcome {
     match runtime {
         JobRuntime::Bare | JobRuntime::Vivid => PreemptionOutcome::Terminate,
-        JobRuntime::Rvisor => PreemptionOutcome::Move,
+        JobRuntime::Warden => PreemptionOutcome::Move,
     }
 }
 
@@ -196,7 +196,7 @@ pub(crate) struct ApiState {
     pub(crate) admission_sample_stale: Duration,
     /// Optional wall-clock override (Unix ms) for deterministic admission hold/staleness tests.
     pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
-    /// Deterministic opaque `snap-*` <-> `(TenantId, Digest)` mapping for public snapshot routes.
+    /// Deterministic opaque `snap-*` <-> `(ProjectId, Digest)` mapping for public snapshot routes.
     pub(crate) snapshots: SnapshotIdMap,
     /// Per-sandbox idle auto-pause policy & RAII in-flight activity coordinator.
     pub(crate) idle_tracker: std::sync::Arc<crate::idle_pause::IdleActivityTracker>,

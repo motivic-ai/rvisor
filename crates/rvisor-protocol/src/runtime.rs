@@ -7,24 +7,26 @@
 use crate::exec::MAX_EXEC_OUTPUT_BYTES;
 use crate::ids::{Attempt, BlobId, JobId, PlacementEpoch, WorkerId};
 use crate::records::ExitRecord;
-use crate::warden_exec_handle::{
-    WardenExecOutputSlice, WardenExecStart, WardenExecStatus, WardenExecStreamEvent,
+use crate::runtime_exec_handle::{
+    RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecStatus, RuntimeExecStreamEvent,
 };
-use crate::warden_fs::{MAX_FS_CHUNK_BYTES, WardenFsRequest, WardenFsResponse, WardenFsWatchEvent};
+use crate::runtime_fs::{
+    MAX_FS_CHUNK_BYTES, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsWatchEvent,
+};
 use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
 use crate::{MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version};
-use crate::{WardenExec, WardenExecResult};
+use crate::{RuntimeExec, RuntimeExecResult};
 
-/// Maximum UTF-8 byte length of each string field in [`WardenControlMessage::AgentInfo`].
+/// Maximum UTF-8 byte length of each string field in [`RuntimeControlMessage::AgentInfo`].
 pub const MAX_AGENT_INFO_STRING_LEN: usize = 128;
 
-/// Maximum UTF-8 byte length of `id` and `reason` tokens in [`WardenMaintenanceNotice`].
+/// Maximum UTF-8 byte length of `id` and `reason` tokens in [`RuntimeMaintenanceNotice`].
 pub const MAX_MAINTENANCE_TOKEN_LEN: usize = 128;
 
 /// Maximum permitted quiesce timeout in milliseconds (`5 min`) for
-/// [`WardenControlMessage::Quiesce`].
+/// [`RuntimeControlMessage::Quiesce`].
 pub const MAX_QUIESCE_TIMEOUT_MS: u64 = 300_000;
 
 /// What the host tells the Vivid guest agent has happened to its machine. Each one ends a
@@ -46,7 +48,7 @@ pub enum LifecycleEvent {
 /// Cold boot names only the spec index blob; the warden resolves the image data
 /// blob from the spec index envelope without the scheduler reading blobs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WardenStartColdBoot {
+pub struct RuntimeStartColdBoot {
     pub job_id: JobId,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -60,7 +62,7 @@ pub struct WardenStartColdBoot {
 ///
 /// `Resume` keeps the manifest's own `job_id`; `Clone` names the clone's new `job_id`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WardenStartFromManifest {
+pub struct RuntimeStartFromManifest {
     pub job_id: JobId,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -75,15 +77,15 @@ pub struct WardenStartFromManifest {
 
 /// Added in wire protocol v2: take a live snapshot of the running sandbox.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WardenSnapshot {
+pub struct RuntimeSnapshot {
     pub epoch: PlacementEpoch,
     pub mode: SnapshotMode,
     pub parts: SnapshotParts,
 }
 
-/// Added in wire protocol v2: answer to [`WardenSnapshot`] naming the committed manifest.
+/// Added in wire protocol v2: answer to [`RuntimeSnapshot`] naming the committed manifest.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WardenSnapshotCommitted {
+pub struct RuntimeSnapshotCommitted {
     pub manifest: BlobId,
     pub captured_parts: SnapshotParts,
     pub bytes_written: u64,
@@ -91,30 +93,30 @@ pub struct WardenSnapshotCommitted {
 
 /// Termination instruction sent from the worker to the warden.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct WardenTerminate {
+pub struct RuntimeTerminate {
     pub grace_ms: u32,
 }
 
 /// Current warden lifecycle state reported on status query.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub enum WardenStatus {
+pub enum RuntimeStatus {
     Idle = 0,
     Running = 1,
     Exited = 2,
 }
 
-/// Reason category carried by a [`WardenMaintenanceNotice`] (`#2903`).
+/// Reason category carried by a [`RuntimeMaintenanceNotice`] (`#2903`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub enum WardenMaintenanceKind {
+pub enum RuntimeMaintenanceKind {
     Migrate = 0,
     Pause = 1,
     Terminate = 2,
     Renumber = 3,
 }
 
-impl WardenMaintenanceKind {
+impl RuntimeMaintenanceKind {
     fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         match cur.get_u8()? {
             0 => Ok(Self::Migrate),
@@ -131,16 +133,16 @@ impl WardenMaintenanceKind {
 
 /// Graceful maintenance or exit notice delivered to a running sandbox (`#2903`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenMaintenanceNotice {
+pub struct RuntimeMaintenanceNotice {
     /// Non-empty single-token identifier (no whitespace/control chars, `<= MAX_MAINTENANCE_TOKEN_LEN`).
     pub id: String,
-    pub kind: WardenMaintenanceKind,
+    pub kind: RuntimeMaintenanceKind,
     pub grace_ms: u32,
     /// Optional single-token reason (e.g. `"quota_exhausted"`), bounded by [`MAX_MAINTENANCE_TOKEN_LEN`].
     pub reason: Option<String>,
 }
 
-impl WardenMaintenanceNotice {
+impl RuntimeMaintenanceNotice {
     /// Validate bounded token fields on this maintenance notice.
     pub fn validate(&self) -> Result<(), WireError> {
         validate_maintenance_token(&self.id, "maintenance.id")?;
@@ -162,7 +164,7 @@ impl WardenMaintenanceNotice {
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         let id = get_bounded_str(cur, MAX_MAINTENANCE_TOKEN_LEN, "maintenance.id")?;
         validate_maintenance_token(&id, "maintenance.id")?;
-        let kind = WardenMaintenanceKind::decode(cur)?;
+        let kind = RuntimeMaintenanceKind::decode(cur)?;
         let grace_ms = cur.get_u32()?;
         let raw_reason = get_bounded_str(cur, MAX_MAINTENANCE_TOKEN_LEN, "maintenance.reason")?;
         let reason = if raw_reason.is_empty() {
@@ -182,9 +184,9 @@ impl WardenMaintenanceNotice {
 
 /// Framed messages spoken over the warden's control listening socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WardenControlMessage {
-    Exec(WardenExec),
-    ExecResult(WardenExecResult),
+pub enum RuntimeControlMessage {
+    Exec(RuntimeExec),
+    ExecResult(RuntimeExecResult),
     /// Optional client handshake negotiating the wire protocol version.
     Hello {
         min_protocol_version: u16,
@@ -194,11 +196,11 @@ pub enum WardenControlMessage {
     HelloAck {
         negotiated_protocol_version: u16,
     },
-    StartColdBoot(WardenStartColdBoot),
+    StartColdBoot(RuntimeStartColdBoot),
     Ready,
-    Terminate(WardenTerminate),
+    Terminate(RuntimeTerminate),
     QueryStatus,
-    Status(WardenStatus),
+    Status(RuntimeStatus),
     Exited(ExitRecord),
     Error {
         code: i32,
@@ -212,11 +214,11 @@ pub enum WardenControlMessage {
     /// Added in wire protocol v2: warden acknowledgement of [`Self::RenewLease`].
     RenewLeaseAck,
     /// Added in wire protocol v2.
-    StartFromManifest(WardenStartFromManifest),
+    StartFromManifest(RuntimeStartFromManifest),
     /// Added in wire protocol v2; failures are answered with [`Self::Error`].
-    Snapshot(WardenSnapshot),
+    Snapshot(RuntimeSnapshot),
     /// Added in wire protocol v2.
-    SnapshotCommitted(WardenSnapshotCommitted),
+    SnapshotCommitted(RuntimeSnapshotCommitted),
     /// Update the guest console terminal window size.
     ConsoleResize {
         rows: u16,
@@ -281,11 +283,11 @@ pub enum WardenControlMessage {
     /// of [`Self::Lifecycle`] under the request's correlation id after acting on the event.
     LifecycleAck,
     /// Deliver a maintenance or graceful-exit notice to the running sandbox (`#2903`).
-    NotifyMaintenance(WardenMaintenanceNotice),
+    NotifyMaintenance(RuntimeMaintenanceNotice),
     /// Warden acknowledgement of [`Self::NotifyMaintenance`].
     NotifyMaintenanceAck,
     /// Start a managed streaming/background guest exec session (`#2894`).
-    ExecStart(WardenExecStart),
+    ExecStart(RuntimeExecStart),
     /// Reply to [`Self::ExecStart`] naming the assigned exec handle and guest PID.
     ExecStarted {
         exec_id: u64,
@@ -296,7 +298,7 @@ pub enum WardenControlMessage {
         exec_id: u64,
     },
     /// Reply to [`Self::ExecPoll`].
-    ExecStatus(WardenExecStatus),
+    ExecStatus(RuntimeExecStatus),
     /// Read a bounded slice of buffered stdout/stderr from a managed exec session.
     ExecOutput {
         exec_id: u64,
@@ -305,7 +307,7 @@ pub enum WardenControlMessage {
         max_bytes: u32,
     },
     /// Reply to [`Self::ExecOutput`].
-    ExecOutputSlice(WardenExecOutputSlice),
+    ExecOutputSlice(RuntimeExecOutputSlice),
     /// Send a POSIX signal (`1..=64`) to a running managed exec session.
     ExecKill {
         exec_id: u64,
@@ -320,11 +322,11 @@ pub enum WardenControlMessage {
         stderr_offset: u64,
     },
     /// Server-to-client streaming event for a subscribed managed exec session.
-    ExecStreamEvent(WardenExecStreamEvent),
+    ExecStreamEvent(RuntimeExecStreamEvent),
     /// Direct sandbox filesystem request (`#2893`).
-    FsRequest(WardenFsRequest),
+    FsRequest(RuntimeFsRequest),
     /// Direct sandbox filesystem response (`#2893`).
-    FsResponse(WardenFsResponse),
+    FsResponse(RuntimeFsResponse),
     /// Server-to-client data chunk for an open filesystem read stream.
     FsDataChunk {
         stream_id: u64,
@@ -342,14 +344,14 @@ pub enum WardenControlMessage {
         stream_id: u64,
     },
     /// Server-to-client notification for an active filesystem watch.
-    FsWatchEvent(WardenFsWatchEvent),
+    FsWatchEvent(RuntimeFsWatchEvent),
     /// Client-to-server close of an active filesystem watch.
     FsWatchClose {
         watch_id: u64,
     },
 }
 
-impl WardenControlMessage {
+impl RuntimeControlMessage {
     const MSG_EXEC: u16 = 115;
     const MSG_EXEC_RESULT: u16 = 116;
     const MSG_HELLO: u16 = 100;
@@ -706,7 +708,7 @@ impl WardenControlMessage {
             Self::MSG_HELLO_ACK => Self::HelloAck {
                 negotiated_protocol_version: cur.get_u16()?,
             },
-            Self::MSG_START_COLD_BOOT => Self::StartColdBoot(WardenStartColdBoot {
+            Self::MSG_START_COLD_BOOT => Self::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 worker_id: cur.get_u64()?,
                 attempt: Attempt(cur.get_u32()?),
@@ -715,15 +717,15 @@ impl WardenControlMessage {
                 lease_deadline_ms: cur.get_u64()?,
             }),
             Self::MSG_READY => Self::Ready,
-            Self::MSG_TERMINATE => Self::Terminate(WardenTerminate {
+            Self::MSG_TERMINATE => Self::Terminate(RuntimeTerminate {
                 grace_ms: cur.get_u32()?,
             }),
             Self::MSG_QUERY_STATUS => Self::QueryStatus,
             Self::MSG_STATUS => {
                 let status = match cur.get_u8()? {
-                    0 => WardenStatus::Idle,
-                    1 => WardenStatus::Running,
-                    2 => WardenStatus::Exited,
+                    0 => RuntimeStatus::Idle,
+                    1 => RuntimeStatus::Running,
+                    2 => RuntimeStatus::Exited,
                     v => {
                         return Err(WireError::InvalidDiscriminant {
                             field: "warden_status",
@@ -745,7 +747,7 @@ impl WardenControlMessage {
                 lease_deadline_ms: cur.get_u64()?,
             },
             Self::MSG_RENEW_LEASE_ACK => Self::RenewLeaseAck,
-            Self::MSG_START_FROM_MANIFEST => Self::StartFromManifest(WardenStartFromManifest {
+            Self::MSG_START_FROM_MANIFEST => Self::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 worker_id: cur.get_u64()?,
                 attempt: Attempt(cur.get_u32()?),
@@ -764,7 +766,7 @@ impl WardenControlMessage {
                 },
                 lease_deadline_ms: cur.get_u64()?,
             }),
-            Self::MSG_SNAPSHOT => Self::Snapshot(WardenSnapshot {
+            Self::MSG_SNAPSHOT => Self::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(cur.get_u64()?),
                 mode: match cur.get_u8()? {
                     0 => SnapshotMode::Fork,
@@ -780,14 +782,14 @@ impl WardenControlMessage {
                 },
                 parts: SnapshotParts(cur.get_u8()?).validate_for_field("warden_snapshot.parts")?,
             }),
-            Self::MSG_SNAPSHOT_COMMITTED => Self::SnapshotCommitted(WardenSnapshotCommitted {
+            Self::MSG_SNAPSHOT_COMMITTED => Self::SnapshotCommitted(RuntimeSnapshotCommitted {
                 manifest: BlobId::from_bytes(cur.get_array::<33>()?),
                 captured_parts: SnapshotParts(cur.get_u8()?)
                     .validate_for_field("warden_snapshot_committed.captured_parts")?,
                 bytes_written: cur.get_u64()?,
             }),
-            Self::MSG_EXEC => Self::Exec(WardenExec::decode(&mut cur)?),
-            Self::MSG_EXEC_RESULT => Self::ExecResult(WardenExecResult::decode(&mut cur)?),
+            Self::MSG_EXEC => Self::Exec(RuntimeExec::decode(&mut cur)?),
+            Self::MSG_EXEC_RESULT => Self::ExecResult(RuntimeExecResult::decode(&mut cur)?),
             Self::MSG_CONSOLE_RESIZE => Self::ConsoleResize {
                 rows: cur.get_u16()?,
                 cols: cur.get_u16()?,
@@ -843,10 +845,10 @@ impl WardenControlMessage {
             }
             Self::MSG_LIFECYCLE_ACK => Self::LifecycleAck,
             Self::MSG_NOTIFY_MAINTENANCE => {
-                Self::NotifyMaintenance(WardenMaintenanceNotice::decode(&mut cur)?)
+                Self::NotifyMaintenance(RuntimeMaintenanceNotice::decode(&mut cur)?)
             }
             Self::MSG_NOTIFY_MAINTENANCE_ACK => Self::NotifyMaintenanceAck,
-            Self::MSG_EXEC_START => Self::ExecStart(WardenExecStart::decode(&mut cur)?),
+            Self::MSG_EXEC_START => Self::ExecStart(RuntimeExecStart::decode(&mut cur)?),
             Self::MSG_EXEC_STARTED => Self::ExecStarted {
                 exec_id: cur.get_u64()?,
                 pid: cur.get_u32()?,
@@ -854,7 +856,7 @@ impl WardenControlMessage {
             Self::MSG_EXEC_POLL => Self::ExecPoll {
                 exec_id: cur.get_u64()?,
             },
-            Self::MSG_EXEC_STATUS => Self::ExecStatus(WardenExecStatus::decode(&mut cur)?),
+            Self::MSG_EXEC_STATUS => Self::ExecStatus(RuntimeExecStatus::decode(&mut cur)?),
             Self::MSG_EXEC_OUTPUT => {
                 let exec_id = cur.get_u64()?;
                 let stdout_offset = cur.get_u64()?;
@@ -871,7 +873,7 @@ impl WardenControlMessage {
                 }
             }
             Self::MSG_EXEC_OUTPUT_SLICE => {
-                Self::ExecOutputSlice(WardenExecOutputSlice::decode(&mut cur)?)
+                Self::ExecOutputSlice(RuntimeExecOutputSlice::decode(&mut cur)?)
             }
             Self::MSG_EXEC_KILL => {
                 let exec_id = cur.get_u64()?;
@@ -888,10 +890,10 @@ impl WardenControlMessage {
                 stderr_offset: cur.get_u64()?,
             },
             Self::MSG_EXEC_STREAM_EVENT => {
-                Self::ExecStreamEvent(WardenExecStreamEvent::decode(&mut cur)?)
+                Self::ExecStreamEvent(RuntimeExecStreamEvent::decode(&mut cur)?)
             }
-            Self::MSG_FS_REQUEST => Self::FsRequest(WardenFsRequest::decode(&mut cur)?),
-            Self::MSG_FS_RESPONSE => Self::FsResponse(WardenFsResponse::decode(&mut cur)?),
+            Self::MSG_FS_REQUEST => Self::FsRequest(RuntimeFsRequest::decode(&mut cur)?),
+            Self::MSG_FS_RESPONSE => Self::FsResponse(RuntimeFsResponse::decode(&mut cur)?),
             Self::MSG_FS_DATA_CHUNK => {
                 let stream_id = cur.get_u64()?;
                 let len = cur.get_u32()? as usize;
@@ -923,7 +925,7 @@ impl WardenControlMessage {
             Self::MSG_FS_WRITE_ABORT => Self::FsWriteAbort {
                 stream_id: cur.get_u64()?,
             },
-            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(WardenFsWatchEvent::decode(&mut cur)?),
+            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(RuntimeFsWatchEvent::decode(&mut cur)?),
             Self::MSG_FS_WATCH_CLOSE => Self::FsWatchClose {
                 watch_id: cur.get_u64()?,
             },
@@ -993,5 +995,5 @@ fn validate_maintenance_token(token: &str, field: &'static str) -> Result<(), Wi
 }
 
 #[cfg(test)]
-#[path = "warden_test.rs"]
+#[path = "runtime_test.rs"]
 mod tests;
