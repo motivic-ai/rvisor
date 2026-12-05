@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use rvisor_protocol::{BlobClass, BlobId};
+
 use crate::error::BlobError;
+use crate::hash::hash_data;
 use crate::segment::encoding::{
     CompressionCodec, IntEncoding, compress_page, decode_delta_binary_packed_i64,
     decode_plain_bool, decode_plain_byte_array, decode_plain_f64, decode_plain_i64,
@@ -12,8 +15,9 @@ use crate::segment::encoding::{
 use crate::segment::partition::{
     DEFAULT_PARTITION_MS, SegmentCatalog, dedup_usage_intervals, partition_bucket_start,
 };
+use crate::segment::reader::ParquetSegmentReader;
 use crate::segment::schemas::{
-    MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, MAX_TAGS_PER_JOB, UsageIntervalRecord,
+    DatasetKind, MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, MAX_TAGS_PER_JOB, UsageIntervalRecord,
     decode_tags_json, encode_tags_json, validate_tags,
 };
 use crate::segment::thrift::{
@@ -24,6 +28,7 @@ use crate::segment::thrift::{
 use crate::segment::writer::{
     ColumnSpec, ColumnValues, PARQUET_MAGIC, ParquetSegmentWriter, SegmentWriteOptions,
 };
+use crate::store::{BlobMeta, BlobStore};
 use crate::tiered::MemoryStore;
 
 #[test]
@@ -299,4 +304,110 @@ fn catalog_encode_decode_roundtrip_and_invalid_version() {
         SegmentCatalog::decode(&bad_ver),
         Err(BlobError::UnsupportedVersion { .. })
     ));
+}
+
+fn push_test_uleb128(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn delta_binary_packed_rejects_oversized_header_bounds() {
+    // Oversized block_size (1 GiB worth of values per block) must be rejected without allocating.
+    let mut bad_block = Vec::new();
+    push_test_uleb128(&mut bad_block, 1 << 30);
+    push_test_uleb128(&mut bad_block, 4);
+    push_test_uleb128(&mut bad_block, 1);
+    push_test_uleb128(&mut bad_block, 0);
+    assert!(matches!(
+        decode_delta_binary_packed_i64(&bad_block, 1),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    // Oversized miniblocks_per_block must be rejected without allocating.
+    let mut bad_miniblocks = Vec::new();
+    push_test_uleb128(&mut bad_miniblocks, 128);
+    push_test_uleb128(&mut bad_miniblocks, 2048);
+    push_test_uleb128(&mut bad_miniblocks, 1);
+    push_test_uleb128(&mut bad_miniblocks, 0);
+    assert!(matches!(
+        decode_delta_binary_packed_i64(&bad_miniblocks, 1),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    // Oversized expected_values must be rejected before reading.
+    assert!(matches!(
+        decode_delta_binary_packed_i64(&[], 5 * 1024 * 1024),
+        Err(BlobError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn parquet_reader_rejects_short_tail_range_read() {
+    struct ShortTailStore;
+
+    impl BlobStore for ShortTailStore {
+        fn put(&self, _id: &BlobId, _data: &[u8]) -> Result<BlobMeta, BlobError> {
+            unreachable!()
+        }
+
+        fn get(&self, _id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            unreachable!()
+        }
+
+        fn get_range(&self, _id: &BlobId, _offset: u64, _len: usize) -> Result<Vec<u8>, BlobError> {
+            // Return only 8 bytes (valid footer length + PAR1 magic) when 256 bytes were requested.
+            let mut short = Vec::with_capacity(8);
+            short.extend_from_slice(&100u32.to_le_bytes());
+            short.extend_from_slice(&PARQUET_MAGIC);
+            Ok(short)
+        }
+
+        fn head(&self, _id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            unreachable!()
+        }
+
+        fn delete(&self, _id: &BlobId, _expected_version: Option<&str>) -> Result<bool, BlobError> {
+            unreachable!()
+        }
+
+        fn list(&self, _class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            unreachable!()
+        }
+    }
+
+    let id = hash_data(b"short-tail");
+    assert!(matches!(
+        ParquetSegmentReader::open(&ShortTailStore, id, 256),
+        Err(BlobError::BufferTooShort {
+            expected: 256,
+            actual: 8
+        })
+    ));
+}
+
+#[test]
+fn catalog_entries_in_range_handles_inverted_window_and_min_timestamp() {
+    let cat = SegmentCatalog::new();
+    let entries = cat.entries_in_range(
+        1,
+        DatasetKind::ExitedJobs,
+        Some(DEFAULT_PARTITION_MS * 2 + 100),
+        Some(DEFAULT_PARTITION_MS - 100),
+    );
+    assert!(entries.is_empty());
+
+    assert_eq!(
+        partition_bucket_start(i64::MIN, DEFAULT_PARTITION_MS),
+        i64::MIN
+    );
 }

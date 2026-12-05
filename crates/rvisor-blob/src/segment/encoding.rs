@@ -15,6 +15,10 @@ const DELTA_BLOCK_SIZE: usize = 128;
 const DELTA_MINIBLOCKS_PER_BLOCK: usize = 4;
 const DELTA_VALUES_PER_MINIBLOCK: usize = DELTA_BLOCK_SIZE / DELTA_MINIBLOCKS_PER_BLOCK;
 
+const MAX_DELTA_BLOCK_SIZE: usize = 65_536;
+const MAX_DELTA_MINIBLOCKS_PER_BLOCK: usize = 1024;
+const MAX_DELTA_VALUES: usize = 4 * 1024 * 1024;
+
 /// Supported Parquet physical column types.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ColumnType {
@@ -352,10 +356,36 @@ pub fn decode_delta_binary_packed_i64(
     bytes: &[u8],
     expected_values: usize,
 ) -> Result<Vec<i64>, BlobError> {
+    if expected_values > MAX_DELTA_VALUES {
+        return Err(BlobError::InvalidFormat(format!(
+            "DELTA_BINARY_PACKED expected_values {expected_values} exceeds max {MAX_DELTA_VALUES}"
+        )));
+    }
     let mut pos = 0usize;
-    let block_size = read_uleb128(bytes, &mut pos)? as usize;
-    let miniblocks_per_block = read_uleb128(bytes, &mut pos)? as usize;
-    let total_value_count = read_uleb128(bytes, &mut pos)? as usize;
+    let block_size = usize::try_from(read_uleb128(bytes, &mut pos)?).map_err(|_| {
+        BlobError::InvalidFormat("DELTA_BINARY_PACKED block_size exceeds usize".into())
+    })?;
+    let miniblocks_per_block = usize::try_from(read_uleb128(bytes, &mut pos)?).map_err(|_| {
+        BlobError::InvalidFormat("DELTA_BINARY_PACKED miniblocks_per_block exceeds usize".into())
+    })?;
+    let total_value_count = usize::try_from(read_uleb128(bytes, &mut pos)?).map_err(|_| {
+        BlobError::InvalidFormat("DELTA_BINARY_PACKED total_value_count exceeds usize".into())
+    })?;
+    if block_size > MAX_DELTA_BLOCK_SIZE {
+        return Err(BlobError::InvalidFormat(format!(
+            "DELTA_BINARY_PACKED block_size {block_size} exceeds max {MAX_DELTA_BLOCK_SIZE}"
+        )));
+    }
+    if miniblocks_per_block > MAX_DELTA_MINIBLOCKS_PER_BLOCK {
+        return Err(BlobError::InvalidFormat(format!(
+            "DELTA_BINARY_PACKED miniblocks_per_block {miniblocks_per_block} exceeds max {MAX_DELTA_MINIBLOCKS_PER_BLOCK}"
+        )));
+    }
+    if total_value_count > MAX_DELTA_VALUES {
+        return Err(BlobError::InvalidFormat(format!(
+            "DELTA_BINARY_PACKED total_value_count {total_value_count} exceeds max {MAX_DELTA_VALUES}"
+        )));
+    }
     let first_value = read_zigzag_i64(bytes, &mut pos)?;
 
     if block_size == 0
@@ -419,7 +449,12 @@ pub fn decode_delta_binary_packed_i64(
                     out.push(prev);
                 }
             } else {
-                let byte_len = (values_per_miniblock * usize::from(bw)) / 8;
+                let bit_len = values_per_miniblock
+                    .checked_mul(usize::from(bw))
+                    .ok_or_else(|| {
+                        BlobError::InvalidFormat("DELTA_BINARY_PACKED bit length overflow".into())
+                    })?;
+                let byte_len = bit_len / 8;
                 let end = pos.checked_add(byte_len).ok_or_else(|| {
                     BlobError::InvalidFormat("DELTA_BINARY_PACKED miniblock overflow".into())
                 })?;

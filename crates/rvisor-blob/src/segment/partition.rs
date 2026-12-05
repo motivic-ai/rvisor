@@ -35,10 +35,14 @@ pub const SEGMENT_CATALOG_VERSION: u16 = 1;
 const MAX_CATALOG_PARTITIONS: usize = 1_000_000;
 const MAX_CATALOG_ENTRIES_PER_PARTITION: usize = 100_000;
 const MAX_JOB_ID_BYTES: usize = 256;
+/// Minimum encoded byte size of one `SegmentEntry` (`BlobId` + five 8-byte ints + two `u16` len prefixes).
+const MIN_SEGMENT_ENTRY_BYTES: usize = BlobId::WIRE_LEN + 44;
 
 /// Compute the aligned partition bucket start timestamp for `ts_unix_ms`.
 pub const fn partition_bucket_start(ts_unix_ms: i64, partition_ms: i64) -> i64 {
-    ts_unix_ms.div_euclid(partition_ms) * partition_ms
+    ts_unix_ms
+        .div_euclid(partition_ms)
+        .saturating_mul(partition_ms)
 }
 
 /// Partition key strictly scoping segments to one `(project_id, dataset, time_bucket)`.
@@ -148,12 +152,20 @@ impl SegmentCatalog {
         start_ms: Option<i64>,
         end_ms: Option<i64>,
     ) -> Vec<&SegmentEntry> {
+        if let (Some(s), Some(e)) = (start_ms, end_ms)
+            && s > e
+        {
+            return Vec::new();
+        }
         let lower_bucket = start_ms
             .map(|s| partition_bucket_start(s, self.partition_ms))
             .unwrap_or(i64::MIN);
         let upper_bucket = end_ms
             .map(|e| partition_bucket_start(e, self.partition_ms))
             .unwrap_or(i64::MAX);
+        if lower_bucket > upper_bucket {
+            return Vec::new();
+        }
 
         let range_start = SegmentPartitionKey {
             project_id,
@@ -591,6 +603,12 @@ impl SegmentCatalog {
                 return Err(BlobError::InvalidFormat(format!(
                     "catalog entry count {entry_count} exceeds max {MAX_CATALOG_ENTRIES_PER_PARTITION}"
                 )));
+            }
+            if entry_count > r.remaining() / MIN_SEGMENT_ENTRY_BYTES {
+                return Err(BlobError::BufferTooShort {
+                    expected: entry_count.saturating_mul(MIN_SEGMENT_ENTRY_BYTES),
+                    actual: r.remaining(),
+                });
             }
 
             let mut entries = Vec::with_capacity(entry_count);

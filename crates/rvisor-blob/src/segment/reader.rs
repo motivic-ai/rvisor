@@ -20,6 +20,12 @@ use crate::store::BlobStore;
 
 /// Default trailing read window when opening a Parquet segment footer (16 KiB).
 const INITIAL_TAIL_READ_BYTES: u64 = 16 * 1024;
+/// Maximum permitted Parquet footer size (16 MiB).
+const MAX_PARQUET_FOOTER_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum permitted uncompressed Parquet page size (64 MiB).
+const MAX_UNCOMPRESSED_PAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum permitted row count in a single Parquet row group.
+const MAX_ROW_GROUP_ROWS: usize = 4 * 1024 * 1024;
 
 /// Exact I/O and pruning counters accumulated during ranged Parquet reads.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -145,9 +151,9 @@ impl ParquetSegmentReader {
         stats.range_requests += 1;
         stats.bytes_read += tail.len() as u64;
 
-        if tail.len() < 8 {
+        if tail.len() != tail_len {
             return Err(BlobError::BufferTooShort {
-                expected: 8,
+                expected: tail_len,
                 actual: tail.len(),
             });
         }
@@ -165,6 +171,12 @@ impl ParquetSegmentReader {
                 .try_into()
                 .expect("4 bytes"),
         ) as u64;
+
+        if footer_len > MAX_PARQUET_FOOTER_BYTES {
+            return Err(BlobError::InvalidFormat(format!(
+                "parquet footer_len {footer_len} exceeds max {MAX_PARQUET_FOOTER_BYTES}"
+            )));
+        }
 
         // Footer cannot overlap the leading 4-byte PAR1 magic.
         if footer_len + 12 > total_len {
@@ -248,6 +260,11 @@ impl ParquetSegmentReader {
             let num_rows = usize::try_from(rg.num_rows).map_err(|_| {
                 BlobError::InvalidFormat(format!("negative row group num_rows {}", rg.num_rows))
             })?;
+            if num_rows > MAX_ROW_GROUP_ROWS {
+                return Err(BlobError::InvalidFormat(format!(
+                    "row group num_rows {num_rows} exceeds max {MAX_ROW_GROUP_ROWS}"
+                )));
+            }
 
             // Extract column chunk metadata needed before mutating self.stats.
             let mut fetches = Vec::with_capacity(projected_indices.len());
@@ -334,6 +351,11 @@ impl ParquetSegmentReader {
             usize::try_from(page_header.uncompressed_page_size).map_err(|_| {
                 BlobError::InvalidFormat("negative uncompressed_page_size in PageHeader".into())
             })?;
+        if uncomp_page_len > MAX_UNCOMPRESSED_PAGE_BYTES {
+            return Err(BlobError::InvalidFormat(format!(
+                "parquet uncompressed_page_size {uncomp_page_len} exceeds max {MAX_UNCOMPRESSED_PAGE_BYTES}"
+            )));
+        }
 
         let payload_end = payload_start
             .checked_add(comp_page_len)
@@ -353,6 +375,17 @@ impl ParquetSegmentReader {
                 let num_values = usize::try_from(dph.num_values).map_err(|_| {
                     BlobError::InvalidFormat("negative num_values in DataPageHeader".into())
                 })?;
+                if num_values > MAX_ROW_GROUP_ROWS {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "page num_values {num_values} exceeds max {MAX_ROW_GROUP_ROWS}"
+                    )));
+                }
+                if num_values != expected_rows {
+                    return Err(BlobError::LengthMismatch {
+                        expected: expected_rows as u64,
+                        actual: num_values as u64,
+                    });
+                }
                 let raw = decompress_page(
                     codec,
                     &chunk_bytes[payload_start..payload_end],
@@ -367,6 +400,21 @@ impl ParquetSegmentReader {
                 let num_values = usize::try_from(dph2.num_values).map_err(|_| {
                     BlobError::InvalidFormat("negative num_values in DataPageHeaderV2".into())
                 })?;
+                if num_values > MAX_ROW_GROUP_ROWS {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "page num_values {num_values} exceeds max {MAX_ROW_GROUP_ROWS}"
+                    )));
+                }
+                if num_values != expected_rows {
+                    return Err(BlobError::LengthMismatch {
+                        expected: expected_rows as u64,
+                        actual: num_values as u64,
+                    });
+                }
+                if dph2.definition_levels_byte_length < 0 || dph2.repetition_levels_byte_length < 0
+                {
+                    return Err(BlobError::InvalidFormat("negative v2 levels length".into()));
+                }
                 let levels_i32 = dph2
                     .definition_levels_byte_length
                     .checked_add(dph2.repetition_levels_byte_length)
@@ -393,13 +441,6 @@ impl ParquetSegmentReader {
                 });
             }
         };
-
-        if num_values != expected_rows {
-            return Err(BlobError::LengthMismatch {
-                expected: expected_rows as u64,
-                actual: num_values as u64,
-            });
-        }
 
         match col_type {
             ColumnType::Int64 => {

@@ -263,6 +263,10 @@ pub fn query_exited_job(
 }
 
 /// Ranged query for job log chunks within `scope` (`#1669`).
+///
+/// Scopes by `scope.project_id` because the job-logs schema does not store `env` or `app_id`;
+/// callers enforcing `allowed_envs` or `allowed_apps` must authorize `job_id` against
+/// [`ExitedJobRecord`] first.
 pub fn query_job_logs(
     catalog: &SegmentCatalog,
     store: &dyn BlobStore,
@@ -357,6 +361,10 @@ pub fn query_job_logs(
 }
 
 /// Ranged query for job resource metric series within `scope` (`#1669`).
+///
+/// Scopes by `scope.project_id` because the job-metrics schema does not store `env` or `app_id`;
+/// callers enforcing `allowed_envs` or `allowed_apps` must authorize `job_id` against
+/// [`ExitedJobRecord`] first.
 pub fn query_job_metrics(
     catalog: &SegmentCatalog,
     store: &dyn BlobStore,
