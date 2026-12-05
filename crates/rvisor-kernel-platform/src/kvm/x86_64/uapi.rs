@@ -26,6 +26,7 @@ pub(super) const KVM_GET_PIT2: c_long = 0x8070_ae9f;
 pub(super) const KVM_SET_PIT2: c_long = 0x4070_aea0;
 
 pub(super) const KVM_PIT_SPEAKER_DUMMY: u32 = 1;
+pub(super) const KVM_CPUID_FLAG_SIGNIFIES_INDEX: u32 = 1 << 0;
 pub(super) const KVM_IRQCHIP_PIC_MASTER: u32 = 0;
 pub(super) const KVM_IRQCHIP_PIC_SLAVE: u32 = 1;
 pub(super) const KVM_IRQCHIP_IOAPIC: u32 = 2;

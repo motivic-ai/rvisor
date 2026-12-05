@@ -39,7 +39,8 @@ mod linux {
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{PROTOCOL_VERSION, RECORD_VERSION};
     use rvisor_vivid::monitor::{
-        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, OverlayDisks, probe_kvm, run_monitor,
+        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, OverlayDisks, ProbeReport,
+        probe_kvm_report, run_monitor,
     };
     use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 
@@ -83,7 +84,7 @@ mod linux {
                 ExitCode::SUCCESS
             }
             Ok(Action::Probe) => {
-                let kvm = probe_kvm();
+                let kvm = probe_kvm_report();
                 let userfaultfd = probe_userfaultfd();
                 if let Err(err) = &kvm {
                     eprintln!(
@@ -96,7 +97,7 @@ mod linux {
                         "rvisor-vivid-monitor: userfaultfd: could not open kernel-mode userfaultfd: {err}"
                     );
                 }
-                print!("{}", probe_line(kvm.ok(), userfaultfd.is_ok()));
+                print!("{}", probe_line(kvm.ok().as_ref(), userfaultfd.is_ok()));
                 ExitCode::SUCCESS
             }
             Ok(Action::Run(config)) => match run_monitor(&config) {
@@ -113,15 +114,19 @@ mod linux {
         }
     }
 
-    fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
+    fn probe_line(report: Option<&ProbeReport>, userfaultfd: bool) -> String {
         let mut line = format!(
             "kvm={} userfaultfd={} arch={ARCH} overlay=1 agent=1",
-            u8::from(view.is_some()),
+            u8::from(report.is_some()),
             u8::from(userfaultfd)
         );
-        if let Some(digest) = view {
+        if let Some(report) = report {
             line.push_str(" view=");
-            line.push_str(&rvisor_common::hex::encode_lower(&digest));
+            line.push_str(&rvisor_common::hex::encode_lower(&report.view));
+            if !report.cpu_tags.is_empty() {
+                line.push_str(" cpu_tags=");
+                line.push_str(&report.cpu_tags.join(","));
+            }
         }
         line.push('\n');
         line
@@ -148,6 +153,7 @@ Optional:
   --agent                   Wait for the guest agent on /dev/hvc1 and serve Exec
   --agent-timeout-ms <n>    Time allowed for the agent to answer hello (default: 60000, requires --agent)
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
+  --cpu-tag <tag>           Curated CPU generation tag (e.g. intel-sapphire-rapids, amd-zen4)
   -h, --help                Print this help and exit
   -V, --version             Print binary version and exit
   --wire-version            Print wire protocol versions and exit
@@ -181,6 +187,7 @@ Optional:
         let mut agent = None;
         let mut agent_timeout = None;
         let mut cmdline: Option<String> = None;
+        let mut cpu_tag: Option<String> = None;
 
         while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
             match arg {
@@ -278,6 +285,17 @@ Optional:
                     }
                     set_once(&mut cmdline, val, "--cmdline")?;
                 }
+                Arg::Long("cpu-tag") => {
+                    let val = take_utf8(&mut parser, "--cpu-tag")?;
+                    if val.is_empty()
+                        || !val
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                    {
+                        return Err(format!("invalid value for --cpu-tag: {val}"));
+                    }
+                    set_once(&mut cpu_tag, val, "--cpu-tag")?;
+                }
                 other => return Err(other.unexpected().to_string()),
             }
         }
@@ -340,6 +358,7 @@ Optional:
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
             agent_timeout: agent.map(|()| agent_timeout.unwrap_or(Duration::from_secs(60))),
             cmdline,
+            cpu_tag,
         })))
     }
 
@@ -402,6 +421,14 @@ Optional:
         fn probe_formats_each_capability_independently() {
             let digest = std::array::from_fn(|i| i as u8);
             let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+            let no_tags = ProbeReport {
+                view: digest,
+                cpu_tags: Vec::new(),
+            };
+            let with_tags = ProbeReport {
+                view: digest,
+                cpu_tags: vec!["intel-ice-lake", "intel-sapphire-rapids"],
+            };
             for userfaultfd in [false, true] {
                 let uffd = u8::from(userfaultfd);
                 assert_eq!(
@@ -409,9 +436,42 @@ Optional:
                     format!("kvm=0 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1\n")
                 );
                 assert_eq!(
-                    probe_line(Some(digest), userfaultfd),
+                    probe_line(Some(&no_tags), userfaultfd),
                     format!("kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1 view={hex}\n")
                 );
+                assert_eq!(
+                    probe_line(Some(&with_tags), userfaultfd),
+                    format!(
+                        "kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1 view={hex} cpu_tags=intel-ice-lake,intel-sapphire-rapids\n"
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn parses_and_validates_cpu_tag_flag() {
+            let action = parse_args(args(&[
+                "--job-dir",
+                "/run/job1",
+                "--kernel",
+                "/vmlinux",
+                "--cpu-tag",
+                "intel-sapphire-rapids",
+            ]))
+            .expect("valid --cpu-tag");
+            let Action::Run(cfg) = action else {
+                panic!("expected Action::Run");
+            };
+            assert_eq!(cfg.cpu_tag.as_deref(), Some("intel-sapphire-rapids"));
+
+            for bad in [
+                &["--cpu-tag="][..],
+                &["--cpu-tag", "bad tag"],
+                &["--cpu-tag=amd-zen4", "--cpu-tag=amd-zen5"],
+            ] {
+                let mut argv = args(&["--job-dir", "/run/job1", "--kernel", "/vmlinux"]);
+                argv.extend(args(bad));
+                assert!(parse_args(argv).is_err(), "expected error for {bad:?}");
             }
         }
 

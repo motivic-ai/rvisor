@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
+use rvisor_kernel_platform::Kvm;
 use rvisor_protocol::{
     ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult, WardenStartColdBoot,
 };
@@ -29,7 +30,9 @@ use rvisor_warden_control::{
 use crate::block::{Block, BlockBackend, FileBlockBackend};
 use crate::console;
 use crate::error::Error;
-use crate::machine::{ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, UnbootedMachine};
+use crate::machine::{
+    ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, UnbootedMachine, VividArch,
+};
 
 #[cfg(target_arch = "aarch64")]
 use crate::arm64::{Arm64Machine as HostMachine, layout::MIN_RAM_BYTES};
@@ -112,6 +115,8 @@ pub struct MonitorConfig {
     pub agent_timeout: Option<Duration>,
     /// Extra kernel command-line arguments appended after the machine defaults.
     pub cmdline: String,
+    /// Optional curated CPU generation tag (for example `intel-sapphire-rapids`, `amd-zen4`).
+    pub cpu_tag: Option<String>,
 }
 
 /// Disk images for a guest overlay root.
@@ -822,7 +827,10 @@ fn open_and_start_machine(
         message: format!("failed to open kernel {}: {err}", config.kernel.display()),
     })?;
 
-    let mut extra = ExtraDevices::default();
+    let mut extra = ExtraDevices {
+        cpu_tag: config.cpu_tag.clone(),
+        ..ExtraDevices::default()
+    };
     let root_disk = if let Some(overlay) = &config.overlay {
         let lower = open_disk(&overlay.lower, "lower", true)?;
         extra.disks.push(open_disk(&overlay.upper, "upper", false)?);
@@ -912,10 +920,30 @@ fn extra_cmdline(overlay: bool, agent: bool, cmdline: &str) -> String {
     .join(" ")
 }
 
+/// Host KVM probe output: minimum-machine view digest and supported CPU generation tags.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeReport {
+    /// Machine view digest of a minimum-size monitor machine before loading a kernel.
+    pub view: [u8; 32],
+    /// Curated CPU generation tags strictly satisfied by the host KVM backend.
+    pub cpu_tags: Vec<&'static str>,
+}
+
+/// Probes host KVM by building and dropping a minimum-size monitor machine and checking
+/// every curated CPU generation tag against host KVM capabilities.
+pub fn probe_kvm_report() -> Result<ProbeReport, Error> {
+    let machine = UnbootedMachine::<HostArch>::new(machine_config(MIN_RAM_BYTES, 1))?;
+    let view = machine.view_digest();
+    // Drop the unbooted machine before re-opening `/dev/kvm` so peak fd usage stays minimal.
+    drop(machine);
+    let kvm = Kvm::open().map_err(Error::Platform)?;
+    let cpu_tags = <HostArch as VividArch>::probe_cpu_tags(&kvm).map_err(Error::Platform)?;
+    Ok(ProbeReport { view, cpu_tags })
+}
+
 /// Returns the machine view digest of a minimum-size monitor machine before loading a kernel.
 pub fn probe_kvm() -> Result<[u8; 32], Error> {
-    let machine = UnbootedMachine::<HostArch>::new(machine_config(MIN_RAM_BYTES, 1))?;
-    Ok(machine.view_digest())
+    Ok(probe_kvm_report()?.view)
 }
 
 fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {

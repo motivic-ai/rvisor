@@ -494,8 +494,9 @@ mod linux_bench {
                     last_smaps = smaps_stats_for_range(ram.host_base(), bytes);
 
                     // Register memslot on a KVM VM and measure dirty-log toggle latency.
-                    let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig])
-                        .expect("X86_64::build");
+                    let machine =
+                        X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+                            .expect("X86_64::build");
                     let ts = Instant::now();
                     machine
                         .vm

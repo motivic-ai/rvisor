@@ -452,8 +452,8 @@ fn machine_x86_64_long_mode_refuses_cr3_outside_ram_or_unaligned() {
             let ram0 = GuestRam::map(&registry, region0.id).expect("map slot 0");
             let ram1 = GuestRam::map(&registry, region1.id).expect("map slot 1");
 
-            let machine =
-                X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+            let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+                .expect("X86_64::build");
             machine
                 .vm
                 .set_ram(0, 0, &ram0, false)
@@ -805,8 +805,12 @@ fn machine_x86_64_restore_continues_the_tsc_from_its_saved_value() {
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let region = host.alloc_backing(3 * PAGE).expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-            .expect("X86_64::build");
+        let machine = X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .expect("X86_64::build");
         machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
         ram.write(0x0500, &[0u8; 32]).expect("zero scratch");
 

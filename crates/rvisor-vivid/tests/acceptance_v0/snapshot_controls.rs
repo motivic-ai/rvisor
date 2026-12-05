@@ -380,7 +380,7 @@ fn restore_into_a_differently_configured_machine_is_refused() {
     // 9. Platform config vCPU count tampered to disagree with machine config.
     let bounds = snapshot_section_bounds(&state);
     let (pc_start, pc_end) = bounds[1];
-    assert_eq!(pc_end - pc_start, 12);
+    assert_eq!(pc_end - pc_start, 13);
     let mut bad_pc_state = state.clone();
     bad_pc_state[pc_start + 8..pc_start + 12].copy_from_slice(&1u32.to_le_bytes());
     check_refused(base_cfg(), &bad_pc_state, "platform_config.vcpus");
@@ -478,8 +478,8 @@ fn restore_refuses_a_machine_that_has_run_and_survives_corrupt_state() {
     // Part 1: restoring into a KVM machine whose vCPUs have already run is refused.
     {
         let kvm = Kvm::open().expect("open /dev/kvm");
-        let used =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build used machine");
+        let used = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build used machine");
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let reg = host.alloc_backing(2 * 1024 * 1024).expect("alloc backing");
@@ -511,8 +511,8 @@ fn restore_refuses_a_machine_that_has_run_and_survives_corrupt_state() {
         );
 
         // Same ISA blob restores cleanly into a fresh unrun machine.
-        let fresh =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build fresh machine");
+        let fresh = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build fresh machine");
         X86_64::restore(&fresh, &isa).expect("restore into fresh unrun machine must succeed");
     }
 

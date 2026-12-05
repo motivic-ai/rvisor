@@ -35,7 +35,7 @@ fn sample_with_disk() -> (MachineSnapshotConfig, Vec<u8>, Vec<u8>, DeviceSnapsho
         mapped: Vec::new(),
         net: None,
     };
-    let platform_cfg = b"RVXC0001\x02\x00\x00\x00".to_vec();
+    let platform_cfg = b"RVXC0002\x02\x00\x00\x00\x00".to_vec();
     let isa = vec![0xaa, 0xbb, 0xcc, 0xdd];
     let devices = DeviceSnapshotState {
         serial: Serial8250State {

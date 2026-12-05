@@ -130,8 +130,33 @@ pub(crate) fn probe_report(
     };
     let hex =
         |view: &str| view.len() == 64 && view.bytes().all(|b| b"0123456789abcdef".contains(&b));
+    let valid_cpu_tags = |tags: &str| {
+        !tags.is_empty()
+            && tags.split(',').all(|t| {
+                !t.is_empty()
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            })
+    };
     let view = match (kvm, rest.strip_prefix(" view=")) {
-        ("1", Some(view)) if hex(view) => Some(view.to_owned()),
+        ("1", Some(after_view)) => {
+            let (view, tail) = match after_view.split_once(' ') {
+                Some((v, t)) => (v, Some(t)),
+                None => (after_view, None),
+            };
+            if !hex(view) {
+                panic!("{context}: {stdout:?}");
+            }
+            if let Some(tail) = tail {
+                let Some(tags) = tail.strip_prefix("cpu_tags=") else {
+                    panic!("{context}: {stdout:?}");
+                };
+                if !valid_cpu_tags(tags) {
+                    panic!("{context}: {stdout:?}");
+                }
+            }
+            Some(view.to_owned())
+        }
         ("0", None) if rest.is_empty() => None,
         _ => panic!("{context}: {stdout:?}"),
     };

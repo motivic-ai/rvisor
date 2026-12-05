@@ -119,10 +119,19 @@ pub(super) mod private {
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
 
-        /// Returns the fixed VM-wide KVM configuration Vivid builds and expects on restore.
-        fn vm_config() -> Self::VmConfig;
+        /// Returns the VM-wide KVM configuration for `cpu_tag` that Vivid builds and expects on restore.
+        fn vm_config(cpu_tag: Option<&str>) -> Result<Self::VmConfig, PlatformError>;
 
-        fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError>;
+        fn build_kvm(
+            kvm: &Kvm,
+            vcpus: u8,
+            vm_cfg: &Self::VmConfig,
+        ) -> Result<KvmMachine<Self>, PlatformError>;
+
+        /// Returns all curated CPU generation tag names strictly supported by `kvm` on this host.
+        fn probe_cpu_tags(_kvm: &Kvm) -> Result<Vec<&'static str>, PlatformError> {
+            Ok(Vec::new())
+        }
 
         fn virtio_mmio_addr(index: u32) -> Option<GuestAddress>;
 
@@ -246,8 +255,9 @@ impl<A: VividArch> UnbootedMachine<A> {
             .map(|ac| AgentChannel::pair(ac.input_queue_size))
             .transpose()?;
 
+        let vm_cfg = A::vm_config(config.extra.cpu_tag.as_deref()).map_err(Error::Platform)?;
         let kvm = Kvm::open().map_err(Error::Platform)?;
-        let machine = A::build_kvm(&kvm, config.vcpus).map_err(Error::Platform)?;
+        let machine = A::build_kvm(&kvm, config.vcpus, &vm_cfg).map_err(Error::Platform)?;
         build_unbooted(
             config,
             console_dev,

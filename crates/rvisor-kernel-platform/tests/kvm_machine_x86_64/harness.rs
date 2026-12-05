@@ -124,10 +124,14 @@ pub(crate) fn build_single_vcpu_with_ram(
     let host = LinuxHost::with_registry(Arc::clone(&registry));
     let region = host.alloc_backing(ram_bytes).expect("alloc_backing");
     let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
-    let machine = X86_64::build(kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+    let machine =
+        X86_64::build(kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).expect("X86_64::build");
     assert_eq!(machine.vcpus.len(), 1);
     assert_eq!(machine.vcpus[0].index(), 0);
-    assert_eq!(machine.config, (X86_64VmConfig, vec![X86_64VcpuConfig]));
+    assert_eq!(
+        machine.config,
+        (X86_64VmConfig::default(), vec![X86_64VcpuConfig])
+    );
     machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
     (host, region, ram, machine)
 }

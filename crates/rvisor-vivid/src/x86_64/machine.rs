@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::kvm::x86_64::{
-    X86_64, X86_64BootState, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
+    CpuGenTag, X86_64, X86_64BootState, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
 };
 use rvisor_kernel_platform::{Kvm, Machine as KvmMachine, MachineArch, SystemEvent, VmExit};
 
@@ -236,13 +236,28 @@ impl VividArch for X86_64 {
         ram_regions(ram_bytes)
     }
 
-    fn vm_config() -> Self::VmConfig {
-        X86_64VmConfig
+    fn vm_config(cpu_tag: Option<&str>) -> Result<Self::VmConfig, PlatformError> {
+        let cpu_tag = match cpu_tag {
+            None => None,
+            Some(raw) => Some(CpuGenTag::parse(raw).ok_or(PlatformError::InvalidArgument)?),
+        };
+        Ok(X86_64VmConfig { cpu_tag })
     }
 
-    fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError> {
+    fn build_kvm(
+        kvm: &Kvm,
+        vcpus: u8,
+        vm_cfg: &Self::VmConfig,
+    ) -> Result<KvmMachine<Self>, PlatformError> {
         let vcpu_cfgs = vec![X86_64VcpuConfig; usize::from(vcpus)];
-        X86_64::build(kvm, &Self::vm_config(), &vcpu_cfgs)
+        X86_64::build(kvm, vm_cfg, &vcpu_cfgs)
+    }
+
+    fn probe_cpu_tags(kvm: &Kvm) -> Result<Vec<&'static str>, PlatformError> {
+        Ok(X86_64::probe_supported_cpu_tags(kvm)?
+            .into_iter()
+            .map(CpuGenTag::as_str)
+            .collect())
     }
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {

@@ -461,8 +461,12 @@ fn machine_x86_64_two_vcpus_dirty_concurrently_and_both_fill_their_rings() {
             .alloc_backing(total_pages * PAGE)
             .expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-            .expect("X86_64::build");
+        let machine = X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .expect("X86_64::build");
         machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
         ram.write(0x0500, &[0u8; 16]).expect("zero handshake flags");
 
@@ -745,8 +749,8 @@ fn machine_x86_64_dirty_tracks_guest_writes_on_privately_mapped_piece() {
         ];
         ram.write(0x1000, code).expect("ram.write code");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine
             .vm
             .set_ram(0, 0, &ram, false)
@@ -855,8 +859,8 @@ fn vm_set_ram_rejects_slot_above_u16_max() {
         let region = host.alloc_backing(PAGE).expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
 
         for bad_slot in [u16::MAX as u32 + 1, 1 << 16, (1 << 16) | 1, u32::MAX] {
             assert_eq!(

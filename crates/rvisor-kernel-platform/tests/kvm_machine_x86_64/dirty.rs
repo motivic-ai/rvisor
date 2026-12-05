@@ -517,8 +517,8 @@ fn machine_x86_64_dirty_covers_ram_added_after_tracking_started() {
         let ram0 = GuestRam::map(&registry, region0.id).expect("map ram0");
         let ram1 = GuestRam::map(&registry, region1.id).expect("map ram1");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine
             .vm
             .set_ram(0, 0, &ram0, false)
@@ -597,8 +597,8 @@ fn machine_x86_64_dirty_read_only_slot_reports_no_guest_writes() {
         let rw_ram = GuestRam::map(&registry, rw_region.id).expect("map rw");
         let ro_ram = GuestRam::map(&registry, ro_region.id).expect("map ro");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine
             .vm
             .set_ram(0, 0, &rw_ram, false)
@@ -785,8 +785,8 @@ fn machine_x86_64_dirty_same_ram_in_two_slots_is_reported_under_both() {
         let region = host.alloc_backing(4 * PAGE).expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine
             .vm
             .set_ram(0, 0, &ram, false)
