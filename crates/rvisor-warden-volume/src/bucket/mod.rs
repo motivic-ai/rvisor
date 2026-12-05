@@ -9,6 +9,7 @@
 pub mod backend;
 mod backing;
 mod file_ops;
+pub mod pager;
 pub mod snapshot;
 pub mod staging;
 #[cfg(test)]
@@ -33,6 +34,10 @@ pub use backend::{
 };
 use backing::{BucketFsBacking, BucketFsState};
 pub use file_ops::BucketFsRegistry;
+pub use pager::{
+    DEFAULT_PAGER_LIST_MAX_KEYS, MAX_OP_RETRIES_AFTER_RECONNECT, PagerBucketBackend,
+    PagerBucketReconnectConfig,
+};
 pub use snapshot::{
     BUCKET_MOUNT_SNAPSHOT_MAGIC, BUCKET_MOUNT_SNAPSHOT_VERSION, BucketMountSnapshot,
     BucketSnapshotError,

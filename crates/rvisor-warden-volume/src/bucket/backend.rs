@@ -1,13 +1,14 @@
 //! Decoupled cloud-bucket backend trait and in-memory test backend.
 //!
-//! Mirrors the external-object RPC surface of `rvisor-worker-pager` without
-//! coupling `rvisor-warden-volume` to `rvisor-worker-pager` or `rvisor-blob`.
+//! Defines [`BucketBackend`], consumed by [`super::BucketFs`] and implemented both by
+//! [`MemoryBucketBackend`] (for tests) and [`super::PagerBucketBackend`] (for production
+//! `rvisor-worker-pager` mounts).
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::RwLock;
 
 use rvisor_kernel_abi::errno::Errno;
@@ -62,9 +63,10 @@ pub struct BucketListPage {
 
 /// Cached read-only file descriptor slice resolved by [`BucketBackend::resolve_range`].
 ///
-/// The bytes at `[0 .. present_len)` of `file` correspond to object byte range
-/// `[present_offset .. present_offset + present_len)` of an object whose total
-/// byte length is `total_len`.
+/// The bytes at file offset `[present_offset .. present_offset + present_len)` of `file`
+/// correspond to object byte range `[present_offset .. present_offset + present_len)` of
+/// an object whose total byte length is `total_len` (matching
+/// `rvisor-worker-pager::ResolvedRange` sparse cache files zero-copy).
 #[derive(Debug)]
 pub struct ResolvedBucketRange {
     pub file: File,
@@ -469,6 +471,10 @@ impl BucketBackend for MemoryBucketBackend {
         if to_copy > 0 {
             let start = offset as usize;
             let end = start + to_copy as usize;
+            if offset > 0 {
+                tmp.seek(SeekFrom::Start(offset))
+                    .map_err(|e| BucketError::Io(e.to_string()))?;
+            }
             tmp.write_all(&obj.data[start..end])
                 .map_err(|e| BucketError::Io(e.to_string()))?;
             tmp.flush().map_err(|e| BucketError::Io(e.to_string()))?;
