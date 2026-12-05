@@ -711,8 +711,22 @@ http_get workers= 4000  iters=1000  GET /v1/internal/locations/<job_id>=  5577.4
 Measures `IdleActivityTracker::observe_dataplane_activity`, `observe_dataplane_activity_batch`, and `claim_due_pauses` latency across `100`, `1,000`, and `5,000` sandboxes, plus end-to-end internal `POST /internal/v1/sandboxes/<job_id>/resume?wait=false` with scoped `RouterToken` auth and immediate ready-push `directory_version` wake latency.
 
 - **Command:** `cargo bench -p rvisor-infra-api --bench idle_pause_resume`
-- **Status:** Pending Linux x86-64 release run (raw numbers to be recorded by the control lead on Linux x86-64 before merge).
+- **Commit:** `c01209944` (branch `contract/w3b-d3-dataplane-idle-2891`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` optimized)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`
+
+### Raw Output (Verbatim)
 
 ```text
-<pending Linux x86-64 raw output>
+== rvisor-infra-api idle_pause_resume benchmark ==
+idle_tracker count= 100 | observe_single p50=    30ns p95=    40ns mean=    31ns | observe_batch p50=    852ns p95=    862ns mean=    852ns | claim_due(0) p50=    110ns p95=    111ns mean=    105ns
+idle_tracker count=1000 | observe_single p50=    30ns p95=    40ns mean=    31ns | observe_batch p50=   8526ns p95=   8577ns mean=   8907ns | claim_due(0) p50=    972ns p95=    982ns mean=    975ns
+idle_tracker count=5000 | observe_single p50=    30ns p95=    40ns mean=    31ns | observe_batch p50=  45216ns p95=  52950ns mean=  46464ns | claim_due(0) p50=   4569ns p95=   4598ns mean=   4569ns
+router_token_resume_ready_push (n=20) | p50=972us p95=1020us mean=984us
 ```
+
+### Decision Settled
+
+- Single-job dataplane activity ingestion stays flat at **30 ns p50** across 100–5,000 tracked sandboxes; batch ingestion scales linearly at ~9 ns/sandbox (**45.2 µs p50** for 5,000 sandboxes) and `claim_due(0)` sweeps 5,000 entries in **4.57 µs p50**.
+- End-to-end scoped router-token `POST /internal/v1/sandboxes/<job_id>/resume?wait=false` through log placement + `ReadyReport` + immediate ready-push `directory_version` notification completes in **972 µs p50** (**1,020 µs p95**, **984 µs mean**), eliminating periodic poll delay on auto-resume. Not measured here: real KVM/warden snapshot restore time and arm64 Linux (covered by the integration train).
