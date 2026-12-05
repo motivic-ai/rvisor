@@ -11,12 +11,18 @@
 //!   minted on demand by that sandbox's ephemeral CA, substituting placeholders
 //!   only for rules whose `allow_hosts` match the destination host.
 
+pub mod admin;
 pub mod cert;
 pub mod server;
 pub mod substitute;
 pub mod types;
 pub mod upstream;
 
+pub use admin::{
+    AdminHealth, AdminRegisteredSandbox, AdminRuleSpec, DEFAULT_CA_BUNDLE_PATH,
+    DEFAULT_EGRESS_PROXY_GATEWAY_IP, EgressProxyAdminClient, EgressProxyAdminError,
+    EgressProxyAdminServer, egress_proxy_uplink_redirect, sandbox_proxy_gateway_addr,
+};
 pub use cert::{EphemeralCa, MintedLeafCert};
 pub use server::EgressProxyServer;
 pub use substitute::{SubstitutionError, substitute_body, substitute_headers};

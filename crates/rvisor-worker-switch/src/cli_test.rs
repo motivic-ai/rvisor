@@ -204,7 +204,8 @@ fn switch_config_uses_tunnel_key_and_derived_policy_key() {
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     )
     .unwrap();
-    let cfg = build_switch_config(9, 2, AddressConfig::default(), Some(&path), false).unwrap();
+    let cfg =
+        build_switch_config(9, 2, AddressConfig::default(), Some(&path), false, None).unwrap();
     assert_eq!(
         cfg.tunnel_crypto.intra_region_key,
         Some(intra_region_mac_key(&key))
@@ -213,5 +214,91 @@ fn switch_config_uses_tunnel_key_and_derived_policy_key() {
     assert_eq!(
         cfg.policy_token_key,
         derive_subkey(&key, b"rvisor-worker switch policy tokens")
+    );
+    assert!(cfg.special_egress_allow.is_empty());
+
+    let cfg_with_gw = build_switch_config(
+        9,
+        2,
+        AddressConfig::default(),
+        Some(&path),
+        false,
+        Some(DEFAULT_EGRESS_PROXY_GATEWAY_IP),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_with_gw.special_egress_allow,
+        vec![IpCidr::v4(std::net::Ipv4Addr::new(100, 64, 0, 1), 32)]
+    );
+}
+
+#[test]
+fn parses_and_validates_egress_proxy_cli_flags() {
+    let space = to_args(&[
+        "--egress-proxy-listen",
+        "127.0.0.1:31280",
+        "--egress-proxy-admin-socket",
+        "/tmp/egress-admin.sock",
+        "--egress-proxy-gateway-ip",
+        "100.64.0.1",
+        "--egress-proxy-allow-private-upstreams",
+    ]);
+    let equals = to_args(&[
+        "--egress-proxy-listen=127.0.0.1:31280",
+        "--egress-proxy-admin-socket=/tmp/egress-admin.sock",
+        "--egress-proxy-gateway-ip=100.64.0.1",
+        "--egress-proxy-allow-private-upstreams",
+    ]);
+    assert_eq!(parse_cli_args(&space), parse_cli_args(&equals));
+
+    let CliAction::Run(opts) = parse_cli_args(&space).unwrap() else {
+        panic!("expected Run action");
+    };
+    assert_eq!(
+        opts.egress_proxy_listen,
+        Some("127.0.0.1:31280".parse().unwrap())
+    );
+    assert_eq!(
+        opts.egress_proxy_admin_socket,
+        Some(Path::new("/tmp/egress-admin.sock"))
+    );
+    assert_eq!(
+        opts.egress_proxy_gateway_ip,
+        Some(DEFAULT_EGRESS_PROXY_GATEWAY_IP)
+    );
+    assert!(opts.egress_proxy_allow_private_upstreams);
+
+    // Dependency validation: admin socket and gateway IP require --egress-proxy-listen.
+    assert_eq!(
+        parse_cli_args(&to_args(&["--egress-proxy-admin-socket", "/tmp/a.sock"])),
+        Err("--egress-proxy-admin-socket requires --egress-proxy-listen".to_owned())
+    );
+    assert_eq!(
+        parse_cli_args(&to_args(&["--egress-proxy-gateway-ip", "100.64.0.1"])),
+        Err("--egress-proxy-gateway-ip requires --egress-proxy-listen".to_owned())
+    );
+    assert_eq!(
+        parse_cli_args(&to_args(&["--egress-proxy-allow-private-upstreams"])),
+        Err("--egress-proxy-allow-private-upstreams requires --egress-proxy-listen".to_owned())
+    );
+
+    // Invalid values and unexpected inline boolean value.
+    assert!(
+        parse_cli_args(&to_args(&["--egress-proxy-listen=bad"]))
+            .unwrap_err()
+            .starts_with("invalid --egress-proxy-listen `bad`:")
+    );
+    assert!(
+        parse_cli_args(&to_args(&[
+            "--egress-proxy-listen=127.0.0.1:0",
+            "--egress-proxy-gateway-ip=not-an-ip",
+        ]))
+        .unwrap_err()
+        .starts_with("invalid --egress-proxy-gateway-ip `not-an-ip`:")
+    );
+    assert!(
+        parse_cli_args(&to_args(&["--egress-proxy-allow-private-upstreams=true"]))
+            .unwrap_err()
+            .contains("unknown argument `--egress-proxy-allow-private-upstreams=true`")
     );
 }

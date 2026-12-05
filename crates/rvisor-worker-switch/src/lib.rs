@@ -67,12 +67,14 @@ pub use dns::{
     parse_resolv_conf, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use egress_proxy::{
-    AllowHostPattern, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_WORKER_THREADS, EgressProxyConfig, EgressProxyError,
-    EgressProxyServer, EgressProxyStats, EgressSecretRule, EphemeralCa, MIN_PLACEHOLDER_SUFFIX_LEN,
-    MintedLeafCert, PLACEHOLDER_PREFIX, PROXY_AUTH_USERNAME, SandboxProxyHandle,
-    SecretInjectionScope, SubstitutionError, generate_placeholder, substitute_body,
-    substitute_headers,
+    AdminHealth, AdminRegisteredSandbox, AdminRuleSpec, AllowHostPattern, DEFAULT_CA_BUNDLE_PATH,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_EGRESS_PROXY_GATEWAY_IP, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS, DEFAULT_WORKER_THREADS,
+    EgressProxyAdminClient, EgressProxyAdminError, EgressProxyAdminServer, EgressProxyConfig,
+    EgressProxyError, EgressProxyServer, EgressProxyStats, EgressSecretRule, EphemeralCa,
+    MIN_PLACEHOLDER_SUFFIX_LEN, MintedLeafCert, PLACEHOLDER_PREFIX, PROXY_AUTH_USERNAME,
+    SandboxProxyHandle, SecretInjectionScope, SubstitutionError, egress_proxy_uplink_redirect,
+    generate_placeholder, sandbox_proxy_gateway_addr, substitute_body, substitute_headers,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
