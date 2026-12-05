@@ -288,32 +288,18 @@ pub trait MachineArch {
     /// code. Unlike [`Self::prepare_restore`], this accepts machines with
     /// `has_run() == true` provided every vCPU is parked and settled.
     fn prepare_rollback(
-        m: &Machine<Self>,
-        view: &[u8],
+        _m: &Machine<Self>,
+        _view: &[u8],
         _state: &[u8],
     ) -> Result<(), MachineRestoreError> {
-        if view != Self::machine_view(m) {
-            return Err(PlatformError::InvalidArgument.into());
-        }
         Err(PlatformError::Unsupported.into())
     }
 
     /// Resets live vCPU, interrupt-controller, and timer state on a paused,
     /// settled machine and restores `state` in place, after
     /// [`Self::prepare_rollback`] succeeds for the same blob.
-    fn rollback_state(m: &Machine<Self>, _state: &[u8]) -> Result<(), PlatformError> {
-        let _ = m;
+    fn restore_state_in_place(_m: &Machine<Self>, _state: &[u8]) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
-    }
-
-    /// Convenience wrapper calling [`Self::prepare_rollback`] (against `m`'s own
-    /// [`Self::machine_view`]) followed by [`Self::rollback_state`].
-    fn rollback(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
-        Self::prepare_rollback(m, Self::machine_view(m), state).map_err(|err| match err {
-            MachineRestoreError::Platform(e) => e,
-            MachineRestoreError::Mismatch(_) => PlatformError::InvalidArgument,
-        })?;
-        Self::rollback_state(m, state)
     }
 }
 
