@@ -148,6 +148,7 @@ pub(crate) struct ApiState {
     pub(crate) secrets: crate::secrets::SecretStoreHandle,
     pub(crate) billing: crate::billing::BillingStoreHandle,
     pub(crate) image_builds: crate::image_builds::ImageBuildStore,
+    pub(crate) named_registry: crate::named_registry::NamedRegistryHandle,
     pub(crate) context_upload_limits: crate::image_build_contexts::ContextUploadLimits,
     pub(crate) context_upload_slots: crate::image_build_contexts::ContextUploadSlots,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
@@ -270,6 +271,17 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return crate::image_builds::dispatch_image_builds(req, auth, state);
     }
 
+    if req.path == "/v1/images" || req.path.starts_with("/v1/images/") {
+        return crate::named_registry::dispatch_named_images(req, auth, state);
+    }
+
+    if req.path == "/v1/snapshots" {
+        return match req.method.as_str() {
+            "GET" | "HEAD" => crate::named_registry::handle_list_named_snapshots(req, auth, state),
+            _ => HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET"),
+        };
+    }
+
     if req.path == "/v1/sandboxes" {
         return match req.method.as_str() {
             "POST" => handle_create_sandbox(req, auth, state),
@@ -295,10 +307,16 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             }
             return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
         }
-        if req.method != "DELETE" {
-            return HttpResponse::method_not_allowed(true, "DELETE", "use DELETE");
+        if rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_SNAP, rest).is_ok() {
+            if req.method != "DELETE" {
+                return HttpResponse::method_not_allowed(true, "DELETE", "use DELETE");
+            }
+            return handle_delete_snapshot(rest, req, auth, state);
         }
-        return handle_delete_snapshot(rest, req, auth, state);
+        if req.method == "DELETE" && rest.starts_with(rvisor_common::id::ID_PREFIX_SNAP) {
+            return handle_delete_snapshot(rest, req, auth, state);
+        }
+        return crate::named_registry::dispatch_named_snapshots(rest, req, auth, state);
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/sandboxes/") {

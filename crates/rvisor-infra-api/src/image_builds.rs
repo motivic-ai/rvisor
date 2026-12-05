@@ -86,6 +86,7 @@ const ALLOWED_SUBMIT_KEYS: &[&str] = &[
     "platform",
     "base",
     "name",
+    "recipe",
     "tenant_id",
     "vcpus",
     "vcpus_limit",
@@ -608,14 +609,16 @@ enum ParsedBase {
 }
 
 struct ParsedSubmitRequest {
-    context_id: String,
+    context_id: Option<String>,
     dockerfile_path: String,
     build_args: BTreeMap<String, String>,
     target_stage: Option<String>,
     no_cache: bool,
     platform: TargetPlatform,
+    explicit_platform: bool,
     base: Option<ParsedBase>,
     name: Option<String>,
+    recipe: Option<crate::named_registry::ParsedRecipe>,
     idempotency_key: Option<String>,
     tenant_id: Option<u64>,
     tier: JobTier,
@@ -664,57 +667,111 @@ fn handle_submit_image_build(
         Err(resp) => return resp,
     };
 
-    let context_blob = match state
-        .image_builds
-        .resolve_context_id(effective_tenant_id, &parsed.context_id)
-    {
-        Ok(blob_id) => blob_id,
-        Err(ContextCheckError::NotFound) => {
-            return HttpResponse::error(
-                true,
-                404,
-                "Not Found",
-                "context_not_found",
-                &format!("build context `{}` not found", parsed.context_id),
-            );
+    let uploaded_context_blob = match parsed.context_id.as_deref() {
+        Some(ctx_id) => {
+            let blob = match state
+                .image_builds
+                .resolve_context_id(effective_tenant_id, ctx_id)
+            {
+                Ok(blob_id) => blob_id,
+                Err(ContextCheckError::NotFound) => {
+                    return HttpResponse::error(
+                        true,
+                        404,
+                        "Not Found",
+                        "context_not_found",
+                        &format!("build context `{ctx_id}` not found"),
+                    );
+                }
+                Err(ContextCheckError::Expired) => {
+                    return HttpResponse::error(
+                        true,
+                        409,
+                        "Conflict",
+                        "context_expired",
+                        &format!(
+                            "build context `{ctx_id}` expired before a build referenced it; upload it again"
+                        ),
+                    );
+                }
+            };
+
+            match specs.blob_store().head(&blob) {
+                Ok(Some(_)) => Some(blob),
+                Ok(None) => {
+                    return HttpResponse::error(
+                        true,
+                        404,
+                        "Not Found",
+                        "context_not_found",
+                        &format!("build context `{ctx_id}` not found"),
+                    );
+                }
+                Err(err) => return blob_store_unavailable(&err),
+            }
         }
-        Err(ContextCheckError::Expired) => {
-            return HttpResponse::error(
-                true,
-                409,
-                "Conflict",
-                "context_expired",
-                &format!(
-                    "build context `{}` expired before a build referenced it; upload it again",
-                    parsed.context_id
-                ),
-            );
-        }
+        None => None,
     };
 
-    match specs.blob_store().head(&context_blob) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return HttpResponse::error(
-                true,
-                404,
-                "Not Found",
-                "context_not_found",
-                &format!("build context `{}` not found", parsed.context_id),
-            );
-        }
-        Err(err) => return blob_store_unavailable(&err),
-    }
+    let (context_blob, stage_base_blobs, merged_build_args, merged_target_stage, merged_platform) =
+        if let Some(ref recipe) = parsed.recipe {
+            let compiled = match crate::named_registry::compile_recipe_for_build(
+                recipe,
+                effective_tenant_id,
+                raw_id_allowed,
+                &parsed.dockerfile_path,
+                uploaded_context_blob,
+                specs,
+                state,
+            ) {
+                Ok(c) => c,
+                Err(resp) => return resp,
+            };
+            let mut build_args = compiled.build_args;
+            for (k, v) in parsed.build_args {
+                build_args.insert(k, v);
+            }
+            let target_stage = parsed.target_stage.or(compiled.target_stage);
+            let platform = if parsed.explicit_platform {
+                parsed.platform
+            } else {
+                compiled.platform.unwrap_or(parsed.platform)
+            };
+            (
+                compiled.context_blob,
+                compiled.stage_base_blobs,
+                build_args,
+                target_stage,
+                platform,
+            )
+        } else {
+            let Some(blob) = uploaded_context_blob else {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "missing required field `context_id`",
+                );
+            };
+            (
+                blob,
+                BTreeMap::new(),
+                parsed.build_args,
+                parsed.target_stage,
+                parsed.platform,
+            )
+        };
 
     let caller_spec = ImageBuildSpec {
         context_blob,
         base_image,
         dockerfile_path: parsed.dockerfile_path,
-        build_args: parsed.build_args,
-        target_stage: parsed.target_stage,
-        target_platform: parsed.platform,
+        build_args: merged_build_args,
+        target_stage: merged_target_stage,
+        target_platform: merged_platform,
         cache_index_blob: None,
-        stage_base_blobs: BTreeMap::new(),
+        stage_base_blobs,
         no_cache: parsed.no_cache,
     };
 
@@ -909,6 +966,11 @@ fn handle_submit_image_build(
         }
     }
 
+    if let Some(uploaded) = uploaded_context_blob {
+        state
+            .image_builds
+            .mark_context_referenced(effective_tenant_id, uploaded);
+    }
     state
         .image_builds
         .mark_context_referenced(effective_tenant_id, context_blob);
@@ -1089,13 +1151,26 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         }
     }
 
-    let context_str = get_non_null(obj, "context_id")
-        .ok_or_else(|| invalid("missing required field `context_id`"))?
-        .as_str()
-        .ok_or_else(|| invalid("`context_id` must be a `build-ctx-*` string"))?;
-    rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_BUILD_CTX, context_str)
-        .map_err(|err| invalid(&format!("invalid `context_id`: {err}")))?;
-    let context_id = context_str.to_owned();
+    let recipe = match get_non_null(obj, "recipe") {
+        Some(v) => Some(crate::named_registry::parse_recipe_json(v).map_err(|m| invalid(&m))?),
+        None => None,
+    };
+
+    let context_id = match get_non_null(obj, "context_id") {
+        Some(v) => {
+            let context_str = v
+                .as_str()
+                .ok_or_else(|| invalid("`context_id` must be a `build-ctx-*` string"))?;
+            rvisor_common::id::validate_opaque_id(
+                rvisor_common::id::ID_PREFIX_BUILD_CTX,
+                context_str,
+            )
+            .map_err(|err| invalid(&format!("invalid `context_id`: {err}")))?;
+            Some(context_str.to_owned())
+        }
+        None if recipe.is_some() => None,
+        None => return Err(invalid("missing required field `context_id`")),
+    };
 
     let dockerfile_path = match get_non_null(obj, "dockerfile_path") {
         Some(v) => {
@@ -1135,9 +1210,9 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         None => false,
     };
 
-    let platform = match get_non_null(obj, "platform") {
-        Some(v) => parse_platform(v).map_err(|m| invalid(&m))?,
-        None => TargetPlatform::host_linux(),
+    let (platform, explicit_platform) = match get_non_null(obj, "platform") {
+        Some(v) => (parse_platform(v).map_err(|m| invalid(&m))?, true),
+        None => (TargetPlatform::host_linux(), false),
     };
 
     let base = match get_non_null(obj, "base") {
@@ -1222,8 +1297,10 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         target_stage,
         no_cache,
         platform,
+        explicit_platform,
         base,
         name,
+        recipe,
         idempotency_key,
         tenant_id,
         tier,

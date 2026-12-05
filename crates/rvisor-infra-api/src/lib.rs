@@ -38,6 +38,7 @@ mod json;
 mod locations;
 pub mod membership_bridge;
 pub mod mtls;
+pub mod named_registry;
 pub mod router;
 pub mod router_tokens;
 mod routes;
@@ -119,6 +120,7 @@ pub use membership_bridge::{
     MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
     ShardEndpointConfig,
 };
+pub use named_registry::NamedRegistryHandle;
 pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
@@ -233,6 +235,8 @@ pub struct ApiConfig {
     pub billing: BillingStoreHandle,
     /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
     pub image_builds: ImageBuildStore,
+    /// Tenant-scoped named images and named snapshots registry (Wave 2B #2897).
+    pub named_registry: NamedRegistryHandle,
     /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
     pub context_upload_limits: ContextUploadLimits,
     /// Overall deadline for a single streaming context upload (default [`CONTEXT_UPLOAD_DEADLINE`]).
@@ -358,6 +362,7 @@ impl fmt::Debug for ApiConfig {
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
             .field("image_builds", &self.image_builds)
+            .field("named_registry", &self.named_registry)
             .field("context_upload_limits", &self.context_upload_limits)
             .field("context_upload_deadline", &self.context_upload_deadline)
             .field(
@@ -423,6 +428,7 @@ impl ApiConfig {
             secrets: SecretStoreHandle::in_memory(),
             billing: BillingStoreHandle::in_memory(),
             image_builds: ImageBuildStore::new(),
+            named_registry: NamedRegistryHandle::in_memory(),
             context_upload_limits: ContextUploadLimits::default(),
             context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
             max_concurrent_context_uploads: MAX_CONCURRENT_CONTEXT_UPLOADS,
@@ -657,6 +663,16 @@ impl ApiConfig {
     /// Supply a pre-populated [`ImageBuildStore`].
     pub fn with_image_builds(mut self, image_builds: ImageBuildStore) -> Self {
         self.image_builds = image_builds;
+        self
+    }
+
+    /// Supply a pre-configured [`rvisor_infra_registry::ManifestRegistry`] for tenant-scoped
+    /// named images and named snapshots (`/v1/images/*`, `/v1/snapshots/*`).
+    pub fn with_named_registry(
+        mut self,
+        registry: Arc<rvisor_infra_registry::ManifestRegistry>,
+    ) -> Self {
+        self.named_registry = NamedRegistryHandle::new(registry);
         self
     }
 
@@ -922,6 +938,7 @@ impl ApiServer {
             secrets: config.secrets,
             billing: config.billing,
             image_builds: config.image_builds,
+            named_registry: config.named_registry,
             context_upload_limits: config.context_upload_limits,
             context_upload_slots: image_build_contexts::ContextUploadSlots::new(
                 config.max_concurrent_context_uploads,
@@ -1381,6 +1398,12 @@ impl ApiServer {
     /// Access the server's live [`ImageBuildStore`].
     pub fn image_builds(&self) -> &ImageBuildStore {
         &self.state.image_builds
+    }
+
+    /// Access the server's live [`rvisor_infra_registry::ManifestRegistry`] for named images
+    /// and named snapshots.
+    pub fn named_registry(&self) -> &Arc<rvisor_infra_registry::ManifestRegistry> {
+        self.state.named_registry.registry()
     }
 
     /// Access the server's live [`TenantAliasDirectory`].

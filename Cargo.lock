@@ -1164,6 +1164,7 @@ dependencies = [
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
+ "rvisor-infra-registry",
  "rvisor-infra-scheduler",
  "rvisor-infra-svid",
  "rvisor-protocol",
