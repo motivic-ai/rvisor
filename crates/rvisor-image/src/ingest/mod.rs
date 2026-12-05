@@ -13,7 +13,7 @@ mod tar;
 mod tests;
 mod tree;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,10 @@ pub(crate) use tar::{
 pub(crate) use tree::TreeState;
 
 use budget::LimitedReader;
+#[cfg(not(unix))]
 use host_dir::{apply_host_meta, walk_host_dir};
+#[cfg(unix)]
+use host_dir::{apply_host_stat, open_host_root_dir, stat_dev_ino, walk_host_dir_fd};
 use oci::{
     ArchiveSource, DirSource, StagedArchive, ingest_oci_source, open_bounded_layer_file,
     select_docker_manifest_entry,
@@ -130,6 +133,10 @@ pub struct IngestOptions {
     /// included, and most names (directory entries) it may hold, so neither hardlinks nor files a
     /// later layer deletes can grow it past this budget. At least `1`.
     pub max_total_inodes: u32,
+    /// Optional `(dev, ino)` directory identities (such as a local blob store's write
+    /// directories) that [`ingest_dir`] refuses to descend into, even if reached via a symlink
+    /// or move during the walk.
+    pub excluded_dir_ids: BTreeSet<(u64, u64)>,
 }
 
 impl Default for IngestOptions {
@@ -147,6 +154,7 @@ impl Default for IngestOptions {
             max_layer_entries: DEFAULT_MAX_LAYER_ENTRIES,
             max_total_uncompressed_bytes: DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES,
             max_total_inodes: DEFAULT_MAX_TOTAL_INODES,
+            excluded_dir_ids: BTreeSet::new(),
         }
     }
 }
@@ -230,6 +238,12 @@ impl IngestOptions {
     /// Override [`Self::max_total_inodes`].
     pub const fn with_max_total_inodes(mut self, inodes: u32) -> Self {
         self.max_total_inodes = inodes;
+        self
+    }
+
+    /// Add `(dev, ino)` directory identities that [`ingest_dir`] must never descend into.
+    pub fn with_excluded_dir_ids(mut self, ids: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        self.excluded_dir_ids.extend(ids);
         self
     }
 
@@ -504,36 +518,68 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     opts: &IngestOptions,
 ) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
-    let root_meta = fs::symlink_metadata(root)?;
-    if !root_meta.is_dir() {
-        return Err(ImageError::InvalidPath(format!(
-            "ingest_dir path {} is not a directory",
-            root.display()
-        )));
-    }
-
     let store_ref = StoreRef(store);
     let budget = IngestBudget::new(opts);
-    let mut tree = TreeState::for_directory(opts.max_total_inodes, root)?;
-    apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
-    if normalize_owner {
-        tree.nodes[ROOT_NODE_IDX].uid = 0;
-        tree.nodes[ROOT_NODE_IDX].gid = 0;
-    }
-
     let mut hardlinks: HashMap<(u64, u64), usize> = HashMap::new();
     let mut ignored_entries = 0u64;
-    walk_host_dir(
-        &store_ref,
-        root,
-        &mut tree,
-        &mut hardlinks,
-        ignore,
-        normalize_owner,
-        &mut ignored_entries,
-        opts,
-        &budget,
-    )?;
+
+    #[cfg(unix)]
+    let tree = {
+        let (root_fd, root_stat) = open_host_root_dir(root)?;
+        let root_dev_ino = stat_dev_ino(&root_stat);
+        let mut tree = TreeState::for_directory_id(
+            opts.max_total_inodes,
+            root_dev_ino,
+            opts.excluded_dir_ids.iter().copied(),
+        );
+        apply_host_stat(&mut tree.nodes[ROOT_NODE_IDX], &root_stat);
+        if normalize_owner {
+            tree.nodes[ROOT_NODE_IDX].uid = 0;
+            tree.nodes[ROOT_NODE_IDX].gid = 0;
+        }
+        walk_host_dir_fd(
+            &store_ref,
+            root_fd,
+            root_dev_ino,
+            &mut tree,
+            &mut hardlinks,
+            ignore,
+            normalize_owner,
+            &mut ignored_entries,
+            opts,
+            &budget,
+        )?;
+        tree
+    };
+
+    #[cfg(not(unix))]
+    let tree = {
+        let root_meta = fs::symlink_metadata(root)?;
+        if !root_meta.is_dir() {
+            return Err(ImageError::InvalidPath(format!(
+                "ingest_dir path {} is not a directory",
+                root.display()
+            )));
+        }
+        let mut tree = TreeState::for_directory(opts.max_total_inodes, root)?;
+        apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
+        if normalize_owner {
+            tree.nodes[ROOT_NODE_IDX].uid = 0;
+            tree.nodes[ROOT_NODE_IDX].gid = 0;
+        }
+        walk_host_dir(
+            &store_ref,
+            root,
+            &mut tree,
+            &mut hardlinks,
+            ignore,
+            normalize_owner,
+            &mut ignored_entries,
+            opts,
+            &budget,
+        )?;
+        tree
+    };
 
     let res = tree.finalize(&store_ref, config, 1, opts)?;
     Ok((res, ignored_entries))

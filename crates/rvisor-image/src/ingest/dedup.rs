@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+#[cfg(not(unix))]
+use std::fs;
+use std::fs::File;
 use std::io;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,15 +85,68 @@ pub(crate) struct Node {
     pub(crate) xattrs: Vec<ImageXattr>,
 }
 
+#[cfg(unix)]
+pub(super) fn anonymous_spool_in_fd(
+    dir_fd: BorrowedFd<'_>,
+    dir_display: &Path,
+) -> io::Result<File> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("rvisor-image-spool-{pid}-{seq}");
+        match openat(dir_fd, name.as_str(), flags, mode) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                unlinkat(dir_fd, name.as_str(), AtFlags::empty()).map_err(|err| {
+                    let io_err = io::Error::from(err);
+                    io::Error::new(
+                        io_err.kind(),
+                        format!("unlink ingest spool in {}: {io_err}", dir_display.display()),
+                    )
+                })?;
+                return Ok(file);
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                return Err(io::Error::new(
+                    io_err.kind(),
+                    format!("create ingest spool in {}: {io_err}", dir_display.display()),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+pub(super) fn anonymous_spool(dir: &Path) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use std::os::fd::AsFd;
+    let dir_fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        let io_err = io::Error::from(err);
+        io::Error::new(
+            io_err.kind(),
+            format!("create ingest spool in {}: {io_err}", dir.display()),
+        )
+    })?;
+    anonymous_spool_in_fd(dir_fd.as_fd(), dir)
+}
+
+#[cfg(not(unix))]
 pub(super) fn anonymous_spool(dir: &Path) -> io::Result<File> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut opts = File::options();
     opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("rvisor-image-spool-{}-{seq}", std::process::id()));

@@ -471,17 +471,48 @@ impl LocalDirStore {
 
 fn acquire_stripe_lock(path: &Path) -> Result<File, BlobError> {
     // The store never makes a link here, and creating through one writes outside the store.
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    // On Unix, open atomically with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and verify via `fstat`
+    // that the opened descriptor is a regular file so there is no `lstat -> open` TOCTOU window.
+    #[cfg(unix)]
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        match opts.open(path) {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(BlobError::Io(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("stripe lock {} is a symbolic link", path.display()),
+                )));
+            }
+            Err(err) => return Err(BlobError::Io(err)),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("stripe lock {} is a symbolic link", path.display()),
+            )));
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
         return Err(BlobError::Io(io::Error::new(
             ErrorKind::InvalidInput,
-            format!("stripe lock {} is a symbolic link", path.display()),
+            format!("stripe lock {} is not a regular file", path.display()),
         )));
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
     loop {
         match file.lock() {
             Ok(()) => return Ok(file),

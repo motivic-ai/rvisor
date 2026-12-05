@@ -352,6 +352,10 @@ fn run(args: &Args) -> Result<(), String> {
             }
             let store = open_store()?;
             let mut opts = apply_budget_args(IngestOptions::default(), args);
+            #[cfg(unix)]
+            if format == "dir" {
+                opts = opts.with_excluded_dir_ids(store_write_dir_ids(&args.blob_dir)?);
+            }
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
             }
@@ -412,6 +416,152 @@ fn run(args: &Args) -> Result<(), String> {
     .map_err(err)
 }
 
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+#[cfg(unix)]
+fn dir_walk_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    #[cfg(target_os = "linux")]
+    {
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
+    }
+}
+
+#[cfg(unix)]
+fn dir_fd_is_within(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    target_dev_ino: (u64, u64),
+) -> std::io::Result<bool> {
+    use rustix::fs::{Mode, fstat, openat};
+    use std::os::fd::{AsFd, OwnedFd};
+
+    let walk_flags = dir_walk_flags();
+    let mut cur_id = stat_dev_ino(&fstat(dir_fd).map_err(std::io::Error::from)?);
+    if cur_id == target_dev_ino {
+        return Ok(true);
+    }
+    let mut owned_cur: Option<OwnedFd> = None;
+    loop {
+        let parent_fd = {
+            let cur_borrow = owned_cur.as_ref().map_or(dir_fd, AsFd::as_fd);
+            openat(cur_borrow, "..", walk_flags, Mode::empty()).map_err(std::io::Error::from)?
+        };
+        let parent_id = stat_dev_ino(&fstat(&parent_fd).map_err(std::io::Error::from)?);
+        if parent_id == target_dev_ino {
+            return Ok(true);
+        }
+        if parent_id == cur_id {
+            return Ok(false);
+        }
+        cur_id = parent_id;
+        owned_cur = Some(parent_fd);
+    }
+}
+
+#[cfg(unix)]
+fn ancestor_is_within(path: &Path, source_id: (u64, u64)) -> Result<bool, String> {
+    use rustix::fs::{CWD, Mode, openat};
+    use std::os::fd::AsFd;
+
+    let walk_flags = dir_walk_flags();
+    for anc in path.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match openat(CWD, anc, walk_flags, Mode::empty()) {
+            Ok(fd) => return dir_fd_is_within(fd.as_fd(), source_id).map_err(err),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
+            Err(e) => return Err(err(std::io::Error::from(e))),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
+    use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+
+    let source_fd = openat(
+        CWD,
+        source,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| err(std::io::Error::from(e)))?;
+    let source_id = stat_dev_ino(&fstat(&source_fd).map_err(|e| err(std::io::Error::from(e)))?);
+    let root = std::path::absolute(blob_dir).map_err(err)?;
+    check_store_path_unix(source_id, &root)?;
+    for dir in LocalDirStore::write_dirs(&root) {
+        check_store_path_unix(source_id, &dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_store_path_unix(source_id: (u64, u64), path: &Path) -> Result<(), String> {
+    use rustix::fs::{CWD, Mode, openat};
+    use std::os::fd::AsFd;
+
+    let message = "--blob-dir must be outside the source directory";
+    let walk_flags = dir_walk_flags();
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        match openat(CWD, &resolved, walk_flags, Mode::empty()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+                // Opening the store would create this directory, even before a later `..`.
+                if ancestor_is_within(&resolved, source_id)? {
+                    return Err(message.into());
+                }
+            }
+            Err(e) => return Err(err(std::io::Error::from(e))),
+        }
+    }
+    match openat(CWD, &resolved, walk_flags, Mode::empty()) {
+        Ok(fd) => {
+            if dir_fd_is_within(fd.as_fd(), source_id).map_err(err)? {
+                return Err(message.into());
+            }
+        }
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            if ancestor_is_within(&resolved, source_id)? {
+                return Err(message.into());
+            }
+        }
+        Err(e) => return Err(err(std::io::Error::from(e))),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn store_write_dir_ids(blob_dir: &Path) -> Result<Vec<(u64, u64)>, String> {
+    use rustix::fs::{CWD, Mode, fstat, openat};
+
+    let walk_flags = dir_walk_flags();
+    let mut ids = Vec::with_capacity(3);
+    for dir in LocalDirStore::write_dirs(blob_dir) {
+        let fd = openat(CWD, &dir, walk_flags, Mode::empty())
+            .map_err(|e| err(std::io::Error::from(e)))?;
+        let st = fstat(&fd).map_err(|e| err(std::io::Error::from(e)))?;
+        ids.push(stat_dev_ino(&st));
+    }
+    Ok(ids)
+}
+
+#[cfg(not(unix))]
 fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
     let source = source.canonicalize().map_err(err)?;
     let root = std::path::absolute(blob_dir).map_err(err)?;
@@ -422,6 +572,7 @@ fn check_blob_dir(source: &Path, blob_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn check_store_path(source: &Path, path: &Path) -> Result<(), String> {
     let message = "--blob-dir must be outside the source directory";
     let mut resolved = PathBuf::new();
