@@ -80,7 +80,6 @@ impl Default for WardenControlConfig {
 
 /// Lifecycle commands delivered from connected control clients to the warden runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
 pub enum ControlCommand {
     /// Cold-boot the sandbox using the provided spec/image blobs and lease fence.
     StartColdBoot(WardenStartColdBoot),

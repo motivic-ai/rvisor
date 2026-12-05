@@ -69,6 +69,12 @@ impl ControlHandle {
         state.clients.len()
     }
 
+    /// Return `true` if `client_id` still has an active control connection.
+    pub fn is_client_connected(&self, client_id: u64) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.clients.contains_key(&client_id)
+    }
+
     /// Transition the warden from cold-boot startup to [`WardenStatus::Running`] and
     /// reply [`WardenControlMessage::Ready`] to the client that sent `StartColdBoot`
     /// (preserving its `correlation_id`).

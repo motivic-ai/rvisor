@@ -37,6 +37,7 @@ use rvisor_warden_snapshot::{
 
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
+use crate::control_wave3::{self, Wave3ControlState};
 use crate::error::WardenError;
 use crate::exec::{ExecWatch, GuestExecutor, KILL_REAP_WAIT};
 use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
@@ -306,10 +307,85 @@ where
                     live_frames_after_teardown: 0,
                 });
             }
-            Ok(Some(_)) => {
-                // Ignore future non-exhaustive control commands while Idle.
-                continue;
+            Ok(Some(ControlCommand::Exec {
+                client_id,
+                correlation_id,
+                ..
+            })) => {
+                let _ = server.notify_exec_result(
+                    client_id,
+                    correlation_id,
+                    WardenExecResult::Failed {
+                        code: error_codes::INVALID_STATE,
+                        message: "sandbox is not running".into(),
+                    },
+                );
             }
+            Ok(Some(ControlCommand::Snapshot {
+                client_id,
+                correlation_id,
+                ..
+            })) => {
+                let _ = server.notify_snapshot_result(
+                    client_id,
+                    correlation_id,
+                    Err((error_codes::INVALID_STATE, "sandbox is not running".into())),
+                );
+            }
+            Ok(Some(
+                ControlCommand::NotifyMaintenance {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecStart {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecPoll {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecOutput {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecKill {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecSubscribe {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::FsRequest {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::FsWriteChunk {
+                    client_id,
+                    correlation_id,
+                    ..
+                },
+            )) => {
+                let _ = server.reply_error(
+                    client_id,
+                    correlation_id,
+                    error_codes::INVALID_STATE,
+                    "sandbox is not running",
+                );
+            }
+            Ok(Some(
+                ControlCommand::ConsoleResize { .. }
+                | ControlCommand::FsWriteAbort { .. }
+                | ControlCommand::FsWatchClose { .. },
+            )) => continue,
             Err(ControlError::Shutdown) => {
                 cleanup.shutdown_and_join();
                 return Ok(ControlRunOutcome {
@@ -390,6 +466,7 @@ where
     // monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
     let mut execs = Vec::new();
+    let mut wave3_state = Wave3ControlState::new();
     let mut snapshots = SnapshotRunner {
         server: server.handle(),
         blob_dir: args.blob_dir.clone(),
@@ -432,6 +509,7 @@ where
                         &mut term_state,
                         &mut snapshots,
                         &mut execs,
+                        &mut wave3_state,
                         &hooks,
                     );
                 }
@@ -501,10 +579,11 @@ where
 
     hooks.on_leaving_loop();
 
-    // Stop admitting new `Exec`/`Snapshot` commands, then drain and answer every
+    // Stop admitting new `Exec`/`Snapshot`/`Fs` commands, then drain and answer every
     // command admitted before `close_admission` strictly BEFORE `notify_exited`.
     server.close_admission();
     drain_admitted_commands_on_exit(&server);
+    wave3_state.shutdown();
 
     // Ensure the guest runner and helper threads have fully joined (stub processes
     // and extents were already reaped/released inside the runner before sending
@@ -998,8 +1077,59 @@ fn drain_admitted_commands_on_exit(server: &WardenControlServer) {
                     Err(wire_error(&WardenError::SandboxExited)),
                 );
             }
-            ControlCommand::Terminate(_) | ControlCommand::ConsoleResize { .. } => {}
-            _ => {}
+            ControlCommand::NotifyMaintenance {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecStart {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecPoll {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecOutput {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecKill {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecSubscribe {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::FsRequest {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::FsWriteChunk {
+                client_id,
+                correlation_id,
+                ..
+            } => {
+                let _ = server.reply_error(
+                    client_id,
+                    correlation_id,
+                    -Errno::ESRCH.raw(),
+                    "sandbox has already exited",
+                );
+            }
+            ControlCommand::Terminate(_)
+            | ControlCommand::ConsoleResize { .. }
+            | ControlCommand::StartColdBoot(_)
+            | ControlCommand::StartFromManifest(_)
+            | ControlCommand::FsWriteAbort { .. }
+            | ControlCommand::FsWatchClose { .. } => {}
         }
     }
 }
@@ -1010,6 +1140,7 @@ fn on_running_command(
     term_state: &mut TerminationState,
     snapshots: &mut SnapshotRunner,
     execs: &mut Vec<thread::JoinHandle<()>>,
+    wave3_state: &mut Wave3ControlState,
     hooks: &ControlTestHooks,
 ) {
     match cmd {
@@ -1054,11 +1185,135 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
-        ControlCommand::ConsoleResize { rows, cols } if rows > 0 && cols > 0 => {
-            sandbox.resize_tty(TtySize { rows, cols });
-            hooks.on_console_resize();
+        ControlCommand::ConsoleResize { rows, cols } => {
+            if rows > 0 && cols > 0 {
+                sandbox.resize_tty(TtySize { rows, cols });
+                hooks.on_console_resize();
+            }
         }
-        _ => {}
+        ControlCommand::NotifyMaintenance {
+            notice,
+            client_id,
+            correlation_id,
+        } => control_wave3::maintenance::handle_notify_maintenance(
+            sandbox,
+            &snapshots.server,
+            notice,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::ExecStart {
+            request,
+            admitted_at: _,
+            client_id,
+            correlation_id,
+        } => control_wave3::exec::handle_exec_start(
+            sandbox,
+            &snapshots.server,
+            wave3_state,
+            request,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::ExecPoll {
+            exec_id,
+            client_id,
+            correlation_id,
+        } => control_wave3::exec::handle_exec_poll(
+            sandbox,
+            &snapshots.server,
+            exec_id,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::ExecOutput {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            max_bytes,
+            client_id,
+            correlation_id,
+        } => control_wave3::exec::handle_exec_output(
+            sandbox,
+            &snapshots.server,
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            max_bytes,
+            control_wave3::ClientReply {
+                client_id,
+                correlation_id,
+            },
+        ),
+        ControlCommand::ExecKill {
+            exec_id,
+            signo,
+            client_id,
+            correlation_id,
+        } => control_wave3::exec::handle_exec_kill(
+            sandbox,
+            &snapshots.server,
+            exec_id,
+            signo,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::ExecSubscribe {
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            client_id,
+            correlation_id,
+        } => control_wave3::exec::handle_exec_subscribe(
+            sandbox,
+            &snapshots.server,
+            wave3_state,
+            exec_id,
+            stdout_offset,
+            stderr_offset,
+            control_wave3::ClientReply {
+                client_id,
+                correlation_id,
+            },
+        ),
+        ControlCommand::FsRequest {
+            request,
+            client_id,
+            correlation_id,
+        } => control_wave3::fs::handle_fs_request(
+            sandbox,
+            &snapshots.server,
+            wave3_state,
+            request,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::FsWriteChunk {
+            stream_id,
+            data,
+            finish,
+            client_id,
+            correlation_id,
+        } => control_wave3::fs::handle_fs_write_chunk(
+            &snapshots.server,
+            wave3_state,
+            stream_id,
+            data,
+            finish,
+            client_id,
+            correlation_id,
+        ),
+        ControlCommand::FsWriteAbort {
+            stream_id,
+            client_id,
+            correlation_id: _,
+        } => control_wave3::fs::handle_fs_write_abort(wave3_state, stream_id, client_id),
+        ControlCommand::FsWatchClose {
+            watch_id,
+            client_id,
+            correlation_id: _,
+        } => control_wave3::fs::handle_fs_watch_close(wave3_state, watch_id, client_id),
+        ControlCommand::StartColdBoot(_) | ControlCommand::StartFromManifest(_) => {}
     }
 }
 
