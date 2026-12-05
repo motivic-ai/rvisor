@@ -239,7 +239,7 @@ impl MockMtlsWorker {
                                     if tls_stream.read_exact(&mut hdr_buf).is_err() {
                                         continue;
                                     }
-                                    let Ok(hdr) = FrameHeader::decode_worker(&hdr_buf) else {
+                                    let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
                                         continue;
                                     };
                                     let mut full = Vec::with_capacity(

@@ -346,7 +346,7 @@ pub(crate) struct Worker {
 pub(crate) fn read_msg(s: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     s.read_exact(&mut hdr).ok()?;
-    let h = FrameHeader::decode_worker(&hdr).unwrap();
+    let h = FrameHeader::decode(&hdr).unwrap();
     let mut full = hdr.to_vec();
     full.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
     s.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;

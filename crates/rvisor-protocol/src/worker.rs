@@ -18,11 +18,6 @@ use crate::{
     FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
-/// Returns `true` if `version` is a supported worker frame version.
-fn is_supported_frame(version: u16, _msg_type: u16) -> bool {
-    is_supported_version(version)
-}
-
 /// Fixed 20-byte frame header preceding every binary protocol message.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
@@ -45,17 +40,12 @@ impl FrameHeader {
         out
     }
 
-    /// Header of a frame at a supported protocol version. The warden channel reads only these.
+    /// Decode a frame header at [`PROTOCOL_VERSION`].
+    ///
+    /// Both the worker and warden channels share this single header layout; any
+    /// version other than [`PROTOCOL_VERSION`] is refused with
+    /// [`WireError::UnsupportedVersion`] before inspecting the payload.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
-        Self::decode_with(bytes, |version, _| is_supported_version(version))
-    }
-
-    /// Header on the worker channel at a supported protocol version.
-    pub fn decode_worker(bytes: &[u8]) -> Result<Self, WireError> {
-        Self::decode_with(bytes, is_supported_frame)
-    }
-
-    fn decode_with(bytes: &[u8], supported: fn(u16, u16) -> bool) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
                 expected: Self::WIRE_LEN,
@@ -67,10 +57,10 @@ impl FrameHeader {
             return Err(WireError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        let msg_type = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
-        if !supported(version, msg_type) {
+        if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
+        let msg_type = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if payload_len > MAX_FRAME_PAYLOAD_LEN {
             return Err(WireError::FrameTooLarge {
@@ -1465,7 +1455,7 @@ impl WorkerMessage {
 
     /// Decode a complete frame (`FrameHeader` + payload) into `(header, message)`.
     pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), WireError> {
-        let header = FrameHeader::decode_worker(bytes)?;
+        let header = FrameHeader::decode(bytes)?;
         let expected_total = FrameHeader::WIRE_LEN + header.payload_len as usize;
         if bytes.len() < expected_total {
             return Err(WireError::BufferTooShort {
@@ -1480,7 +1470,7 @@ impl WorkerMessage {
 
     /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
     pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
-        if !is_supported_frame(version, msg_type) {
+        if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut cur = Cursor::new(payload);

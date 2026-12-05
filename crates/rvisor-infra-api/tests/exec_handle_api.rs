@@ -90,7 +90,7 @@ impl Drop for MockWorker {
 fn read_worker_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).ok()?;
-    let h = FrameHeader::decode_worker(&hdr).ok()?;
+    let h = FrameHeader::decode(&hdr).ok()?;
     let mut full = hdr.to_vec();
     full.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
     stream.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;

@@ -561,7 +561,7 @@ fn default_frames_use_protocol_version_7_and_refuse_older() {
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 7);
+    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 7);
 
     let ready = WardenControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
@@ -2965,7 +2965,7 @@ fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_messa
     assert_eq!(PROTOCOL_VERSION, 7);
 
     // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
-    // must be refused by FrameHeader::decode / decode_worker at versions 0..=6 and 8
+    // must be refused by FrameHeader::decode at versions 0..=6 and 8
     // BEFORE any payload bytes are inspected.
     let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
     for version in [0u16, 1, 2, 3, 4, 5, 6, 8] {
@@ -2981,11 +2981,6 @@ fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_messa
                 FrameHeader::decode(&hdr),
                 Err(WireError::UnsupportedVersion(version)),
                 "FrameHeader::decode accepted version {version} msg_type {msg_type}"
-            );
-            assert_eq!(
-                FrameHeader::decode_worker(&hdr),
-                Err(WireError::UnsupportedVersion(version)),
-                "FrameHeader::decode_worker accepted version {version} msg_type {msg_type}"
             );
             assert_eq!(
                 WorkerMessage::decode_frame(&hdr),
@@ -3044,7 +3039,7 @@ fn old_v4_join_request_without_tunnel_addr_is_refused_by_version_not_misparsed()
     // Must be rejected at header decode as UnsupportedVersion(4), never misparsed into
     // BufferTooShort / InvalidField / InvalidDiscriminant.
     assert_eq!(
-        FrameHeader::decode_worker(&frame),
+        FrameHeader::decode(&frame),
         Err(WireError::UnsupportedVersion(4))
     );
     assert_eq!(

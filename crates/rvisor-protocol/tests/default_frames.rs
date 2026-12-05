@@ -450,11 +450,6 @@ fn older_versions_1_to_6_are_refused_for_every_golden_frame() {
                 Err(err.clone()),
                 "{name} v{old_ver}"
             );
-            assert_eq!(
-                FrameHeader::decode_worker(&frame),
-                Err(err.clone()),
-                "{name} v{old_ver}"
-            );
             if name.starts_with("warden_") {
                 assert_eq!(
                     WardenControlMessage::decode_payload(old_ver, msg_type, payload),
@@ -472,8 +467,8 @@ fn older_versions_1_to_6_are_refused_for_every_golden_frame() {
     }
 }
 
-/// Both `FrameHeader::decode` and `FrameHeader::decode_worker` accept only `PROTOCOL_VERSION` (7)
-/// and refuse every other version before touching payload bytes.
+/// `FrameHeader::decode` accepts only `PROTOCOL_VERSION` (7) for both worker and warden frames
+/// and refuses every other version before touching payload bytes.
 #[test]
 fn frame_header_accepts_only_protocol_version_7() {
     for version in 0..=PROTOCOL_VERSION + 1 {
@@ -490,14 +485,8 @@ fn frame_header_accepts_only_protocol_version_7() {
             let supported = is_supported_version(version);
 
             assert_eq!(FrameHeader::decode(&header).is_ok(), supported, "{at}");
-            assert_eq!(
-                FrameHeader::decode_worker(&header).is_ok(),
-                supported,
-                "{at}"
-            );
             if !supported {
                 assert_eq!(FrameHeader::decode(&header).err(), refused, "{at}");
-                assert_eq!(FrameHeader::decode_worker(&header).err(), refused, "{at}");
                 assert_eq!(
                     WardenControlMessage::decode_frame(&header).err(),
                     refused,
@@ -505,6 +494,51 @@ fn frame_header_accepts_only_protocol_version_7() {
                 );
                 assert_eq!(WorkerMessage::decode_frame(&header).err(), refused, "{at}");
             }
+        }
+    }
+}
+
+/// Regression test for #1456: a Hello frame whose header carries an older version (e.g. v5
+/// advertising range 4..=6 or even a range containing PROTOCOL_VERSION) is rejected at header
+/// decode before dispatch, and `negotiate_protocol_version` accepts only ranges containing
+/// `PROTOCOL_VERSION`.
+#[test]
+fn hello_frame_with_non_current_header_version_is_rejected_before_dispatch() {
+    assert_eq!(negotiate_protocol_version(4, 6), None);
+    assert_eq!(
+        negotiate_protocol_version(PROTOCOL_VERSION - 1, PROTOCOL_VERSION - 1),
+        None
+    );
+    assert_eq!(
+        negotiate_protocol_version(PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 2),
+        None
+    );
+    assert_eq!(
+        negotiate_protocol_version(PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1),
+        Some(PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        negotiate_protocol_version(PROTOCOL_VERSION, PROTOCOL_VERSION),
+        Some(PROTOCOL_VERSION)
+    );
+
+    for (min_v, max_v) in [(4u16, 6u16), (4, PROTOCOL_VERSION + 1)] {
+        let mut frame = WardenControlMessage::Hello {
+            min_protocol_version: min_v,
+            max_protocol_version: max_v,
+        }
+        .encode_frame(42)
+        .unwrap();
+        for bad_hdr_ver in [5u16, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            frame[4..6].copy_from_slice(&bad_hdr_ver.to_le_bytes());
+            assert_eq!(
+                FrameHeader::decode(&frame),
+                Err(WireError::UnsupportedVersion(bad_hdr_ver))
+            );
+            assert_eq!(
+                WardenControlMessage::decode_frame(&frame),
+                Err(WireError::UnsupportedVersion(bad_hdr_ver))
+            );
         }
     }
 }

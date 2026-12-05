@@ -786,7 +786,7 @@ fn read_client_frame_poll<R: FsClientReader>(client_stream: &mut R) -> ClientRea
     if read_exact_retry(client_stream, &mut hdr_buf[1..]).is_err() {
         return ClientRead::Error;
     }
-    let Ok(hdr) = FrameHeader::decode_worker(&hdr_buf) else {
+    let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
         return ClientRead::Error;
     };
     let payload_len = hdr.payload_len as usize;

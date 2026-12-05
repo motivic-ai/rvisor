@@ -461,7 +461,7 @@ pub fn read_frame_or_eof(
         }
     }
 
-    let hdr = FrameHeader::decode_worker(&hdr_buf)
+    let hdr = FrameHeader::decode(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;
