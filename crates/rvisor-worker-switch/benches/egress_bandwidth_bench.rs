@@ -9,9 +9,9 @@
 //!   (3 trials x 100,000 x 1,250 B IPv4 UDP frames):
 //!   - Mode A: 1,000 sandboxes uncapped (`UNLIMITED`) — baseline throughput/pps/ns-per-frame.
 //!   - Mode B: 1,000 sandboxes capped at 100 Mbps each (high ceiling, 0 drops) — hot-path overhead.
-//!   - Mode C: 1,000 sandboxes capped at 10 Mbps each over simulated 1,000 ms (`ManualClock`) —
-//!     pacing accuracy vs theoretical 10.0 Gbps aggregate ceiling + initial burst.
-//!   - Mode D: Mixed proportional MIG fleet (700 uncapped + 300 capped at 1/7 of 10 Gbps) —
+//!   - Mode C: 1,000 sandboxes capped at 5 Mbps each over simulated 199 ms (`ManualClock`) —
+//!     pacing accuracy vs theoretical 5.0 Gbps aggregate ceiling + initial burst.
+//!   - Mode D: Mixed proportional MIG fleet (700 uncapped + 300 capped at 1/7 share = 5 Mbps) —
 //!     zero interference on uncapped sandboxes + exact pacing on capped sandboxes.
 //!
 //! Run in release mode:

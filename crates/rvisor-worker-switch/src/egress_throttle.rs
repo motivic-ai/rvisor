@@ -14,7 +14,7 @@
 //!   read counters via [`EgressBandwidthHandle::stats`] without acquiring any switch mutex.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use rvisor_protocol::JobId;
 
@@ -194,6 +194,11 @@ impl EgressBandwidthBucket {
         if bps == 0 {
             return true;
         }
+        // Pairs with `bits_per_sec.store(..., Ordering::Release)` in `set_limit` so weakly
+        // ordered architectures (e.g. ARM64) observe initialized `burst_millibits`,
+        // `tokens_millibits`, and `last_refill_ms` once a cap is published, while keeping the
+        // uncapped fast path barrier-free.
+        fence(Ordering::Acquire);
 
         if bytes == 0 {
             self.passed_frames.fetch_add(1, Ordering::Relaxed);
@@ -262,18 +267,22 @@ impl EgressBandwidthBucket {
             .effective_burst_bytes()
             .saturating_mul(MILLIBITS_PER_BYTE);
 
-        self.burst_bytes_cfg
-            .store(limit.burst_bytes, Ordering::Relaxed);
-        self.burst_millibits.store(new_burst_mb, Ordering::Release);
-
         if !limit.is_capped() {
+            // Publish `bits_per_sec == 0` BEFORE clearing burst/token metadata so concurrent
+            // `try_consume` callers that still observe the old non-zero rate never see a zeroed
+            // `burst_millibits`.
             self.bits_per_sec.store(0, Ordering::Release);
+            self.burst_bytes_cfg.store(0, Ordering::Relaxed);
+            self.burst_millibits.store(0, Ordering::Release);
             self.tokens_millibits.store(0, Ordering::Relaxed);
-            self.last_refill_ms.store(now_ms, Ordering::Release);
+            self.last_refill_ms.fetch_max(now_ms, Ordering::AcqRel);
             return;
         }
 
-        self.last_refill_ms.store(now_ms, Ordering::Release);
+        self.burst_bytes_cfg
+            .store(limit.burst_bytes, Ordering::Relaxed);
+        self.burst_millibits.store(new_burst_mb, Ordering::Release);
+        self.last_refill_ms.fetch_max(now_ms, Ordering::AcqRel);
         if !was_capped {
             self.tokens_millibits.store(new_burst_mb, Ordering::Release);
         } else {
