@@ -16,9 +16,9 @@ use crate::fs::Filesystem;
 use crate::vfs::Vfs;
 
 use super::{
-    EOVERFLOW, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK, F_SETLKW,
-    F_UNLCK, F_WRLCK, FileLockBackend, FileLockTarget, Flock, LOCK_EX, LOCK_MAND, LOCK_NB, LOCK_SH,
-    LOCK_UN, LockKey, LockOwner, LockWaker, RangeRequest,
+    EOVERFLOW, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLKW, F_UNLCK,
+    F_WRLCK, FileLockBackend, FileLockTarget, Flock, LOCK_EX, LOCK_MAND, LOCK_NB, LOCK_SH, LOCK_UN,
+    LockKey, LockOwner, LockWaker, RangeRequest,
 };
 
 type ResolvedLockTarget = (

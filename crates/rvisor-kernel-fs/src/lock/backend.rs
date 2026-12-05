@@ -6,9 +6,10 @@ use core::time::Duration;
 use std::sync::{Arc, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{FileDescription, Task};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
-use rvisor_kernel_task::{WaitKind, WaitResult};
+use rvisor_kernel_task::{ClockId, Deadline, WaitKind, WaitResult};
 
 use super::{
     BackendOfdEntry, FileLocks, LOCK_EOF, LockKey, LockOwner, LockRange, RangeLock, RangeRequest,
@@ -354,12 +355,19 @@ impl FileLocks {
                     if already_woken {
                         continue;
                     }
+                    let deadline = retry_after.map(|dur| {
+                        let delta = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+                        Deadline::new(
+                            ClockId::Monotonic,
+                            host().monotonic_nanos().saturating_add(delta),
+                        )
+                    });
                     match self.tasks.wait_with_ticket(
                         owner,
                         thread,
                         ticket,
                         WaitKind::Interruptible,
-                        retry_after,
+                        deadline,
                     ) {
                         WaitResult::Woken | WaitResult::TimedOut => {}
                         WaitResult::InterruptedBySignal => return Err(Errno::EINTR),

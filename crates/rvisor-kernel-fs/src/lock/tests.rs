@@ -6,10 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::{SIGUSR1, SigInfo};
 use rvisor_kernel_core::kind::Task;
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain};
-use rvisor_kernel_task::{SIGUSR1, SigInfo, TaskHandleSet, TaskTables};
+use rvisor_kernel_task::{TaskHandleSet, TaskTables};
 
 use crate::abi::{MountFlags, OpenFlags, S_IFREG, SEEK_END, SEEK_SET};
 use crate::fd_table::FdTable;
@@ -654,7 +655,7 @@ fn backend_flock_wait_wakes_and_handles_signal_eintr() {
         setup_backend_vfs(Arc::clone(&backend) as Arc<dyn FileLockBackend>);
 
     // Remote flock holder blocks our task.
-    let remote_file = Handle::from_raw(0x1234_5678);
+    let remote_file = Handle::from_u64(0x1234_5678);
     backend.remote_flock(ino, remote_file, true);
 
     let task_slot: Arc<Mutex<Option<Handle<Task>>>> = Arc::new(Mutex::new(None));
