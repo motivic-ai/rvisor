@@ -608,26 +608,32 @@ impl ReverseMap {
         as_handle: Handle<AddressSpace>,
         vma_handle: Handle<Mapping>,
     ) -> bool {
+        self.remove_returning(old_file_page_start, as_handle, vma_handle)
+            .is_some()
+    }
+
+    /// Remove and return the matching reverse-map entry if present.
+    pub(crate) fn remove_returning(
+        &mut self,
+        old_file_page_start: u64,
+        as_handle: Handle<AddressSpace>,
+        vma_handle: Handle<Mapping>,
+    ) -> Option<RmapEntry> {
         let key = (old_file_page_start, as_handle, vma_handle);
         let pos = match self.entries.binary_search_by_key(&key, RmapEntry::key) {
             Ok(p) => p,
             Err(_) => {
                 // Defensive fallback in case caller did not supply exact old start.
-                match self
-                    .entries
+                self.entries
                     .iter()
-                    .position(|e| e.as_handle == as_handle && e.vma_handle == vma_handle)
-                {
-                    Some(p) => p,
-                    None => return false,
-                }
+                    .position(|e| e.as_handle == as_handle && e.vma_handle == vma_handle)?
             }
         };
         let removed = self.entries.remove(pos);
         if removed.span_pages() == self.max_span_pages {
             self.recompute_max_span();
         }
-        true
+        Some(removed)
     }
 
     /// Update an existing mapping entry (e.g., after VMA trim or split).

@@ -44,7 +44,7 @@ impl<P: Platform> MmManager<P> {
             .write(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
 
-        let deferred_exec_drop =
+        let defer_rmap_downgrade =
             self.protect_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end, new_prot)?;
         map_w.write(&self.mapping_meta).mapping_seq =
             map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
@@ -138,22 +138,21 @@ impl<P: Platform> MmManager<P> {
         drop(active_w);
 
         if refused.is_none()
-            && !deferred_exec_drop.is_empty()
+            && defer_rmap_downgrade
             && let Some(_map_r) = self.mapping_lock.read(&self.as_table, as_handle)
         {
+            // Re-scan every file-backed VMA currently overlapping `[start, end)` so any
+            // VMA split while `Platform::protect` was in flight also clears `Prot::EXEC`,
+            // while skipping VMAs concurrently re-upgraded to `Prot::EXEC`.
             let to_update: Vec<VmaEntry> = {
                 let idx = slot
                     .vma_index
                     .try_read()
                     .expect("mapping_lock guarantees reader safety");
-                deferred_exec_drop
-                    .into_iter()
-                    .filter_map(|(fc, vma_h)| {
-                        idx.entries()
-                            .iter()
-                            .find(|v| v.handle == vma_h && v.file_content == fc)
-                            .copied()
-                    })
+                idx.entries()[idx.overlapping_range(start, end)]
+                    .iter()
+                    .filter(|v| v.is_file_backed() && !v.prot.exec())
+                    .copied()
                     .collect()
             };
             for vma in to_update {

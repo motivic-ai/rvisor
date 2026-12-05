@@ -13,8 +13,6 @@ use rvisor_kernel_frames::ExtentSlice;
 use rvisor_kernel_table::{Handle, ListLinks, RegisteredThread, RowWriteGuard};
 use std::sync::Arc;
 
-pub(super) type DeferredRmapDowngrades = Vec<(Handle<FileContent>, Handle<Mapping>)>;
-
 impl<P: Platform> MmManager<P> {
     /// Unmap all `ActiveRun`s overlapping `[start, end)` while holding `active_w` exclusive
     /// (with `AddressSpaceMapping` already released!), calling `Platform::unmap` on installed
@@ -581,10 +579,10 @@ impl<P: Platform> MmManager<P> {
 
     /// Split boundary VMAs as needed and update `prot` to `new_prot` across `[start, end)`.
     ///
-    /// Returns file-backed `(file_content, vma_handle)` pairs whose `Prot::EXEC` bit is being
-    /// cleared so the caller can defer dropping `EXEC` in `rmap` until after `Platform::protect`
-    /// succeeds (ensuring concurrent `write_file`/`truncate_file` never mutate a still-installed
-    /// executable page in place).
+    /// Returns `true` when `!new_prot.exec()` and at least one file-backed VMA was updated so
+    /// the caller defers updating `rmap` until after `active_lock.write` + `Platform::protect`
+    /// succeed (preventing a concurrent `mprotect` or VMA split from clearing `Prot::EXEC` in
+    /// `rmap` while an executable platform PTE is still live).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn protect_vmas_locked(
         &self,
@@ -595,7 +593,7 @@ impl<P: Platform> MmManager<P> {
         start: u64,
         end: u64,
         new_prot: Prot,
-    ) -> Result<DeferredRmapDowngrades, MmError> {
+    ) -> Result<bool, MmError> {
         {
             let idx = slot
                 .vma_index
@@ -623,26 +621,16 @@ impl<P: Platform> MmManager<P> {
         self.split_vma_at_boundary(thread, as_handle, map_w, slot, start)?;
         self.split_vma_at_boundary(thread, as_handle, map_w, slot, end)?;
 
-        // Update prot on every VMA strictly within `[start, end)`, tracking whether any
-        // file-backed VMA is dropping `Prot::EXEC`.
-        let (targets, old_exec_handles): (Vec<VmaEntry>, Vec<Handle<Mapping>>) = {
+        // Update prot on every VMA strictly within `[start, end)`.
+        let targets: Vec<VmaEntry> = {
             let mut idx = slot
                 .vma_index
                 .try_write()
                 .expect("mapping_lock guarantees exclusivity");
-            let prev_exec = if !new_prot.exec() {
-                idx.entries()[idx.overlapping_range(start, end)]
-                    .iter()
-                    .filter(|v| v.is_file_backed() && v.prot.exec())
-                    .map(|v| v.handle)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (idx.set_prot_in_range(start, end, new_prot), prev_exec)
+            idx.set_prot_in_range(start, end, new_prot)
         };
 
-        let mut deferred_exec_drop = Vec::new();
+        let mut defer_rmap_downgrade = false;
         for entry in targets {
             *self.mapping_row.write(
                 map_w,
@@ -651,14 +639,14 @@ impl<P: Platform> MmManager<P> {
                 entry.handle,
             ) = entry.to_row();
             if entry.is_file_backed() {
-                if old_exec_handles.contains(&entry.handle) {
-                    deferred_exec_drop.push((entry.file_content, entry.handle));
-                } else {
+                if new_prot.exec() {
                     self.rmap_update_prot_under_mapping_lock(entry.file_content, as_handle, entry);
+                } else {
+                    defer_rmap_downgrade = true;
                 }
             }
         }
-        Ok(deferred_exec_drop)
+        Ok(defer_rmap_downgrade)
     }
 
     /// If an existing VMA strictly contains `boundary` (`vma.start < boundary < vma.end`),
