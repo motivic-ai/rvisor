@@ -10,6 +10,8 @@ mod stack;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wiring_test;
 
 pub use config::{
     DEV_DOCKER_IMAGE, EffectiveBackend, EgressUplinkMode, LocalMode, LocalUpOptions,
@@ -35,8 +37,9 @@ use health::{client_addr_for_bind, parse_addr_hint};
 use process::{ChildGuard, DataUnixBridge, write_env_file};
 #[cfg(test)]
 use spawn::{
-    WorkerDataSocket, build_api_command, build_data_relay_command, build_edge_command,
-    build_scheduler_command, build_worker_command, issue_edge_token, parse_edge_token,
+    WorkerDataSocket, WorkerPagerSockets, build_api_command, build_data_relay_command,
+    build_edge_command, build_pager_command, build_scheduler_command, build_worker_command,
+    issue_edge_token, parse_edge_token,
 };
 #[cfg(test)]
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};

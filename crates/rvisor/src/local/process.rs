@@ -391,6 +391,9 @@ pub fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
     if let Some(ref rpc_url) = stack.rpc_url {
         content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
     }
+    if let Some(enroll_url) = stack.enroll_url() {
+        content.push_str(&format!("RVISOR_ENROLL_URL={enroll_url}\n"));
+    }
     if let Some(ref path) = stack.api_key_file {
         content.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
     } else if let Some(key) = api_key {
@@ -404,6 +407,9 @@ pub fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
             "RVISOR_DATA_WORKER_SOCKET={}\n",
             data_worker_socket.display()
         ));
+    }
+    if let Some(ref pager_socket) = stack.pager_socket {
+        content.push_str(&format!("RVISOR_PAGER_SOCKET={}\n", pager_socket.display()));
     }
     if let Some(ref edge) = stack.edge {
         content.push_str(&edge.env_lines());
