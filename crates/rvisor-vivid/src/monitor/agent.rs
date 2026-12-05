@@ -336,4 +336,33 @@ impl Agent {
     pub fn fail_pending(self, answers: &Answers<'_, '_>, reason: &str) {
         self.mux.fail_all(answers, reason);
     }
+
+    /// Blocks up to `timeout` waiting for the initial `AgentEvent::Hello` (`HelloAck` on cold
+    /// boot or `LifecycleAck` after `start_restored`), forwarding any unrelated frames through
+    /// `answers` without losing them.
+    pub fn wait_for_hello(
+        &mut self,
+        timeout: Duration,
+        answers: &Answers<'_, '_>,
+    ) -> Result<(), String> {
+        let deadline = super::bounded_deadline(Instant::now(), timeout);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(String::from("guest agent rollback lifecycle timed out"));
+            }
+            match self.events.recv_timeout(deadline - now) {
+                Ok(AgentEvent::Hello) => return Ok(()),
+                Ok(AgentEvent::Frame { id, msg, received }) => {
+                    self.mux.handle_agent_frame(id, msg, received, answers);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(String::from("guest agent rollback lifecycle timed out"));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(String::from("guest agent disconnected during rollback"));
+                }
+            }
+        }
+    }
 }

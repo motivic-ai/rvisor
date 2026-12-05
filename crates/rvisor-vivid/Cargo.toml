@@ -14,6 +14,7 @@ rvisor-kernel-platform = { workspace = true }
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rvisor-blob = { workspace = true }
 rvisor-common = { workspace = true }
+rvisor-image = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-warden-control = { workspace = true }
 rvisor-worker-pager = { workspace = true }
@@ -22,9 +23,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
-rvisor-image = { workspace = true }
 
 [lints]
 workspace = true

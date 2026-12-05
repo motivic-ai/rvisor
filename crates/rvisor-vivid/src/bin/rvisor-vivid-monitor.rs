@@ -153,6 +153,7 @@ Optional:
   --agent                   Wait for the guest agent on /dev/hvc1 and serve Exec
   --agent-timeout-ms <n>    Time allowed for the agent to answer hello (default: 60000, requires --agent)
   --blob-dir <path>         Local blob store directory for live snapshots and manifest restores
+  --base-image <hex>        Base RVIM image BlobId (66-hex) backing --lower-disk for FsDiff & image export
   --pager-socket <path>     Worker pager Unix socket for partial RAM restores
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
   --cpu-tag <tag>           Curated CPU generation tag (e.g. intel-sapphire-rapids, amd-zen4)
@@ -189,6 +190,7 @@ Optional:
         let mut agent = None;
         let mut agent_timeout = None;
         let mut blob_dir: Option<PathBuf> = None;
+        let mut base_image_id: Option<rvisor_protocol::BlobId> = None;
         let mut pager_socket: Option<PathBuf> = None;
         let mut cmdline: Option<String> = None;
         let mut cpu_tag: Option<String> = None;
@@ -284,6 +286,12 @@ Optional:
                     let val = take_path(&mut parser, "--blob-dir")?;
                     set_once(&mut blob_dir, val, "--blob-dir")?;
                 }
+                Arg::Long("base-image") => {
+                    let val = take_utf8(&mut parser, "--base-image")?;
+                    let parsed = rvisor_blob::parse_blob_id_hex(&val)
+                        .map_err(|e| format!("invalid value for --base-image: {e}"))?;
+                    set_once(&mut base_image_id, parsed, "--base-image")?;
+                }
                 Arg::Long("pager-socket") => {
                     let val = take_path(&mut parser, "--pager-socket")?;
                     set_once(&mut pager_socket, val, "--pager-socket")?;
@@ -372,6 +380,7 @@ Optional:
             cmdline,
             cpu_tag,
             blob_dir,
+            base_image_id,
             pager_socket,
         })))
     }

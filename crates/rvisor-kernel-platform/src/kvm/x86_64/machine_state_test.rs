@@ -451,3 +451,113 @@ fn restore_guest_ranges_reports_pae_and_pvclock_pages() {
         Ok(Vec::new())
     );
 }
+
+#[test]
+fn x86_64_in_place_rollback_resets_executed_vcpu_and_rejects_tampered_view() {
+    use std::sync::Arc;
+
+    use super::super::super::guest_ram::GuestRam;
+    use super::super::super::machine::{MachineRestoreError, VcpuFd, VmExit};
+    use super::super::machine::X86_64BootState;
+
+    let kvm = match Kvm::open() {
+        Ok(kvm) => kvm,
+        Err(PlatformError::Unsupported) => {
+            eprintln!("skipping x86_64 in-place rollback test: /dev/kvm unavailable");
+            return;
+        }
+        Err(e) => panic!("open KVM: {e}"),
+    };
+
+    let m = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).unwrap();
+    let ram = Arc::new(GuestRam::reserve(64 * 1024).unwrap());
+    m.vm.set_ram(0, 0, &ram, false).unwrap();
+
+    // Real-mode snippet at 0x1000:
+    //   mov al, 0x41; out 0xe9, al
+    //   mov al, 0x42; out 0xe9, al
+    //   mov al, 0x43; out 0xe9, al
+    let code: [u8; 12] = [
+        0xb0, 0x41, 0xe6, 0xe9, 0xb0, 0x42, 0xe6, 0xe9, 0xb0, 0x43, 0xe6, 0xe9,
+    ];
+    ram.write(0x1000, &code).unwrap();
+
+    X86_64::set_boot_state(
+        &m,
+        &X86_64BootState {
+            rip: 0x1000,
+            rsi: 0,
+            long_mode: None,
+        },
+    )
+    .unwrap();
+
+    // Step 1: execute first `out 0xe9, 0x41`.
+    let exit1 = m.vcpus[0].run().unwrap();
+    assert!(matches!(
+        exit1,
+        VmExit::Pio {
+            port: 0xe9,
+            write: true,
+            data: [0x41, ..],
+            ..
+        }
+    ));
+    assert!(m.vcpus.iter().any(VcpuFd::has_run));
+    assert_eq!(m.vcpus[0].settle().unwrap(), None);
+
+    // Save snapshot right after the first PIO (RIP now points to `mov al, 0x42`).
+    let mut saved = Vec::new();
+    X86_64::save(&m, &mut saved).unwrap();
+    let view = X86_64::machine_view(&m).to_vec();
+
+    // Fresh-only `prepare_restore` MUST refuse an already-run vCPU, whereas `prepare_rollback` accepts it.
+    assert!(X86_64::prepare_restore(&m, &view, &saved).is_err());
+
+    // Tampered machine view MUST be rejected by `prepare_rollback`.
+    let mut bad_view = view.clone();
+    bad_view[0] ^= 0xff;
+    assert!(matches!(
+        X86_64::prepare_rollback(&m, &bad_view, &saved),
+        Err(MachineRestoreError::Platform(_)) | Err(MachineRestoreError::Mismatch(_))
+    ));
+
+    // Step 2: advance past second `out 0xe9, 0x42` into `hlt`.
+    let exit2 = m.vcpus[0].run().unwrap();
+    assert!(matches!(
+        exit2,
+        VmExit::Pio {
+            port: 0xe9,
+            write: true,
+            data: [0x42, ..],
+            ..
+        }
+    ));
+    let exit3 = m.vcpus[0].run().unwrap();
+    assert!(matches!(
+        exit3,
+        VmExit::Pio {
+            port: 0xe9,
+            write: true,
+            data: [0x43, ..],
+            ..
+        }
+    ));
+    assert_eq!(m.vcpus[0].settle().unwrap(), None);
+
+    // Step 3: roll the SAME executed vCPU back in place to the saved checkpoint!
+    X86_64::prepare_rollback(&m, &view, &saved).expect("prepare_rollback");
+    X86_64::restore_state_in_place(&m, &saved).expect("restore_state_in_place");
+
+    // Next `run()` MUST replay `out 0xe9, 0x42` (NOT continue past `0x43`!).
+    let replay = m.vcpus[0].run().unwrap();
+    assert!(matches!(
+        replay,
+        VmExit::Pio {
+            port: 0xe9,
+            write: true,
+            data: [0x42, ..],
+            ..
+        }
+    ));
+}

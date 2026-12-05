@@ -399,6 +399,68 @@ impl GuestRam {
         Ok(())
     }
 
+    /// Discards all dirty private pages and any previously mapped file pieces across a reserved
+    /// region, atomically replacing `[base, base + len)` with fresh private anonymous zero pages
+    /// while preserving the region's host virtual address (and any KVM memslot bound to it).
+    ///
+    /// Refuses non-reserved (`MAP_SHARED`) regions and regions with an active [`MissingWatch`]
+    /// with [`PlatformError::InvalidArgument`] without disturbing the existing mapping.
+    ///
+    /// Callers must ensure no vCPU or device thread is actively mutating guest memory (e.g. the
+    /// Vivid machine is paused). Because KVM registers an `mmu_notifier` on the host process,
+    /// replacing the VMA atomically invalidates stale EPT/NPT translations.
+    pub fn reset_to_zero(&self) -> Result<(), PlatformError> {
+        if !self.mapping.reserved {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let watch_guard = self
+            .mapping
+            .watch
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watch_guard.as_ref().and_then(Weak::upgrade).is_some() {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let len = self.mapping.len;
+        let staged = super::super::sys::alloc_anon_ram(len)?;
+        // SAFETY: `[staged, staged + len)` was just mapped above and is not shared.
+        let advised = unsafe { crate::sys::madvise(staged, len, crate::sys::MADV_NOHUGEPAGE) };
+        if let Err(errno) = advised
+            && errno != EINVAL
+        {
+            unmap_ram(staged, len);
+            return Err(errno_to_platform_error(errno));
+        }
+
+        let addr = self.mapping.base as usize;
+        // SAFETY: `staged` is a freshly allocated anonymous private mapping of `len` bytes,
+        // `addr..addr + len` is the reserved range owned by `self.mapping`, no `MissingWatch` is
+        // active (we hold `watch` write lock), and all `GuestRam` accessors form only atomic
+        // references into the mapping.
+        let moved = unsafe { crate::sys::mremap_fixed(staged, len, addr) };
+        if moved != Ok(addr) {
+            // `mremap(MREMAP_FIXED)` may have already unmapped `addr..addr + len`, so another
+            // thread could map into the hole; abort identically to `map_piece`.
+            std::process::abort();
+        }
+
+        self.mapping
+            .pieces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for word in &self.mapping.written {
+            word.store(0, Ordering::SeqCst);
+        }
+        if let Some(gate) = self.mapping.gate.get() {
+            let num_pages = len >> gate.page_shift;
+            gate.open(0, num_pages);
+        }
+        drop(watch_guard);
+        Ok(())
+    }
+
     /// Declares page-aligned `(offset, len)` ranges of a reserved region
     /// missing and starts a `userfaultfd` watcher thread that invokes
     /// `on_fault(offset, len)` for each access to a missing page.

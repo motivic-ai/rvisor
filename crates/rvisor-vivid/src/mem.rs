@@ -1,12 +1,15 @@
 //! Guest physical address space composed of non-overlapping [`GuestRam`] regions.
 
 use core::sync::atomic::Ordering;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use rvisor_kernel_platform::GuestRam;
 
 use crate::error::Error;
+use crate::ram_image::RegionPiece;
 
 /// A guest physical address.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -141,6 +144,116 @@ impl GuestMemory {
             .iter()
             .map(|r| (GuestAddress(r.base), Arc::clone(&r.ram)))
             .collect()
+    }
+
+    pub(crate) fn region_layout(&self) -> Vec<(GuestAddress, u64)> {
+        self.regions
+            .iter()
+            .map(|r| (GuestAddress(r.base), r.end - r.base))
+            .collect()
+    }
+
+    pub(crate) fn accessible_regions(&self) -> Vec<(GuestAddress, u64)> {
+        let mut out = Vec::with_capacity(self.regions.len() + self.device_regions.len());
+        for r in &self.regions {
+            out.push((GuestAddress(r.base), r.end - r.base));
+        }
+        for r in &self.device_regions {
+            out.push((GuestAddress(r.base), r.end - r.base));
+        }
+        out
+    }
+
+    /// Returns `true` when every guest RAM region is a private anonymous reservation supporting
+    /// [`GuestRam::reset_to_zero`] and zero-copy [`GuestRam::map_piece`].
+    pub(crate) fn all_reserved(&self) -> bool {
+        self.regions.iter().all(|r| r.ram.is_reserved())
+    }
+
+    /// Atomically resets every reserved guest RAM region to zero and privately maps `pieces`.
+    pub(crate) fn reset_and_map_pieces(&self, pieces: &[RegionPiece<'_>]) -> Result<(), Error> {
+        for region in &self.regions {
+            region.ram.reset_to_zero().map_err(Error::Platform)?;
+        }
+        for piece in pieces {
+            let region = self
+                .regions
+                .get(piece.region_index)
+                .ok_or(Error::SnapshotMalformed("RAM piece region out of bounds"))?;
+            region
+                .ram
+                .map_piece(
+                    piece.region_offset,
+                    piece.file,
+                    piece.file_offset,
+                    piece.len,
+                )
+                .map_err(Error::Platform)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrites every guest RAM region from sorted, non-overlapping `pieces`, zeroing all
+    /// uncovered gaps. Used for in-place rollback of cold-booted (`MAP_SHARED`) guest RAM.
+    pub(crate) fn fill_all_from_pieces(&self, pieces: &[RegionPiece<'_>]) -> Result<(), Error> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let zeros = vec![0u8; CHUNK_BYTES];
+        let mut buf = vec![0u8; CHUNK_BYTES];
+
+        for (region_idx, region) in self.regions.iter().enumerate() {
+            let region_len = region.ram.len();
+            let mut region_pieces: Vec<&RegionPiece<'_>> = pieces
+                .iter()
+                .filter(|p| p.region_index == region_idx)
+                .collect();
+            region_pieces.sort_by_key(|p| p.region_offset);
+
+            let mut cursor = 0u64;
+            let zero_gap = |from: u64, to: u64| -> Result<(), Error> {
+                let mut at = from;
+                while at < to {
+                    let take = usize::try_from(to - at)
+                        .unwrap_or(CHUNK_BYTES)
+                        .min(CHUNK_BYTES);
+                    region
+                        .ram
+                        .write(at, &zeros[..take])
+                        .map_err(Error::Platform)?;
+                    at += take as u64;
+                }
+                Ok(())
+            };
+
+            for piece in region_pieces {
+                if piece.region_offset > cursor {
+                    zero_gap(cursor, piece.region_offset)?;
+                }
+                let file = File::from(
+                    piece
+                        .file
+                        .try_clone_to_owned()
+                        .map_err(|e| Error::Io(e.kind()))?,
+                );
+                let mut done = 0u64;
+                while done < piece.len {
+                    let take = usize::try_from(piece.len - done)
+                        .unwrap_or(CHUNK_BYTES)
+                        .min(CHUNK_BYTES);
+                    file.read_exact_at(&mut buf[..take], piece.file_offset + done)
+                        .map_err(|e| Error::Io(e.kind()))?;
+                    region
+                        .ram
+                        .write(piece.region_offset + done, &buf[..take])
+                        .map_err(Error::Platform)?;
+                    done += take as u64;
+                }
+                cursor = piece.region_offset + piece.len;
+            }
+            if cursor < region_len {
+                zero_gap(cursor, region_len)?;
+            }
+        }
+        Ok(())
     }
 
     fn find_region(&self, addr: GuestAddress, len: u64) -> Result<(&Region, u64), Error> {

@@ -35,8 +35,8 @@ use super::{
 };
 
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
-const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of a live [`capture_snapshot`] call.
 pub(super) struct SnapshotOutcome {
@@ -281,11 +281,22 @@ fn capture_paused(
     })
 }
 
-/// Restores a Vivid machine from `req.manifest` in `config.blob_dir` (or via `config.pager_socket`).
-pub(super) fn open_and_restore_machine(
+/// Verified snapshot manifest, state blob, RAM extent tree, and optional disk extent tree
+/// loaded from `config.blob_dir` before touching any live VM or disk file.
+pub(super) struct LoadedSnapshot {
+    pub store: LocalDirStore,
+    pub manifest: VividSnapshotManifest,
+    pub ram_bytes: u64,
+    pub state: Vec<u8>,
+    pub ram_tree: ExtentTree,
+    pub disk_tree: Option<ExtentTree>,
+}
+
+/// Loads and verifies `manifest_id` against `config` without mutating any live machine or disk.
+pub(super) fn load_verified_snapshot(
     config: &MonitorConfig,
-    req: &WardenStartFromManifest,
-) -> Result<(HostMachine, Option<UnixStream>, LifecycleEvent), StartFailure> {
+    manifest_id: &BlobId,
+) -> Result<LoadedSnapshot, StartFailure> {
     let snap_fail = |message: String| StartFailure {
         code: error_codes::SNAPSHOT_FAILED,
         message,
@@ -293,7 +304,7 @@ pub(super) fn open_and_restore_machine(
 
     let Some(blob_dir) = &config.blob_dir else {
         return Err(snap_fail(String::from(
-            "StartFromManifest requires --blob-dir",
+            "snapshot restore/rollback requires --blob-dir",
         )));
     };
     let ram_bytes = config
@@ -312,7 +323,7 @@ pub(super) fn open_and_restore_machine(
     })?;
 
     let manifest_bytes = store
-        .get_verified(&req.manifest)
+        .get_verified(manifest_id)
         .map_err(|err| snap_fail(format!("failed to read snapshot manifest: {err}")))?;
     let manifest = VividSnapshotManifest::decode(&manifest_bytes)
         .map_err(|err| snap_fail(format!("invalid snapshot manifest: {err}")))?;
@@ -355,24 +366,181 @@ pub(super) fn open_and_restore_machine(
         .as_ref()
         .map(|o| o.upper.as_path())
         .or(config.root_disk.as_deref());
-    if let Some(disk_tree_blob) = manifest.disk_tree_blob {
-        let Some(disk_path) = writable_disk else {
+    let disk_tree = if let Some(disk_tree_blob) = manifest.disk_tree_blob {
+        if writable_disk.is_none() {
             return Err(snap_fail(String::from(
                 "snapshot manifest includes a disk image, but neither --root-disk nor --upper-disk was configured",
             )));
-        };
+        }
         let tree_len = page_aligned_len(manifest.disk_bytes)
             .map_err(|err| snap_fail(format!("invalid snapshot disk length: {err}")))?;
-        let disk_tree = ExtentTree::load(&store, disk_tree_blob, tree_len)
+        let tree = ExtentTree::load(&store, disk_tree_blob, tree_len)
             .map_err(|err| snap_fail(format!("failed to load disk extent tree: {err}")))?;
-        materialize_disk_file(&store, &disk_tree, disk_path, manifest.disk_bytes).map_err(
-            |err| {
-                snap_fail(format!(
-                    "failed to materialize disk {}: {err}",
-                    disk_path.display()
-                ))
-            },
-        )?;
+        verify_disk_tree_blobs(&store, &tree).map_err(snap_fail)?;
+        Some(tree)
+    } else {
+        None
+    };
+
+    Ok(LoadedSnapshot {
+        store,
+        manifest,
+        ram_bytes,
+        state,
+        ram_tree,
+        disk_tree,
+    })
+}
+
+/// Verifies that every blob referenced by `tree` is locally present and non-peer before
+/// truncating or overwriting a live writable disk image.
+pub(super) fn verify_disk_tree_blobs(
+    store: &LocalDirStore,
+    tree: &ExtentTree,
+) -> Result<(), String> {
+    let mut checked = BTreeSet::new();
+    for run in tree.all_runs() {
+        match run.source {
+            ExtentSource::Zero => {}
+            ExtentSource::Peer { .. } => {
+                return Err(String::from(
+                    "peer disk extent runs are not supported by local restore",
+                ));
+            }
+            ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } => {
+                if checked.insert(blob_id) {
+                    let meta = store
+                        .head(&blob_id)
+                        .map_err(|err| format!("stat disk blob {blob_id:?}: {err}"))?
+                        .ok_or_else(|| format!("missing disk blob {blob_id:?}"))?;
+                    if u64::from(blob_offset) > meta.size {
+                        return Err(format!(
+                            "disk blob {blob_id:?} offset {blob_offset} exceeds length {}",
+                            meta.size
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens all local blob files referenced by `ram_tree` so [`build_ram_pieces`] can borrow them.
+pub(super) fn open_ram_piece_files(
+    store: &LocalDirStore,
+    ram_tree: &ExtentTree,
+) -> Result<HashMap<BlobId, File>, StartFailure> {
+    let snap_fail = |message: String| StartFailure {
+        code: error_codes::SNAPSHOT_FAILED,
+        message,
+    };
+    let mut files: HashMap<BlobId, File> = HashMap::new();
+    for run in ram_tree.all_runs() {
+        match run.source {
+            ExtentSource::Blob { blob_id, .. } => {
+                if let std::collections::hash_map::Entry::Vacant(entry) = files.entry(blob_id) {
+                    let file = store.open_file(&blob_id).map_err(|err| {
+                        snap_fail(format!("failed to open RAM blob {blob_id:?}: {err}"))
+                    })?;
+                    entry.insert(file);
+                }
+            }
+            ExtentSource::Zero => {}
+            ExtentSource::Peer { .. } => {
+                return Err(snap_fail(String::from(
+                    "peer RAM extent runs are not supported by local restore",
+                )));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Builds borrowed [`RamPiece`] descriptors referencing `files`.
+pub(super) fn build_ram_pieces<'a>(
+    ram_tree: &ExtentTree,
+    files: &'a HashMap<BlobId, File>,
+) -> Result<Vec<RamPiece<'a>>, StartFailure> {
+    let snap_fail = |message: String| StartFailure {
+        code: error_codes::SNAPSHOT_FAILED,
+        message,
+    };
+    let mut pieces = Vec::new();
+    for run in ram_tree.all_runs() {
+        match run.source {
+            ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } => {
+                let file = files.get(&blob_id).ok_or_else(|| {
+                    snap_fail(format!("missing opened file for RAM blob {blob_id:?}"))
+                })?;
+                pieces.push(RamPiece {
+                    image_offset: run.guest_offset,
+                    file: file.as_fd(),
+                    file_offset: u64::from(blob_offset),
+                    len: run.len,
+                });
+            }
+            ExtentSource::Zero => {}
+            ExtentSource::Peer { .. } => {
+                return Err(snap_fail(String::from(
+                    "peer RAM extent runs are not supported by local restore",
+                )));
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// Restores a Vivid machine from `req.manifest` in `config.blob_dir` (or via `config.pager_socket`).
+pub(super) fn open_and_restore_machine(
+    config: &MonitorConfig,
+    req: &WardenStartFromManifest,
+) -> Result<(HostMachine, Option<UnixStream>, LifecycleEvent), StartFailure> {
+    let loaded = load_verified_snapshot(config, &req.manifest)?;
+    let (machine, agent_socket) = start_from_loaded_snapshot(config, &loaded, req.job_id)?;
+    let restore_event = match req.mode {
+        SpawnMode::Resume => LifecycleEvent::Resumed,
+        SpawnMode::Clone => LifecycleEvent::Cloned,
+    };
+    Ok((machine, agent_socket, restore_event))
+}
+
+/// Materializes any disk tree in `loaded`, builds a restored `HostMachine` (local or UFFD pager),
+/// and starts its vCPU and device threads.
+pub(super) fn start_from_loaded_snapshot(
+    config: &MonitorConfig,
+    loaded: &LoadedSnapshot,
+    job_id: rvisor_protocol::JobId,
+) -> Result<(HostMachine, Option<UnixStream>), StartFailure> {
+    let snap_fail = |message: String| StartFailure {
+        code: error_codes::SNAPSHOT_FAILED,
+        message,
+    };
+
+    let writable_disk = config
+        .overlay
+        .as_ref()
+        .map(|o| o.upper.as_path())
+        .or(config.root_disk.as_deref());
+    if let (Some(disk_tree), Some(disk_path)) = (&loaded.disk_tree, writable_disk) {
+        materialize_disk_file(
+            &loaded.store,
+            disk_tree,
+            disk_path,
+            loaded.manifest.disk_bytes,
+        )
+        .map_err(|err| {
+            snap_fail(format!(
+                "failed to materialize disk {}: {err}",
+                disk_path.display()
+            ))
+        })?;
     }
 
     let mut extra = ExtraDevices {
@@ -397,22 +565,25 @@ pub(super) fn open_and_restore_machine(
         agent_channel: config.agent_timeout.map(|_| Default::default()),
         root_disk,
         extra,
-        ..machine_config(ram_bytes, config.vcpus)
+        ..machine_config(loaded.ram_bytes, config.vcpus)
     };
 
     let prepared = if let Some(pager_sock) = &config.pager_socket {
-        restore_via_pager(machine_cfg, &state, &ram_tree, ram_bytes, req, pager_sock)?
+        restore_via_pager(
+            machine_cfg,
+            &loaded.state,
+            &loaded.ram_tree,
+            loaded.ram_bytes,
+            job_id,
+            pager_sock,
+        )?
     } else {
-        restore_from_local_store(machine_cfg, &state, &ram_tree, &store)?
+        restore_from_local_store(machine_cfg, &loaded.state, &loaded.ram_tree, &loaded.store)?
     };
 
     let agent_socket = prepared.take_agent_channel();
     let machine = prepared.start().map_err(start_failure_from_vivid)?;
-    let restore_event = match req.mode {
-        SpawnMode::Resume => LifecycleEvent::Resumed,
-        SpawnMode::Clone => LifecycleEvent::Cloned,
-    };
-    Ok((machine, agent_socket, restore_event))
+    Ok((machine, agent_socket))
 }
 
 fn restore_from_local_store(
@@ -421,50 +592,8 @@ fn restore_from_local_store(
     ram_tree: &ExtentTree,
     store: &LocalDirStore,
 ) -> Result<crate::machine::PreparedMachine<super::HostArch>, StartFailure> {
-    let snap_fail = |message: String| StartFailure {
-        code: error_codes::SNAPSHOT_FAILED,
-        message,
-    };
-
-    let runs = ram_tree.all_runs();
-    let mut files: HashMap<BlobId, File> = HashMap::new();
-    for run in &runs {
-        if let ExtentSource::Blob { blob_id, .. } = run.source
-            && !files.contains_key(&blob_id)
-        {
-            let file = store
-                .open_file(&blob_id)
-                .map_err(|err| snap_fail(format!("failed to open RAM blob {blob_id:?}: {err}")))?;
-            files.insert(blob_id, file);
-        }
-    }
-
-    let mut pieces = Vec::new();
-    for run in &runs {
-        match run.source {
-            ExtentSource::Blob {
-                blob_id,
-                blob_offset,
-            } => {
-                let file = files.get(&blob_id).ok_or_else(|| {
-                    snap_fail(format!("missing opened file for RAM blob {blob_id:?}"))
-                })?;
-                pieces.push(RamPiece {
-                    image_offset: run.guest_offset,
-                    file: file.as_fd(),
-                    file_offset: u64::from(blob_offset),
-                    len: run.len,
-                });
-            }
-            ExtentSource::Zero => {}
-            ExtentSource::Peer { .. } => {
-                return Err(snap_fail(String::from(
-                    "peer RAM extent runs are not supported by local restore",
-                )));
-            }
-        }
-    }
-
+    let files = open_ram_piece_files(store, ram_tree)?;
+    let pieces = build_ram_pieces(ram_tree, &files)?;
     HostMachine::restore_mapped(machine_cfg, state, &pieces).map_err(start_failure_from_vivid)
 }
 
@@ -501,7 +630,7 @@ fn restore_via_pager(
     state: &[u8],
     ram_tree: &ExtentTree,
     ram_bytes: u64,
-    req: &WardenStartFromManifest,
+    job_id: rvisor_protocol::JobId,
     pager_sock: &Path,
 ) -> Result<crate::machine::PreparedMachine<super::HostArch>, StartFailure> {
     let snap_fail = |message: String| StartFailure {
@@ -509,7 +638,7 @@ fn restore_via_pager(
         message,
     };
 
-    let mut client = PagerClient::connect_unix(req.job_id, pager_sock).map_err(|err| {
+    let mut client = PagerClient::connect_unix(job_id, pager_sock).map_err(|err| {
         snap_fail(format!(
             "failed to connect to pager {}: {err}",
             pager_sock.display()
@@ -592,7 +721,7 @@ fn capture_disk_file(
     Ok((tree.root_blob(), file_len, stats))
 }
 
-fn materialize_disk_file(
+pub(super) fn materialize_disk_file(
     store: &LocalDirStore,
     tree: &ExtentTree,
     path: &Path,

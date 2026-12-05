@@ -280,6 +280,13 @@ impl GuestRam {
         self.mapping.len as u64
     }
 
+    /// Returns `true` if this region was created with [`Self::reserve`] or [`Self::reserve_dense`]
+    /// (private anonymous reservation supporting [`Self::map_piece`] and [`Self::reset_to_zero`]).
+    #[inline]
+    pub fn is_reserved(&self) -> bool {
+        self.mapping.is_reserved()
+    }
+
     /// Returns `true` if the mapped region has zero length.
     #[inline]
     pub fn is_empty(&self) -> bool {

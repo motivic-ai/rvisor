@@ -47,6 +47,7 @@ fn invalid_overlay_fails_before_opening_the_kernel() {
             agent_timeout: None,
             cpu_tag: None,
             blob_dir: None,
+            base_image_id: None,
             pager_socket: None,
         };
         let Err(failure) = open_and_start_machine(&config) else {
@@ -82,6 +83,7 @@ fn one_file_as_lower_and_upper_fails_before_opening_the_kernel() {
             agent_timeout: None,
             cpu_tag: None,
             blob_dir: None,
+            base_image_id: None,
             pager_socket: None,
         }) else {
             panic!("{upper} as both disks must fail the start");
@@ -205,6 +207,7 @@ fn validate_start_cold_boot_checks_lease_and_spec_blob() {
         agent_timeout: None,
         cpu_tag: None,
         blob_dir: None,
+        base_image_id: None,
         pager_socket: None,
     };
     let req = WardenStartColdBoot {

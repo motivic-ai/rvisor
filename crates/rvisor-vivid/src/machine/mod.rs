@@ -5,6 +5,7 @@ mod lifecycle;
 mod loops;
 mod mapped;
 mod restore;
+mod rollback;
 #[cfg(test)]
 mod tests;
 
@@ -536,6 +537,36 @@ impl<A: build::private::VividArch> Machine<A> {
     #[inline]
     pub fn is_paused(&self) -> bool {
         self.shared.control.is_paused()
+    }
+
+    /// Returns `true` once the machine has transitioned to the ended state.
+    #[inline]
+    pub fn has_ended(&self) -> bool {
+        self.shared.control.lifecycle() == Lifecycle::Ended
+    }
+
+    /// Rolls this running machine back in place to the snapshot described by `state` and
+    /// `pieces` without tearing down the KVM VM, vCPUs, or worker threads.
+    ///
+    /// Runs `apply_disk` after all pre-validations pass while all vCPUs and device threads are
+    /// parked, discards dirty guest RAM, resets vCPU/IRQCHIP/device state, replaces the
+    /// agent-channel socket pair (returning the fresh host-side `UnixStream` when configured),
+    /// and resumes execution.
+    ///
+    /// Validation errors (including [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` when
+    /// the host architecture or active `userfaultfd` watches do not support in-place reset)
+    /// leave the running machine untouched (`!self.has_ended()`). Post-mutation errors fail
+    /// closed by ending the machine (`self.has_ended()`).
+    pub fn rollback_mapped<F>(
+        &mut self,
+        state: &[u8],
+        pieces: &[RamPiece<'_>],
+        apply_disk: F,
+    ) -> Result<Option<UnixStream>, Error>
+    where
+        F: FnOnce() -> Result<(), Error>,
+    {
+        rollback::rollback_mapped_in_place(self, state, pieces, apply_disk)
     }
 
     /// Parks every vCPU at an instruction boundary and every device thread at a request boundary,

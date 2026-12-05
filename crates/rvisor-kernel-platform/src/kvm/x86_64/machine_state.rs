@@ -638,6 +638,22 @@ fn lock_for_restore(m: &Machine<X86_64>) -> Result<Vec<VcpuGuard<'_>>, PlatformE
     Ok(guards)
 }
 
+fn lock_for_rollback(m: &Machine<X86_64>) -> Result<Vec<VcpuGuard<'_>>, PlatformError> {
+    let mut guards = Vec::with_capacity(m.vcpus.len());
+    for vcpu in &m.vcpus {
+        guards.push(vcpu.lock()?);
+    }
+    for (vcpu, guard) in m.vcpus.iter().zip(&guards) {
+        if vcpu.has_run() && !guard.is_settled() {
+            return Err(PlatformError::InvalidArgument);
+        }
+    }
+    if m.vcpus.len() != m.config.1.len() {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(guards)
+}
+
 fn set_tsc_khz(fd: RawFd, saved: u32) -> Result<(), MachineRestoreError> {
     let host = tsc_khz(fd);
     kvm_ioctl(fd, KVM_SET_TSC_KHZ, saved.into()).map_err(|_| {
@@ -658,9 +674,23 @@ pub(super) fn prepare_restore(
     Ok(())
 }
 
-pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformError> {
-    let guards = lock_for_restore(m)?;
+pub(super) fn prepare_rollback(
+    m: &Machine<X86_64>,
+    state: &[u8],
+) -> Result<(), MachineRestoreError> {
+    let guards = lock_for_rollback(m)?;
     let decoded = decode_state(state, &m.config, m.irqchip.xsave_size, &m.irqchip.save_msrs)?;
+    for guard in &guards {
+        set_tsc_khz(guard.as_raw_fd(), decoded.tsc_khz)?;
+    }
+    Ok(())
+}
+
+fn apply_decoded_state(
+    m: &Machine<X86_64>,
+    guards: &[VcpuGuard<'_>],
+    decoded: &DecodedState,
+) -> Result<(), PlatformError> {
     let vm_fd = m.vm.as_raw_fd();
     for chip in &decoded.irqchips {
         kvm_ioctl(vm_fd, KVM_SET_IRQCHIP, (&raw const *chip) as c_long)
@@ -752,6 +782,18 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
 
     m.irqchip.boot_state_set.store(true, Ordering::Release);
     Ok(())
+}
+
+pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformError> {
+    let guards = lock_for_restore(m)?;
+    let decoded = decode_state(state, &m.config, m.irqchip.xsave_size, &m.irqchip.save_msrs)?;
+    apply_decoded_state(m, &guards, &decoded)
+}
+
+pub(super) fn restore_in_place(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformError> {
+    let guards = lock_for_rollback(m)?;
+    let decoded = decode_state(state, &m.config, m.irqchip.xsave_size, &m.irqchip.save_msrs)?;
+    apply_decoded_state(m, &guards, &decoded)
 }
 
 #[cfg(test)]
