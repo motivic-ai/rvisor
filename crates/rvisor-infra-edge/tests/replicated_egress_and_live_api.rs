@@ -1602,31 +1602,48 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     );
     let txt_token = extract_json_str(&dom_resp.body, "txt_token").expect("domain txt_token");
 
+    let create_live_sandbox = |addr: SocketAddr, hdrs: &[(&str, &str)]| -> String {
+        let resp = raw_http_request(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            hdrs,
+            r#"{"tenant_id":10,"wait":false}"#,
+        );
+        assert_eq!(resp.status, 201, "create sandbox body={}", resp.body);
+        extract_json_str(&resp.body, "job_id").expect("created sandbox job_id")
+    };
+    let r10_id = create_live_sandbox(api_addr, &admin_hdrs);
+    let r11_id = create_live_sandbox(api_addr, &admin_hdrs);
+    let r12_id = create_live_sandbox(api_addr, &admin_hdrs);
+
     // Pre-stage a route on `live.custom.example` BEFORE DNS TXT verification.
-    let route_v1 = r#"{
+    let route_v1 = format!(
+        r#"{{
         "tenant_id": 10,
         "hostname": "live.custom.example",
         "exposure_mode": "dedicated_url",
-        "target": {
+        "target": {{
             "kind": "replica_pool",
             "service_id": "svc-live-custom",
             "tenant_id": 10,
             "network_id": 100,
-            "balancing_policy": { "kind": "bounded_consistent_hash", "key": "default", "load_bound": 125 },
+            "balancing_policy": {{ "kind": "bounded_consistent_hash", "key": "default", "load_bound": 125 }},
             "scale_from_zero": false,
             "drain_timeout_ms": 5000,
             "replicas": [
-                { "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 },
-                { "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }
+                {{ "job_id": "{r10_id}", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 }},
+                {{ "job_id": "{r11_id}", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }}
             ]
-        }
-    }"#;
+        }}
+    }}"#
+    );
     let r1_resp = raw_http_request(
         api_addr,
         "POST",
         "/v1/ingress/routes",
         &admin_hdrs,
-        route_v1,
+        &route_v1,
     );
     assert_eq!(r1_resp.status, 201, "upsert route v1 body={}", r1_resp.body);
 
@@ -1697,7 +1714,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .acquire_replica(&req_ctx)
         .expect("acquire replica from live pool");
     let draining_job = active_lease.replica_id();
-    let (r10_state, r11_state) = if draining_job == JobId::new(0, 10) {
+    let (r10_state, r11_state) = if draining_job.to_string() == r10_id {
         ("draining", "ready")
     } else {
         ("ready", "draining")
@@ -1716,9 +1733,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                 "scale_from_zero": false,
                 "drain_timeout_ms": 5000,
                 "replicas": [
-                    {{ "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
-                    {{ "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
-                    {{ "job_id": "job-000000000000000c", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
+                    {{ "job_id": "{r10_id}", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
+                    {{ "job_id": "{r11_id}", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
+                    {{ "job_id": "{r12_id}", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
                 ]
             }}
         }}"#
@@ -2031,6 +2048,20 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let scaler_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
+        let create_resp = raw_http_request(
+            api_addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Authorization", scaler_auth.as_str())],
+            r#"{"tenant_id":10,"wait":false}"#,
+        );
+        assert_eq!(
+            create_resp.status, 201,
+            "create cold replica sandbox failed: {}",
+            create_resp.body
+        );
+        let cold_job_id =
+            extract_json_str(&create_resp.body, "job_id").expect("cold replica job_id");
         let warm_route = format!(
             r#"{{
                 "tenant_id": 10,
@@ -2045,7 +2076,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "job-000000000000002d", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
+                        {{ "job_id": "{cold_job_id}", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
                     ]
                 }}
             }}"#
