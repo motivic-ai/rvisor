@@ -146,6 +146,8 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
         agent_timeout: Some(BOOT_TIMEOUT),
         cmdline: "init=/sbin/rvisor-vivid-agent".into(),
         cpu_tag: None,
+        blob_dir: None,
+        pager_socket: None,
     };
 
     let handle = thread::spawn(move || run_monitor(&cfg));

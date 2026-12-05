@@ -9,10 +9,13 @@ mod agent;
 mod answers;
 mod mux;
 mod outbound;
+mod snapshot_io;
+mod snapshot_manifest;
 
 use agent::{Agent, PollOutcome};
 use answers::{Answers, Destination};
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 use mux::GuestCommand;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -25,7 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::Kvm;
 use rvisor_protocol::{
-    ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult, WardenStartColdBoot,
+    Attempt, ExitReason, ExitRecord, JobId, LifecycleEvent, PlacementEpoch, RECORD_VERSION,
+    WardenExecResult, WardenStartColdBoot, WorkerId,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlConfig,
@@ -122,6 +126,10 @@ pub struct MonitorConfig {
     pub cmdline: String,
     /// Optional curated CPU generation tag (for example `intel-sapphire-rapids`, `amd-zen4`).
     pub cpu_tag: Option<String>,
+    /// Optional local blob store directory for live snapshots and manifest restores.
+    pub blob_dir: Option<PathBuf>,
+    /// Optional worker pager Unix socket for partial RAM restores.
+    pub pager_socket: Option<PathBuf>,
 }
 
 /// Disk images for a guest overlay root.
@@ -184,6 +192,13 @@ struct StartFailure {
     message: String,
 }
 
+struct StartIdentity {
+    job_id: JobId,
+    worker_id: WorkerId,
+    epoch: PlacementEpoch,
+    attempt: Attempt,
+}
+
 /// Map a [`crate::Error`] encountered while building or starting a machine to a
 /// control-protocol `(code, message)` pair.
 fn classify_vivid_error(err: Error) -> (i32, String) {
@@ -223,7 +238,8 @@ fn classify_vivid_error(err: Error) -> (i32, String) {
         | Error::SnapshotUnsupportedVersion(_)
         | Error::SnapshotTruncated
         | Error::SnapshotMalformed(_)
-        | Error::SnapshotConfigMismatch { .. } => error_codes::SNAPSHOT_FAILED,
+        | Error::SnapshotConfigMismatch { .. }
+        | Error::SnapshotMachineMismatch(_) => error_codes::SNAPSHOT_FAILED,
         _ => error_codes::RUNTIME_INIT_FAILED,
     };
     (code, err.to_string())
@@ -259,7 +275,7 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     )
     .map_err(MonitorError::Control)?;
 
-    let (start_req, machine, agent_socket) = loop {
+    let (start_id, machine, agent_socket, restore_event) = loop {
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
             Ok(None) => {}
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
@@ -268,7 +284,19 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     continue;
                 }
                 match open_and_start_machine(config) {
-                    Ok((machine, agent_socket)) => break (req, machine, agent_socket),
+                    Ok((machine, agent_socket)) => {
+                        break (
+                            StartIdentity {
+                                job_id: req.job_id,
+                                worker_id: req.worker_id,
+                                epoch: req.epoch,
+                                attempt: req.attempt,
+                            },
+                            machine,
+                            agent_socket,
+                            None,
+                        );
+                    }
                     Err(fail) => {
                         let _ = server.notify_start_failed(fail.code, fail.message);
                         wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
@@ -277,11 +305,32 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     }
                 }
             }
-            Ok(Some(ControlCommand::StartFromManifest(_))) => {
-                let _ = server.notify_start_failed(
-                    error_codes::EOPNOTSUPP,
-                    "StartFromManifest is not supported by rvisor-vivid-monitor",
-                );
+            Ok(Some(ControlCommand::StartFromManifest(req))) => {
+                if let Err(fail) = snapshot_io::validate_start_from_manifest(config, &req) {
+                    let _ = server.notify_start_failed(fail.code, fail.message);
+                    continue;
+                }
+                match snapshot_io::open_and_restore_machine(config, &req) {
+                    Ok((machine, agent_socket, restore_event)) => {
+                        break (
+                            StartIdentity {
+                                job_id: req.job_id,
+                                worker_id: req.worker_id,
+                                epoch: req.epoch,
+                                attempt: req.attempt,
+                            },
+                            machine,
+                            agent_socket,
+                            Some(restore_event),
+                        );
+                    }
+                    Err(fail) => {
+                        let _ = server.notify_start_failed(fail.code, fail.message);
+                        wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
+                        server.shutdown();
+                        return Ok(MonitorOutcome { exit_record: None });
+                    }
+                }
             }
             Ok(Some(ControlCommand::Terminate(_))) => {
                 server.shutdown();
@@ -299,7 +348,14 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                 correlation_id,
                 ..
             })) => {
-                refuse_snapshot(&server.handle(), client_id, correlation_id);
+                let _ = server.handle().notify_snapshot_result(
+                    client_id,
+                    correlation_id,
+                    Err((
+                        error_codes::SNAPSHOT_FAILED,
+                        String::from("Snapshot requires a running machine"),
+                    )),
+                );
             }
             Ok(Some(ControlCommand::ConsoleResize { rows, cols })) => {
                 eprintln!(
@@ -371,23 +427,45 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
         }
     };
 
-    thread::scope(|scope| supervise(scope, config, &server, start_req, machine, agent_socket))
+    thread::scope(|scope| {
+        supervise(
+            scope,
+            config,
+            &server,
+            start_id,
+            machine,
+            agent_socket,
+            restore_event,
+        )
+    })
 }
 
 fn supervise<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     config: &MonitorConfig,
     server: &WardenControlServer,
-    start_req: WardenStartColdBoot,
+    start_id: StartIdentity,
     mut machine: HostMachine,
     agent_socket: Option<UnixStream>,
+    restore_event: Option<LifecycleEvent>,
 ) -> Result<MonitorOutcome, MonitorError> {
     let answers = Answers::new(scope, server);
     let (mut startup, mut agent) = (None, None);
     match config.agent_timeout.zip(agent_socket) {
         Some((timeout, socket)) => {
             let deadline = bounded_deadline(Instant::now(), timeout);
-            match Agent::start(scope, socket, machine.console_output(), deadline) {
+            let started = match restore_event {
+                Some(event) => Agent::start_restored(
+                    scope,
+                    socket,
+                    event,
+                    next_operation_id(),
+                    now_unix_ns(),
+                    deadline,
+                ),
+                None => Agent::start(scope, socket, machine.console_output(), deadline),
+            };
+            match started {
                 Ok(started) => (startup, agent) = (Some(deadline), Some(started)),
                 Err(err) => return failed_agent_start(server, &mut machine, &err.to_string()),
             }
@@ -597,13 +675,32 @@ fn supervise<'scope>(
                     GuestCommand::FsWatchClose { watch_id },
                 ),
                 Ok(Some(ControlCommand::Snapshot {
+                    request,
                     client_id,
                     correlation_id,
-                    ..
-                })) => answers.refuse_snapshot(Destination {
-                    client_id,
-                    correlation_id,
-                }),
+                })) => {
+                    let dest = Destination {
+                        client_id,
+                        correlation_id,
+                    };
+                    match snapshot_io::capture_snapshot(
+                        config,
+                        &mut machine,
+                        agent.as_mut(),
+                        &answers,
+                        request,
+                    ) {
+                        Ok(outcome) => {
+                            answers.snapshot(dest, Ok(outcome.committed));
+                            if outcome.should_stop {
+                                answers.flush(ANSWER_FLUSH_WAIT);
+                                stop_now = true;
+                                break;
+                            }
+                        }
+                        Err(err) => answers.snapshot(dest, Err(err)),
+                    }
+                }
                 Ok(Some(ControlCommand::ConsoleResize { rows, cols })) => {
                     // `rvisor-vivid-monitor` does not attach an interactive PTY or negotiate
                     // `VIRTIO_CONSOLE_F_SIZE`, and `ConsoleResize` is a fire-and-forget wire
@@ -691,11 +788,11 @@ fn supervise<'scope>(
     let (reason, exit_code) = map_exit_outcome(&machine_exit, lease_expired);
     let record = ExitRecord {
         record_version: RECORD_VERSION,
-        job_id: start_req.job_id,
+        job_id: start_id.job_id,
         reason,
-        worker_id: start_req.worker_id,
-        epoch: start_req.epoch,
-        attempt: start_req.attempt,
+        worker_id: start_id.worker_id,
+        epoch: start_id.epoch,
+        attempt: start_id.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
         cpu_usec_total: 0,
@@ -829,10 +926,13 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
                 client_id,
                 correlation_id,
                 ..
-            } => answers.refuse_snapshot(Destination {
-                client_id,
-                correlation_id,
-            }),
+            } => answers.snapshot(
+                Destination {
+                    client_id,
+                    correlation_id,
+                },
+                Err((error_codes::SNAPSHOT_FAILED, String::from("machine ended"))),
+            ),
             ControlCommand::Terminate(_)
             | ControlCommand::ConsoleResize { .. }
             | ControlCommand::StartColdBoot(_)
@@ -1127,15 +1227,20 @@ fn refuse_exec(control: &ControlHandle, client_id: u64, correlation_id: u64) {
     );
 }
 
-fn refuse_snapshot(control: &ControlHandle, client_id: u64, correlation_id: u64) {
-    let _ = control.notify_snapshot_result(
-        client_id,
-        correlation_id,
-        Err((
-            error_codes::EOPNOTSUPP,
-            String::from("Snapshot is not supported by rvisor-vivid-monitor"),
-        )),
-    );
+fn next_operation_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let ns = now_unix_ns();
+    let pid = u64::from(std::process::id());
+    (ns ^ (pid << 32) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
+}
+
+fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
 }
 
 fn refuse_guest_command(control: &ControlHandle, client_id: u64, correlation_id: u64) {
