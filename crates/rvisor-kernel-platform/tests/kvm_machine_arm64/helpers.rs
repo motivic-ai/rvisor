@@ -34,6 +34,7 @@ pub(crate) const DEFAULT_VM_CFG: Arm64VmConfig = Arm64VmConfig {
     ipa_bits: IPA_BITS,
     gic_dist_addr: GIC_DIST_GPA,
     gic_redist_addr: GIC_REDIST_GPA,
+    cpu_tag: None,
 };
 
 unsafe extern "C" {

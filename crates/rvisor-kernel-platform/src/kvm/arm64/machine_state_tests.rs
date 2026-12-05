@@ -9,6 +9,7 @@ fn config_encode_decode_roundtrip_and_rejections() {
         ipa_bits: 40,
         gic_dist_addr: 0x0800_0000,
         gic_redist_addr: 0x080a_0000,
+        cpu_tag: Some(Arm64CpuTag::Arm64V82),
     };
     let vcpus = vec![Arm64VcpuConfig; 4];
 
@@ -20,7 +21,23 @@ fn config_encode_decode_roundtrip_and_rejections() {
     assert_eq!(dec_vm.ipa_bits, vm.ipa_bits);
     assert_eq!(dec_vm.gic_dist_addr, vm.gic_dist_addr);
     assert_eq!(dec_vm.gic_redist_addr, vm.gic_redist_addr);
+    assert_eq!(dec_vm.cpu_tag, vm.cpu_tag);
     assert_eq!(dec_vcpus.len(), 4);
+
+    // Unknown cpu_tag byte rejected.
+    let mut bad_tag = buf.clone();
+    bad_tag[29] = 99;
+    assert_eq!(decode_config(&bad_tag), Err(PlatformError::InvalidArgument));
+
+    // None and Neoverse V2 cpu_tag roundtrip cleanly.
+    for tag in [None, Some(Arm64CpuTag::Arm64NeoverseV2)] {
+        let mut t_vm = vm.clone();
+        t_vm.cpu_tag = tag;
+        let mut t_buf = Vec::new();
+        encode_config(&t_vm, &vcpus, &mut t_buf);
+        let (rt, _) = decode_config(&t_buf).expect("tag roundtrip");
+        assert_eq!(rt.cpu_tag, tag);
+    }
 
     // Bad magic.
     let mut bad_magic = buf.clone();
@@ -141,6 +158,7 @@ fn decode_state_rejects_bad_magic_and_truncated_blob() {
             ipa_bits: 40,
             gic_dist_addr: 0x0800_0000,
             gic_redist_addr: 0x080a_0000,
+            cpu_tag: None,
         },
         vec![Arm64VcpuConfig],
     );
@@ -267,6 +285,7 @@ fn decode_state_synthetic_full_blob_roundtrip_and_negative_matrix() {
             ipa_bits: 40,
             gic_dist_addr: 0x0800_0000,
             gic_redist_addr: 0x080a_0000,
+            cpu_tag: None,
         },
         vec![Arm64VcpuConfig; 2],
     );

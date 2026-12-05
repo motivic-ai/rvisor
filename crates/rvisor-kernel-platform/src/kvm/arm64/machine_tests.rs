@@ -15,6 +15,7 @@ const TEST_VM_CFG: Arm64VmConfig = Arm64VmConfig {
     ipa_bits: 40,
     gic_dist_addr: 0x0800_0000,
     gic_redist_addr: 0x080a_0000,
+    cpu_tag: None,
 };
 
 // ITS UAPI and GITS_BASER constants (kept test-only: product code has no ITS).

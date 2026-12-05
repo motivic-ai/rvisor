@@ -193,6 +193,7 @@ impl VividArch for Arm64 {
             ipa_bits: IPA_BITS,
             gic_dist_addr: GIC_DIST_ADDR.raw(),
             gic_redist_addr: GIC_REDIST_ADDR.raw(),
+            cpu_tag: None,
         }
     }
 
