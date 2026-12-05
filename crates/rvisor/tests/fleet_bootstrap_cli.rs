@@ -15,7 +15,7 @@ use std::thread;
 
 use rvisor::json::{JsonValue, parse_json};
 use rvisor::release::{ReleaseManifest, generate_ed25519_keypair, verify_sha256sums};
-use rvisor::worker_join::WorkerConfig;
+use rvisor::worker_join::WorkerTomlConfig;
 use rvisor_common::http1::{HttpLimits, HttpResponse, read_request, write_response};
 
 fn rvisor_bin() -> &'static str {
@@ -259,7 +259,7 @@ fn cli_worker_join_dry_run_and_live_mock_enroll() {
         String::from_utf8_lossy(&live.stdout),
         String::from_utf8_lossy(&live.stderr)
     );
-    let parsed_cfg = WorkerConfig::parse_toml(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let parsed_cfg = WorkerTomlConfig::parse_toml(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(parsed_cfg.region, "eu-west-1");
     assert_eq!(parsed_cfg.control_plane.scheduler_addr, "10.0.0.10:9001");
     assert!(svid_dir.join("worker.key").exists());
@@ -387,15 +387,17 @@ advertise_addr = "203.0.113.1"
     assert!(written.contains("api_url = \"https://api.demo.rvisor.internal\""));
     assert!(written.contains("api_key = \"rvk_demo_key_123\""));
 
-    // Live fleet apply and control-plane onboard-ssh return not_implemented (never fake success).
+    // Live fleet apply and control-plane onboard-ssh execute SSH and fail cleanly when SSH fails.
     let live_apply = Command::new(rvisor_bin())
+        .env("RVISOR_SSH_BIN", "/nonexistent-rvisor-ssh-bin")
         .args(["admin", "fleet", "apply", fleet_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!live_apply.status.success());
-    assert!(String::from_utf8_lossy(&live_apply.stderr).contains("not yet wired"));
+    assert!(String::from_utf8_lossy(&live_apply.stderr).contains("failed to spawn"));
 
     let live_cp = Command::new(rvisor_bin())
+        .env("RVISOR_SSH_BIN", "/nonexistent-rvisor-ssh-bin")
         .args([
             "admin",
             "control-plane",
@@ -407,7 +409,7 @@ advertise_addr = "203.0.113.1"
         .output()
         .unwrap();
     assert!(!live_cp.status.success());
-    assert!(String::from_utf8_lossy(&live_cp.stderr).contains("not yet wired"));
+    assert!(String::from_utf8_lossy(&live_cp.stderr).contains("failed to spawn"));
 
     // onboard-ssh --dry-run must never leak the join token in stdout/JSON.
     let secret_tok = "rvj_super_secret_token_9999";

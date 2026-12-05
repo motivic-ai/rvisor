@@ -1,14 +1,11 @@
-//! Live HTTP/1.1 client for the control-plane SVID enrollment server (`#2969` / `#3100`)
-//! and atomic writer for worker SVID PEMs and `#3100`-compliant `worker.toml`.
+//! Live HTTP/1.1 + HTTPS (`rustls`) client for the control-plane SVID enrollment server
+//! (`#2969` / `#3100`) and atomic writer for worker SVID PEMs and `#3100`-compliant `worker.toml`.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::BufReader;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::time::Duration;
 
-use rvisor_common::http1::{HttpLimits, HttpRequest, read_response, write_request};
+use rvisor_common::http1::HttpRequest;
 use rvisor_common::json::{
     Map, Number, Value, as_object, opt_bool, opt_str, parse_slice, req_object, req_str, req_u64,
     to_string,
@@ -16,13 +13,18 @@ use rvisor_common::json::{
 
 use crate::util::write_file_atomic;
 use crate::worker_join::SuperviseMode;
-use crate::worker_join::config::toml_quote;
+use crate::worker_join::config::{
+    ControlPlaneEndpoints, RelayConfig, SvidPaths, WorkerHardwareConfig, WorkerIdentityConfig,
+    WorkerTomlConfig,
+};
+
+use super::https::{
+    DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, HttpClientOptions, ParsedHttpUrl,
+    send_http_request,
+};
 
 /// Default output directory for enrolled worker artifacts (`worker.toml` and `svid/`).
 pub const DEFAULT_OUTPUT_DIR: &str = "/etc/rvisor";
-
-const ENROLL_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_ENROLL_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Request body for `POST /v1/join-tokens`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -160,7 +162,7 @@ pub struct WorkerArtifactWriteOptions {
     pub hardware_labels: BTreeMap<String, String>,
 }
 
-/// Concrete paths written by [`write_enrolled_worker_artifacts`].
+/// Concrete paths and canonical config written by [`write_enrolled_worker_artifacts`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WrittenWorkerArtifacts {
     pub cert_path: PathBuf,
@@ -169,11 +171,21 @@ pub struct WrittenWorkerArtifacts {
     pub config_path: PathBuf,
 }
 
-/// Mint a short-lived worker join token via `POST /v1/join-tokens`.
+/// Mint a short-lived worker join token via `POST /v1/join-tokens` over HTTP or HTTPS.
 pub fn mint_join_token(
     enroll_url: &str,
     admin_token: &str,
     spec: &MintJoinTokenSpec,
+) -> Result<IssuedJoinTokenInfo, String> {
+    mint_join_token_with_ca(enroll_url, admin_token, spec, None)
+}
+
+/// Mint a short-lived worker join token via `POST /v1/join-tokens` with optional custom CA PEM.
+pub fn mint_join_token_with_ca(
+    enroll_url: &str,
+    admin_token: &str,
+    spec: &MintJoinTokenSpec,
+    ca_cert_pem: Option<&[u8]>,
 ) -> Result<IssuedJoinTokenInfo, String> {
     if admin_token.trim().is_empty() {
         return Err("admin bearer token must not be empty".to_owned());
@@ -181,7 +193,7 @@ pub fn mint_join_token(
     if admin_token.bytes().any(|b| b.is_ascii_control()) {
         return Err("admin bearer token must not contain ASCII control characters".to_owned());
     }
-    let parsed = parse_http_base_url(enroll_url)?;
+    let parsed = ParsedHttpUrl::parse(enroll_url)?;
 
     let mut body_map = Map::new();
     if let Some(ttl_secs) = spec.ttl_secs {
@@ -206,7 +218,8 @@ pub fn mint_join_token(
 
     let target = format!("{}/v1/join-tokens", parsed.base_path);
     let mut req = HttpRequest::new("POST", target);
-    req.headers.push(("Host".to_owned(), parsed.host_header));
+    req.headers
+        .push(("Host".to_owned(), parsed.host_header.clone()));
     req.headers.push((
         "Authorization".to_owned(),
         format!("Bearer {}", admin_token.trim()),
@@ -217,7 +230,13 @@ pub fn mint_join_token(
         .push(("Connection".to_owned(), "close".to_owned()));
     req.body = to_string(&Value::Object(body_map)).into_bytes();
 
-    let resp = send_http_request(&parsed.connect_addr, &req)?;
+    let opts = HttpClientOptions {
+        connect_timeout: DEFAULT_HTTP_TIMEOUT,
+        io_timeout: DEFAULT_HTTP_TIMEOUT,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        ca_cert_pem,
+    };
+    let resp = send_http_request(&parsed, &req, &opts)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!(
             "mint join token failed with HTTP {} {}: {}",
@@ -230,10 +249,19 @@ pub fn mint_join_token(
     parse_issued_join_token(&resp.body)
 }
 
-/// Enroll a worker via `POST /v1/enroll`, returning its X.509-SVID bundle and control-plane endpoints.
+/// Enroll a worker via `POST /v1/enroll` over HTTP or HTTPS, returning its X.509-SVID bundle.
 pub fn enroll_worker(
     enroll_url: &str,
     params: &WorkerEnrollParams,
+) -> Result<EnrolledWorkerBundle, String> {
+    enroll_worker_with_ca(enroll_url, params, None)
+}
+
+/// Enroll a worker via `POST /v1/enroll` with optional custom CA PEM.
+pub fn enroll_worker_with_ca(
+    enroll_url: &str,
+    params: &WorkerEnrollParams,
+    ca_cert_pem: Option<&[u8]>,
 ) -> Result<EnrolledWorkerBundle, String> {
     if params.join_token.is_none() && params.attestation.is_none() {
         return Err("either join_token or attestation is required to enroll".to_owned());
@@ -241,7 +269,7 @@ pub fn enroll_worker(
     if params.join_token.is_some() && params.attestation.is_some() {
         return Err("specify either join_token or attestation, not both".to_owned());
     }
-    let parsed = parse_http_base_url(enroll_url)?;
+    let parsed = ParsedHttpUrl::parse(enroll_url)?;
 
     let mut body_map = Map::new();
     if let Some(ref token) = params.join_token {
@@ -274,14 +302,21 @@ pub fn enroll_worker(
 
     let target = format!("{}/v1/enroll", parsed.base_path);
     let mut req = HttpRequest::new("POST", target);
-    req.headers.push(("Host".to_owned(), parsed.host_header));
+    req.headers
+        .push(("Host".to_owned(), parsed.host_header.clone()));
     req.headers
         .push(("Content-Type".to_owned(), "application/json".to_owned()));
     req.headers
         .push(("Connection".to_owned(), "close".to_owned()));
     req.body = to_string(&Value::Object(body_map)).into_bytes();
 
-    let resp = send_http_request(&parsed.connect_addr, &req)?;
+    let opts = HttpClientOptions {
+        connect_timeout: DEFAULT_HTTP_TIMEOUT,
+        io_timeout: DEFAULT_HTTP_TIMEOUT,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        ca_cert_pem,
+    };
+    let resp = send_http_request(&parsed, &req, &opts)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!(
             "worker enrollment failed with HTTP {} {}: {}",
@@ -294,16 +329,31 @@ pub fn enroll_worker(
     parse_enrolled_worker_bundle(&resp.body)
 }
 
-/// Fetch the current root CA trust bundle PEM via `GET /v1/trust-bundle`.
+/// Fetch the current root CA trust bundle PEM via `GET /v1/trust-bundle` over HTTP or HTTPS.
 pub fn fetch_trust_bundle(enroll_url: &str) -> Result<String, String> {
-    let parsed = parse_http_base_url(enroll_url)?;
+    fetch_trust_bundle_with_ca(enroll_url, None)
+}
+
+/// Fetch the current root CA trust bundle PEM via `GET /v1/trust-bundle` with optional custom CA PEM.
+pub fn fetch_trust_bundle_with_ca(
+    enroll_url: &str,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<String, String> {
+    let parsed = ParsedHttpUrl::parse(enroll_url)?;
     let target = format!("{}/v1/trust-bundle", parsed.base_path);
     let mut req = HttpRequest::new("GET", target);
-    req.headers.push(("Host".to_owned(), parsed.host_header));
+    req.headers
+        .push(("Host".to_owned(), parsed.host_header.clone()));
     req.headers
         .push(("Connection".to_owned(), "close".to_owned()));
 
-    let resp = send_http_request(&parsed.connect_addr, &req)?;
+    let opts = HttpClientOptions {
+        connect_timeout: DEFAULT_HTTP_TIMEOUT,
+        io_timeout: DEFAULT_HTTP_TIMEOUT,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        ca_cert_pem,
+    };
+    let resp = send_http_request(&parsed, &req, &opts)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!(
             "fetch trust bundle failed with HTTP {} {}: {}",
@@ -321,9 +371,66 @@ pub fn fetch_trust_bundle(enroll_url: &str) -> Result<String, String> {
     Ok(pem)
 }
 
+/// Construct the canonical [`WorkerTomlConfig`] for an enrolled worker bundle.
+pub fn build_enrolled_worker_config(
+    bundle: &EnrolledWorkerBundle,
+    paths: &WrittenWorkerArtifacts,
+    opts: &WorkerArtifactWriteOptions,
+) -> WorkerTomlConfig {
+    let trust_domain = extract_trust_domain_from_spiffe(&bundle.spiffe_uri).map(str::to_owned);
+    let renew_url = opts.renew_url.clone().unwrap_or_else(|| {
+        let base = bundle.control_plane.api_internal_url.trim_end_matches('/');
+        if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}/v1/renew")
+        }
+    });
+
+    WorkerTomlConfig {
+        spiffe_uri: (!bundle.spiffe_uri.is_empty()).then(|| bundle.spiffe_uri.clone()),
+        version: bundle.version.clone(),
+        region: opts.region.clone(),
+        az: opts.az.clone().unwrap_or_default(),
+        spot: opts.spot,
+        private_addr: opts.private_addr.clone().unwrap_or_default(),
+        advertise_addr: opts.advertise_addr.clone().unwrap_or_default(),
+        control_plane: ControlPlaneEndpoints {
+            api_internal_url: bundle.control_plane.api_internal_url.clone(),
+            scheduler_addr: bundle.control_plane.scheduler_addr.clone(),
+            edge_addr: bundle.control_plane.edge_addr.clone().unwrap_or_default(),
+            data_addr: bundle.control_plane.data_addr.clone().unwrap_or_default(),
+            registry_addr: bundle
+                .control_plane
+                .registry_addr
+                .clone()
+                .unwrap_or_default(),
+            volume_addr: bundle.control_plane.volume_addr.clone().unwrap_or_default(),
+        },
+        svid: SvidPaths {
+            cert_path: paths.cert_path.display().to_string(),
+            key_path: paths.key_path.display().to_string(),
+            trust_bundle_path: paths.trust_bundle_path.display().to_string(),
+            renew_url,
+            trust_domain: trust_domain.clone(),
+        },
+        relays: RelayConfig::default(),
+        supervise: opts.supervise,
+        hardware: WorkerHardwareConfig {
+            kvm: opts.hardware_kvm,
+            gpu_count: opts.hardware_gpu_count,
+            labels: opts.hardware_labels.clone(),
+        },
+        worker: WorkerIdentityConfig {
+            identity: Some(bundle.worker_id.clone()),
+            trust_domain,
+        },
+    }
+}
+
 /// Atomically write `<output_dir>/svid/{cert.pem,key.pem,trust-bundle.pem}` (with `0600`
-/// permissions on `key.pem` on Unix) and `<output_dir>/worker.toml` formatted to match
-/// `rvisor-worker`'s `#3100` TOML config loader verbatim.
+/// permissions on `key.pem` on Unix) and `<output_dir>/worker.toml` formatted via
+/// [`WorkerTomlConfig::render_toml`] to match `rvisor-worker`'s `#3100` TOML config loader verbatim.
 pub fn write_enrolled_worker_artifacts(
     bundle: &EnrolledWorkerBundle,
     opts: &WorkerArtifactWriteOptions,
@@ -361,127 +468,11 @@ pub fn write_enrolled_worker_artifacts(
     }
     write_file_atomic(&paths.trust_bundle_path, &bundle.trust_bundle_pem)?;
 
-    let toml_text = render_enrolled_worker_toml(bundle, &paths, opts);
-    write_file_atomic(&paths.config_path, &toml_text)?;
+    let config = build_enrolled_worker_config(bundle, &paths, opts);
+    config.validate()?;
+    write_file_atomic(&paths.config_path, &config.render_toml())?;
 
     Ok(paths)
-}
-
-/// Render a `#3100`-compliant `worker.toml` matching `rvisor_worker::parse_worker_toml` verbatim.
-pub fn render_enrolled_worker_toml(
-    bundle: &EnrolledWorkerBundle,
-    paths: &WrittenWorkerArtifacts,
-    opts: &WorkerArtifactWriteOptions,
-) -> String {
-    let mut out = String::new();
-    out.push_str("# Generated by `rvisor worker join`\n");
-    if !bundle.spiffe_uri.is_empty() {
-        let sanitized: String = bundle
-            .spiffe_uri
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        if !sanitized.is_empty() {
-            out.push_str(&format!("# spiffe_uri = {sanitized}\n"));
-        }
-    }
-    out.push_str(&format!("version = {}\n", toml_quote(&bundle.version)));
-    out.push_str(&format!("region = {}\n", toml_quote(&opts.region)));
-    out.push_str(&format!(
-        "az = {}\n",
-        toml_quote(opts.az.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!("spot = {}\n", opts.spot));
-    out.push_str(&format!(
-        "private_addr = {}\n",
-        toml_quote(opts.private_addr.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!(
-        "advertise_addr = {}\n",
-        toml_quote(opts.advertise_addr.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!(
-        "supervise = {}\n\n",
-        toml_quote(opts.supervise.as_str())
-    ));
-
-    out.push_str("[control_plane]\n");
-    out.push_str(&format!(
-        "api_internal_url = {}\n",
-        toml_quote(&bundle.control_plane.api_internal_url)
-    ));
-    out.push_str(&format!(
-        "scheduler_addr = {}\n",
-        toml_quote(&bundle.control_plane.scheduler_addr)
-    ));
-    out.push_str(&format!(
-        "edge_addr = {}\n",
-        toml_quote(bundle.control_plane.edge_addr.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!(
-        "data_addr = {}\n",
-        toml_quote(bundle.control_plane.data_addr.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!(
-        "registry_addr = {}\n",
-        toml_quote(bundle.control_plane.registry_addr.as_deref().unwrap_or(""))
-    ));
-    out.push_str(&format!(
-        "volume_addr = {}\n\n",
-        toml_quote(bundle.control_plane.volume_addr.as_deref().unwrap_or(""))
-    ));
-
-    let trust_domain = extract_trust_domain_from_spiffe(&bundle.spiffe_uri);
-    let renew_url = opts.renew_url.clone().unwrap_or_else(|| {
-        let base = bundle.control_plane.api_internal_url.trim_end_matches('/');
-        if base.is_empty() {
-            String::new()
-        } else {
-            format!("{base}/v1/renew")
-        }
-    });
-
-    out.push_str("[svid]\n");
-    out.push_str(&format!(
-        "cert_path = {}\n",
-        toml_quote(&paths.cert_path.display().to_string())
-    ));
-    out.push_str(&format!(
-        "key_path = {}\n",
-        toml_quote(&paths.key_path.display().to_string())
-    ));
-    out.push_str(&format!(
-        "trust_bundle_path = {}\n",
-        toml_quote(&paths.trust_bundle_path.display().to_string())
-    ));
-    out.push_str(&format!("renew_url = {}\n", toml_quote(&renew_url)));
-    if let Some(td) = trust_domain {
-        out.push_str(&format!("trust_domain = {}\n", toml_quote(td)));
-    }
-    out.push('\n');
-
-    out.push_str("[relays]\n");
-    out.push_str("enable_data_relay = true\n");
-    out.push_str("enable_pager = true\n\n");
-
-    out.push_str("[hardware]\n");
-    out.push_str(&format!("kvm = {}\n", opts.hardware_kvm));
-    out.push_str(&format!("gpu_count = {}\n", opts.hardware_gpu_count));
-
-    if !opts.hardware_labels.is_empty() {
-        out.push_str("\n[hardware.labels]\n");
-        for (k, v) in &opts.hardware_labels {
-            out.push_str(&format!("{} = {}\n", format_toml_key(k), toml_quote(v)));
-        }
-    }
-
-    out.push_str("\n[worker]\n");
-    out.push_str(&format!("identity = {}\n", toml_quote(&bundle.worker_id)));
-    if let Some(td) = trust_domain {
-        out.push_str(&format!("trust_domain = {}\n", toml_quote(td)));
-    }
-
-    out
 }
 
 /// Extract the SPIFFE trust domain from `spiffe://<trust_domain>/...`.
@@ -491,153 +482,8 @@ pub fn extract_trust_domain_from_spiffe(spiffe_uri: &str) -> Option<&str> {
     if td.is_empty() { None } else { Some(td) }
 }
 
-struct ParsedHttpBaseUrl {
-    host_header: String,
-    connect_addr: String,
-    base_path: String,
-}
-
-fn parse_http_base_url(raw: &str) -> Result<ParsedHttpBaseUrl, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("enrollment URL must not be empty".to_owned());
-    }
-    if trimmed
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err("enrollment URL must not contain control characters or whitespace".to_owned());
-    }
-    if trimmed.contains('?') || trimmed.contains('#') {
-        return Err("enrollment URL must not contain query strings or fragments".to_owned());
-    }
-    let trimmed = trimmed.trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("enrollment URL must use `http://` scheme (got `{trimmed}`)"))?;
-    if rest.is_empty() {
-        return Err("enrollment URL must include a host".to_owned());
-    }
-    let (host_port, base_path) = match rest.split_once('/') {
-        Some((h, p)) => {
-            let p_trimmed = p.trim_end_matches('/');
-            let bp = if p_trimmed.is_empty() {
-                String::new()
-            } else {
-                format!("/{p_trimmed}")
-            };
-            (h, bp)
-        }
-        None => (rest, String::new()),
-    };
-    if host_port.is_empty() {
-        return Err(format!("enrollment URL `{trimmed}` has empty host"));
-    }
-    if host_port.contains('@') {
-        return Err("enrollment URL must not contain userinfo (`@`)".to_owned());
-    }
-    let connect_addr = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
-            return Err(format!(
-                "enrollment URL `{trimmed}` has unclosed IPv6 bracket"
-            ));
-        };
-        if ipv6_host.is_empty() || ipv6_host.contains('[') || ipv6_host.contains(']') {
-            return Err(format!("enrollment URL `{trimmed}` has invalid IPv6 host"));
-        }
-        if tail.is_empty() {
-            format!("[{ipv6_host}]:80")
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| format!("enrollment URL `{trimmed}` has invalid port `{port_str}`"))?;
-            if port == 0 {
-                return Err(format!("enrollment URL `{trimmed}` has invalid port `0`"));
-            }
-            format!("[{ipv6_host}]:{port}")
-        } else {
-            return Err(format!(
-                "enrollment URL `{trimmed}` has malformed authority `{host_port}`"
-            ));
-        }
-    } else {
-        if host_port.contains('[') || host_port.contains(']') {
-            return Err(format!(
-                "enrollment URL `{trimmed}` has misplaced brackets in host"
-            ));
-        }
-        match host_port.rsplit_once(':') {
-            Some((host, port_str)) => {
-                if host.is_empty() || host.contains(':') {
-                    return Err(format!(
-                        "enrollment URL `{trimmed}` has malformed host `{host_port}`"
-                    ));
-                }
-                let port: u16 = port_str.parse().map_err(|_| {
-                    format!("enrollment URL `{trimmed}` has invalid port `{port_str}`")
-                })?;
-                if port == 0 {
-                    return Err(format!("enrollment URL `{trimmed}` has invalid port `0`"));
-                }
-                format!("{host}:{port}")
-            }
-            None => format!("{host_port}:80"),
-        }
-    };
-    Ok(ParsedHttpBaseUrl {
-        host_header: host_port.to_owned(),
-        connect_addr,
-        base_path,
-    })
-}
-
-fn send_http_request(
-    connect_addr: &str,
-    req: &HttpRequest,
-) -> Result<rvisor_common::http1::HttpResponse, String> {
-    let addrs: Vec<_> = connect_addr
-        .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve enrollment server `{connect_addr}`: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!(
-            "enrollment server `{connect_addr}` resolved to no addresses"
-        ));
-    }
-    let mut last_err = None;
-    let mut connected = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, ENROLL_IO_TIMEOUT) {
-            Ok(stream) => {
-                connected = Some(stream);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let mut stream = connected.ok_or_else(|| {
-        let detail = last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "no reachable address".to_owned());
-        format!("failed to connect to enrollment server `{connect_addr}`: {detail}")
-    })?;
-    let _ = stream.set_read_timeout(Some(ENROLL_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ENROLL_IO_TIMEOUT));
-
-    write_request(&mut stream, req)
-        .map_err(|e| format!("failed to write enrollment HTTP request: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let limits = HttpLimits {
-        max_body_bytes: MAX_ENROLL_RESPONSE_BYTES,
-        ..HttpLimits::default()
-    };
-    read_response(&mut reader, &limits)
-        .map_err(|e| format!("failed to read enrollment HTTP response: {e}"))
-}
-
 fn extract_error_message(body: &[u8]) -> String {
-    if let Ok(val) = parse_slice(body, MAX_ENROLL_RESPONSE_BYTES)
+    if let Ok(val) = parse_slice(body, DEFAULT_MAX_RESPONSE_BYTES)
         && let Ok(obj) = as_object(&val)
         && let Ok(Some(msg)) = opt_str(obj, "error")
     {
@@ -647,7 +493,7 @@ fn extract_error_message(body: &[u8]) -> String {
 }
 
 fn parse_issued_join_token(body: &[u8]) -> Result<IssuedJoinTokenInfo, String> {
-    let val = parse_slice(body, MAX_ENROLL_RESPONSE_BYTES)
+    let val = parse_slice(body, DEFAULT_MAX_RESPONSE_BYTES)
         .map_err(|e| format!("invalid join-token JSON response: {e}"))?;
     let obj = as_object(&val).map_err(|e| format!("invalid join-token JSON response: {e}"))?;
 
@@ -681,7 +527,7 @@ fn parse_issued_join_token(body: &[u8]) -> Result<IssuedJoinTokenInfo, String> {
 }
 
 fn parse_enrolled_worker_bundle(body: &[u8]) -> Result<EnrolledWorkerBundle, String> {
-    let val = parse_slice(body, MAX_ENROLL_RESPONSE_BYTES)
+    let val = parse_slice(body, DEFAULT_MAX_RESPONSE_BYTES)
         .map_err(|e| format!("invalid enroll JSON response: {e}"))?;
     let obj = as_object(&val).map_err(|e| format!("invalid enroll JSON response: {e}"))?;
 
@@ -737,18 +583,6 @@ fn parse_enrolled_worker_bundle(body: &[u8]) -> Result<EnrolledWorkerBundle, Str
         expires_at_unix_secs,
         control_plane,
     })
-}
-
-fn format_toml_key(key: &str) -> String {
-    if !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        key.to_owned()
-    } else {
-        toml_quote(key)
-    }
 }
 
 #[cfg(test)]

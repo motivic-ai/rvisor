@@ -1,10 +1,17 @@
 //! Safe SSH/SCP invocation, strict target validation, POSIX quoting, and remote host probing.
 
+use std::fmt;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::release::normalize_arch;
 use crate::worker_join::SuperviseMode;
+
+/// Environment variable overriding the `ssh` binary path (used in hermetic tests).
+pub const ENV_SSH_BIN: &str = "RVISOR_SSH_BIN";
+/// Default SSH TCP connect timeout in seconds.
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
 
 /// Remote shell snippet executed by `rvisor admin fleet probe` to inspect hardware & init system.
 pub const PROBE_REMOTE_CMD: &str = "printf 'arch=%s\\ncpus=%s\\nram_mib=%s\\nhas_kvm=%s\\ngpu_count=%s\\nhas_systemd=%s\\nprivate_ip=%s\\n' \
@@ -288,6 +295,184 @@ pub fn build_worker_join_enroll_cmd(
     parts.join(" ")
 }
 
+/// Build the remote control-plane bootstrap command executed over SSH by
+/// `rvisor admin control-plane onboard-ssh` and `rvisor admin fleet apply`.
+pub fn build_control_plane_bootstrap_cmd(
+    region: &str,
+    version: &str,
+    cp_peers: &[String],
+    seed_from_cp: bool,
+) -> String {
+    let mut parts = vec![
+        "rvisor".to_owned(),
+        "admin".to_owned(),
+        "control-plane".to_owned(),
+        "bootstrap".to_owned(),
+        "--region".to_owned(),
+        shell_quote(region),
+        "--version".to_owned(),
+        shell_quote(version),
+    ];
+    for peer in cp_peers {
+        parts.push("--peer".to_owned());
+        parts.push(shell_quote(peer));
+    }
+    if seed_from_cp {
+        parts.push("--seed-from-cp".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Build the remote edge convergence command executed over SSH by `fleet apply` / `onboard-ssh`.
+pub fn build_edge_converge_cmd(region: &str, version: &str) -> String {
+    [
+        "rvisor".to_owned(),
+        "admin".to_owned(),
+        "edge".to_owned(),
+        "converge".to_owned(),
+        "--region".to_owned(),
+        shell_quote(region),
+        "--version".to_owned(),
+        shell_quote(version),
+    ]
+    .join(" ")
+}
+
+/// Build the remote rolling-upgrade command executed over SSH for a worker node.
+pub fn build_worker_upgrade_cmd(region: &str, version: &str) -> String {
+    [
+        "rvisor".to_owned(),
+        "worker".to_owned(),
+        "upgrade".to_owned(),
+        "--region".to_owned(),
+        shell_quote(region),
+        "--version".to_owned(),
+        shell_quote(version),
+    ]
+    .join(" ")
+}
+
+/// Request parameters for [`execute_ssh`]. Redacts `stdin_secret` in [`fmt::Debug`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct SshExecRequest {
+    pub target: SshTarget,
+    pub remote_cmd: String,
+    /// Optional secret material piped to child stdin (never placed in argv or error messages).
+    pub stdin_secret: Option<String>,
+    pub connect_timeout_secs: u64,
+}
+
+impl fmt::Debug for SshExecRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshExecRequest")
+            .field("target", &self.target)
+            .field("remote_cmd", &self.remote_cmd)
+            .field(
+                "stdin_secret",
+                &self.stdin_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .finish()
+    }
+}
+
+/// Captured stdout and stderr from a successful [`execute_ssh`] invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SshExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Resolve the SSH binary path from `RVISOR_SSH_BIN` or fall back to `"ssh"`.
+fn ssh_bin() -> String {
+    std::env::var(ENV_SSH_BIN)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "ssh".to_owned())
+}
+
+/// Execute a remote command over SSH, piping `stdin_secret` (when present) to child stdin
+/// without ever exposing secrets in argv or error messages.
+pub fn execute_ssh(req: &SshExecRequest) -> Result<SshExecOutput, String> {
+    let timeout = req.connect_timeout_secs.max(1);
+    let mut args = vec![
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+        "-o".to_owned(),
+        format!("ConnectTimeout={timeout}"),
+    ];
+    if let Some(port) = req.target.port {
+        args.push("-p".to_owned());
+        args.push(port.to_string());
+    }
+    args.push("--".to_owned());
+    args.push(req.target.destination());
+    args.push(req.remote_cmd.clone());
+
+    let bin = ssh_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if req.stdin_secret.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn `{bin}` for `{}`: {e}",
+            req.target.destination()
+        )
+    })?;
+
+    if let Some(secret) = req.stdin_secret.as_deref()
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(secret.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write secret stdin to `{bin}` for `{}`: {e}",
+                req.target.destination()
+            )
+        })?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| {
+        format!(
+            "failed to wait on `{bin}` for `{}`: {e}",
+            req.target.destination()
+        )
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let raw_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let safe_stderr = redact_secret(&raw_stderr, req.stdin_secret.as_deref());
+        return Err(format!(
+            "ssh `{}` failed ({}): {}",
+            req.target.destination(),
+            output.status,
+            safe_stderr.trim()
+        ));
+    }
+
+    Ok(SshExecOutput {
+        stdout,
+        stderr: raw_stderr,
+    })
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    let Some(s) = secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text.to_owned();
+    };
+    text.replace(s, "<redacted>")
+}
+
 /// Native `ssh`/`scp` runner using multiplexed control sockets inside a private temporary directory.
 pub struct SshRunner {
     control_dir: tempfile::TempDir,
@@ -364,10 +549,13 @@ impl SshRunner {
     /// Execute `remote_cmd` on `target` via native `ssh`, returning stdout on exit 0.
     pub fn exec(&self, target: &SshTarget, remote_cmd: &str) -> Result<String, String> {
         let args = self.ssh_args(target, remote_cmd);
-        let output = Command::new("ssh")
-            .args(&args)
-            .output()
-            .map_err(|e| format!("failed to spawn `ssh` for `{}`: {e}", target.destination()))?;
+        let bin = ssh_bin();
+        let output = Command::new(&bin).args(&args).output().map_err(|e| {
+            format!(
+                "failed to spawn `{bin}` for `{}`: {e}",
+                target.destination()
+            )
+        })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -389,28 +577,31 @@ impl SshRunner {
         remote_cmd: &str,
         stdin_bytes: &[u8],
     ) -> Result<String, String> {
-        use std::io::Write;
-        use std::process::Stdio;
-
         let args = self.ssh_args(target, remote_cmd);
-        let mut child = Command::new("ssh")
+        let bin = ssh_bin();
+        let mut child = Command::new(&bin)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to spawn `ssh` for `{}`: {e}", target.destination()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to spawn `{bin}` for `{}`: {e}",
+                    target.destination()
+                )
+            })?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(stdin_bytes).map_err(|e| {
                 format!(
-                    "failed to write stdin to `ssh` for `{}`: {e}",
+                    "failed to write stdin to `{bin}` for `{}`: {e}",
                     target.destination()
                 )
             })?;
         }
         let output = child.wait_with_output().map_err(|e| {
             format!(
-                "failed to wait on `ssh` for `{}`: {e}",
+                "failed to wait on `{bin}` for `{}`: {e}",
                 target.destination()
             )
         })?;

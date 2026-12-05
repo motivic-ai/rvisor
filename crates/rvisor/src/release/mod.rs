@@ -15,8 +15,8 @@ pub use manifest::{
     validate_arch, validate_path_segment, verify_sha256_file, verify_sha256sums,
 };
 pub use s3::{
-    S3Credentials, S3Location, SigV4Timestamp, SignedPutRequest, presign_get_url, sign_put_headers,
-    upload_release_http,
+    S3Credentials, S3Location, S3UploadOptions, SigV4Timestamp, SignedPutRequest, presign_get_url,
+    sign_put_headers, upload_release_http, upload_signed_put,
 };
 
 use crate::util::write_file_atomic;

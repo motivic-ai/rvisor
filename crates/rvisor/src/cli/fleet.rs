@@ -9,20 +9,24 @@ use rvisor_common::base64;
 use rvisor_common::clock::{Clock, SystemClock};
 
 use crate::fleet::{
-    DEFAULT_OUTPUT_DIR, FleetConfig, FleetStep, MintJoinTokenSpec, ObservedFleet, SshRunner,
-    SshTarget, WorkerArtifactWriteOptions, WorkerEnrollParams, build_worker_join_cmd,
-    build_worker_join_enroll_cmd, compute_fleet_diff, draft_fleet_config, enroll_worker,
-    mint_join_token, write_enrolled_worker_artifacts, write_local_cli_config,
+    DEFAULT_OUTPUT_DIR, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, FleetConfig, FleetStep,
+    MintJoinTokenSpec, ObservedFleet, SshExecRequest, SshRunner, SshTarget,
+    WorkerArtifactWriteOptions, WorkerEnrollParams, build_control_plane_bootstrap_cmd,
+    build_edge_converge_cmd, build_enrolled_worker_config, build_worker_join_cmd,
+    build_worker_join_enroll_cmd, build_worker_upgrade_cmd, compute_fleet_diff, draft_fleet_config,
+    enroll_worker_with_ca, execute_ssh, load_ca_cert_pem, mint_join_token_with_ca,
+    parse_max_unavailable, write_enrolled_worker_artifacts, write_local_cli_config,
 };
 use crate::json::{JsonObject, JsonValue};
 use crate::release::{
-    ReleaseSource, S3Credentials, S3Location, SigV4Timestamp, generate_ed25519_keypair,
-    normalize_arch, package_release_dir, upload_release_http,
+    ReleaseSource, S3Credentials, S3Location, S3UploadOptions, SigV4Timestamp,
+    generate_ed25519_keypair, normalize_arch, package_release_dir, upload_signed_put,
 };
 use crate::util::write_file_atomic;
 use crate::worker_join::{
-    DEFAULT_SVID_DIR, DEFAULT_WORKER_CONFIG_PATH, HostHardwareProbe, JoinAuth, SuperviseMode,
-    WorkerJoinOptions, execute_worker_join,
+    DEFAULT_SVID_DIR, DEFAULT_SYSTEMD_DIR, DEFAULT_WORKER_CONFIG_PATH, HostHardwareProbe, JoinAuth,
+    SuperviseMode, WorkerJoinOptions, execute_worker_join, materialize_supervision_artifacts,
+    start_background_supervisor, start_systemd_units,
 };
 
 use super::args::{
@@ -65,6 +69,9 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut advertise_addr: Option<String> = None;
     let mut supervise = SuperviseMode::Auto;
     let mut unit_out_dir: Option<PathBuf> = None;
+    let mut systemd_dir: Option<PathBuf> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
+    let mut start = false;
     let mut dry_run = false;
 
     let mut i = 0;
@@ -101,6 +108,13 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
             "--unit-out-dir" => {
                 unit_out_dir = Some(PathBuf::from(next_value(args, &mut i, "--unit-out-dir")?));
             }
+            "--systemd-dir" => {
+                systemd_dir = Some(PathBuf::from(next_value(args, &mut i, "--systemd-dir")?));
+            }
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(next_value(args, &mut i, "--ca-cert")?));
+            }
+            "--start" => start = true,
             "--dry-run" => dry_run = true,
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
@@ -155,6 +169,8 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         }
     };
 
+    let ca_cert_pem = load_ca_cert_pem(ca_cert_path.as_deref()).map_err(CliExit::err)?;
+
     if let Some(url) = enroll_url {
         let out_dir = output_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_OUTPUT_DIR));
         if dry_run {
@@ -175,10 +191,19 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
                     private_addr,
                     advertise_addr,
                     supervise,
+                    systemd_dir,
+                    unit_out_dir,
+                    ca_cert_pem,
+                    start,
                 },
             );
         }
     }
+
+    if systemd_dir.is_some() && supervise == SuperviseMode::Auto {
+        supervise = SuperviseMode::Systemd;
+    }
+    let effective_unit_dir = systemd_dir.or(unit_out_dir);
 
     let opts = WorkerJoinOptions {
         api_internal_url,
@@ -191,7 +216,9 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         private_addr,
         advertise_addr,
         supervise,
-        unit_out_dir,
+        unit_out_dir: effective_unit_dir,
+        ca_cert_pem,
+        start,
         dry_run,
     };
     let result = execute_worker_join(&opts, None).map_err(CliExit::err)?;
@@ -200,6 +227,7 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         let mut obj = JsonObject::new();
         obj.insert("worker_id".into(), JsonValue::from(result.worker_id));
         obj.insert("dry_run".into(), JsonValue::from(result.dry_run));
+        obj.insert("started".into(), JsonValue::from(result.started));
         obj.insert(
             "supervise".into(),
             JsonValue::from(result.effective_supervise.as_str()),
@@ -216,7 +244,7 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         );
         obj.insert(
             "worker_toml".into(),
-            JsonValue::from(result.config.to_toml()),
+            JsonValue::from(result.config.render_toml()),
         );
         println!("{}", JsonValue::Object(obj).to_json_string());
     } else if result.dry_run {
@@ -226,7 +254,7 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
             result.config.region,
             result.effective_supervise.as_str()
         );
-        println!("{}", result.config.to_toml());
+        println!("{}", result.config.render_toml());
     } else {
         println!(
             "enrolled worker `{}` (region={}, supervise={})",
@@ -236,6 +264,12 @@ fn cmd_worker_join(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         );
         for p in &result.written_paths {
             println!("  wrote {}", p.display());
+        }
+        if result.started {
+            println!(
+                "  started supervision ({})",
+                result.effective_supervise.as_str()
+            );
         }
     }
     Ok(EXIT_OK)
@@ -271,6 +305,7 @@ fn cmd_release_publish(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
     let mut path_style = false;
     let mut signing_key_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -294,6 +329,9 @@ fn cmd_release_publish(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
             }
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(next_value(args, &mut i, "--out-dir")?));
+            }
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(next_value(args, &mut i, "--ca-cert")?));
             }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
@@ -356,8 +394,18 @@ fn cmd_release_publish(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
         };
         let creds = S3Credentials::from_env().map_err(CliExit::err)?;
         let ts = SigV4Timestamp::now();
-        uploaded_keys = upload_release_http(&loc, &key_prefix, &pkg.files, &creds, &ts)
-            .map_err(CliExit::err)?;
+        let ca_cert_pem = load_ca_cert_pem(ca_cert_path.as_deref()).map_err(CliExit::err)?;
+        uploaded_keys = upload_signed_put(
+            &loc,
+            &key_prefix,
+            &pkg.files,
+            &creds,
+            &ts,
+            &S3UploadOptions {
+                ca_cert_pem: ca_cert_pem.as_deref(),
+            },
+        )
+        .map_err(CliExit::err)?;
     }
 
     if global.json {
@@ -491,6 +539,7 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
     let mut enroll_url: Option<String> = None;
     let mut admin_token: Option<String> = None;
     let mut join_token: Option<String> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
     let mut dry_run = false;
 
     let mut i = 0;
@@ -512,6 +561,9 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
             "--enroll-url" => enroll_url = Some(next_value(args, &mut i, "--enroll-url")?),
             "--admin-token" => admin_token = Some(next_value(args, &mut i, "--admin-token")?),
             "--join-token" => join_token = Some(next_value(args, &mut i, "--join-token")?),
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(next_value(args, &mut i, "--ca-cert")?));
+            }
             "--dry-run" => dry_run = true,
             arg if !arg.starts_with('-') => {
                 targets.push(SshTarget::parse(arg).map_err(CliExit::usage)?);
@@ -596,19 +648,39 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
         return Ok(EXIT_OK);
     }
 
-    let runner = SshRunner::new().map_err(CliExit::err)?;
     if let Some(token) = join_token {
         JoinAuth::Token(token.clone())
             .validate()
             .map_err(CliExit::usage)?;
         let stdin_payload = format!("{token}\n");
+        let mut onboarded = Vec::with_capacity(targets.len());
         for t in &targets {
-            runner
-                .exec_with_stdin(t, &join_cmd, stdin_payload.as_bytes())
-                .map_err(CliExit::err)?;
+            execute_ssh(&SshExecRequest {
+                target: t.clone(),
+                remote_cmd: join_cmd.clone(),
+                stdin_secret: Some(stdin_payload.clone()),
+                connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            })
+            .map_err(CliExit::err)?;
+            onboarded.push(t.to_canonical_string());
             if !global.json {
                 println!("onboarded worker {}", t.to_canonical_string());
             }
+        }
+        if global.json {
+            let mut obj = JsonObject::new();
+            obj.insert("dry_run".into(), JsonValue::from(false));
+            obj.insert("region".into(), JsonValue::from(region));
+            obj.insert(
+                "onboarded".into(),
+                JsonValue::Array(
+                    onboarded
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+            println!("{}", JsonValue::Object(obj).to_json_string());
         }
         return Ok(EXIT_OK);
     }
@@ -623,6 +695,7 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
             "live `admin worker onboard-ssh` with `--enroll-url` requires `--admin-token <token>` (or `RVISOR_ADMIN_TOKEN` / `--api-key`)",
         ));
     };
+    let ca_cert_pem = load_ca_cert_pem(ca_cert_path.as_deref()).map_err(CliExit::err)?;
 
     let mint_spec = MintJoinTokenSpec {
         ttl_secs: None,
@@ -632,12 +705,19 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
         spot_only: if spot { Some(true) } else { None },
     };
 
+    let mut onboarded = Vec::with_capacity(targets.len());
     for t in &targets {
-        let minted = mint_join_token(url, admin_tok, &mint_spec).map_err(CliExit::err)?;
-        let stdin_payload = format!("{}\n", minted.token);
-        runner
-            .exec_with_stdin(t, &join_cmd, stdin_payload.as_bytes())
+        let minted = mint_join_token_with_ca(url, admin_tok, &mint_spec, ca_cert_pem.as_deref())
             .map_err(CliExit::err)?;
+        let stdin_payload = format!("{}\n", minted.token);
+        execute_ssh(&SshExecRequest {
+            target: t.clone(),
+            remote_cmd: join_cmd.clone(),
+            stdin_secret: Some(stdin_payload),
+            connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        })
+        .map_err(CliExit::err)?;
+        onboarded.push(t.to_canonical_string());
         if !global.json {
             println!(
                 "onboarded worker {} (token_id={})",
@@ -645,6 +725,21 @@ fn cmd_worker_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i3
                 minted.token_id
             );
         }
+    }
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert("dry_run".into(), JsonValue::from(false));
+        obj.insert("region".into(), JsonValue::from(region));
+        obj.insert(
+            "onboarded".into(),
+            JsonValue::Array(
+                onboarded
+                    .iter()
+                    .map(|s| JsonValue::from(s.as_str()))
+                    .collect(),
+            ),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
     }
     Ok(EXIT_OK)
 }
@@ -745,10 +840,71 @@ fn cmd_cp_onboard_ssh(global: &mut GlobalOpts, args: &[String]) -> Result<i32, C
         return Ok(EXIT_OK);
     }
 
-    Err(CliExit::not_implemented(format!(
-        "live `rvisor admin control-plane onboard-ssh` for {}-node control plane in `{region}` is not yet wired to remote installation (use `--dry-run` to validate topology)",
-        cp_targets.len()
-    )))
+    let cp_peers: Vec<String> = cp_targets
+        .iter()
+        .map(SshTarget::to_canonical_string)
+        .collect();
+    let version = env!("CARGO_PKG_VERSION");
+    let cp_cmd = build_control_plane_bootstrap_cmd(&region, version, &cp_peers, false);
+
+    for t in &cp_targets {
+        execute_ssh(&SshExecRequest {
+            target: t.clone(),
+            remote_cmd: cp_cmd.clone(),
+            stdin_secret: None,
+            connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        })
+        .map_err(CliExit::err)?;
+        if !global.json {
+            println!(
+                "bootstrapped control-plane node {} in `{region}`",
+                t.to_canonical_string()
+            );
+        }
+    }
+
+    let edge_cmd = build_edge_converge_cmd(&region, version);
+    for t in &edge_targets {
+        execute_ssh(&SshExecRequest {
+            target: t.clone(),
+            remote_cmd: edge_cmd.clone(),
+            stdin_secret: None,
+            connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        })
+        .map_err(CliExit::err)?;
+        if !global.json {
+            println!(
+                "converged edge node {} in `{region}`",
+                t.to_canonical_string()
+            );
+        }
+    }
+
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert("dry_run".into(), JsonValue::from(false));
+        obj.insert("region".into(), JsonValue::from(region));
+        obj.insert(
+            "control_plane".into(),
+            JsonValue::Array(
+                cp_targets
+                    .iter()
+                    .map(|t| JsonValue::from(t.to_canonical_string()))
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "edge".into(),
+            JsonValue::Array(
+                edge_targets
+                    .iter()
+                    .map(|t| JsonValue::from(t.to_canonical_string()))
+                    .collect(),
+            ),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    }
+    Ok(EXIT_OK)
 }
 
 /// Dispatch `rvisor admin fleet <probe|diff|apply|status|login>`.
@@ -867,6 +1023,7 @@ fn cmd_fleet_apply(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut path: Option<PathBuf> = None;
     let mut enroll_url: Option<String> = None;
     let mut admin_token: Option<String> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut i = 0;
     while i < args.len() {
@@ -877,6 +1034,9 @@ fn cmd_fleet_apply(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
             }
             "--enroll-url" => enroll_url = Some(next_value(args, &mut i, "--enroll-url")?),
             "--admin-token" => admin_token = Some(next_value(args, &mut i, "--admin-token")?),
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(next_value(args, &mut i, "--ca-cert")?));
+            }
             "--dry-run" => dry_run = true,
             arg if !arg.starts_with('-') && path.is_none() => path = Some(PathBuf::from(arg)),
             _ => {
@@ -892,7 +1052,7 @@ fn cmd_fleet_apply(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
     }
     let Some(path) = path else {
         return Err(CliExit::usage(
-            "usage: rvisor admin fleet apply <fleet.toml> [--enroll-url <url>] [--admin-token <tok>] [--dry-run]",
+            "usage: rvisor admin fleet apply <fleet.toml> [--enroll-url <url>] [--admin-token <tok>] [--ca-cert <path>] [--dry-run]",
         ));
     };
     if enroll_url.is_none() {
@@ -921,46 +1081,194 @@ fn cmd_fleet_apply(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
     }
 
     if plan.is_noop() {
-        println!("fleet `{}` is already converged", cfg.fleet.name);
+        if global.json {
+            let mut obj = JsonObject::new();
+            obj.insert("dry_run".into(), JsonValue::from(false));
+            obj.insert("noop".into(), JsonValue::from(true));
+            obj.insert("executed_hosts".into(), JsonValue::Array(Vec::new()));
+            println!("{}", JsonValue::Object(obj).to_json_string());
+        } else {
+            println!("fleet `{}` is already converged", cfg.fleet.name);
+        }
         return Ok(EXIT_OK);
     }
 
-    if let (Some(url), Some(tok)) = (
+    let ca_cert_pem = load_ca_cert_pem(ca_cert_path.as_deref()).map_err(CliExit::err)?;
+    let executed_hosts = execute_fleet_plan(
+        &cfg,
+        &plan,
         enroll_url.as_deref(),
         admin_token.as_deref().filter(|t| !t.trim().is_empty()),
-    ) {
-        let mut minted_ids = Vec::new();
-        for step in &plan.steps {
-            if let FleetStep::OnboardWorkers {
-                region, workers, ..
-            } = step
-            {
-                let spec = MintJoinTokenSpec {
-                    ttl_secs: None,
-                    max_uses: Some(u32::try_from(workers.len().max(1)).unwrap_or(u32::MAX)),
-                    region: Some(region.clone()),
-                    az: None,
-                    spot_only: None,
-                };
-                let issued = mint_join_token(url, tok, &spec).map_err(CliExit::err)?;
-                minted_ids.push((region.clone(), issued.token_id));
+        global.url.as_deref(),
+        ca_cert_pem.as_deref(),
+    )
+    .map_err(CliExit::err)?;
+
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert("dry_run".into(), JsonValue::from(false));
+        obj.insert("fleet".into(), JsonValue::from(cfg.fleet.name));
+        obj.insert(
+            "steps_executed".into(),
+            JsonValue::from(plan.steps.len() as u64),
+        );
+        obj.insert(
+            "executed_hosts".into(),
+            JsonValue::Array(
+                executed_hosts
+                    .iter()
+                    .map(|h| JsonValue::from(h.as_str()))
+                    .collect(),
+            ),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else {
+        println!(
+            "applied fleet `{}` ({} step(s), {} remote SSH invocation(s))",
+            cfg.fleet.name,
+            plan.steps.len(),
+            executed_hosts.len()
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn execute_fleet_plan(
+    cfg: &FleetConfig,
+    plan: &crate::fleet::FleetPlan,
+    enroll_url: Option<&str>,
+    admin_token: Option<&str>,
+    fallback_api_url: Option<&str>,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Vec<String>, String> {
+    let mut executed_hosts = Vec::new();
+    let default_api_url = if let Some(u) = enroll_url.or(fallback_api_url) {
+        u.to_owned()
+    } else if !cfg.fleet.domain.trim().is_empty() {
+        format!("https://api.{}", cfg.fleet.domain.trim())
+    } else {
+        let host = cfg.locales[0].control_plane[0].effective_advertise_addr()?;
+        format!("https://{host}:8443")
+    };
+
+    for step in &plan.steps {
+        match step {
+            FleetStep::EnsureRootCa
+            | FleetStep::EnsureLocaleIntermediateCa { .. }
+            | FleetStep::WireFederatedTrust { .. } => {}
+            FleetStep::ConvergeControlPlane {
+                region,
+                nodes,
+                version,
+                seed_from_cp,
+            } => {
+                let cmd = build_control_plane_bootstrap_cmd(region, version, nodes, *seed_from_cp);
+                for node in nodes {
+                    let target = SshTarget::parse(node)?;
+                    execute_ssh(&SshExecRequest {
+                        target: target.clone(),
+                        remote_cmd: cmd.clone(),
+                        stdin_secret: None,
+                        connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+                    })?;
+                    executed_hosts.push(target.to_canonical_string());
+                }
             }
-        }
-        if !minted_ids.is_empty() {
-            return Err(CliExit::not_implemented(format!(
-                "live `rvisor admin fleet apply` minted {} region join token(s) for `{}` but full remote SSH orchestration is not yet wired ({} step(s) planned; use `--dry-run` to preview)",
-                minted_ids.len(),
-                cfg.fleet.name,
-                plan.steps.len()
-            )));
+            FleetStep::ConvergeEdge {
+                region,
+                nodes,
+                version,
+            } => {
+                let cmd = build_edge_converge_cmd(region, version);
+                for node in nodes {
+                    let target = SshTarget::parse(node)?;
+                    execute_ssh(&SshExecRequest {
+                        target: target.clone(),
+                        remote_cmd: cmd.clone(),
+                        stdin_secret: None,
+                        connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+                    })?;
+                    executed_hosts.push(target.to_canonical_string());
+                }
+            }
+            FleetStep::OnboardWorkers {
+                region, workers, ..
+            } => {
+                let locale = cfg.locales.iter().find(|l| l.region == *region);
+                let batch_size = parse_max_unavailable(&cfg.fleet.max_unavailable, workers.len())?;
+                for batch in workers.chunks(batch_size.max(1)) {
+                    for worker_ssh in batch {
+                        let target = SshTarget::parse(worker_ssh)?;
+                        let entry =
+                            locale.and_then(|l| l.workers.iter().find(|w| w.ssh == *worker_ssh));
+                        let spot = entry.is_some_and(|w| w.spot);
+                        let supervise = entry.map_or(SuperviseMode::Auto, |w| w.supervise);
+                        let private_addr = entry.and_then(|w| w.private_addr.as_deref());
+                        let advertise_addr = entry.and_then(|w| w.advertise_addr.as_deref());
+
+                        let (remote_cmd, stdin_secret) =
+                            if let (Some(url), Some(tok)) = (enroll_url, admin_token) {
+                                let spec = MintJoinTokenSpec {
+                                    ttl_secs: None,
+                                    max_uses: Some(1),
+                                    region: Some(region.clone()),
+                                    az: None,
+                                    spot_only: spot.then_some(true),
+                                };
+                                let issued = mint_join_token_with_ca(url, tok, &spec, ca_cert_pem)?;
+                                let cmd = build_worker_join_enroll_cmd(
+                                    url,
+                                    region,
+                                    spot,
+                                    supervise,
+                                    private_addr,
+                                    advertise_addr,
+                                );
+                                (cmd, Some(format!("{}\n", issued.token)))
+                            } else {
+                                let cmd = build_worker_join_cmd(
+                                    &default_api_url,
+                                    region,
+                                    spot,
+                                    supervise,
+                                    private_addr,
+                                    advertise_addr,
+                                );
+                                (cmd, None)
+                            };
+
+                        execute_ssh(&SshExecRequest {
+                            target: target.clone(),
+                            remote_cmd,
+                            stdin_secret,
+                            connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+                        })?;
+                        executed_hosts.push(target.to_canonical_string());
+                    }
+                }
+            }
+            FleetStep::RollingUpgradeBatch {
+                region,
+                workers,
+                to_version,
+                ..
+            } => {
+                let cmd = build_worker_upgrade_cmd(region, to_version);
+                for worker_ssh in workers {
+                    let target = SshTarget::parse(worker_ssh)?;
+                    execute_ssh(&SshExecRequest {
+                        target: target.clone(),
+                        remote_cmd: cmd.clone(),
+                        stdin_secret: None,
+                        connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+                    })?;
+                    executed_hosts.push(target.to_canonical_string());
+                }
+            }
         }
     }
 
-    Err(CliExit::not_implemented(format!(
-        "live `rvisor admin fleet apply` for `{}` is not yet wired to remote execution ({} step(s) planned; use `--dry-run` to preview)",
-        cfg.fleet.name,
-        plan.steps.len()
-    )))
+    Ok(executed_hosts)
 }
 
 fn cmd_fleet_status(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
@@ -1182,6 +1490,10 @@ struct LiveWorkerEnrollArgs {
     private_addr: Option<String>,
     advertise_addr: Option<String>,
     supervise: SuperviseMode,
+    systemd_dir: Option<PathBuf>,
+    unit_out_dir: Option<PathBuf>,
+    ca_cert_pem: Option<Vec<u8>>,
+    start: bool,
 }
 
 fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Result<i32, CliExit> {
@@ -1206,9 +1518,15 @@ fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Re
         }
     };
 
-    let bundle = enroll_worker(&args.enroll_url, &params).map_err(CliExit::err)?;
+    let bundle = enroll_worker_with_ca(&args.enroll_url, &params, args.ca_cert_pem.as_deref())
+        .map_err(CliExit::err)?;
     let hw = HostHardwareProbe::detect();
-    let effective_supervise = args.supervise.resolve(hw.has_systemd);
+    let effective_supervise = if args.systemd_dir.is_some() && args.supervise == SuperviseMode::Auto
+    {
+        SuperviseMode::Systemd
+    } else {
+        args.supervise.resolve(hw.has_systemd)
+    };
 
     let mut hardware_labels = BTreeMap::new();
     hardware_labels.insert("arch".to_owned(), hw.arch.clone());
@@ -1221,23 +1539,67 @@ fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Re
         "{}/v1/renew",
         args.enroll_url.trim_end_matches('/')
     ));
-    let written = write_enrolled_worker_artifacts(
-        &bundle,
-        &WorkerArtifactWriteOptions {
-            output_dir: args.output_dir,
-            region: args.region,
-            az: (!args.az.trim().is_empty()).then_some(args.az),
-            spot: args.spot,
-            private_addr: args.private_addr,
-            advertise_addr: args.advertise_addr,
-            supervise: effective_supervise,
-            renew_url,
-            hardware_kvm: hw.has_kvm,
-            hardware_gpu_count: hw.gpu_count,
-            hardware_labels,
-        },
-    )
-    .map_err(CliExit::err)?;
+    let write_opts = WorkerArtifactWriteOptions {
+        output_dir: args.output_dir.clone(),
+        region: args.region,
+        az: (!args.az.trim().is_empty()).then_some(args.az),
+        spot: args.spot,
+        private_addr: args.private_addr,
+        advertise_addr: args.advertise_addr,
+        supervise: effective_supervise,
+        renew_url,
+        hardware_kvm: hw.has_kvm,
+        hardware_gpu_count: hw.gpu_count,
+        hardware_labels,
+    };
+    let written = write_enrolled_worker_artifacts(&bundle, &write_opts).map_err(CliExit::err)?;
+    let worker_cfg = build_enrolled_worker_config(&bundle, &written, &write_opts);
+
+    let mut all_written = vec![
+        written.cert_path.clone(),
+        written.key_path.clone(),
+        written.trust_bundle_path.clone(),
+        written.config_path.clone(),
+    ];
+
+    let supervision_dir = args.systemd_dir.or(args.unit_out_dir).or_else(|| {
+        args.start.then(|| match effective_supervise {
+            SuperviseMode::Systemd => PathBuf::from(DEFAULT_SYSTEMD_DIR),
+            SuperviseMode::Background | SuperviseMode::Auto => args.output_dir.clone(),
+        })
+    });
+
+    let mut bg_script_path: Option<PathBuf> = None;
+    if let Some(dir) = supervision_dir.as_deref() {
+        let sup_paths = materialize_supervision_artifacts(
+            &worker_cfg,
+            &written.config_path,
+            effective_supervise,
+            dir,
+        )
+        .map_err(CliExit::err)?;
+        if matches!(
+            effective_supervise,
+            SuperviseMode::Background | SuperviseMode::Auto
+        ) {
+            bg_script_path = sup_paths.first().cloned();
+        }
+        all_written.extend(sup_paths);
+    }
+
+    let mut started = false;
+    if args.start {
+        match effective_supervise {
+            SuperviseMode::Systemd => start_systemd_units(&worker_cfg).map_err(CliExit::err)?,
+            SuperviseMode::Background | SuperviseMode::Auto => {
+                let script = bg_script_path.ok_or_else(|| {
+                    CliExit::err("background supervisor script was not materialized")
+                })?;
+                start_background_supervisor(&script).map_err(CliExit::err)?;
+            }
+        }
+        started = true;
+    }
 
     if global.json {
         let mut obj = JsonObject::new();
@@ -1252,6 +1614,7 @@ fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Re
             "supervise".into(),
             JsonValue::from(effective_supervise.as_str()),
         );
+        obj.insert("started".into(), JsonValue::from(started));
         obj.insert(
             "config_path".into(),
             JsonValue::from(written.config_path.display().to_string()),
@@ -1270,12 +1633,12 @@ fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Re
         );
         obj.insert(
             "written_paths".into(),
-            JsonValue::Array(vec![
-                JsonValue::from(written.cert_path.display().to_string()),
-                JsonValue::from(written.key_path.display().to_string()),
-                JsonValue::from(written.trust_bundle_path.display().to_string()),
-                JsonValue::from(written.config_path.display().to_string()),
-            ]),
+            JsonValue::Array(
+                all_written
+                    .iter()
+                    .map(|p| JsonValue::from(p.display().to_string()))
+                    .collect(),
+            ),
         );
         println!("{}", JsonValue::Object(obj).to_json_string());
     } else {
@@ -1289,6 +1652,12 @@ fn run_live_worker_enroll(global: &GlobalOpts, args: LiveWorkerEnrollArgs) -> Re
             "  trust_bundle_path: {}",
             written.trust_bundle_path.display()
         );
+        for p in all_written.iter().skip(4) {
+            println!("  supervision: {}", p.display());
+        }
+        if started {
+            println!("  started supervision ({})", effective_supervise.as_str());
+        }
     }
     Ok(EXIT_OK)
 }
@@ -1325,6 +1694,7 @@ fn print_join_token_help() {
 fn cmd_join_token_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut enroll_url: Option<String> = None;
     let mut admin_token: Option<String> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
     let mut spec = MintJoinTokenSpec::default();
 
     let mut i = 0;
@@ -1336,6 +1706,9 @@ fn cmd_join_token_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32
             }
             "--enroll-url" => enroll_url = Some(next_value(args, &mut i, "--enroll-url")?),
             "--admin-token" => admin_token = Some(next_value(args, &mut i, "--admin-token")?),
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(next_value(args, &mut i, "--ca-cert")?));
+            }
             "--ttl-secs" => {
                 let raw = next_value(args, &mut i, "--ttl-secs")?;
                 spec.ttl_secs = Some(parse_u64(&raw, "--ttl-secs")?);
@@ -1376,8 +1749,10 @@ fn cmd_join_token_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32
                 "`admin join-token create` requires `--admin-token <TOKEN>` (or `RVISOR_ADMIN_TOKEN` / `--api-key`)",
             )
         })?;
+    let ca_cert_pem = load_ca_cert_pem(ca_cert_path.as_deref()).map_err(CliExit::err)?;
 
-    let issued = mint_join_token(&url, &tok, &spec).map_err(CliExit::err)?;
+    let issued =
+        mint_join_token_with_ca(&url, &tok, &spec, ca_cert_pem.as_deref()).map_err(CliExit::err)?;
 
     if global.json {
         let mut obj = JsonObject::new();

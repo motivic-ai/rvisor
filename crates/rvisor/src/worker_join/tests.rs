@@ -15,7 +15,8 @@ fn worker_config_toml_roundtrip_and_validation() {
     labels.insert("arch".to_owned(), "x86_64".to_owned());
     labels.insert("gpu_model".to_owned(), "h100".to_owned());
 
-    let cfg = WorkerConfig {
+    let cfg = WorkerTomlConfig {
+        spiffe_uri: None,
         version: "0.2.0".to_owned(),
         region: "us-east-1".to_owned(),
         az: "us-east-1a".to_owned(),
@@ -36,6 +37,7 @@ fn worker_config_toml_roundtrip_and_validation() {
             trust_bundle_path: "/etc/rvisor/svid/trust-bundle.pem".to_owned(),
             renew_url: "https://cp.us-east-1.internal:8443/internal/v1/workers/svid/renew"
                 .to_owned(),
+            trust_domain: Some("rvisor.test".to_owned()),
         },
         relays: RelayConfig {
             enable_data_relay: true,
@@ -47,12 +49,25 @@ fn worker_config_toml_roundtrip_and_validation() {
             gpu_count: 8,
             labels,
         },
+        worker: WorkerIdentityConfig {
+            identity: Some("worker-01".to_owned()),
+            trust_domain: Some("rvisor.test".to_owned()),
+        },
     };
     cfg.validate().unwrap();
 
-    let rendered = cfg.to_toml();
-    let parsed = WorkerConfig::parse_toml(&rendered).unwrap();
+    let rendered = cfg.render_toml();
+    let parsed = WorkerTomlConfig::parse_toml(&rendered).unwrap();
     assert_eq!(parsed, cfg);
+
+    // Verify `rvisor-worker`'s canonical TOML parser accepts the rendered document verbatim.
+    let worker_loaded = rvisor_worker::parse_worker_toml(&rendered).unwrap();
+    assert_eq!(worker_loaded.region.as_deref(), Some("us-east-1"));
+    assert_eq!(worker_loaded.worker.identity.as_deref(), Some("worker-01"));
+    assert_eq!(
+        worker_loaded.svid.trust_domain.as_deref(),
+        Some("rvisor.test")
+    );
 
     // Missing required field fails validation.
     let mut invalid = cfg;
@@ -79,19 +94,39 @@ fn detect_parsers_and_supervise_rendering() {
     let unit = render_worker_systemd_unit(
         Path::new("/etc/rvisor/worker.toml"),
         "/usr/local/bin/rvisor-worker",
-    );
+    )
+    .unwrap();
     assert!(
         unit.contains("ExecStart=/usr/local/bin/rvisor-worker --config /etc/rvisor/worker.toml")
     );
     assert!(unit.contains("Restart=always"));
     assert!(unit.contains("LimitNOFILE=1048576"));
 
+    let cfg = WorkerTomlConfig {
+        version: "0.2.0".to_owned(),
+        region: "us-east-1".to_owned(),
+        control_plane: ControlPlaneEndpoints {
+            api_internal_url: "https://cp.internal:8443".to_owned(),
+            data_addr: "10.0.0.12:7003".to_owned(),
+            volume_addr: "10.0.0.14:7005".to_owned(),
+            ..Default::default()
+        },
+        svid: SvidPaths {
+            cert_path: "/etc/rvisor/svid/cert.pem".to_owned(),
+            key_path: "/etc/rvisor/svid/key.pem".to_owned(),
+            trust_bundle_path: "/etc/rvisor/svid/trust-bundle.pem".to_owned(),
+            renew_url: String::new(),
+            trust_domain: Some("rvisor.test".to_owned()),
+        },
+        relays: RelayConfig::default(),
+        ..Default::default()
+    };
     let bg = render_background_supervisor_script(
         Path::new("/etc/rvisor/worker.toml"),
         Path::new("/var/lib/rvisor/run"),
-        true,
-        true,
-    );
+        &cfg,
+    )
+    .unwrap();
     assert!(bg.contains("supervise_loop rvisor-worker "));
     assert!(bg.contains("supervise_loop rvisor-worker-data "));
     assert!(bg.contains("supervise_loop rvisor-worker-pager "));
@@ -146,6 +181,8 @@ fn worker_join_enrolls_against_mock_http_and_writes_0600_svid() {
         advertise_addr: Some("198.51.100.9".to_owned()),
         supervise: SuperviseMode::Auto,
         unit_out_dir: Some(dir.path().join("units")),
+        ca_cert_pem: None,
+        start: false,
         dry_run: false,
     };
     let fake_probe = HostHardwareProbe {
@@ -165,11 +202,22 @@ fn worker_join_enrolls_against_mock_http_and_writes_0600_svid() {
     assert!(opts.config_path.exists());
     assert!(opts.svid_dir.join("worker.key").exists());
     assert!(dir.path().join("units/rvisor-worker.service").exists());
+    let data_unit =
+        fs::read_to_string(dir.path().join("units/rvisor-worker-data.service")).unwrap();
+    assert!(!data_unit.contains("--config"));
+    assert!(data_unit.contains("--listen unix://"));
+    let pager_unit =
+        fs::read_to_string(dir.path().join("units/rvisor-worker-pager.service")).unwrap();
+    assert!(!pager_unit.contains("--config"));
+    assert!(pager_unit.contains("--socket "));
+    assert!(pager_unit.contains("--cache-dir "));
 
-    let parsed = WorkerConfig::parse_toml(&fs::read_to_string(&opts.config_path).unwrap()).unwrap();
+    let parsed =
+        WorkerTomlConfig::parse_toml(&fs::read_to_string(&opts.config_path).unwrap()).unwrap();
     assert_eq!(parsed.region, "us-west-2");
     assert!(parsed.spot);
     assert_eq!(parsed.control_plane.scheduler_addr, "10.0.0.1:9001");
+    assert!(rvisor_worker::load_worker_toml(&opts.config_path).is_ok());
 
     #[cfg(unix)]
     {

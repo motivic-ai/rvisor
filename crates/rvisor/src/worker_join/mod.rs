@@ -8,29 +8,35 @@ pub mod supervise;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::io::BufReader;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rvisor_common::http1::{HttpLimits, HttpRequest, read_response, write_request};
+use rvisor_common::http1::HttpRequest;
 
+use crate::fleet::https::{
+    DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, HttpClientOptions, ParsedHttpUrl,
+    send_http_request,
+};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::util::write_file_atomic;
 
 pub use config::{
-    ControlPlaneEndpoints, RelayConfig, SvidPaths, WorkerConfig, WorkerHardwareConfig,
+    ControlPlaneEndpoints, DEFAULT_TRUST_DOMAIN, RelayConfig, SvidPaths, WorkerHardwareConfig,
+    WorkerIdentityConfig, WorkerTomlConfig,
 };
 pub use detect::{HostHardwareProbe, parse_nvidia_smi_list, parse_proc_meminfo_mib};
 pub use supervise::{
-    SuperviseMode, render_background_supervisor_script, render_relay_systemd_unit,
-    render_worker_systemd_unit,
+    DEFAULT_DATA_RELAY_SOCKET, DEFAULT_PAGER_CACHE_DIR, DEFAULT_PAGER_SOCKET, ENV_SYSTEMCTL_BIN,
+    SuperviseMode, data_relay_cli_args, materialize_supervision_artifacts, pager_cli_args,
+    render_background_supervisor_script, render_data_relay_systemd_unit, render_pager_systemd_unit,
+    render_worker_systemd_unit, start_background_supervisor, start_systemd_units,
 };
 
 /// Default configuration file path for `rvisor worker join`.
 pub const DEFAULT_WORKER_CONFIG_PATH: &str = "/etc/rvisor/worker.toml";
 /// Default SVID credential directory.
 pub const DEFAULT_SVID_DIR: &str = "/etc/rvisor/svid";
+/// Default systemd unit directory.
+pub const DEFAULT_SYSTEMD_DIR: &str = "/etc/systemd/system";
 
 /// Authentication mechanism for `POST /internal/v1/workers/enroll`.
 #[derive(Clone, Eq, PartialEq)]
@@ -86,6 +92,8 @@ pub struct WorkerJoinOptions {
     pub advertise_addr: Option<String>,
     pub supervise: SuperviseMode,
     pub unit_out_dir: Option<PathBuf>,
+    pub ca_cert_pem: Option<Vec<u8>>,
+    pub start: bool,
     pub dry_run: bool,
 }
 
@@ -93,10 +101,11 @@ pub struct WorkerJoinOptions {
 #[derive(Clone, Debug)]
 pub struct WorkerJoinResult {
     pub worker_id: String,
-    pub config: WorkerConfig,
+    pub config: WorkerTomlConfig,
     pub effective_supervise: SuperviseMode,
     pub rendered_supervision: String,
     pub written_paths: Vec<PathBuf>,
+    pub started: bool,
     pub dry_run: bool,
 }
 
@@ -158,7 +167,8 @@ pub fn execute_worker_join(
         labels.insert("ram_mib".to_owned(), hw.ram_mib.to_string());
     }
 
-    let config = WorkerConfig {
+    let config = WorkerTomlConfig {
+        spiffe_uri: None,
         version: enroll.version,
         region: opts.region.clone(),
         az: opts.az.clone(),
@@ -171,6 +181,7 @@ pub fn execute_worker_join(
             key_path: key_path.display().to_string(),
             trust_bundle_path: bundle_path.display().to_string(),
             renew_url: format!("{base_url}/internal/v1/workers/svid/renew"),
+            trust_domain: None,
         },
         relays: RelayConfig::default(),
         supervise: effective_supervise,
@@ -179,12 +190,16 @@ pub fn execute_worker_join(
             gpu_count: hw.gpu_count,
             labels,
         },
+        worker: WorkerIdentityConfig {
+            identity: Some(enroll.worker_id.clone()),
+            trust_domain: None,
+        },
     };
     config.validate()?;
 
     let rendered_supervision = match effective_supervise {
         SuperviseMode::Systemd => {
-            render_worker_systemd_unit(&opts.config_path, "/usr/local/bin/rvisor-worker")
+            render_worker_systemd_unit(&opts.config_path, "/usr/local/bin/rvisor-worker")?
         }
         SuperviseMode::Background | SuperviseMode::Auto => {
             let state_dir = opts
@@ -192,16 +207,12 @@ pub fn execute_worker_join(
                 .parent()
                 .unwrap_or_else(|| Path::new("/var/lib/rvisor"))
                 .join("run");
-            render_background_supervisor_script(
-                &opts.config_path,
-                &state_dir,
-                config.relays.enable_data_relay,
-                config.relays.enable_pager,
-            )
+            render_background_supervisor_script(&opts.config_path, &state_dir, &config)?
         }
     };
 
     let mut written_paths = Vec::new();
+    let mut started = false;
     if !opts.dry_run {
         write_file_atomic(&cert_path, &enroll.svid_cert_pem)?;
         written_paths.push(cert_path);
@@ -210,46 +221,53 @@ pub fn execute_worker_join(
         write_file_atomic(&bundle_path, &enroll.trust_bundle_pem)?;
         written_paths.push(bundle_path);
 
-        write_file_atomic(&opts.config_path, &config.to_toml())?;
+        write_file_atomic(&opts.config_path, &config.render_toml())?;
         written_paths.push(opts.config_path.clone());
 
+        let mut bg_script_path: Option<PathBuf> = None;
         if let Some(unit_dir) = opts.unit_out_dir.as_deref() {
+            let sup_paths = materialize_supervision_artifacts(
+                &config,
+                &opts.config_path,
+                effective_supervise,
+                unit_dir,
+            )?;
+            if matches!(
+                effective_supervise,
+                SuperviseMode::Background | SuperviseMode::Auto
+            ) {
+                bg_script_path = sup_paths.first().cloned();
+            }
+            written_paths.extend(sup_paths);
+        }
+
+        if opts.start {
             match effective_supervise {
-                SuperviseMode::Systemd => {
-                    let worker_unit = unit_dir.join("rvisor-worker.service");
-                    write_file_atomic(&worker_unit, &rendered_supervision)?;
-                    written_paths.push(worker_unit);
-                    if config.relays.enable_data_relay {
-                        let p = unit_dir.join("rvisor-worker-data.service");
-                        write_file_atomic(
-                            &p,
-                            &render_relay_systemd_unit(
-                                "rvisor-worker-data",
-                                "/usr/local/bin/rvisor-worker-data",
-                                &opts.config_path,
-                            ),
-                        )?;
-                        written_paths.push(p);
-                    }
-                    if config.relays.enable_pager {
-                        let p = unit_dir.join("rvisor-worker-pager.service");
-                        write_file_atomic(
-                            &p,
-                            &render_relay_systemd_unit(
-                                "rvisor-worker-pager",
-                                "/usr/local/bin/rvisor-worker-pager",
-                                &opts.config_path,
-                            ),
-                        )?;
-                        written_paths.push(p);
-                    }
-                }
+                SuperviseMode::Systemd => start_systemd_units(&config)?,
                 SuperviseMode::Background | SuperviseMode::Auto => {
-                    let script_path = unit_dir.join("rvisor-worker-supervise.sh");
-                    write_file_atomic(&script_path, &rendered_supervision)?;
-                    written_paths.push(script_path);
+                    let script = match bg_script_path {
+                        Some(p) => p,
+                        None => {
+                            let fallback_dir = opts
+                                .config_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("/var/lib/rvisor"));
+                            let sup_paths = materialize_supervision_artifacts(
+                                &config,
+                                &opts.config_path,
+                                effective_supervise,
+                                fallback_dir,
+                            )?;
+                            written_paths.extend(sup_paths.clone());
+                            sup_paths.into_iter().next().ok_or_else(|| {
+                                "failed to materialize background supervisor script".to_owned()
+                            })?
+                        }
+                    };
+                    start_background_supervisor(&script)?;
                 }
             }
+            started = true;
         }
     }
 
@@ -259,6 +277,7 @@ pub fn execute_worker_join(
         effective_supervise,
         rendered_supervision,
         written_paths,
+        started,
         dry_run: opts.dry_run,
     })
 }
@@ -268,18 +287,7 @@ fn call_enroll_http(
     opts: &WorkerJoinOptions,
     hw: &HostHardwareProbe,
 ) -> Result<EnrollResponse, String> {
-    let rest = base_url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("enroll HTTP client requires `http://` URL (got `{base_url}`)"))?;
-    let (host_port, base_path) = match rest.split_once('/') {
-        Some((h, p)) => (h, format!("/{}", p.trim_end_matches('/'))),
-        None => (rest, String::new()),
-    };
-    let connect_addr = if host_port.contains(':') {
-        host_port.to_owned()
-    } else {
-        format!("{host_port}:80")
-    };
+    let parsed = ParsedHttpUrl::parse(base_url)?;
 
     let mut payload = JsonObject::new();
     match &opts.auth {
@@ -306,25 +314,23 @@ fn call_enroll_http(
     }
     let body = JsonValue::Object(payload).to_json_string().into_bytes();
 
-    let mut stream = TcpStream::connect(&connect_addr)
-        .map_err(|e| format!("failed to connect to enroll endpoint `{connect_addr}`: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-    let target = format!("{base_path}/internal/v1/workers/enroll");
+    let target = format!("{}/internal/v1/workers/enroll", parsed.base_path);
     let mut req = HttpRequest::new("POST", target);
-    req.headers.push(("Host".to_owned(), host_port.to_owned()));
+    req.headers
+        .push(("Host".to_owned(), parsed.host_header.clone()));
     req.headers
         .push(("Content-Type".to_owned(), "application/json".to_owned()));
     req.headers
         .push(("Connection".to_owned(), "close".to_owned()));
     req.body = body;
-    write_request(&mut stream, &req)
-        .map_err(|e| format!("failed to send worker enroll request: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let resp = read_response(&mut reader, &HttpLimits::default())
-        .map_err(|e| format!("failed to read worker enroll response: {e}"))?;
+    let http_opts = HttpClientOptions {
+        connect_timeout: DEFAULT_HTTP_TIMEOUT,
+        io_timeout: DEFAULT_HTTP_TIMEOUT,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        ca_cert_pem: opts.ca_cert_pem.as_deref(),
+    };
+    let resp = send_http_request(&parsed, &req, &http_opts)?;
     let resp_text = String::from_utf8_lossy(&resp.body);
     if !(200..300).contains(&resp.status) {
         return Err(format!(
