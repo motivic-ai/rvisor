@@ -97,6 +97,12 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         });
     }
 
+    pub fn refuse_unsupported(&self, dest: Destination, message: &'static str) {
+        self.send(dest.client_id, move |control| {
+            super::refuse_unsupported(control, dest.client_id, dest.correlation_id, message)
+        });
+    }
+
     /// Returns once every answer sent so far is written, or after `wait`: a client that does
     /// not read cannot hold what follows for the server's write timeout.
     pub fn flush(&self, wait: Duration) {

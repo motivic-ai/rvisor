@@ -296,11 +296,72 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     "rvisor-vivid-monitor: ignoring ConsoleResize ({rows}x{cols}) while idle"
                 );
             }
-            // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
-            Ok(Some(other)) => {
-                eprintln!(
-                    "rvisor-vivid-monitor: unsupported control command while idle: {other:?}"
+            Ok(Some(ControlCommand::NotifyMaintenance {
+                client_id,
+                correlation_id,
+                ..
+            })) => {
+                refuse_unsupported(
+                    &server.handle(),
+                    client_id,
+                    correlation_id,
+                    "NotifyMaintenance is not supported by rvisor-vivid-monitor",
                 );
+            }
+            Ok(Some(
+                ControlCommand::ExecStart {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecPoll {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecOutput {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecKill {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::ExecSubscribe {
+                    client_id,
+                    correlation_id,
+                    ..
+                },
+            )) => {
+                refuse_unsupported(
+                    &server.handle(),
+                    client_id,
+                    correlation_id,
+                    "managed exec handles are not supported by rvisor-vivid-monitor",
+                );
+            }
+            Ok(Some(
+                ControlCommand::FsRequest {
+                    client_id,
+                    correlation_id,
+                    ..
+                }
+                | ControlCommand::FsWriteChunk {
+                    client_id,
+                    correlation_id,
+                    ..
+                },
+            )) => {
+                refuse_unsupported(
+                    &server.handle(),
+                    client_id,
+                    correlation_id,
+                    "direct filesystem access is not supported by rvisor-vivid-monitor",
+                );
+            }
+            Ok(Some(ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. })) => {
             }
             Err(ControlError::Shutdown) => {
                 server.shutdown();
@@ -398,12 +459,71 @@ fn supervise<'scope>(
                 Ok(Some(ControlCommand::StartFromManifest(_))) => {
                     eprintln!("rvisor-vivid-monitor: unexpected StartFromManifest while running");
                 }
-                // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
-                Ok(Some(other)) => {
-                    eprintln!(
-                        "rvisor-vivid-monitor: unsupported control command while running: {other:?}"
-                    );
-                }
+                Ok(Some(ControlCommand::NotifyMaintenance {
+                    client_id,
+                    correlation_id,
+                    ..
+                })) => answers.refuse_unsupported(
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    "NotifyMaintenance is not supported by rvisor-vivid-monitor",
+                ),
+                Ok(Some(
+                    ControlCommand::ExecStart {
+                        client_id,
+                        correlation_id,
+                        ..
+                    }
+                    | ControlCommand::ExecPoll {
+                        client_id,
+                        correlation_id,
+                        ..
+                    }
+                    | ControlCommand::ExecOutput {
+                        client_id,
+                        correlation_id,
+                        ..
+                    }
+                    | ControlCommand::ExecKill {
+                        client_id,
+                        correlation_id,
+                        ..
+                    }
+                    | ControlCommand::ExecSubscribe {
+                        client_id,
+                        correlation_id,
+                        ..
+                    },
+                )) => answers.refuse_unsupported(
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    "managed exec handles are not supported by rvisor-vivid-monitor",
+                ),
+                Ok(Some(
+                    ControlCommand::FsRequest {
+                        client_id,
+                        correlation_id,
+                        ..
+                    }
+                    | ControlCommand::FsWriteChunk {
+                        client_id,
+                        correlation_id,
+                        ..
+                    },
+                )) => answers.refuse_unsupported(
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    "direct filesystem access is not supported by rvisor-vivid-monitor",
+                ),
+                Ok(Some(
+                    ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. },
+                )) => {}
                 Ok(None) => break,
                 Err(_) => {
                     stop_now = true;
@@ -544,12 +664,65 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
             | ControlCommand::ConsoleResize { .. }
             | ControlCommand::StartColdBoot(_)
             | ControlCommand::StartFromManifest(_) => {}
-            // `ControlCommand` is `#[non_exhaustive]`; log any future variant rather than silently dropping it.
-            other => {
-                eprintln!(
-                    "rvisor-vivid-monitor: unsupported control command during shutdown drain: {other:?}"
-                );
+            ControlCommand::NotifyMaintenance {
+                client_id,
+                correlation_id,
+                ..
+            } => answers.refuse_unsupported(
+                Destination {
+                    client_id,
+                    correlation_id,
+                },
+                "NotifyMaintenance is not supported by rvisor-vivid-monitor",
+            ),
+            ControlCommand::ExecStart {
+                client_id,
+                correlation_id,
+                ..
             }
+            | ControlCommand::ExecPoll {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecOutput {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecKill {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::ExecSubscribe {
+                client_id,
+                correlation_id,
+                ..
+            } => answers.refuse_unsupported(
+                Destination {
+                    client_id,
+                    correlation_id,
+                },
+                "managed exec handles are not supported by rvisor-vivid-monitor",
+            ),
+            ControlCommand::FsRequest {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::FsWriteChunk {
+                client_id,
+                correlation_id,
+                ..
+            } => answers.refuse_unsupported(
+                Destination {
+                    client_id,
+                    correlation_id,
+                },
+                "direct filesystem access is not supported by rvisor-vivid-monitor",
+            ),
+            ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. } => {}
         }
     }
 }
@@ -826,6 +999,15 @@ fn refuse_snapshot(control: &ControlHandle, client_id: u64, correlation_id: u64)
             String::from("Snapshot is not supported by rvisor-vivid-monitor"),
         )),
     );
+}
+
+fn refuse_unsupported(
+    control: &ControlHandle,
+    client_id: u64,
+    correlation_id: u64,
+    message: &'static str,
+) {
+    let _ = control.reply_error(client_id, correlation_id, error_codes::EOPNOTSUPP, message);
 }
 
 fn create_parent_dir(path: &Path, context: &'static str) -> Result<(), MonitorError> {

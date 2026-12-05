@@ -6,6 +6,7 @@
 pub mod cgroup;
 pub mod cli;
 pub mod control;
+mod control_wave3;
 pub mod cpu_snapshot;
 pub mod direct;
 pub mod direct_fs;
