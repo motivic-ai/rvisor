@@ -208,7 +208,49 @@ impl FileLockBackend for UnsupportedFileLockBackend {
     fn release_owner(&self, _target: FileLockTarget, _owner: LockOwner) {}
 }
 
+struct BackendAcquireGuard<'a>(&'a FileLocks);
+
+impl<'a> BackendAcquireGuard<'a> {
+    fn enter(locks: &'a FileLocks) -> Self {
+        locks
+            .backend_acquires_inflight
+            .fetch_add(1, Ordering::SeqCst);
+        locks.backend_acquire_gen.fetch_add(1, Ordering::SeqCst);
+        Self(locks)
+    }
+}
+
+impl Drop for BackendAcquireGuard<'_> {
+    fn drop(&mut self) {
+        self.0.backend_acquire_gen.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .backend_acquires_inflight
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Copy, Clone)]
+struct UnlockSnapshot {
+    gen_before: u64,
+    inflight_before: usize,
+}
+
 impl FileLocks {
+    fn snapshot_unlock(&self) -> UnlockSnapshot {
+        let inflight_before = self.backend_acquires_inflight.load(Ordering::SeqCst);
+        let gen_before = self.backend_acquire_gen.load(Ordering::SeqCst);
+        UnlockSnapshot {
+            gen_before,
+            inflight_before,
+        }
+    }
+
+    fn no_overlapping_acquire(&self, snap: UnlockSnapshot) -> bool {
+        snap.inflight_before == 0
+            && self.backend_acquires_inflight.load(Ordering::SeqCst) == 0
+            && self.backend_acquire_gen.load(Ordering::SeqCst) == snap.gen_before
+    }
+
     /// Create a [`LockWaker`] targeting lock space `space` (typically `fs.id().raw()`).
     pub fn waker_for_space(self: &Arc<Self>, space: u64) -> LockWaker {
         LockWaker::new(self, space)
@@ -245,6 +287,7 @@ impl FileLocks {
         target: FileLockTarget,
         req: RangeRequest,
         backend: &Arc<dyn FileLockBackend>,
+        unlock_snap: Option<UnlockSnapshot>,
     ) {
         self.run(|st, _wake| {
             if req.kind.is_some() {
@@ -261,6 +304,7 @@ impl FileLocks {
                 }
             } else if req.range.start == 0
                 && req.range.end == LOCK_EOF
+                && unlock_snap.is_some_and(|s| self.no_overlapping_acquire(s))
                 && let Some(owners) = st.backend_holders.get_mut(&key)
             {
                 if let Some(flags) = owners.get_mut(&req.owner) {
@@ -290,6 +334,7 @@ impl FileLocks {
         file: Handle<FileDescription>,
         kind: Option<bool>,
         backend: &Arc<dyn FileLockBackend>,
+        unlock_snap: Option<UnlockSnapshot>,
     ) {
         let owner = LockOwner::File(file);
         self.run(|st, _wake| {
@@ -303,7 +348,9 @@ impl FileLocks {
                         target,
                         backend: Arc::clone(backend),
                     });
-            } else if let Some(owners) = st.backend_holders.get_mut(&key) {
+            } else if unlock_snap.is_some_and(|s| self.no_overlapping_acquire(s))
+                && let Some(owners) = st.backend_holders.get_mut(&key)
+            {
                 if let Some(flags) = owners.get_mut(&owner) {
                     flags.flock = false;
                     if flags.is_empty() {
@@ -386,9 +433,11 @@ impl FileLocks {
         backend: &Arc<dyn FileLockBackend>,
         req: RangeRequest,
     ) -> Result<(), Errno> {
+        let _acq = req.kind.is_some().then(|| BackendAcquireGuard::enter(self));
+        let unlock_snap = req.kind.is_none().then(|| self.snapshot_unlock());
         match backend.set_range(target, req, false)? {
             FileLockOutcome::Acquired => {
-                self.record_backend_range_outcome(key, target, req, backend);
+                self.record_backend_range_outcome(key, target, req, backend, unlock_snap);
                 Ok(())
             }
             FileLockOutcome::Contended { .. } => Err(Errno::EAGAIN),
@@ -405,10 +454,12 @@ impl FileLocks {
         owner: &PrivateOwner<Task>,
         thread: &mut RegisteredThread,
     ) -> Result<(), Errno> {
+        let _acq = req.kind.is_some().then(|| BackendAcquireGuard::enter(self));
+        let unlock_snap = req.kind.is_none().then(|| self.snapshot_unlock());
         self.wait_backend(key, false, req.owner, owner, thread, || {
             backend.set_range(target, req, true)
         })?;
-        self.record_backend_range_outcome(key, target, req, backend);
+        self.record_backend_range_outcome(key, target, req, backend, unlock_snap);
         Ok(())
     }
 
@@ -420,9 +471,11 @@ impl FileLocks {
         file: Handle<FileDescription>,
         kind: Option<bool>,
     ) -> Result<(), Errno> {
+        let _acq = kind.is_some().then(|| BackendAcquireGuard::enter(self));
+        let unlock_snap = kind.is_none().then(|| self.snapshot_unlock());
         match backend.set_flock(target, file, kind, false)? {
             FileLockOutcome::Acquired => {
-                self.record_backend_flock_outcome(key, target, file, kind, backend);
+                self.record_backend_flock_outcome(key, target, file, kind, backend, unlock_snap);
                 Ok(())
             }
             FileLockOutcome::Contended { .. } => Err(Errno::EAGAIN),
@@ -440,10 +493,12 @@ impl FileLocks {
         owner: &PrivateOwner<Task>,
         thread: &mut RegisteredThread,
     ) -> Result<(), Errno> {
+        let _acq = kind.is_some().then(|| BackendAcquireGuard::enter(self));
+        let unlock_snap = kind.is_none().then(|| self.snapshot_unlock());
         self.wait_backend(key, true, LockOwner::File(file), owner, thread, || {
             backend.set_flock(target, file, kind, true)
         })?;
-        self.record_backend_flock_outcome(key, target, file, kind, backend);
+        self.record_backend_flock_outcome(key, target, file, kind, backend, unlock_snap);
         Ok(())
     }
 

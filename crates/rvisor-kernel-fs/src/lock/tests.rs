@@ -836,3 +836,107 @@ fn unsupported_file_lock_backend_returns_eopnotsupp() {
     assert!(!vfs.locks().any());
     vfs.close(&thread, &fds, fd).unwrap();
 }
+
+#[test]
+fn backend_overlapping_acquire_prevents_stale_unlock_from_leaking_release() {
+    use std::sync::Barrier;
+
+    struct ReorderingBackend {
+        unlock_entered: Barrier,
+        acquire_recorded: Barrier,
+        releases: AtomicUsize,
+    }
+
+    impl FileLockBackend for ReorderingBackend {
+        fn test_range(
+            &self,
+            _t: FileLockTarget,
+            _r: LockRange,
+            _k: Option<bool>,
+            _o: LockOwner,
+        ) -> Result<Option<RangeLock>, Errno> {
+            Ok(None)
+        }
+        fn set_range(
+            &self,
+            _t: FileLockTarget,
+            req: RangeRequest,
+            _b: bool,
+        ) -> Result<FileLockOutcome, Errno> {
+            if req.kind.is_none() {
+                // Signal thread A to run and finish its acquire BEFORE this unlock
+                // returns to `record_backend_range_outcome`.
+                self.unlock_entered.wait();
+                self.acquire_recorded.wait();
+            }
+            Ok(FileLockOutcome::Acquired)
+        }
+        fn set_flock(
+            &self,
+            _t: FileLockTarget,
+            _f: Handle<FileDescription>,
+            _k: Option<bool>,
+            _b: bool,
+        ) -> Result<FileLockOutcome, Errno> {
+            Ok(FileLockOutcome::Acquired)
+        }
+        fn release_owner(&self, _t: FileLockTarget, _o: LockOwner) {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let backend = Arc::new(ReorderingBackend {
+        unlock_entered: Barrier::new(2),
+        acquire_recorded: Barrier::new(2),
+        releases: AtomicUsize::new(0),
+    });
+    let (q, tasks, vfs, vol_fs, ctx, _ino) =
+        setup_backend_vfs(Arc::clone(&backend) as Arc<dyn FileLockBackend>);
+    let mut thread = q.register();
+    let owner_b = spawn_task(&tasks, &thread);
+    let fds = FdTable::new(16);
+    let fd = vfs
+        .open(&thread, ctx, &fds, b"/vol/data.bin", OpenFlags::RDWR, 0)
+        .unwrap();
+
+    let q_a = Arc::clone(&q);
+    let tasks_a = Arc::clone(&tasks);
+    let vfs_a = Arc::clone(&vfs);
+    let fds_a = Arc::clone(&fds);
+    let backend_a = Arc::clone(&backend);
+    let handle_a = thread::spawn(move || {
+        let mut reg = q_a.register();
+        let owner_a = spawn_task(&tasks_a, &reg);
+        backend_a.unlock_entered.wait();
+        let mut fl = Flock {
+            l_type: F_WRLCK,
+            l_whence: SEEK_SET as i16,
+            l_start: 0,
+            l_len: 16,
+            l_pid: 0,
+        };
+        vfs_a
+            .fcntl_lock(&fds_a, fd, F_SETLK, &mut fl, 7, &owner_a, &mut reg)
+            .unwrap();
+        backend_a.acquire_recorded.wait();
+    });
+
+    // Thread B issues a full unlock `[0, LOCK_EOF)` that finishes recording AFTER
+    // thread A's overlapping acquire completed.
+    let mut unl = Flock {
+        l_type: F_UNLCK,
+        l_whence: SEEK_SET as i16,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    vfs.fcntl_lock(&fds, fd, F_SETLK, &mut unl, 7, &owner_b, &mut thread)
+        .unwrap();
+    handle_a.join().unwrap();
+
+    // Holder tracking MUST remain active so closing `fd` invokes `release_owner`.
+    assert!(vfs.locks().any_in_space(vol_fs.id().raw()));
+    vfs.close(&thread, &fds, fd).unwrap();
+    assert_eq!(backend.releases.load(Ordering::SeqCst), 1);
+    assert!(!vfs.locks().any_in_space(vol_fs.id().raw()));
+}

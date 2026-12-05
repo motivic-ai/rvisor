@@ -347,6 +347,11 @@ impl Vfs {
         child_fs: Arc<Filesystem>,
         flags: MountFlags,
     ) -> Result<Handle<Mount>, Errno> {
+        // Bind lock waker before publishing the mount so concurrent waiters on
+        // the newly visible filesystem can never observe an unbound waker.
+        if let Some(lock_backend) = child_fs.file_lock_backend() {
+            lock_backend.bind_waker(self.locks.waker_for_space(child_fs.id().raw()));
+        }
         loop {
             let target = self.lookup_path(
                 thread,
@@ -366,9 +371,6 @@ impl Vfs {
             match attempt? {
                 MountAttempt::Mounted(m) => {
                     self.memory_tracker.register(&child_fs);
-                    if let Some(lock_backend) = child_fs.file_lock_backend() {
-                        lock_backend.bind_waker(self.locks.waker_for_space(child_fs.id().raw()));
-                    }
                     return Ok(m);
                 }
                 MountAttempt::PendingDir(parent_fs) => {

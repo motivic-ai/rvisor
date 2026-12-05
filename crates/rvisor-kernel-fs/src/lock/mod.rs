@@ -441,6 +441,11 @@ pub struct FileLocks {
     /// Monotonic counter bumped (`SeqCst`) on every backend wakeup to prevent
     /// lost wakeups between a `Contended` RPC return and parking in `waiters`.
     pub(super) backend_wake_gen: AtomicU64,
+    /// Monotonic counter bumped before and after every backend lock-acquire RPC,
+    /// paired with `backend_acquires_inflight`, so a concurrent unlock cannot clear
+    /// holder tracking when an acquire overlapped with it.
+    pub(super) backend_acquire_gen: AtomicU64,
+    pub(super) backend_acquires_inflight: AtomicUsize,
 }
 
 impl FileLocks {
@@ -450,6 +455,8 @@ impl FileLocks {
             state: Mutex::new(State::default()),
             active: AtomicUsize::new(0),
             backend_wake_gen: AtomicU64::new(0),
+            backend_acquire_gen: AtomicU64::new(0),
+            backend_acquires_inflight: AtomicUsize::new(0),
         })
     }
 
