@@ -57,17 +57,17 @@ pub use error::{VolumeClientError, wire_code};
 pub use locks::LocalLockTable;
 pub use mount::{
     DEFAULT_MAX_CONFLICT_REBASE_RETRIES, DEFAULT_RECALL_RETRY_LIMIT, ExtentConflictPolicy,
-    MountConfig, SharedVolumeMount,
+    MountConfig, SharedVolumeMount, VolumeCommitResult,
 };
 pub use proto::{
     BlobSlice, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
     ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef, ExternalPin, FileKind, HeldLease,
     InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockOwner, LockResult,
-    MAX_VOLUME_FRAME_LEN, MIN_VOLUME_PROTO_VERSION, OpenFlags, OpenHandle, ROOT_INODE,
-    RecallNotice, RecallReason, SessionId, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION,
-    VolumeFrameHeader, VolumeFsyncMode, VolumeId, VolumeMessage, VolumeRequest,
-    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
-    negotiate_volume_version,
+    MAX_VOLUME_FRAME_LEN, MAX_WAIT_RECALLS_TIMEOUT_MS, MIN_VOLUME_PROTO_VERSION, OpenFlags,
+    OpenHandle, ROOT_INODE, RecallNotice, RecallReason, SessionId, SnapshotId, VOLUME_FRAME_MAGIC,
+    VOLUME_PROTO_VERSION, VolumeFrameHeader, VolumeFsyncMode, VolumeId, VolumeMessage,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, WireVolumeError,
+    is_supported_volume_version, negotiate_volume_version,
 };
 pub use recall::{
     DEFAULT_RECALL_CHUNK_BYTES, DirRecallOutcome, FileRecallOutcome, RecallOutcome,
@@ -75,8 +75,10 @@ pub use recall::{
 };
 pub use session::{DEFAULT_MAX_RECONNECT_RETRIES, ReconnectOutcome, SessionInfo, VolumeSession};
 pub use snapshot::{
-    SnapshotDirtyExtent, SnapshotDirtyInode, SnapshotFileLease, SnapshotInodeLocks,
-    SnapshotOpenHandle, VOLUME_SNAPSHOT_MAGIC, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
+    LINUX_O_ACCMODE, LINUX_O_APPEND, LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_WRONLY,
+    OpenVolumeInodeDesc, STATELESS_STOP_MAGIC, STATELESS_STOP_VERSION, SnapshotDirtyExtent,
+    SnapshotDirtyInode, SnapshotFileLease, SnapshotInodeLocks, SnapshotOpenHandle,
+    StatelessVolumeStopState, VOLUME_SNAPSHOT_MAGIC, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
 };
 pub use transport::{
     BlobReader, BlobUploader, RelayVolumeTransport, RingVolumePeer, RingVolumeTransport,

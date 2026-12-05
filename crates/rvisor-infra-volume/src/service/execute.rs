@@ -1,7 +1,8 @@
 //! Request dispatch, session handling, lease/lock preflighting, and read-only queries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId};
 
@@ -12,10 +13,11 @@ use super::{VolumeService, VolumeServiceConfig};
 use crate::error::VolumeError;
 use crate::proto::{
     DEFAULT_EXTENT_PAGE_BYTES, DirEntry, FileKind, HeldLease, InodeId, LeaseMode, LockKind,
-    LockResult, MAX_EXTENT_PAGE_BYTES, MAX_GC_ROOTS_PAGE, MAX_LOCK_EXTENT_VERSIONS, RecallReason,
-    SessionId, VolumeGcRoots, VolumeId, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    pack_extent_page,
+    LockResult, MAX_EXTENT_PAGE_BYTES, MAX_GC_ROOTS_PAGE, MAX_LOCK_EXTENT_VERSIONS,
+    MAX_WAIT_RECALLS_TIMEOUT_MS, RecallReason, SessionId, VolumeGcRoots, VolumeId, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse, pack_extent_page,
 };
+use crate::tree::TreeInode;
 
 impl VolumeService {
     pub fn open_session(
@@ -73,6 +75,16 @@ impl VolumeService {
 
     /// Execute a single wire-protocol [`VolumeRequestEnvelope`] against the replicated state machine.
     pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
+        // Long-poll recall wait MUST NOT hold `self.state` across `Condvar::wait_timeout`.
+        if let VolumeRequest::WaitRecalls {
+            volume_id,
+            job_id,
+            timeout_ms,
+        } = env.request
+        {
+            return self.handle_wait_recalls(env.session_id, volume_id, job_id, timeout_ms);
+        }
+
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.check_not_fatal()?;
@@ -113,6 +125,22 @@ impl VolumeService {
                 client_instance,
                 held_leases,
             ),
+            VolumeRequest::OpenSnapshotSession {
+                volume_id,
+                tenant_id,
+                job_id,
+                placement_epoch,
+                client_instance,
+                snapshot_root,
+            } => self.handle_open_snapshot_session(
+                &mut guard,
+                volume_id,
+                tenant_id,
+                job_id,
+                placement_epoch,
+                client_instance,
+                snapshot_root,
+            ),
             VolumeRequest::AnnouncePause {
                 job_id,
                 until_unix_ms,
@@ -150,6 +178,24 @@ impl VolumeService {
                 Ok(VolumeResponse::Unit)
             }
             VolumeRequest::SnapshotVolume { volume_id, quiesce } => {
+                if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                    if sess_vol != volume_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {} belongs to volume {sess_vol}, not {volume_id}",
+                            env.session_id
+                        )));
+                    }
+                    if guard
+                        .active_sessions
+                        .get(&(sess_vol, sess_job))
+                        .is_some_and(|s| s.snapshot_root.is_some())
+                    {
+                        return Err(VolumeError::PermissionDenied(
+                            "read-only snapshot session".into(),
+                        ));
+                    }
+                }
                 self.handle_snapshot_volume(&mut guard, volume_id, quiesce)
             }
             VolumeRequest::QueryGcRoots { volume_id } => {
@@ -219,6 +265,9 @@ impl VolumeService {
                 }
                 let notices = guard.pending_recalls(volume_id, job_id);
                 Ok(VolumeResponse::Recalls { notices })
+            }
+            VolumeRequest::WaitRecalls { .. } => {
+                unreachable!("WaitRecalls handled before acquiring self.state")
             }
             VolumeRequest::ImportBucketPrefix {
                 volume_id,
@@ -303,6 +352,116 @@ impl VolumeService {
         Ok(resp)
     }
 
+    fn handle_wait_recalls(
+        &self,
+        session_id: SessionId,
+        volume_id: VolumeId,
+        job_id: JobId,
+        timeout_ms: u32,
+    ) -> Result<VolumeResponse, VolumeError> {
+        self.ensure_leader_synced()?;
+        let capped_ms = u64::from(timeout_ms.min(MAX_WAIT_RECALLS_TIMEOUT_MS));
+        let deadline = Instant::now() + Duration::from_millis(capped_ms);
+        loop {
+            // Sample recall generation BEFORE locking `self.state` so no concurrent recall
+            // issued between checking `pending_recalls` and waiting on `recall_notify` is lost.
+            let observed_gen = *self
+                .recall_notify
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let notices = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.check_not_fatal()?;
+                let _ = self.tick_timeouts_locked(&mut guard)?;
+                if session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(session_id)?;
+                    if sess_vol != volume_id || sess_job != job_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {session_id} belongs to (vol={sess_vol}, job={sess_job:?}), not (vol={volume_id}, job={job_id:?})"
+                        )));
+                    }
+                }
+                guard.pending_recalls(volume_id, job_id)
+            };
+            if !notices.is_empty() {
+                return Ok(VolumeResponse::Recalls { notices });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(VolumeResponse::Recalls {
+                    notices: Vec::new(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (lock, cv) = &self.recall_notify;
+            let gen_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *gen_guard == observed_gen {
+                let (_guard, _) = cv
+                    .wait_timeout(gen_guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_open_snapshot_session(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        snapshot_root: BlobId,
+    ) -> Result<VolumeResponse, VolumeError> {
+        let vol = match state.volumes.get(&volume_id) {
+            Some(vol) if vol.config.tenant_id == tenant_id => vol,
+            Some(_) => {
+                eprintln!(
+                    "rvisor-infra-volume: OpenSnapshotSession rejected: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                    job_id.shard, job_id.sequence
+                );
+                return Err(VolumeError::NoSuchVolume(volume_id));
+            }
+            None => return Err(VolumeError::NoSuchVolume(volume_id)),
+        };
+        let known_snapshot = vol.cow_tree.committed_root == snapshot_root
+            || vol.snapshots.iter().any(|s| s.root_blob == snapshot_root);
+        if !known_snapshot {
+            return Err(VolumeError::NotFound(format!(
+                "snapshot {snapshot_root:?} for volume {volume_id}"
+            )));
+        }
+        // Verify the immutable VolumeTree blob is readable and belongs to `volume_id`.
+        let _ = self.load_snapshot_inodes(volume_id, snapshot_root)?;
+
+        if let Some(existing) = state.active_sessions.get(&(volume_id, job_id))
+            && placement_epoch < existing.placement_epoch
+        {
+            return Err(VolumeError::StalePlacementEpoch {
+                current: existing.placement_epoch,
+                offered: placement_epoch,
+            });
+        }
+
+        let (_, mut resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::OpenSnapshotSession {
+                volume_id,
+                tenant_id,
+                job_id,
+                placement_epoch,
+                client_instance,
+                snapshot_root,
+            },
+        )?;
+        if let VolumeResponse::SessionOpened { leader_term, .. } = &mut resp {
+            *leader_term = self.log.leader_term();
+        }
+        Ok(resp)
+    }
+
     pub(super) fn handle_session_request(
         &self,
         state: &mut ServiceState,
@@ -311,6 +470,42 @@ impl VolumeService {
         req: VolumeRequest,
     ) -> Result<VolumeResponse, VolumeError> {
         let (volume_id, job_id) = state.resolve_session(session_id)?;
+
+        // Read-only snapshot sessions serve exclusively from their pinned immutable VolumeTree
+        // and refuse every mutating or lease-acquiring RPC with PermissionDenied.
+        if let Some(snapshot_root) = state
+            .active_sessions
+            .get(&(volume_id, job_id))
+            .and_then(|s| s.snapshot_root)
+        {
+            return match &req {
+                VolumeRequest::Lookup { .. }
+                | VolumeRequest::Readdir { .. }
+                | VolumeRequest::Getattr { .. }
+                | VolumeRequest::GetExtents { .. } => {
+                    let inodes = self.load_snapshot_inodes(volume_id, snapshot_root)?;
+                    apply_read_only_on_inodes(&inodes, &req)
+                }
+                VolumeRequest::QueryLock { inode, .. } => {
+                    let inodes = self.load_snapshot_inodes(volume_id, snapshot_root)?;
+                    let node = inodes
+                        .get(inode)
+                        .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                    if node.attr.kind != FileKind::Regular {
+                        return Err(VolumeError::IsDir(*inode));
+                    }
+                    Ok(VolumeResponse::Lock {
+                        result: LockResult::Acquired,
+                        revalidated_size: node.attr.size,
+                        extent_versions: Vec::new(),
+                        extent_versions_truncated: false,
+                    })
+                }
+                _ => Err(VolumeError::PermissionDenied(
+                    "read-only snapshot session".into(),
+                )),
+            };
+        }
 
         // Idempotent retry check for committed replies.
         if seq > 0
@@ -393,7 +588,9 @@ impl VolumeService {
                 }
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
-            VolumeRequest::CheckWritableSharedMmap { .. } | VolumeRequest::GetExtents { .. } => {
+            VolumeRequest::CheckWritableSharedMmap { .. }
+            | VolumeRequest::GetExtents { .. }
+            | VolumeRequest::QueryLock { .. } => {
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
             _ => {}
@@ -458,6 +655,7 @@ impl VolumeService {
                     silence_deadline_ms: deadline,
                 },
             )?;
+            self.notify_recalls();
         }
         Ok(())
     }
@@ -497,6 +695,7 @@ impl VolumeService {
                     silence_deadline_ms: deadline,
                 },
             )?;
+            self.notify_recalls();
         }
         Ok(())
     }
@@ -864,10 +1063,65 @@ fn apply_read_only_request(
         .get(&volume_id)
         .ok_or(VolumeError::NoSuchVolume(volume_id))?;
     match req {
+        VolumeRequest::CheckWritableSharedMmap { inode } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let holder_epoch = vol
+                .file_leases
+                .get(inode)
+                .and_then(|m| m.get(&job_id))
+                .and_then(|l| (l.mode == LeaseMode::Exclusive).then_some(l.epoch));
+            Ok(VolumeResponse::WritableSharedMmapAllowed {
+                allowed: holder_epoch.is_some(),
+                holder_epoch,
+            })
+        }
+        VolumeRequest::QueryLock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let (lo, hi) = lock_range_inclusive(*start, *len);
+            let contended = vol.locks.get(inode).is_some_and(|inode_locks| {
+                has_lock_conflict(inode_locks, (job_id, *owner), *kind, lo, hi)
+            });
+            Ok(VolumeResponse::Lock {
+                result: if contended {
+                    LockResult::Contended
+                } else {
+                    LockResult::Acquired
+                },
+                revalidated_size: node.attr.size,
+                extent_versions: Vec::new(),
+                extent_versions_truncated: false,
+            })
+        }
+        _ => apply_read_only_on_inodes(&vol.inodes, req),
+    }
+}
+
+fn apply_read_only_on_inodes(
+    inodes: &BTreeMap<InodeId, TreeInode>,
+    req: &VolumeRequest,
+) -> Result<VolumeResponse, VolumeError> {
+    match req {
         VolumeRequest::Lookup { parent, name } => {
             validate_name(name)?;
-            let dir = vol
-                .inodes
+            let dir = inodes
                 .get(parent)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
             if dir.attr.kind != FileKind::Directory {
@@ -877,8 +1131,7 @@ fn apply_read_only_request(
                 .entries
                 .get(name)
                 .ok_or_else(|| VolumeError::NotFound(format!("{parent}/{name}")))?;
-            let child = vol
-                .inodes
+            let child = inodes
                 .get(&child_ino)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
             Ok(VolumeResponse::Attr {
@@ -886,8 +1139,7 @@ fn apply_read_only_request(
             })
         }
         VolumeRequest::Readdir { dir } => {
-            let dir_node = vol
-                .inodes
+            let dir_node = inodes
                 .get(dir)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {dir}")))?;
             if dir_node.attr.kind != FileKind::Directory {
@@ -895,7 +1147,7 @@ fn apply_read_only_request(
             }
             let mut entries = Vec::with_capacity(dir_node.entries.len());
             for (name, &child_ino) in &dir_node.entries {
-                if let Some(child) = vol.inodes.get(&child_ino) {
+                if let Some(child) = inodes.get(&child_ino) {
                     entries.push(DirEntry {
                         name: name.clone(),
                         inode: child_ino,
@@ -906,8 +1158,7 @@ fn apply_read_only_request(
             Ok(VolumeResponse::Readdir { entries })
         }
         VolumeRequest::Getattr { inode } => {
-            let node = vol
-                .inodes
+            let node = inodes
                 .get(inode)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
             let (extents, has_more_extents) =
@@ -923,8 +1174,7 @@ fn apply_read_only_request(
             after_offset,
             max_bytes,
         } => {
-            let node = vol
-                .inodes
+            let node = inodes
                 .get(inode)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
             let budget = if *max_bytes == 0 {
@@ -945,24 +1195,6 @@ fn apply_read_only_request(
                 size: node.attr.size,
                 extents,
                 has_more,
-            })
-        }
-        VolumeRequest::CheckWritableSharedMmap { inode } => {
-            let node = vol
-                .inodes
-                .get(inode)
-                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
-            if node.attr.kind != FileKind::Regular {
-                return Err(VolumeError::IsDir(*inode));
-            }
-            let holder_epoch = vol
-                .file_leases
-                .get(inode)
-                .and_then(|m| m.get(&job_id))
-                .and_then(|l| (l.mode == LeaseMode::Exclusive).then_some(l.epoch));
-            Ok(VolumeResponse::WritableSharedMmapAllowed {
-                allowed: holder_epoch.is_some(),
-                holder_epoch,
             })
         }
         _ => Err(VolumeError::InvalidArgument(

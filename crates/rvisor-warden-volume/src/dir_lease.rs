@@ -88,6 +88,13 @@ struct DirLeaseEntry {
     pending_ops: Vec<DirBatchOp>,
     batch_started_at: Option<Instant>,
     local_entries: HashMap<InodeId, BTreeMap<String, LocalDirEntry>>,
+    /// Published directory inodes whose overlay `InodeAttr` (e.g., `nlink`, `mtime`) was
+    /// mutated by a committed `PublishDirBatch` and must be refreshed from the volume service
+    /// on the next `lookup` (`#2305`).
+    stale_dir_attrs: HashSet<InodeId>,
+    /// Monotonic flush generation recorded whenever `complete_flush_batch` commits ops on this
+    /// lease, used to reject stale `Lookup`/`Setattr` replies that raced with a newer batch.
+    flush_gen: u64,
     /// Non-zero while a recall or inode-range replenishment is draining `pending_ops` before
     /// releasing this lease; blocks new local mutations so none are buffered after the flush.
     draining: usize,
@@ -131,6 +138,7 @@ impl DirLeaseEntry {
             self.nested_dirs.remove(&dir_ino);
             self.complete_dirs.remove(&dir_ino);
             self.local_entries.remove(&dir_ino);
+            self.stale_dir_attrs.remove(&dir_ino);
         }
         detached
     }
@@ -183,7 +191,7 @@ pub enum LocalUnlinkOutcome {
 }
 
 /// Result of consulting the local directory-lease overlay on `lookup`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalLookupResult {
     Hit(InodeAttr),
     Tombstoned,
@@ -245,6 +253,7 @@ struct DirLeaseState {
     unpublished_dirs: HashSet<InodeId>,
     flushing_roots: HashSet<InodeId>,
     in_flight_flush_ops: HashMap<InodeId, usize>,
+    flush_gen: u64,
     discarded_ops_total: usize,
     unreported_discarded_ops: usize,
     unreported_discarded_roots: Vec<InodeId>,
@@ -502,6 +511,8 @@ impl DirLeaseManager {
                 pending_ops: Vec::new(),
                 batch_started_at: None,
                 local_entries: HashMap::new(),
+                stale_dir_attrs: HashSet::new(),
+                flush_gen: 0,
                 draining: 0,
             },
         );
@@ -825,7 +836,16 @@ impl DirLeaseManager {
             && let Some(local) = entry.local_entries.get(&parent).and_then(|m| m.get(name))
         {
             return match local {
-                LocalDirEntry::Present(attr) => LocalLookupResult::Hit(attr.clone()),
+                LocalDirEntry::Present(attr) => {
+                    if attr.kind == FileKind::Directory
+                        && entry.stale_dir_attrs.contains(&attr.inode)
+                        && !st.unpublished_dirs.contains(&attr.inode)
+                    {
+                        LocalLookupResult::Miss
+                    } else {
+                        LocalLookupResult::Hit(attr.clone())
+                    }
+                }
                 LocalDirEntry::Tombstone => LocalLookupResult::Tombstoned,
             };
         }
@@ -1011,22 +1031,123 @@ impl DirLeaseManager {
         })
     }
 
-    /// Record that `flushed_ops` were committed by `PublishDirBatch`, clearing unpublished
-    /// markers for those files and nested directories.
-    pub fn complete_flush_batch(&self, root_dir: InodeId, flushed_ops: &[DirBatchOp]) {
+    /// Sample the current monotonic batch-flush generation before issuing a `Lookup` or
+    /// `Setattr` RPC, and pass it to [`Self::refresh_local_dir_attr`] or
+    /// [`Self::refresh_local_attr_by_inode`] so a reply that raced with a concurrent
+    /// `complete_flush_batch` cannot clear `stale_dir_attrs` or overwrite the overlay with
+    /// pre-batch attributes.
+    pub fn current_flush_gen(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_gen
+    }
+
+    /// Refresh a published directory's cached overlay `InodeAttr` after an authoritative
+    /// `Lookup` or `Setattr` reply from the service, clearing its `stale_dir_attrs` marker
+    /// (`#2305`) only if no newer batch completed on this lease after `sampled_flush_gen`.
+    pub fn refresh_local_dir_attr(
+        &self,
+        parent: InodeId,
+        name: &str,
+        attr: &InodeAttr,
+        sampled_flush_gen: u64,
+    ) {
+        if attr.kind != FileKind::Directory {
+            return;
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight_flush_ops.remove(&root_dir);
-        for op in flushed_ops {
-            match op {
-                DirBatchOp::CreateFile { inode, .. } | DirBatchOp::Symlink { inode, .. } => {
-                    st.unpublished_files.remove(inode);
+        let Some(&root_dir) = st.dir_to_root.get(&parent) else {
+            return;
+        };
+        if let Some(entry) = st.leases.get_mut(&root_dir) {
+            if entry.flush_gen > sampled_flush_gen {
+                return;
+            }
+            if let Some(LocalDirEntry::Present(existing)) = entry
+                .local_entries
+                .get_mut(&parent)
+                .and_then(|m| m.get_mut(name))
+                && existing.inode == attr.inode
+            {
+                *existing = attr.clone();
+            }
+            entry.stale_dir_attrs.remove(&attr.inode);
+        }
+    }
+
+    /// Update any cached overlay `InodeAttr` matching `attr.inode` after an authoritative
+    /// `Setattr` reply, clearing its `stale_dir_attrs` marker (`#2305`) only if no newer
+    /// batch completed on this lease after `sampled_flush_gen`.
+    pub fn refresh_local_attr_by_inode(&self, attr: &InodeAttr, sampled_flush_gen: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&root_dir) = st.dir_to_root.get(&attr.parent) else {
+            return;
+        };
+        if let Some(entry) = st.leases.get_mut(&root_dir) {
+            if entry.flush_gen > sampled_flush_gen {
+                return;
+            }
+            if let Some(children) = entry.local_entries.get_mut(&attr.parent) {
+                for val in children.values_mut() {
+                    if let LocalDirEntry::Present(existing) = val
+                        && existing.inode == attr.inode
+                    {
+                        *existing = attr.clone();
+                        break;
+                    }
                 }
-                DirBatchOp::Mkdir { inode, .. } => {
-                    st.unpublished_dirs.remove(inode);
-                }
-                DirBatchOp::Unlink { .. } | DirBatchOp::Setattr { .. } => {}
+            }
+            if attr.kind == FileKind::Directory {
+                entry.stale_dir_attrs.remove(&attr.inode);
             }
         }
+    }
+
+    /// Record that `flushed_ops` were committed by `PublishDirBatch`, clearing unpublished
+    /// markers for those files and nested directories and marking every directory whose
+    /// entries were mutated in the batch as needing an authoritative attr refresh (`#2305`).
+    ///
+    /// Returns the list of affected parent directory inodes so the caller can also evict
+    /// stale cached directory attributes from the inode cache.
+    pub fn complete_flush_batch(
+        &self,
+        root_dir: InodeId,
+        flushed_ops: &[DirBatchOp],
+    ) -> Vec<InodeId> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_flush_ops.remove(&root_dir);
+        let mut affected_dirs = HashSet::new();
+        for op in flushed_ops {
+            match op {
+                DirBatchOp::CreateFile { parent, inode, .. }
+                | DirBatchOp::Symlink { parent, inode, .. } => {
+                    st.unpublished_files.remove(inode);
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Mkdir { parent, inode, .. } => {
+                    st.unpublished_dirs.remove(inode);
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Unlink { parent, .. } => {
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Setattr { inode, .. } => {
+                    affected_dirs.insert(*inode);
+                }
+            }
+        }
+        if st.leases.contains_key(&root_dir) {
+            st.flush_gen = st.flush_gen.saturating_add(1);
+            let flush_gen = st.flush_gen;
+            if let Some(entry) = st.leases.get_mut(&root_dir) {
+                entry.flush_gen = flush_gen;
+                for &dir_ino in &affected_dirs {
+                    entry.stale_dir_attrs.insert(dir_ino);
+                }
+            }
+        }
+        affected_dirs.into_iter().collect()
     }
 
     /// Re-queue `ops` at the front of `root_dir`'s pending queue if a flush failed transiently.
@@ -1269,6 +1390,8 @@ impl DirLeaseManager {
                         Some(now)
                     },
                     local_entries,
+                    stale_dir_attrs: HashSet::new(),
+                    flush_gen: 0,
                     draining: 0,
                 },
             );
@@ -1293,4 +1416,97 @@ fn validate_entry_name(name: &str) -> Result<(), VolumeClientError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_flush_gen_does_not_clear_stale_dir_attrs_or_overwrite_entry() {
+        let mgr = DirLeaseManager::new(DirLeaseConfig::default());
+        mgr.install_lease(1, 1, 100, 64, OwnershipMap::Passthrough);
+
+        let sub_attr = match mgr.try_mkdir_local(1, "sub", 0o755, 0, 0, 1000) {
+            LocalMutationOutcome::Done { attr, .. } => attr,
+            other => panic!("expected Done for sub mkdir, got {other:?}"),
+        };
+        assert_eq!(sub_attr.nlink, 2);
+
+        let _ = mgr.try_mkdir_local(sub_attr.inode, "child1", 0o755, 0, 0, 1001);
+        let batch1 = mgr.begin_flush_batch(1).expect("batch 1");
+        let ops1 = batch1.ops.clone();
+        drop(batch1);
+        mgr.complete_flush_batch(1, &ops1);
+
+        // After batch 1 completes, `sub` is marked stale and lookup_local misses.
+        assert_eq!(mgr.lookup_local(1, "sub"), LocalLookupResult::Miss);
+        let sampled_before_batch2 = mgr.current_flush_gen();
+
+        // Simulate a second batch completing while a Lookup / Setattr RPC was in flight.
+        let _ = mgr.try_mkdir_local(sub_attr.inode, "child2", 0o755, 0, 0, 1002);
+        let batch2 = mgr.begin_flush_batch(1).expect("batch 2");
+        let ops2 = batch2.ops.clone();
+        drop(batch2);
+        mgr.complete_flush_batch(1, &ops2);
+        assert!(mgr.current_flush_gen() > sampled_before_batch2);
+
+        let mut pre_batch2_attr = sub_attr.clone();
+        pre_batch2_attr.nlink = 3;
+        pre_batch2_attr.mtime_unix_ms = 1001;
+
+        // Refreshing with the older sampled_flush_gen MUST NOT clear stale_dir_attrs or overwrite.
+        mgr.refresh_local_dir_attr(1, "sub", &pre_batch2_attr, sampled_before_batch2);
+        assert_eq!(mgr.lookup_local(1, "sub"), LocalLookupResult::Miss);
+        {
+            let st = mgr.state.lock().unwrap();
+            let entry = st.leases.get(&1).unwrap();
+            assert!(entry.stale_dir_attrs.contains(&sub_attr.inode));
+            assert_eq!(
+                entry.local_entries[&1].get("sub"),
+                Some(&LocalDirEntry::Present(sub_attr.clone()))
+            );
+        }
+
+        mgr.refresh_local_attr_by_inode(&pre_batch2_attr, sampled_before_batch2);
+        assert_eq!(mgr.lookup_local(1, "sub"), LocalLookupResult::Miss);
+        {
+            let st = mgr.state.lock().unwrap();
+            let entry = st.leases.get(&1).unwrap();
+            assert!(entry.stale_dir_attrs.contains(&sub_attr.inode));
+            assert_eq!(
+                entry.local_entries[&1].get("sub"),
+                Some(&LocalDirEntry::Present(sub_attr.clone()))
+            );
+        }
+
+        // Refreshing with the current flush_gen succeeds and clears stale_dir_attrs.
+        let fresh_gen = mgr.current_flush_gen();
+        let mut post_batch2_attr = sub_attr.clone();
+        post_batch2_attr.nlink = 4;
+        post_batch2_attr.mtime_unix_ms = 1002;
+        mgr.refresh_local_dir_attr(1, "sub", &post_batch2_attr, fresh_gen);
+        assert_eq!(
+            mgr.lookup_local(1, "sub"),
+            LocalLookupResult::Hit(post_batch2_attr.clone())
+        );
+
+        // And a subsequent batch + fresh refresh via refresh_local_attr_by_inode also works.
+        let _ = mgr.try_mkdir_local(sub_attr.inode, "child3", 0o755, 0, 0, 1003);
+        let batch3 = mgr.begin_flush_batch(1).expect("batch 3");
+        let ops3 = batch3.ops.clone();
+        drop(batch3);
+        mgr.complete_flush_batch(1, &ops3);
+        assert_eq!(mgr.lookup_local(1, "sub"), LocalLookupResult::Miss);
+
+        let gen3 = mgr.current_flush_gen();
+        let mut post_batch3_attr = post_batch2_attr;
+        post_batch3_attr.nlink = 5;
+        post_batch3_attr.mtime_unix_ms = 1003;
+        mgr.refresh_local_attr_by_inode(&post_batch3_attr, gen3);
+        assert_eq!(
+            mgr.lookup_local(1, "sub"),
+            LocalLookupResult::Hit(post_batch3_attr)
+        );
+    }
 }

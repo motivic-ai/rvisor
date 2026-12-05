@@ -128,6 +128,7 @@ pub(super) fn apply_log_command(
                     tenant_id,
                     placement_epoch,
                     client_instance,
+                    snapshot_root: None,
                     applied_seqs,
                 },
             );
@@ -150,6 +151,59 @@ pub(super) fn apply_log_command(
                 session_id,
                 leader_term: LeaderTerm(1),
                 revoked_leases,
+            })
+        }
+        LogCommand::OpenSnapshotSession {
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            client_instance,
+            snapshot_root,
+        } => {
+            let vol = match state.volumes.get(&volume_id) {
+                Some(vol) if vol.config.tenant_id == tenant_id => vol,
+                Some(_) => {
+                    eprintln!(
+                        "rvisor-infra-volume: OpenSnapshotSession rejected on apply: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                        job_id.shard, job_id.sequence
+                    );
+                    return Err(VolumeError::NoSuchVolume(volume_id));
+                }
+                None => return Err(VolumeError::NoSuchVolume(volume_id)),
+            };
+            let known_snapshot = vol.cow_tree.committed_root == snapshot_root
+                || vol.snapshots.iter().any(|s| s.root_blob == snapshot_root);
+            if !known_snapshot {
+                return Err(VolumeError::NotFound(format!(
+                    "snapshot {snapshot_root:?} for volume {volume_id}"
+                )));
+            }
+
+            if let Some(old) = state.active_sessions.remove(&(volume_id, job_id)) {
+                state.session_to_key.remove(&old.session_id);
+                state.fenced_sessions.insert(old.session_id);
+            }
+
+            let session_id = state.next_session_id;
+            state.next_session_id = state.next_session_id.saturating_add(1);
+            state.active_sessions.insert(
+                (volume_id, job_id),
+                SessionState {
+                    session_id,
+                    tenant_id,
+                    placement_epoch,
+                    client_instance,
+                    snapshot_root: Some(snapshot_root),
+                    applied_seqs: BTreeMap::new(),
+                },
+            );
+            state.session_to_key.insert(session_id, (volume_id, job_id));
+
+            Ok(VolumeResponse::SessionOpened {
+                session_id,
+                leader_term: LeaderTerm(1),
+                revoked_leases: Vec::new(),
             })
         }
         LogCommand::SessionOp {

@@ -58,6 +58,12 @@ pub const MAX_GC_ROOTS_PAGE: u32 = 65_536;
 /// paginated walk (~550 MiB of IDs).
 pub const DEFAULT_MAX_VOLUME_GC_ROOTS: usize = 1 << 24;
 
+/// Maximum server-honored timeout for [`VolumeRequest::WaitRecalls`] in milliseconds (5 s).
+///
+/// Stays safely below `rvisor-worker-pager`'s 10 s `RELAY_IO_TIMEOUT` so a clean long-poll
+/// timeout never trips relay I/O timeout handling.
+pub const MAX_WAIT_RECALLS_TIMEOUT_MS: u32 = 5_000;
+
 /// Maximum single string length in wire messages (64 KiB).
 pub(crate) const MAX_WIRE_STRING_LEN: usize = 64 * 1024;
 

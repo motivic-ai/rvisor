@@ -15,6 +15,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -36,7 +37,7 @@ use crate::proto::{
     ByteRangeLock, InodeId, RecallNotice, SnapshotId, VolumeGcRoots, VolumeId, VolumeRequest,
     VolumeRequestEnvelope, VolumeResponse,
 };
-use crate::tree::VolumeTreeSnapshot;
+use crate::tree::{TreeInode, VolumeTreeSnapshot};
 
 pub(crate) use self::snapshot::{
     ApplyError, FrozenVolumeSnapshot, VolumeStateMachineCore, validate_log_command_payload,
@@ -45,6 +46,43 @@ pub(crate) use self::snapshot::{
 pub use self::snapshot::{VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION};
 
 pub(super) const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
+
+/// Maximum number of immutable snapshot inode tables retained in [`VolumeService::snapshot_tree_cache`].
+const MAX_SNAPSHOT_TREE_CACHE: usize = 64;
+
+/// Bounded FIFO cache of immutable snapshot inode tables loaded from `BlobStore`.
+struct SnapshotTreeCache {
+    entries: HashMap<BlobId, Arc<BTreeMap<InodeId, TreeInode>>>,
+    order: VecDeque<BlobId>,
+}
+
+impl SnapshotTreeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &BlobId) -> Option<Arc<BTreeMap<InodeId, TreeInode>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: BlobId, val: Arc<BTreeMap<InodeId, TreeInode>>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_SNAPSHOT_TREE_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, val);
+    }
+}
 
 /// Tunable policy parameters for [`VolumeService`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -96,6 +134,12 @@ pub struct VolumeService {
     config: VolumeServiceConfig,
     state: Mutex<ServiceState>,
     condvar: Condvar,
+    /// Monotonic generation counter + condvar signaled whenever any recall notice is enqueued,
+    /// waking long-poll `WaitRecalls` callers without holding `state` across `wait_timeout`.
+    recall_notify: (Mutex<u64>, Condvar),
+    /// Cache of immutable snapshot inode tables loaded from `BlobStore` for read-only snapshot
+    /// sessions (`OpenSnapshotSession`), capped at [`MAX_SNAPSHOT_TREE_CACHE`].
+    snapshot_tree_cache: Mutex<SnapshotTreeCache>,
     last_synced_log_index: AtomicU64,
     last_synced_term: AtomicU64,
 }
@@ -125,6 +169,8 @@ impl VolumeService {
             config,
             state: Mutex::new(state),
             condvar: Condvar::new(),
+            recall_notify: (Mutex::new(0), Condvar::new()),
+            snapshot_tree_cache: Mutex::new(SnapshotTreeCache::new()),
             last_synced_log_index: AtomicU64::new(initial_applied),
             last_synced_term: AtomicU64::new(0),
         })
@@ -141,6 +187,47 @@ impl VolumeService {
             return Err(VolumeError::CorruptLog(msg));
         }
         Ok(())
+    }
+
+    /// Increment the recall generation counter and wake all `WaitRecalls` long-poll waiters.
+    pub(super) fn notify_recalls(&self) {
+        let (lock, cv) = &self.recall_notify;
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    /// Load (or fetch from cache) the immutable inode table for a pinned `snapshot_root`.
+    /// Verifies that the loaded snapshot belongs to `expected_volume_id`.
+    pub(super) fn load_snapshot_inodes(
+        &self,
+        expected_volume_id: VolumeId,
+        snapshot_root: BlobId,
+    ) -> Result<Arc<BTreeMap<InodeId, TreeInode>>, VolumeError> {
+        if let Some(cached) = self
+            .snapshot_tree_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&snapshot_root)
+        {
+            return Ok(cached);
+        }
+        let (snap, _cow) = VolumeTreeSnapshot::load(&*self.store, snapshot_root).map_err(|_| {
+            VolumeError::NotFound(format!(
+                "snapshot {snapshot_root:?} for volume {expected_volume_id}"
+            ))
+        })?;
+        if snap.volume_id != expected_volume_id {
+            return Err(VolumeError::NotFound(format!(
+                "snapshot {snapshot_root:?} for volume {expected_volume_id}"
+            )));
+        }
+        let inodes = Arc::new(snap.inodes);
+        self.snapshot_tree_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(snapshot_root, Arc::clone(&inodes));
+        Ok(inodes)
     }
 
     /// Return the highest committed log index applied to this [`VolumeService`] instance.
@@ -192,6 +279,7 @@ impl VolumeService {
                 if restored.last_applied_index > guard.last_applied_index {
                     *guard = restored;
                     self.condvar.notify_all();
+                    self.notify_recalls();
                 }
                 self.last_synced_log_index
                     .fetch_max(guard.last_applied_index, Ordering::Release);
@@ -224,6 +312,7 @@ impl VolumeService {
             }
             if advanced {
                 self.condvar.notify_all();
+                self.notify_recalls();
             }
             self.last_synced_log_index
                 .fetch_max(guard.last_applied_index, Ordering::Release);

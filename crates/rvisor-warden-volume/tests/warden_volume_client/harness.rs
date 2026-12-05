@@ -1332,6 +1332,29 @@ impl MockVolumeServer {
                     extent_versions_truncated,
                 })
             }
+            VolumeRequest::QueryLock {
+                inode,
+                owner,
+                kind,
+                start,
+                len,
+            } => {
+                let node = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let result = if node.locks.query_conflict(owner, kind, start, len).is_some() {
+                    LockResult::Contended
+                } else {
+                    LockResult::Acquired
+                };
+                Ok(VolumeResponse::Lock {
+                    result,
+                    revalidated_size: node.attr.size,
+                    extent_versions: Vec::new(),
+                    extent_versions_truncated: false,
+                })
+            }
             VolumeRequest::HandoverLocks {
                 inode,
                 lease_epoch,
@@ -1636,6 +1659,11 @@ impl MockVolumeServer {
                     allowed: holder_epoch.is_some(),
                     holder_epoch,
                 })
+            }
+            VolumeRequest::SnapshotVolume { .. }
+            | VolumeRequest::OpenSnapshotSession { .. }
+            | VolumeRequest::WaitRecalls { .. } => {
+                Err(VolumeClientError::Unsupported("mock server".to_string()))
             }
         }
     }

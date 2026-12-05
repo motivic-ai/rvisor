@@ -122,10 +122,12 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
                 ..
             }),
         )) => match request {
-            VolumeRequest::OpenSession { .. } => OutboundVolumeFrame::OpenSession,
-            VolumeRequest::PollRecalls { .. } | VolumeRequest::AnnouncePause { .. } => {
-                OutboundVolumeFrame::Other
+            VolumeRequest::OpenSession { .. } | VolumeRequest::OpenSnapshotSession { .. } => {
+                OutboundVolumeFrame::OpenSession
             }
+            VolumeRequest::PollRecalls { .. }
+            | VolumeRequest::WaitRecalls { .. }
+            | VolumeRequest::AnnouncePause { .. } => OutboundVolumeFrame::Other,
             VolumeRequest::Lookup { .. }
             | VolumeRequest::Readdir { .. }
             | VolumeRequest::Getattr { .. }
@@ -140,13 +142,15 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
             | VolumeRequest::ReleaseLease { .. }
             | VolumeRequest::Publish { .. }
             | VolumeRequest::Lock { .. }
+            | VolumeRequest::QueryLock { .. }
             | VolumeRequest::HandoverLocks { .. }
             | VolumeRequest::AcquireDirLease { .. }
             | VolumeRequest::ReleaseDirLease { .. }
             | VolumeRequest::PublishDirBatch { .. }
             | VolumeRequest::ReportRecallProgress { .. }
             | VolumeRequest::CheckWritableSharedMmap { .. }
-            | VolumeRequest::GetExtents { .. } => OutboundVolumeFrame::SessionOp(session_id),
+            | VolumeRequest::GetExtents { .. }
+            | VolumeRequest::SnapshotVolume { .. } => OutboundVolumeFrame::SessionOp(session_id),
         },
         _ => OutboundVolumeFrame::Other,
     }

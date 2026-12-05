@@ -16,7 +16,7 @@
 //!   so any subsequent publish must acquire a fresh lease and fails cleanly if the underlying
 //!   extent changed (`A:F9.4`).
 
-use rvisor_protocol::{JobId, PlacementEpoch, WireError};
+use rvisor_protocol::{BlobId, JobId, PlacementEpoch, WireError};
 
 use crate::cache::PAGE_SIZE;
 use crate::dir_lease::SnapshotDirLease;
@@ -32,6 +32,152 @@ pub const VOLUME_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVS";
 
 /// Current [`VolumeMountSnapshot`] binary schema version.
 pub const VOLUME_SNAPSHOT_VERSION: u16 = 2;
+
+/// Magic header for serialized [`StatelessVolumeStopState`] blobs (`"RVSS"`).
+pub const STATELESS_STOP_MAGIC: [u8; 4] = *b"RVSS";
+
+/// Current [`StatelessVolumeStopState`] binary schema version.
+pub const STATELESS_STOP_VERSION: u16 = 1;
+
+/// Maximum mount path length accepted by [`StatelessVolumeStopState`] (`PATH_MAX`).
+const MAX_MOUNT_PATH_BYTES: usize = 4096;
+
+/// Linux `O_ACCMODE` / `O_WRONLY` / `O_RDWR` / `O_APPEND` bit values for [`OpenVolumeInodeDesc`].
+pub const LINUX_O_RDONLY: u32 = 0;
+pub const LINUX_O_WRONLY: u32 = 1;
+pub const LINUX_O_RDWR: u32 = 2;
+pub const LINUX_O_ACCMODE: u32 = 3;
+pub const LINUX_O_APPEND: u32 = 0o2000;
+
+/// Descriptor of a single open file handle recorded across a stateless stop/resume (`#1710`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OpenVolumeInodeDesc {
+    pub inode: InodeId,
+    pub offset: u64,
+    /// Linux open flags bitmask (`O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_APPEND`).
+    pub flags: u32,
+}
+
+impl OpenVolumeInodeDesc {
+    /// Convert [`OpenFlags`] into a Linux open-flags bitmask.
+    pub const fn flags_from_open_flags(flags: OpenFlags) -> u32 {
+        let acc = match (flags.read, flags.write) {
+            (true, true) => LINUX_O_RDWR,
+            (false, true) => LINUX_O_WRONLY,
+            _ => LINUX_O_RDONLY,
+        };
+        if flags.append {
+            acc | LINUX_O_APPEND
+        } else {
+            acc
+        }
+    }
+
+    /// Construct a descriptor from `(inode, offset, OpenFlags)`.
+    pub const fn from_open_flags(inode: InodeId, offset: u64, flags: OpenFlags) -> Self {
+        Self {
+            inode,
+            offset,
+            flags: Self::flags_from_open_flags(flags),
+        }
+    }
+
+    /// Convert this descriptor's Linux `flags` bitmask into client [`OpenFlags`] (without
+    /// `truncate`, since reopening at resume never truncates existing data).
+    pub const fn to_open_flags(&self) -> OpenFlags {
+        let acc = self.flags & LINUX_O_ACCMODE;
+        let read = acc == LINUX_O_RDONLY || acc == LINUX_O_RDWR;
+        let write = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
+        let append = (self.flags & LINUX_O_APPEND) != 0;
+        OpenFlags {
+            read,
+            write,
+            truncate: false,
+            append,
+            requested_lease: None,
+        }
+    }
+}
+
+/// Minimal stateless stop-time state for a shared volume mount (`#1710` Slice 2).
+///
+/// Captures ONLY the volume identity, mount path, read-only/snapshot pinning, and open inode
+/// descriptors (ZERO leases, ZERO dirty pages, ZERO lock state — all flushed and released
+/// before stop).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatelessVolumeStopState {
+    pub volume_id: VolumeId,
+    pub mount_path: Vec<u8>,
+    pub read_only: bool,
+    pub snapshot_root: Option<BlobId>,
+    pub open_inodes: Vec<OpenVolumeInodeDesc>,
+}
+
+impl StatelessVolumeStopState {
+    /// Encode into a canonical deterministic little-endian binary buffer (`"RVSS"` v1).
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut w = BinWriter::new();
+        for b in STATELESS_STOP_MAGIC {
+            w.put_u8(b);
+        }
+        w.put_u16(STATELESS_STOP_VERSION);
+        w.put_u64(self.volume_id);
+        if self.mount_path.len() > MAX_MOUNT_PATH_BYTES {
+            return Err(WireError::InvalidField("mount_path exceeds max length"));
+        }
+        w.put_bytes(&self.mount_path)?;
+        w.put_bool(self.read_only);
+        w.put_bool(self.snapshot_root.is_some());
+        if let Some(root) = &self.snapshot_root {
+            w.put_blob_id(root);
+        }
+        w.put_len(self.open_inodes.len())?;
+        for desc in &self.open_inodes {
+            w.put_u64(desc.inode);
+            w.put_u64(desc.offset);
+            w.put_u32(desc.flags);
+        }
+        Ok(w.into_vec())
+    }
+
+    /// Decode from a canonical `"RVSS"` v1 binary buffer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = BinReader::new(bytes);
+        let magic: [u8; 4] = r.take(4)?.try_into().expect("4 bytes");
+        if magic != STATELESS_STOP_MAGIC {
+            return Err(WireError::InvalidMagic(magic));
+        }
+        let version = r.get_u16()?;
+        if version != STATELESS_STOP_VERSION {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        let volume_id = r.get_u64()?;
+        let mount_path = r.get_bytes(MAX_MOUNT_PATH_BYTES)?;
+        let read_only = r.get_bool()?;
+        let snapshot_root = if r.get_bool()? {
+            Some(r.get_blob_id()?)
+        } else {
+            None
+        };
+        let count = r.get_len(20)?;
+        let mut open_inodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            open_inodes.push(OpenVolumeInodeDesc {
+                inode: r.get_u64()?,
+                offset: r.get_u64()?,
+                flags: r.get_u32()?,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            volume_id,
+            mount_path,
+            read_only,
+            snapshot_root,
+            open_inodes,
+        })
+    }
+}
 
 /// Snapshot record of an active file lease held at checkpoint time.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

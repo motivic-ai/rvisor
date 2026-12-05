@@ -673,6 +673,30 @@ pub enum VolumeRequest {
         after_offset: Option<u64>,
         max_bytes: u32,
     },
+    /// Open a read-only session pinned to an immutable content-addressed volume snapshot root.
+    OpenSnapshotSession {
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        snapshot_root: BlobId,
+    },
+    /// Long-poll for pending recall notices for `(volume_id, job_id)` up to `timeout_ms`
+    /// (server-capped at [`super::MAX_WAIT_RECALLS_TIMEOUT_MS`]).
+    WaitRecalls {
+        volume_id: VolumeId,
+        job_id: JobId,
+        timeout_ms: u32,
+    },
+    /// Non-destructive read-only advisory byte-range lock conflict check (tag `35`).
+    QueryLock {
+        inode: InodeId,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    },
 }
 
 /// RPC response payloads returned by `rvisor-infra-volume`.

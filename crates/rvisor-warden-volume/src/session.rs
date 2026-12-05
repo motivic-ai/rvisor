@@ -12,7 +12,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch};
 
 use crate::error::VolumeClientError;
 use crate::proto::{
@@ -95,6 +95,7 @@ pub struct VolumeSession<T: VolumeTransport> {
     volume_id: VolumeId,
     job_id: JobId,
     client_instance: u64,
+    snapshot_root: Option<BlobId>,
     transport: T,
     next_seq: AtomicU64,
     max_reconnect_retries: usize,
@@ -188,6 +189,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             volume_id,
             job_id,
             client_instance,
+            snapshot_root: None,
             transport,
             next_seq: AtomicU64::new(initial_next_seq.max(1)),
             max_reconnect_retries,
@@ -202,6 +204,63 @@ impl<T: VolumeTransport> VolumeSession<T> {
             }),
         };
         Ok((session, revoked_leases))
+    }
+
+    /// Open a read-only session pinned to an immutable content-addressed `snapshot_root`.
+    pub fn open_snapshot(
+        volume_id: VolumeId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        snapshot_root: BlobId,
+        transport: T,
+        max_reconnect_retries: usize,
+    ) -> Result<Self, VolumeClientError> {
+        let client_instance = generate_client_instance();
+        let resp = transport.send_request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::OpenSnapshotSession {
+                volume_id,
+                tenant_id: 0,
+                job_id,
+                placement_epoch,
+                client_instance,
+                snapshot_root,
+            },
+        })?;
+
+        let (session_id, leader_term) = match resp {
+            VolumeResponse::SessionOpened {
+                session_id,
+                leader_term,
+                ..
+            } => (session_id, leader_term),
+            _ => return Err(VolumeClientError::UnexpectedResponse("SessionOpened")),
+        };
+
+        Ok(Self {
+            volume_id,
+            job_id,
+            client_instance,
+            snapshot_root: Some(snapshot_root),
+            transport,
+            next_seq: AtomicU64::new(1),
+            max_reconnect_retries,
+            reopen_lock: Mutex::new(()),
+            state: Mutex::new(SessionState {
+                placement_epoch,
+                session_id,
+                leader_term,
+                held_leases: BTreeMap::new(),
+                pending_unacked: BTreeMap::new(),
+                revoked_queue: Vec::new(),
+            }),
+        })
+    }
+
+    /// Return the pinned snapshot root if this session is a read-only snapshot session.
+    pub const fn snapshot_root(&self) -> Option<BlobId> {
+        self.snapshot_root
     }
 
     /// Snapshot current session identifiers and sequence state.
@@ -478,10 +537,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
             )
         };
 
-        let resp = self.transport.send_request(VolumeRequestEnvelope {
-            session_id: 0,
-            seq: 0,
-            request: VolumeRequest::OpenSession {
+        let request = match self.snapshot_root {
+            Some(snapshot_root) => VolumeRequest::OpenSnapshotSession {
+                volume_id: self.volume_id,
+                tenant_id: 0,
+                job_id: self.job_id,
+                placement_epoch,
+                client_instance: self.client_instance,
+                snapshot_root,
+            },
+            None => VolumeRequest::OpenSession {
                 volume_id: self.volume_id,
                 tenant_id: 0,
                 job_id: self.job_id,
@@ -489,6 +554,11 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 client_instance: self.client_instance,
                 held_leases,
             },
+        };
+        let resp = self.transport.send_request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request,
         })?;
 
         let (new_session_id, new_leader_term, revoked_leases) = match resp {
@@ -545,10 +615,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 st.held_leases.values().copied().collect::<Vec<_>>()
             };
 
-            let resp = self.transport.send_request(VolumeRequestEnvelope {
-                session_id: 0,
-                seq: 0,
-                request: VolumeRequest::OpenSession {
+            let request = match self.snapshot_root {
+                Some(snapshot_root) => VolumeRequest::OpenSnapshotSession {
+                    volume_id: self.volume_id,
+                    tenant_id: 0,
+                    job_id: self.job_id,
+                    placement_epoch: new_epoch,
+                    client_instance: self.client_instance,
+                    snapshot_root,
+                },
+                None => VolumeRequest::OpenSession {
                     volume_id: self.volume_id,
                     tenant_id: 0,
                     job_id: self.job_id,
@@ -556,6 +632,11 @@ impl<T: VolumeTransport> VolumeSession<T> {
                     client_instance: self.client_instance,
                     held_leases,
                 },
+            };
+            let resp = self.transport.send_request(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 0,
+                request,
             })?;
 
             let (new_session_id, new_leader_term, revoked_leases) = match resp {
@@ -715,6 +796,24 @@ impl<T: VolumeTransport> VolumeSession<T> {
         match resp {
             VolumeResponse::Unit => Ok(()),
             _ => Err(VolumeClientError::UnexpectedResponse("Unit")),
+        }
+    }
+
+    /// Long-poll the volume service for pending recall notices up to `timeout_ms`.
+    pub fn wait_recalls(&self, timeout_ms: u32) -> Result<Vec<RecallNotice>, VolumeClientError> {
+        let resp = self
+            .call_with_seq(
+                0,
+                VolumeRequest::WaitRecalls {
+                    volume_id: self.volume_id,
+                    job_id: self.job_id,
+                    timeout_ms,
+                },
+            )
+            .0?;
+        match resp {
+            VolumeResponse::Recalls { notices } => Ok(notices),
+            _ => Err(VolumeClientError::UnexpectedResponse("Recalls")),
         }
     }
 }

@@ -1578,13 +1578,13 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 #[test]
 fn snapshot_legacy_versions_refused_and_v7_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 7,
-        "RVVR snapshot version must be 7"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 8,
+        "RVVR snapshot version must be 8"
     );
 
-    // 1. Valid CRC32C v1..v6 RVVR snapshots must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1..v7 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16] {
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm
@@ -1707,10 +1707,11 @@ fn snapshot_legacy_versions_refused_and_v7_validates_session_volume_and_tenant()
 
     // Locate the single active session record near the tail:
     // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
-    // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + crc(4) = 66 bytes.
+    // + client_instance(8) + snapshot_root_present(1) + applied_seqs_len(4)
+    // + fenced_len(4) + pauses_len(4) + crc(4) = 67 bytes.
     let len = snap_v6.len();
-    let vol_off = len - 66;
-    let tenant_off = len - 40;
+    let vol_off = len - 67;
+    let tenant_off = len - 41;
     assert_eq!(&snap_v6[vol_off..vol_off + 8], &700u64.to_le_bytes());
     assert_eq!(&snap_v6[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
 

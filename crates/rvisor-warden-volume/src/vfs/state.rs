@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::Inode;
 use rvisor_kernel_table::Handle;
 
@@ -12,7 +13,7 @@ use crate::proto::{InodeAttr, InodeId, ROOT_INODE};
 use super::mount_ops::VolumeMountOps;
 use super::{
     LOCAL_INO_BASE, RECALL_WAIT_INITIAL_BACKOFF, RECALL_WAIT_MAX_BACKOFF, VolumeFsConfig,
-    is_pending_recall, pack_backend_id,
+    is_pending_recall, pack_backend_id, volume_err_to_errno,
 };
 
 #[derive(Clone, Debug)]
@@ -278,6 +279,28 @@ impl VolumeFsState {
 
     pub(super) fn record_error(&self, err: VolumeClientError) {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+
+    #[inline]
+    pub(super) fn is_read_only(&self) -> bool {
+        self.config.read_only || self.mount.is_read_only()
+    }
+
+    pub(super) fn map_err(&self, err: VolumeClientError) -> Errno {
+        if self.is_read_only()
+            && matches!(
+                err,
+                VolumeClientError::PermissionDenied(_)
+                    | VolumeClientError::Remote {
+                        code: crate::error::wire_code::PERMISSION_DENIED,
+                        ..
+                    }
+            )
+        {
+            Errno::EROFS
+        } else {
+            volume_err_to_errno(err)
+        }
     }
 
     /// Execute `op`, waiting and retrying with bounded exponential backoff (`2 ms`..=`25 ms`)

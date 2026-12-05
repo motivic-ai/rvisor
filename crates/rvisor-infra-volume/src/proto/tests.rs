@@ -1,5 +1,5 @@
 use rvisor_blob::{BlobSlice, hash_data};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 
 use crate::VolumeError;
 
@@ -127,6 +127,38 @@ fn wire_roundtrip_requests_responses_and_recalls() {
                 inode: 100,
                 after_offset: Some(8192),
                 max_bytes: 65_536,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::OpenSnapshotSession {
+                volume_id: 7,
+                tenant_id: 1,
+                job_id: JobId::new(2, 3),
+                placement_epoch: PlacementEpoch(4),
+                client_instance: 99,
+                snapshot_root: blob_id,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 42,
+            seq: 0,
+            request: VolumeRequest::WaitRecalls {
+                volume_id: 7,
+                job_id: JobId::new(2, 3),
+                timeout_ms: 5_000,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 42,
+            seq: 9,
+            request: VolumeRequest::QueryLock {
+                inode: 100,
+                owner: 77,
+                kind: LockKind::Exclusive,
+                start: 16,
+                len: 64,
             },
         }),
         VolumeMessage::Response(Ok(VolumeResponse::Extents {

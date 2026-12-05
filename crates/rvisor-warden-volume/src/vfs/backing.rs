@@ -344,6 +344,9 @@ impl FsBacking for VolumeFsBacking {
         name: &[u8],
         spec: &CreateInodeSpec,
     ) -> Result<Option<BackingEntry>, Errno> {
+        if self.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let name_str = core::str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
         let parent_vol_ino = self
             .state
@@ -368,7 +371,7 @@ impl FsBacking for VolumeFsBacking {
         } else {
             return Err(Errno::EOPNOTSUPP);
         }
-        .map_err(volume_err_to_errno)?;
+        .map_err(|e| self.state.map_err(e))?;
         let backend_id = if attr.kind == VolFileKind::Regular && spec.backend_id == 0 {
             self.state.get_or_alloc_backend_id(attr.inode)
         } else {
@@ -411,6 +414,9 @@ impl FsBacking for VolumeFsBacking {
         name: &[u8],
         is_dir: bool,
     ) -> Result<(), Errno> {
+        if self.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let name_str = core::str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
         let parent_vol_ino = self
             .state
@@ -418,7 +424,7 @@ impl FsBacking for VolumeFsBacking {
             .ok_or(Errno::ENOENT)?;
         self.state
             .retry_on_pending_recall(|| self.state.mount.unlink(parent_vol_ino, name_str, is_dir))
-            .map_err(volume_err_to_errno)
+            .map_err(|e| self.state.map_err(e))
     }
 
     fn rename_entry_in_backing(
@@ -430,6 +436,9 @@ impl FsBacking for VolumeFsBacking {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
+        if self.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         if (flags & RENAME_EXCHANGE) != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -473,6 +482,9 @@ impl FsBacking for VolumeFsBacking {
         ino: u64,
         attr: &BackingSetattr,
     ) -> Result<(), Errno> {
+        if self.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let vol_ino = self.state.resolve_vol_ino(ino).ok_or(Errno::ENOENT)?;
         let convert_time = |spec: UtimeSpec| -> Option<u64> {
             match spec {

@@ -1,6 +1,8 @@
 use crate::cache::InodeCacheEntry;
 use crate::error::VolumeClientError;
-use crate::proto::{InodeId, LockKind, LockOwner, LockResult, VolumeRequest, VolumeResponse};
+use crate::proto::{
+    ByteRangeLock, InodeId, LockKind, LockOwner, LockResult, VolumeRequest, VolumeResponse,
+};
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
 use super::SharedVolumeMount;
@@ -192,5 +194,68 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Lock")),
         }
+    }
+
+    /// Query whether acquiring `(owner, kind, start, len)` on `inode` would conflict with
+    /// another owner's advisory byte-range lock.
+    ///
+    /// - Under an active `Exclusive` lease: checks the local lock table with zero RPCs.
+    /// - Otherwise: issues a non-destructive read-only `QueryLock` RPC to the volume service.
+    pub fn query_lock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ByteRangeLock>, VolumeClientError> {
+        if kind == LockKind::Unlock {
+            return Ok(None);
+        }
+
+        // Fast path: 100% local under active Exclusive lease.
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.inodes.get(&inode)
+                && entry.has_active_exclusive_lease()
+            {
+                return Ok(entry.local_locks.query_conflict(owner, kind, start, len));
+            }
+        }
+
+        // Service-mediated non-destructive read-only conflict query.
+        let resp = self.rpc(VolumeRequest::QueryLock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        })?;
+        match resp {
+            VolumeResponse::Lock {
+                result: LockResult::Contended,
+                ..
+            } => Ok(Some(ByteRangeLock {
+                owner: 0,
+                kind: LockKind::Exclusive,
+                start,
+                len,
+            })),
+            VolumeResponse::Lock {
+                result: LockResult::Acquired,
+                ..
+            } => Ok(None),
+            _ => Err(VolumeClientError::UnexpectedResponse("Lock")),
+        }
+    }
+
+    /// Release every advisory byte-range lock held by `owner` on `inode` (e.g., on POSIX
+    /// `close(2)` cleanup), flushing dirty data first when non-exclusive.
+    pub fn release_owner_locks(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+    ) -> Result<(), VolumeClientError> {
+        self.unlock(inode, owner, 0, 0)
     }
 }

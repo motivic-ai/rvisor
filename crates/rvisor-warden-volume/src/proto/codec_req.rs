@@ -284,6 +284,51 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
             w.put_opt_u64(*after_offset);
             w.put_u32(*max_bytes);
         }
+        VolumeRequest::SnapshotVolume { volume_id, quiesce } => {
+            w.put_u16(23);
+            w.put_u64(*volume_id);
+            w.put_bool(*quiesce);
+        }
+        VolumeRequest::OpenSnapshotSession {
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            client_instance,
+            snapshot_root,
+        } => {
+            w.put_u16(33);
+            w.put_u64(*volume_id);
+            w.put_u64(*tenant_id);
+            w.put_job_id(*job_id);
+            w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
+            w.put_blob_id(snapshot_root);
+        }
+        VolumeRequest::WaitRecalls {
+            volume_id,
+            job_id,
+            timeout_ms,
+        } => {
+            w.put_u16(34);
+            w.put_u64(*volume_id);
+            w.put_job_id(*job_id);
+            w.put_u32(*timeout_ms);
+        }
+        VolumeRequest::QueryLock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        } => {
+            w.put_u16(35);
+            w.put_u64(*inode);
+            w.put_u64(*owner);
+            w.put_u8(*kind as u8);
+            w.put_u64(*start);
+            w.put_u64(*len);
+        }
     }
     Ok(())
 }
@@ -457,6 +502,10 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             job_id: r.get_job_id()?,
             until_unix_ms: r.get_u64()?,
         }),
+        23 => Ok(VolumeRequest::SnapshotVolume {
+            volume_id: r.get_u64()?,
+            quiesce: r.get_bool()?,
+        }),
         28 => Ok(VolumeRequest::PollRecalls {
             volume_id: r.get_u64()?,
             job_id: r.get_job_id()?,
@@ -468,6 +517,26 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             inode: r.get_u64()?,
             after_offset: r.get_opt_u64()?,
             max_bytes: r.get_u32()?,
+        }),
+        33 => Ok(VolumeRequest::OpenSnapshotSession {
+            volume_id: r.get_u64()?,
+            tenant_id: r.get_u64()?,
+            job_id: r.get_job_id()?,
+            placement_epoch: PlacementEpoch(r.get_u64()?),
+            client_instance: r.get_u64()?,
+            snapshot_root: r.get_blob_id()?,
+        }),
+        34 => Ok(VolumeRequest::WaitRecalls {
+            volume_id: r.get_u64()?,
+            job_id: r.get_job_id()?,
+            timeout_ms: r.get_u32()?,
+        }),
+        35 => Ok(VolumeRequest::QueryLock {
+            inode: r.get_u64()?,
+            owner: r.get_u64()?,
+            kind: LockKind::from_u8(r.get_u8()?)?,
+            start: r.get_u64()?,
+            len: r.get_u64()?,
         }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",

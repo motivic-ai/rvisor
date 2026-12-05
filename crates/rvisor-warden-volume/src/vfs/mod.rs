@@ -44,7 +44,7 @@ mod tests;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
@@ -56,10 +56,13 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::error::VolumeClientError;
-use crate::mount::SharedVolumeMount;
-use crate::proto::{FileKind as VolFileKind, InodeAttr, InodeId, ROOT_INODE};
+use crate::mount::{SharedVolumeMount, VolumeCommitResult};
+use crate::proto::{
+    ByteRangeLock, FileKind as VolFileKind, InodeAttr, InodeId, LockKind, LockResult, OpenHandle,
+    ROOT_INODE,
+};
 use crate::recall::RecallOutcome;
-use crate::snapshot::VolumeMountSnapshot;
+use crate::snapshot::{OpenVolumeInodeDesc, StatelessVolumeStopState, VolumeMountSnapshot};
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
 use backing::VolumeFsBacking;
@@ -257,6 +260,9 @@ pub struct VolumeFsConfig {
     /// Set to [`Duration::ZERO`] to fail immediately with `Errno::EAGAIN` on recall
     /// contention.
     pub recall_wait_timeout: Duration,
+    /// When `true`, all mutating VFS operations return `Errno::EROFS`. Automatically
+    /// enforced when the underlying [`SharedVolumeMount`] is read-only or snapshot-pinned.
+    pub read_only: bool,
 }
 
 impl Default for VolumeFsConfig {
@@ -266,6 +272,7 @@ impl Default for VolumeFsConfig {
             revalidate_dentries: true,
             compact_tables: false,
             recall_wait_timeout: DEFAULT_RECALL_WAIT_TIMEOUT,
+            read_only: false,
         }
     }
 }
@@ -290,6 +297,11 @@ impl VolumeFsConfig {
 
     pub const fn with_recall_wait_timeout(mut self, timeout: Duration) -> Self {
         self.recall_wait_timeout = timeout;
+        self
+    }
+
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 }
@@ -366,9 +378,19 @@ impl VolumeFsHandle {
         self.volume_fs.flush_all_and_release_idle()
     }
 
-    /// Returns whether this mount holds any local-only symlinks.
-    pub fn has_local_symlinks(&self) -> bool {
-        self.volume_fs.has_local_symlinks()
+    /// Returns `true` if this mount is read-only (including pinned snapshot mounts).
+    pub fn is_read_only(&self) -> bool {
+        self.volume_fs.is_read_only()
+    }
+
+    /// Flush all dirty state, release active leases, and commit a volume snapshot (`#1380`).
+    pub fn commit(&self) -> Result<VolumeCommitResult, VolumeClientError> {
+        self.volume_fs.commit()
+    }
+
+    /// Refresh local clean metadata caches (`#1380` Modal-compatible `reload()`).
+    pub fn reload(&self) -> Result<(), VolumeClientError> {
+        self.volume_fs.reload()
     }
 
     /// Drain and handle any pending file or directory lease recalls.
@@ -377,6 +399,76 @@ impl VolumeFsHandle {
         poll_service: bool,
     ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
         self.volume_fs.poll_and_handle_recalls(poll_service)
+    }
+
+    /// Long-poll for pending file or directory lease recalls up to `timeout` and handle them
+    /// (`#1465`).
+    pub fn wait_and_handle_recalls(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        self.volume_fs.wait_and_handle_recalls(timeout)
+    }
+
+    /// Wake any thread parked in [`Self::wait_and_handle_recalls`].
+    pub fn wake_recall_waiter(&self) {
+        self.volume_fs.wake_recall_waiter()
+    }
+
+    /// Acquire an advisory byte-range lock on `ino` (`#1465` cross-mount lock hook).
+    pub fn lock_inode(
+        &self,
+        ino: u64,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+        blocking: bool,
+    ) -> Result<(), Errno> {
+        self.volume_fs
+            .lock_inode(ino, owner, kind, start, len, blocking)
+    }
+
+    /// Release an advisory byte-range lock on `ino` (flushing dirty data first when non-exclusive).
+    pub fn unlock_inode(&self, ino: u64, owner: u64, start: u64, len: u64) -> Result<(), Errno> {
+        self.volume_fs.unlock_inode(ino, owner, start, len)
+    }
+
+    /// Query whether `(owner, kind, start, len)` conflicts with another owner's lock on `ino`.
+    pub fn query_lock(
+        &self,
+        ino: u64,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ByteRangeLock>, Errno> {
+        self.volume_fs.query_lock(ino, owner, kind, start, len)
+    }
+
+    /// Release all advisory locks held by `owner` on `ino` (for `close(2)` POSIX cleanup).
+    pub fn release_owner_locks(&self, ino: u64, owner: u64) -> Result<(), Errno> {
+        self.volume_fs.release_owner_locks(ino, owner)
+    }
+
+    /// Prepare this mount for a stateless sandbox stop (`#1710` Slice 2), stamping
+    /// `self.mount_path` into the returned [`StatelessVolumeStopState`].
+    pub fn prepare_stateless_stop(
+        &self,
+        open_offsets: &[(u64, u64, u32)],
+    ) -> Result<StatelessVolumeStopState, VolumeClientError> {
+        let mut state = self.volume_fs.prepare_stateless_stop(open_offsets)?;
+        state.mount_path = self.mount_path.clone();
+        Ok(state)
+    }
+
+    /// Re-open open-inode descriptors from a [`StatelessVolumeStopState`] fresh against the
+    /// live or snapshot volume (`#1710` Slice 2).
+    pub fn reopen_stateless_inodes(
+        &self,
+        state: &StatelessVolumeStopState,
+    ) -> Result<Vec<Result<OpenHandle, VolumeClientError>>, VolumeClientError> {
+        self.volume_fs.reopen_stateless_inodes(state)
     }
 
     /// Capture a clone/resume [`VolumeMountSnapshot`] from the underlying mount.
@@ -606,9 +698,24 @@ impl VolumeFs {
         self.state.mount.flush_all_and_release_idle()
     }
 
-    /// Returns whether this mount holds any local-only symlinks.
-    pub fn has_local_symlinks(&self) -> bool {
-        false
+    /// Returns `true` if this mount is read-only (including pinned snapshot mounts).
+    pub fn is_read_only(&self) -> bool {
+        self.state.is_read_only()
+    }
+
+    /// Flush all dirty state, release active leases, and commit a volume snapshot (`#1380`).
+    pub fn commit(&self) -> Result<VolumeCommitResult, VolumeClientError> {
+        if self.state.is_read_only() {
+            return Err(VolumeClientError::PermissionDenied(
+                "read-only volume mount".into(),
+            ));
+        }
+        self.state.mount.commit()
+    }
+
+    /// Refresh local clean metadata caches (`#1380` Modal-compatible `reload()`).
+    pub fn reload(&self) -> Result<(), VolumeClientError> {
+        self.state.mount.reload()
     }
 
     /// Drain pushed recall notices (and optionally poll the volume service) and handle them.
@@ -617,6 +724,152 @@ impl VolumeFs {
         poll_service: bool,
     ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
         self.state.mount.poll_and_handle_recalls(poll_service)
+    }
+
+    /// Long-poll for pending file or directory lease recalls up to `timeout` and handle them
+    /// (`#1465`).
+    pub fn wait_and_handle_recalls(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        self.state.mount.wait_and_handle_recalls(timeout)
+    }
+
+    /// Wake any thread parked in [`Self::wait_and_handle_recalls`].
+    pub fn wake_recall_waiter(&self) {
+        self.state.mount.wake_recall_waiter()
+    }
+
+    /// Acquire an advisory byte-range lock on `ino` (`#1465` cross-mount lock hook).
+    ///
+    /// When `blocking == false`, returns `Err(Errno::EAGAIN)` immediately on lock contention.
+    /// When `blocking == true`, retries with bounded backoff up to `recall_wait_timeout`.
+    pub fn lock_inode(
+        &self,
+        ino: u64,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+        blocking: bool,
+    ) -> Result<(), Errno> {
+        let vol_ino = self.resolve_vol_ino(ino).unwrap_or(ino);
+        let timeout = self.state.config.recall_wait_timeout;
+        let deadline = Instant::now().checked_add(timeout);
+        let mut backoff = RECALL_WAIT_INITIAL_BACKOFF;
+        loop {
+            match self.state.mount.lock(vol_ino, owner, kind, start, len) {
+                Ok(LockResult::Acquired) => return Ok(()),
+                Ok(LockResult::Contended) => {
+                    if !blocking || timeout.is_zero() {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let sleep_for = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err(Errno::EAGAIN);
+                            }
+                            backoff.min(dl.saturating_duration_since(now))
+                        }
+                        None => backoff,
+                    };
+                    std::thread::sleep(sleep_for);
+                    backoff = backoff.saturating_mul(2).min(RECALL_WAIT_MAX_BACKOFF);
+                }
+                Err(err) if is_pending_recall(&err) && !timeout.is_zero() => {
+                    let sleep_for = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err(self.state.map_err(err));
+                            }
+                            backoff.min(dl.saturating_duration_since(now))
+                        }
+                        None => backoff,
+                    };
+                    std::thread::sleep(sleep_for);
+                    backoff = backoff.saturating_mul(2).min(RECALL_WAIT_MAX_BACKOFF);
+                }
+                Err(err) => return Err(self.state.map_err(err)),
+            }
+        }
+    }
+
+    /// Release an advisory byte-range lock on `ino` (flushing dirty data first when non-exclusive).
+    pub fn unlock_inode(&self, ino: u64, owner: u64, start: u64, len: u64) -> Result<(), Errno> {
+        let vol_ino = self.resolve_vol_ino(ino).unwrap_or(ino);
+        self.state
+            .retry_on_pending_recall(|| self.state.mount.unlock(vol_ino, owner, start, len))
+            .map_err(|e| self.state.map_err(e))
+    }
+
+    /// Query whether `(owner, kind, start, len)` conflicts with another owner's lock on `ino`.
+    pub fn query_lock(
+        &self,
+        ino: u64,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ByteRangeLock>, Errno> {
+        let vol_ino = self.resolve_vol_ino(ino).unwrap_or(ino);
+        self.state
+            .retry_on_pending_recall(|| {
+                self.state
+                    .mount
+                    .query_lock(vol_ino, owner, kind, start, len)
+            })
+            .map_err(|e| self.state.map_err(e))
+    }
+
+    /// Release all advisory locks held by `owner` on `ino` (for `close(2)` POSIX cleanup).
+    pub fn release_owner_locks(&self, ino: u64, owner: u64) -> Result<(), Errno> {
+        let vol_ino = self.resolve_vol_ino(ino).unwrap_or(ino);
+        self.state
+            .retry_on_pending_recall(|| self.state.mount.release_owner_locks(vol_ino, owner))
+            .map_err(|e| self.state.map_err(e))
+    }
+
+    /// Prepare this mount for a stateless sandbox stop (`#1710` Slice 2).
+    ///
+    /// Flushes all dirty data, releases all held file/dir leases, and returns a
+    /// [`StatelessVolumeStopState`]. When `open_offsets` is non-empty, each `(vfs_ino, offset,
+    /// flags)` entry is mapped to its backing volume inode; when empty, falls back to the open
+    /// handles recorded on the underlying mount.
+    pub fn prepare_stateless_stop(
+        &self,
+        open_offsets: &[(u64, u64, u32)],
+    ) -> Result<StatelessVolumeStopState, VolumeClientError> {
+        let mount_descs = self.state.mount.prepare_stateless_stop()?;
+        let open_inodes = if open_offsets.is_empty() {
+            mount_descs
+        } else {
+            open_offsets
+                .iter()
+                .map(|&(vfs_ino, offset, flags)| OpenVolumeInodeDesc {
+                    inode: self.resolve_vol_ino(vfs_ino).unwrap_or(vfs_ino),
+                    offset,
+                    flags,
+                })
+                .collect()
+        };
+        Ok(StatelessVolumeStopState {
+            volume_id: self.state.mount.volume_id(),
+            mount_path: Vec::new(),
+            read_only: self.state.is_read_only(),
+            snapshot_root: self.state.mount.snapshot_root(),
+            open_inodes,
+        })
+    }
+
+    /// Re-open open-inode descriptors from a [`StatelessVolumeStopState`] fresh against the
+    /// live or snapshot volume (`#1710` Slice 2).
+    pub fn reopen_stateless_inodes(
+        &self,
+        state: &StatelessVolumeStopState,
+    ) -> Result<Vec<Result<OpenHandle, VolumeClientError>>, VolumeClientError> {
+        self.state.mount.reopen_stateless_inodes(&state.open_inodes)
     }
 
     /// Capture a [`VolumeMountSnapshot`] of the underlying [`SharedVolumeMount`].
