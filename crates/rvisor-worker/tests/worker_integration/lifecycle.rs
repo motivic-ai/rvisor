@@ -43,7 +43,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            items: vec![item1],
+            items: vec![item1.clone()],
         }),
         100,
     );
@@ -104,7 +104,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            items: vec![item1],
+            items: vec![item1.clone()],
         }),
         102,
     );
@@ -490,7 +490,7 @@ fn image_build_spawn_is_refused_with_unsupported_build_and_starts_nothing() {
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
-        items: vec![item],
+        items: vec![item.clone()],
     });
     conn.write_all(
         &batch

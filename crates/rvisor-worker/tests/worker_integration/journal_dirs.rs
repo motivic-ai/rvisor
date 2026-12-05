@@ -139,7 +139,7 @@ fn restart_retries_job_directory_removal_after_permission_failure() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(2),
             lease_term: LeaseTerm(1),
-            items: vec![item],
+            items: vec![item.clone()],
         }),
         1,
     );

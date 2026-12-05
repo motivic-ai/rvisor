@@ -26,7 +26,7 @@ fn worker_crash_before_exit_ack_preserves_result_after_restart() {
     let mut conn1 = stack.join(1, 30_000, 2_000);
 
     let item = make_image_build_item(1, spec_id);
-    let outcome = spawn_and_wait_ready(&mut conn1, 1, 40, item);
+    let outcome = spawn_and_wait_ready(&mut conn1, 1, 40, &item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
 
     // Receive ExitReport but do NOT send ExitAck; SIGKILL the worker immediately.
@@ -150,7 +150,7 @@ fn worker_restart_mid_build_reattaches_and_reports_receipt() {
     let mut conn1 = stack.join(1, 30_000, 2_000);
 
     let item = make_image_build_item(1, spec_id);
-    let outcome = spawn_and_wait_ready(&mut conn1, 1, 60, item);
+    let outcome = spawn_and_wait_ready(&mut conn1, 1, 60, &item);
     let control_endpoint = match outcome {
         ReadyOutcome::Ready { control_endpoint } => control_endpoint,
         other => panic!("expected Ready, got {other:?}"),
@@ -250,7 +250,7 @@ fn worker_restart_after_build_exits_recovers_result_from_job_dir() {
     let mut conn1 = stack.join(1, 30_000, 2_000);
 
     let item = make_image_build_item(1, spec_id);
-    let outcome = spawn_and_wait_ready(&mut conn1, 1, 70, item);
+    let outcome = spawn_and_wait_ready(&mut conn1, 1, 70, &item);
     let control_endpoint = match outcome {
         ReadyOutcome::Ready { control_endpoint } => control_endpoint,
         other => panic!("expected Ready, got {other:?}"),

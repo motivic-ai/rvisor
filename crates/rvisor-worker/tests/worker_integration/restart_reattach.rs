@@ -38,7 +38,7 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(4),
             lease_term: LeaseTerm(1),
-            items: vec![item],
+            items: vec![item.clone()],
         }),
         300,
     );
@@ -200,7 +200,7 @@ fn restart_reattaches_and_terminates(runtime: JobRuntime) {
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(2),
             lease_term: LeaseTerm(1),
-            items: vec![item],
+            items: vec![item.clone()],
         }),
         400,
     );

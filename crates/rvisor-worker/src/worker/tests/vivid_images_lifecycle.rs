@@ -339,14 +339,14 @@ fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
     let (image, source) = w.image(b"first");
     let cache = cached(&tmp, image);
     let a = item(1, source);
-    let ad = w.start(a);
-    w.ready(&[a]);
+    let ad = w.start(a.clone());
+    w.ready(&[a.clone()]);
     let before = cache.metadata().unwrap();
     w.store.delete(&image, None).unwrap();
     let b = item(2, source);
-    let bd = w.start(b);
-    w.ready(&[b]);
-    for (job, dir) in [(a, &ad), (b, &bd)] {
+    let bd = w.start(b.clone());
+    w.ready(&[b.clone()]);
+    for (job, dir) in [(a.clone(), &ad), (b.clone(), &bd)] {
         assert_args(&w, job, dir, cfg.initrd.as_deref(), &operator);
         let lower = dir.join("lower.erofs").metadata().unwrap();
         assert_eq!(lower.ino(), before.ino());
