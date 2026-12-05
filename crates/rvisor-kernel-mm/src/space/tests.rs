@@ -391,7 +391,7 @@ fn write_file_to_exec_mapped_page_forces_cow_copy_up_and_unmap() {
 
         // Test both MAP_PRIVATE and MAP_SHARED R|X mappings of a non-cow_on_write file.
         for (i, map_flag) in [MAP_PRIVATE, MAP_SHARED].into_iter().enumerate() {
-            let fc = mm.create_file_content(&reg, PAGE_SIZE_U64).unwrap();
+            let fc = mm.create_file_content(&reg).unwrap();
             let init = [0x11u8; PAGE_SIZE];
             assert_eq!(mm.write_file(fc, 0, &init).unwrap(), PAGE_SIZE);
 
@@ -477,7 +477,7 @@ fn truncate_file_tail_zeroing_on_exec_mapped_page_forces_cow_copy_up_and_unmap()
 
         let as_h = mm.create_address_space(&reg).unwrap();
         let space_id = mm.platform_space(as_h).unwrap();
-        let fc = mm.create_file_content(&reg, PAGE_SIZE_U64).unwrap();
+        let fc = mm.create_file_content(&reg).unwrap();
         assert_eq!(
             mm.write_file(fc, 0, &[0xAAu8; PAGE_SIZE]).unwrap(),
             PAGE_SIZE
@@ -554,7 +554,7 @@ fn write_file_to_non_exec_rw_mapped_page_stays_in_place_and_mprotect_updates_rma
 
         let as_h = mm.create_address_space(&reg).unwrap();
         let space_id = mm.platform_space(as_h).unwrap();
-        let fc = mm.create_file_content(&reg, PAGE_SIZE_U64).unwrap();
+        let fc = mm.create_file_content(&reg).unwrap();
         assert_eq!(
             mm.write_file(fc, 0, &[0x33u8; PAGE_SIZE]).unwrap(),
             PAGE_SIZE

@@ -13,6 +13,8 @@ use rvisor_kernel_frames::ExtentSlice;
 use rvisor_kernel_table::{Handle, ListLinks, RegisteredThread, RowWriteGuard};
 use std::sync::Arc;
 
+pub(super) type DeferredRmapDowngrades = Vec<(Handle<FileContent>, Handle<Mapping>)>;
+
 impl<P: Platform> MmManager<P> {
     /// Unmap all `ActiveRun`s overlapping `[start, end)` while holding `active_w` exclusive
     /// (with `AddressSpaceMapping` already released!), calling `Platform::unmap` on installed
@@ -593,7 +595,7 @@ impl<P: Platform> MmManager<P> {
         start: u64,
         end: u64,
         new_prot: Prot,
-    ) -> Result<Vec<(Handle<FileContent>, Handle<Mapping>)>, MmError> {
+    ) -> Result<DeferredRmapDowngrades, MmError> {
         {
             let idx = slot
                 .vma_index
