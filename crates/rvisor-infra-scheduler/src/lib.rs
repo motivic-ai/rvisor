@@ -78,8 +78,9 @@ pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
     MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
     candidate_matches_gpu_requirement, check_host_guardrails, classify_affinity,
-    compute_placement_score, deterministic_tie_breaker, filter_candidate, resolve_sticky_target,
-    run_builtin_stages, select_worker, select_worker_with_gpu_requirement,
+    compute_placement_score, deterministic_tie_breaker, filter_candidate,
+    filter_candidate_with_vivid_view, resolve_sticky_target, run_builtin_stages, select_worker,
+    select_worker_with_gpu_requirement,
 };
 pub use gang::{
     GangFateAction, GangMemberAssignment, GangMemberReq, GangPlanOutcome, GangPlanRequest,

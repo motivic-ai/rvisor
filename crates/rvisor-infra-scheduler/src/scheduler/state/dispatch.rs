@@ -192,6 +192,29 @@ impl SchedulerState {
                     .map(|w| w.worker_id),
             );
         }
+        // D11 Vivid snapshot restore compatibility (#2156): require workers advertising
+        // the snapshot's baked `cpu_tag` or (fail-closed backstop) exact `machine_view_digest`.
+        if job.request.runtime == JobRuntime::Vivid
+            && let Some(ref view) = job.vivid_snapshot_view
+        {
+            let required_digest =
+                (view.machine_view_digest != [0; 32]).then_some(view.machine_view_digest);
+            excluded.extend(
+                self.workers
+                    .values()
+                    .filter(|w| {
+                        crate::stages::check_vivid_view_compat(
+                            JobRuntime::Vivid,
+                            &w.probe.vivid_cpu_tags,
+                            w.probe.vivid_machine_view_digest,
+                            view.cpu_tag.as_deref(),
+                            required_digest,
+                        )
+                        .is_err()
+                    })
+                    .map(|w| w.worker_id),
+            );
+        }
         CandidateJob::new(job_id, job, excluded)
     }
 
@@ -567,6 +590,29 @@ impl SchedulerState {
                     );
                     return None;
                 }
+                if cand.request.runtime == JobRuntime::Vivid
+                    && let Some(ref view) = cand.vivid_snapshot_view
+                {
+                    let required_digest =
+                        (view.machine_view_digest != [0; 32]).then_some(view.machine_view_digest);
+                    if crate::stages::check_vivid_view_compat(
+                        JobRuntime::Vivid,
+                        &worker.probe.vivid_cpu_tags,
+                        worker.probe.vivid_machine_view_digest,
+                        view.cpu_tag.as_deref(),
+                        required_digest,
+                    )
+                    .is_err()
+                    {
+                        self.exclude_worker_for_job(
+                            cand.job_id,
+                            worker_id,
+                            ExclusionKind::InvalidSpec,
+                            now,
+                        );
+                        return None;
+                    }
+                }
                 if cand.request.gpu_count > 0
                     && let Some(ref exact_class) = cand.gpu_exact_class
                 {
@@ -604,7 +650,8 @@ impl SchedulerState {
             let epoch = cand.next_epoch;
             // Construct and validate SpawnItem BEFORE recording any worker reservation
             // or mutating job state so unsupported/invalid requests never reserve capacity.
-            let spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch) {
+            let mut spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch)
+            {
                 Ok(item) => item,
                 Err(err) => {
                     let create_log_index = self
@@ -628,6 +675,11 @@ impl SchedulerState {
                     continue;
                 }
             };
+            if spawn_item.runtime == JobRuntime::Vivid
+                && let Some(ref view) = cand.vivid_snapshot_view
+            {
+                spawn_item.vivid_cpu_tag = view.cpu_tag.clone();
+            }
 
             let limits = JobLimits {
                 cpu_millis: cand.request.cpu_millis,

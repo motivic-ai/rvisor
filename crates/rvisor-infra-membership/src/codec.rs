@@ -60,6 +60,17 @@ pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) -> Result<(),
     out.push(probe.user_va_bits);
     out.extend_from_slice(&probe.warden_build_digest);
     out.extend_from_slice(&probe.gpu_topology.encode()?);
+    if !probe.vivid
+        && (probe.vivid_machine_view_digest != [0; 32] || !probe.vivid_cpu_tags.is_empty())
+    {
+        return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+    }
+    rvisor_protocol::validate_vivid_cpu_tags(&probe.vivid_cpu_tags)?;
+    out.extend_from_slice(&probe.vivid_machine_view_digest);
+    out.push(probe.vivid_cpu_tags.len() as u8);
+    for tag in &probe.vivid_cpu_tags {
+        put_str(out, tag, "host_probe.vivid_cpu_tags")?;
+    }
     put_gpu_classes(out, &probe.gpu_classes)?;
     Ok(())
 }
@@ -404,6 +415,21 @@ impl<'a> Cursor<'a> {
         let user_va_bits = self.get_u8()?;
         let warden_build_digest = self.get_array::<32>()?;
         let gpu_topology = rvisor_protocol::GpuTopologySummary::decode(&self.get_array::<18>()?)?;
+        let vivid_machine_view_digest = self.get_array::<32>()?;
+        let tag_count = usize::from(self.get_u8()?);
+        if tag_count > rvisor_protocol::MAX_VIVID_CPU_TAGS {
+            return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+        }
+        let mut vivid_cpu_tags = Vec::with_capacity(tag_count);
+        for _ in 0..tag_count {
+            vivid_cpu_tags.push(self.get_str("host_probe.vivid_cpu_tags")?);
+        }
+        if !capabilities.vivid
+            && (vivid_machine_view_digest != [0; 32] || !vivid_cpu_tags.is_empty())
+        {
+            return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+        }
+        rvisor_protocol::validate_vivid_cpu_tags(&vivid_cpu_tags)?;
         let gpu_classes = self.get_gpu_classes()?;
         Ok(HostProbe {
             arch,
@@ -423,6 +449,8 @@ impl<'a> Cursor<'a> {
             warden_build_digest,
             gpu_topology,
             gpu_classes,
+            vivid_machine_view_digest,
+            vivid_cpu_tags,
         })
     }
 

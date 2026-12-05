@@ -23,12 +23,15 @@ const MAX_PROBE_LINE: usize = 4096;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What this worker advertises for the runtime (`HostProbe::vivid`,
-/// `HostProbe::vivid_partial_restore`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `HostProbe::vivid_partial_restore`, `HostProbe::vivid_machine_view_digest`,
+/// `HostProbe::vivid_cpu_tags`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VividCaps {
     pub partial_restore: bool,
     pub overlay: bool,
     pub agent: bool,
+    pub machine_view_digest: [u8; 32],
+    pub cpu_tags: Vec<String>,
 }
 
 #[cfg(test)]
@@ -38,13 +41,43 @@ impl VividCaps {
         partial_restore: true,
         overlay: false,
         agent: false,
+        machine_view_digest: [0; 32],
+        cpu_tags: Vec::new(),
     };
+}
+
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!(
+            "expected 64 hex characters for `view=`, got {}",
+            bytes.len()
+        ));
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(bytes[i * 2])
+            .ok_or_else(|| format!("malformed hex character in `view={hex}`"))?;
+        let lo = nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| format!("malformed hex character in `view={hex}`"))?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
 /// Ask the monitor what this host can do. `Err` says why no Vivid job can run here.
 ///
 /// `<monitor> --probe` exits 0 and prints one line of `key=value` words. The worker reads
-/// `kvm=1` (required), `userfaultfd=1`, `overlay=1` and `agent=1`.
+/// `kvm=1` (required), `userfaultfd=1`, `overlay=1`, `agent=1`, optional `view=<64-hex>`,
+/// and optional `cpu_tags=<csv>`.
 pub fn probe(
     config: &VividConfig,
     has_kvm: bool,
@@ -68,10 +101,31 @@ pub fn probe(
             "the monitor's probe does not say `kvm=1`: `{line}`"
         ));
     }
+    let mut machine_view_digest = [0u8; 32];
+    let mut cpu_tags = Vec::new();
+    for word in line.split_whitespace() {
+        if let Some((key, val)) = word.split_once('=') {
+            match key {
+                "view" => {
+                    machine_view_digest = decode_hex_32(val)?;
+                }
+                "cpu_tags" if !val.is_empty() => {
+                    let tags: Vec<String> = val.split(',').map(ToOwned::to_owned).collect();
+                    rvisor_protocol::validate_vivid_cpu_tags(&tags).map_err(|err| {
+                        format!("malformed `cpu_tags={val}` in monitor probe: {err}")
+                    })?;
+                    cpu_tags = tags;
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(VividCaps {
         partial_restore: says("userfaultfd"),
         overlay: says("overlay"),
         agent: says("agent"),
+        machine_view_digest,
+        cpu_tags,
     })
 }
 
@@ -87,6 +141,8 @@ pub(crate) fn advertise(
         Ok(caps) => {
             host.vivid = true;
             host.vivid_partial_restore = caps.partial_restore;
+            host.vivid_machine_view_digest = caps.machine_view_digest;
+            host.vivid_cpu_tags = caps.cpu_tags.clone();
             if !caps.partial_restore {
                 eprintln!(
                     "rvisor-worker: this worker will not run vivid jobs: the monitor's probe does not say `userfaultfd=1`"
@@ -105,6 +161,8 @@ pub struct Monitor {
     pub bin: PathBuf,
     args: Vec<String>,
     images: Result<ImageCache, String>,
+    machine_view_digest: [u8; 32],
+    cpu_tags: Vec<String>,
 }
 
 struct ImageCache {
@@ -180,7 +238,56 @@ impl Monitor {
             bin: config.monitor_bin,
             args: config.monitor_args,
             images,
+            machine_view_digest: caps.machine_view_digest,
+            cpu_tags: caps.cpu_tags,
         }
+    }
+
+    pub fn machine_view_digest(&self) -> [u8; 32] {
+        self.machine_view_digest
+    }
+
+    pub fn cpu_tags(&self) -> &[String] {
+        &self.cpu_tags
+    }
+
+    pub fn supports_cpu_tag(&self, tag: &str) -> bool {
+        self.cpu_tags.iter().any(|t| t == tag)
+    }
+
+    pub fn has_explicit_cpu_tag_arg(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| arg == "--cpu-tag" || arg.starts_with("--cpu-tag="))
+    }
+
+    pub fn explicit_cpu_tag_arg(&self) -> Option<&str> {
+        let mut found = None;
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix("--cpu-tag=") {
+                if !val.is_empty() {
+                    found = Some(val);
+                }
+            } else if arg == "--cpu-tag"
+                && let Some(val) = iter.next()
+                && !val.is_empty()
+            {
+                found = Some(val.as_str());
+            }
+        }
+        found
+    }
+
+    pub fn default_cpu_tag(&self) -> Option<&str> {
+        self.explicit_cpu_tag_arg()
+            .or_else(|| self.cpu_tags.last().map(String::as_str))
+    }
+
+    pub fn has_explicit_blob_dir_arg(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| arg == "--blob-dir" || arg.starts_with("--blob-dir="))
     }
 
     pub(crate) fn cache_dir(&self) -> Option<&Path> {
@@ -337,6 +444,8 @@ pub fn monitor_args(
     job_dir: &Path,
     control_socket: &Path,
     exit_journal: &Path,
+    blob_dir: &Path,
+    cpu_tag: Option<&str>,
     disks: Option<Disks>,
 ) -> Vec<std::ffi::OsString> {
     let mut args = vec![
@@ -347,6 +456,12 @@ pub fn monitor_args(
         "--exit-journal".into(),
         exit_journal.into(),
     ];
+    if !monitor.has_explicit_blob_dir_arg() {
+        args.extend(["--blob-dir".into(), blob_dir.into()]);
+    }
+    if let Some(tag) = cpu_tag {
+        args.extend(["--cpu-tag".into(), tag.into()]);
+    }
     if let Some(disks) = disks {
         args.extend([
             "--initrd".into(),
@@ -359,7 +474,23 @@ pub fn monitor_args(
             "--agent".into(),
         ]);
     }
-    args.extend(monitor.args.iter().map(Into::into));
+    if cpu_tag.is_some() {
+        // Per-job `cpu_tag` (e.g., Vivid snapshot restore) overrides any operator default
+        // `--cpu-tag` configured on `monitor.args` so the live VM and recorded metadata agree.
+        let mut iter = monitor.args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--cpu-tag" {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--cpu-tag=") {
+                continue;
+            }
+            args.push(arg.into());
+        }
+    } else {
+        args.extend(monitor.args.iter().map(Into::into));
+    }
     args
 }
 

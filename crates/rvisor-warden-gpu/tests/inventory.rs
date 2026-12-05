@@ -294,6 +294,8 @@ fn join_round_trip(gpu_classes: Vec<GpuSlotClass>) {
             warden_build_digest: [0; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes,
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     });
     let frame = msg.encode_frame_with_version(PROTOCOL_VERSION, 1).unwrap();

@@ -92,13 +92,16 @@ pub use worker::{
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReport, FrameHeader,
     HostArch, HostCapabilities, HostProbe, JobActivitySample, JobLimits, JoinRequest, JoinResponse,
-    LeaseRenewRequest, LeaseRenewResponse, MAX_SEALED_SECRETS_BYTES, MAX_TELEMETRY_JOB_ACTIVITY,
+    LeaseRenewRequest, LeaseRenewResponse, MAX_JOB_SERIES_POINTS, MAX_SEALED_SECRETS_BYTES,
+    MAX_TELEMETRY_JOB_ACTIVITY, MAX_VIVID_CPU_TAG_LEN, MAX_VIVID_CPU_TAGS,
     MaintenanceNoticeRequest, MaintenanceNoticeResponse, MaintenanceNoticeStatus, ReadyOutcome,
     RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse,
     SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
     SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus,
     WorkerExecHandleOp, WorkerExecHandleRequest, WorkerExecHandleResponse, WorkerExecHandleResult,
-    WorkerFsOutcome, WorkerFsRequest, WorkerFsResponse, WorkerMessage,
+    WorkerFsOutcome, WorkerFsRequest, WorkerFsResponse, WorkerJobSeriesPoint,
+    WorkerJobSeriesRequest, WorkerJobSeriesResponse, WorkerJobSeriesStatus, WorkerMessage,
+    validate_vivid_cpu_tag, validate_vivid_cpu_tags,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 

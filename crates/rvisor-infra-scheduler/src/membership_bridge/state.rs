@@ -569,6 +569,9 @@ impl MembershipWorkerBridge {
             let meta = table.host_meta[idx];
             meta.vivid == rec.probe.vivid
                 && meta.vivid_partial_restore == rec.probe.vivid_partial_restore
+                && table.vivid_machine_view_digest_of(rec.worker_id)
+                    == rec.probe.vivid_machine_view_digest
+                && table.vivid_cpu_tags_of(rec.worker_id) == rec.probe.vivid_cpu_tags.as_slice()
         });
         if is_same_term
             && vivid_unchanged
@@ -584,6 +587,11 @@ impl MembershipWorkerBridge {
         table.upsert(row, host_meta);
         table.set_worker_gpu_classes(rec.worker_id, rec.probe.gpu_count, &rec.probe.gpu_classes);
         table.set_worker_gpu_topology(rec.worker_id, rec.probe.gpu_topology);
+        table.set_worker_vivid_view(
+            rec.worker_id,
+            rec.probe.vivid_machine_view_digest,
+            &rec.probe.vivid_cpu_tags,
+        );
         reservations.advance_lease_term(rec.worker_id, rec.lease_term);
 
         if !is_same_term {

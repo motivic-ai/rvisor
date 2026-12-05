@@ -100,6 +100,8 @@ impl LiveTestWorker {
             warden_build_digest: [0u8; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         };
         send_worker_frame(
             &mut cp,

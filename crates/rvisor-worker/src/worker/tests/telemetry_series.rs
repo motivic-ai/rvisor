@@ -440,3 +440,239 @@ fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
         SeriesRead::NeverSampled
     );
 }
+
+#[test]
+fn inbound_job_series_request_enforces_auth_and_returns_series() {
+    use ring::hmac;
+    use rvisor_protocol::{
+        WorkerJobSeriesPoint, WorkerJobSeriesRequest, WorkerJobSeriesResponse,
+        WorkerJobSeriesStatus,
+    };
+
+    use crate::cgroup::CgroupSeriesSample;
+    use crate::job_series::{SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_POINT_INTERVAL};
+    use crate::peer_auth::PeerKey;
+    use crate::wire::write_worker_frame;
+
+    let tmp = TestTempDir::new("rvisor-unit-inbound-job-series");
+    let t0 = 1_700_000_000_000u64;
+    let clock_ms = Arc::new(AtomicU64::new(t0));
+    let clock_ref = Arc::clone(&clock_ms);
+    let series_store = JobSeriesStore::with_config(
+        true,
+        SERIES_POINT_INTERVAL,
+        SERIES_EXITED_RETENTION,
+        SERIES_MAX_EXITED,
+        Arc::new(move || clock_ref.load(Ordering::Acquire)),
+    );
+
+    let key_bytes = b"test-peer-key-job-series-1543";
+    let mut shared_inner = Arc::try_unwrap(make_test_shared(
+        &tmp,
+        test_worker_state(60_000, 5_000),
+        Arc::new(LocalSnapshotBackend),
+        None,
+    ))
+    .ok()
+    .expect("unique Arc");
+    shared_inner.peer_key = Some(PeerKey::new(key_bytes));
+    shared_inner.job_series = series_store;
+    let shared = Arc::new(shared_inner);
+
+    let points_job = JobId::new(3, 101);
+    let never_job = JobId::new(3, 102);
+    let bare_job = JobId::new(3, 103);
+    let unknown_job = JobId::new(3, 104);
+    let attempt = Attempt(1);
+    let epoch = PlacementEpoch(4);
+
+    shared
+        .job_series()
+        .register_live(points_job, attempt, epoch);
+    shared.job_series().record_sample(
+        points_job,
+        attempt,
+        &CgroupSeriesSample {
+            current_memory_bytes: Some(1024),
+            interval_peak_bytes: Some(2048),
+            cpu_usage_usec: Some(500),
+        },
+    );
+    clock_ms.store(t0 + 10_000, Ordering::Release);
+    shared.job_series().record_sample(
+        points_job,
+        attempt,
+        &CgroupSeriesSample {
+            current_memory_bytes: Some(3072),
+            interval_peak_bytes: Some(4096),
+            cpu_usage_usec: Some(1500),
+        },
+    );
+    shared.job_series().register_live(never_job, attempt, epoch);
+    shared.job_series().register_bare(bare_job, attempt, epoch);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_shared = Arc::clone(&shared);
+    let server = thread::spawn(move || {
+        super::super::inbound::run_inbound_listener(
+            listener,
+            None,
+            server_shared,
+            PROTOCOL_VERSION,
+        );
+    });
+
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key_bytes);
+    let sign = |req: WorkerJobSeriesRequest| -> WorkerMessage {
+        let mut msg = WorkerMessage::JobSeriesRequest(req);
+        let input = msg.peer_auth_input().expect("peer_auth_input");
+        let tag = hmac::sign(&hmac_key, &input);
+        let mut auth = [0u8; 32];
+        auth.copy_from_slice(tag.as_ref());
+        assert!(msg.set_peer_auth(auth));
+        msg
+    };
+
+    let rpc = |msg: WorkerMessage, corr: u64| -> WorkerJobSeriesResponse {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_worker_frame(&mut stream, &msg, corr).unwrap();
+        let (hdr, reply) = read_worker_frame(&mut stream)
+            .unwrap()
+            .expect("job series reply");
+        assert_eq!(hdr.correlation_id, corr);
+        let WorkerMessage::JobSeriesResponse(resp) = reply else {
+            panic!("expected JobSeriesResponse, got {reply:?}");
+        };
+        resp
+    };
+
+    // 1. Valid HMAC -> Points (all points in range).
+    let resp = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: points_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0; 32],
+        }),
+        11,
+    );
+    assert_eq!(resp.status, WorkerJobSeriesStatus::Points);
+    assert_eq!(resp.epoch, epoch);
+    assert_eq!(resp.interval_ms, 10_000);
+    assert!(!resp.peaks_sampled);
+    assert_eq!(
+        resp.points,
+        vec![
+            WorkerJobSeriesPoint {
+                t_unix_ms: t0,
+                cpu_usec_total: 500,
+                memory_bytes: 1024,
+                memory_peak_bytes: 2048,
+            },
+            WorkerJobSeriesPoint {
+                t_unix_ms: t0 + 10_000,
+                cpu_usec_total: 1500,
+                memory_bytes: 3072,
+                memory_peak_bytes: 4096,
+            },
+        ]
+    );
+
+    // 2. Range filtering returns only the second point.
+    let resp = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: points_job,
+            attempt,
+            t0_unix_ms: t0 + 5_000,
+            t1_unix_ms: t0 + 15_000,
+            auth: [0; 32],
+        }),
+        12,
+    );
+    assert_eq!(resp.status, WorkerJobSeriesStatus::Points);
+    assert_eq!(resp.points.len(), 1);
+    assert_eq!(resp.points[0].t_unix_ms, t0 + 10_000);
+
+    // 3. Bad HMAC -> Unauthorized.
+    let resp = rpc(
+        WorkerMessage::JobSeriesRequest(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: points_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0xDE; 32],
+        }),
+        13,
+    );
+    assert_eq!(resp.status, WorkerJobSeriesStatus::Unauthorized);
+    assert!(resp.points.is_empty());
+
+    // 4. Stale lease_term -> Unauthorized even with valid HMAC.
+    let resp = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(99),
+            job_id: points_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0; 32],
+        }),
+        14,
+    );
+    assert_eq!(resp.status, WorkerJobSeriesStatus::Unauthorized);
+    assert!(resp.points.is_empty());
+
+    // 5. NeverSampled, Expired, RuntimeHasNoCgroup.
+    let resp_never = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: never_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0; 32],
+        }),
+        15,
+    );
+    assert_eq!(resp_never.status, WorkerJobSeriesStatus::NeverSampled);
+
+    let resp_expired = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: unknown_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0; 32],
+        }),
+        16,
+    );
+    assert_eq!(resp_expired.status, WorkerJobSeriesStatus::Expired);
+
+    let resp_bare = rpc(
+        sign(WorkerJobSeriesRequest {
+            lease_term: LeaseTerm(1),
+            job_id: bare_job,
+            attempt,
+            t0_unix_ms: 0,
+            t1_unix_ms: u64::MAX,
+            auth: [0; 32],
+        }),
+        17,
+    );
+    assert_eq!(resp_bare.status, WorkerJobSeriesStatus::RuntimeHasNoCgroup);
+
+    shared.shutdown.store(true, Ordering::Release);
+    *shared.shutdown_mu.lock().unwrap() = true;
+    shared.shutdown_cv.notify_all();
+    server.join().unwrap();
+}

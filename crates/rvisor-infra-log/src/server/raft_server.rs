@@ -670,6 +670,39 @@ impl ReplicatedLogService {
                     .cloned();
                 ControlMessage::QuerySnapshotGpuClassReply { gpu_class }
             }
+            ControlMessage::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => match self.inner.replicated.record_snapshot_vivid_view(
+                manifest,
+                super::VividSnapshotView {
+                    cpu_tag,
+                    machine_view_digest,
+                },
+            ) {
+                Ok(()) => ControlMessage::Ack,
+                Err(err) => ControlMessage::Error {
+                    message: self.format_raft_error(err),
+                },
+            },
+            ControlMessage::QuerySnapshotVividView { manifest } => {
+                match self.inner.replicated.query_snapshot_vivid_view(manifest) {
+                    Ok(Some(view)) => ControlMessage::QuerySnapshotVividViewReply {
+                        found: true,
+                        cpu_tag: view.cpu_tag,
+                        machine_view_digest: view.machine_view_digest,
+                    },
+                    Ok(None) => ControlMessage::QuerySnapshotVividViewReply {
+                        found: false,
+                        cpu_tag: None,
+                        machine_view_digest: [0; 32],
+                    },
+                    Err(err) => ControlMessage::Error {
+                        message: self.format_raft_error(err),
+                    },
+                }
+            }
             ControlMessage::QueryWorkerNetworks { worker_identity } => {
                 let matching_workers: Vec<WorkerId> = self
                     .lock_ephemeral()
@@ -787,6 +820,7 @@ impl ReplicatedLogService {
             | ControlMessage::GetGroupReply { .. }
             | ControlMessage::ListGroupsReply { .. }
             | ControlMessage::RemoveGroupReply { .. }
+            | ControlMessage::QuerySnapshotVividViewReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

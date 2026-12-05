@@ -188,6 +188,8 @@ fn join_mock_worker(
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     });
     send_worker_frame(&mut stream, &join_req, 1);
@@ -245,6 +247,8 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     });
     stream

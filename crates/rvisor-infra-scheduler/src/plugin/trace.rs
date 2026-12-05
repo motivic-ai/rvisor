@@ -149,7 +149,9 @@ impl StageRejectionCounts {
             FilterReject::InsufficientCapacity | FilterReject::InsufficientGpus => {
                 self.capacity = self.capacity.saturating_add(1)
             }
-            FilterReject::VividUnavailable => self.vivid = self.vivid.saturating_add(1),
+            FilterReject::VividUnavailable
+            | FilterReject::VividCpuTagMismatch
+            | FilterReject::VividMachineViewMismatch => self.vivid = self.vivid.saturating_add(1),
             FilterReject::VividLazyMemoryUnavailable => {
                 self.vivid_lazy_memory = self.vivid_lazy_memory.saturating_add(1)
             }

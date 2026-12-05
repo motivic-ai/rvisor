@@ -1222,6 +1222,8 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 warden_build_digest: [0; 32],
                 gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
                 gpu_classes: Vec::new(),
+                vivid_machine_view_digest: [0; 32],
+                vivid_cpu_tags: Vec::new(),
             },
         });
         s.write_all(&join.encode_frame(7).unwrap()).unwrap();

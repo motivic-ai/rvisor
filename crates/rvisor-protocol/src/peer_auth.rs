@@ -46,6 +46,7 @@ impl WorkerMessage {
             Self::ConsoleReadRequest(m) => Some(m.auth),
             Self::AuthenticatedTerminateRequest(m) => Some(m.auth),
             Self::AuthenticatedSnapshotRequest(m) => Some(m.auth),
+            Self::JobSeriesRequest(m) => Some(m.auth),
             _ => None,
         }
     }
@@ -60,6 +61,7 @@ impl WorkerMessage {
             Self::ConsoleReadRequest(m) => m.auth = auth,
             Self::AuthenticatedTerminateRequest(m) => m.auth = auth,
             Self::AuthenticatedSnapshotRequest(m) => m.auth = auth,
+            Self::JobSeriesRequest(m) => m.auth = auth,
             _ => return false,
         }
         true

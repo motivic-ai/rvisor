@@ -30,6 +30,8 @@ pub(crate) fn make_gpu_probe(gpu_count: u16, gpu_classes: Vec<GpuSlotClass>) -> 
         warden_build_digest: [0x11; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes,
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 

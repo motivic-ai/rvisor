@@ -174,6 +174,42 @@ impl HostCapabilities {
     }
 }
 
+/// Maximum number of curated Vivid CPU generation tags advertised per worker (`#2156`).
+pub const MAX_VIVID_CPU_TAGS: usize = 16;
+
+/// Maximum byte length of a single Vivid CPU generation tag (`#2156`).
+pub const MAX_VIVID_CPU_TAG_LEN: usize = 64;
+
+/// Maximum number of runtime metric points returned in one [`WorkerJobSeriesResponse`] (`#1543`).
+pub const MAX_JOB_SERIES_POINTS: usize = 720;
+
+/// Validate a single Vivid CPU generation tag (`1..=64` ASCII `[a-z0-9._-]`).
+pub fn validate_vivid_cpu_tag(tag: &str) -> Result<(), WireError> {
+    if tag.is_empty()
+        || tag.len() > MAX_VIVID_CPU_TAG_LEN
+        || !tag.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+    {
+        return Err(WireError::InvalidField("vivid.cpu_tag"));
+    }
+    Ok(())
+}
+
+/// Validate a bounded list of unique Vivid CPU generation tags.
+pub fn validate_vivid_cpu_tags(tags: &[String]) -> Result<(), WireError> {
+    if tags.len() > MAX_VIVID_CPU_TAGS {
+        return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+    }
+    for (idx, tag) in tags.iter().enumerate() {
+        validate_vivid_cpu_tag(tag)?;
+        if tags[..idx].iter().any(|prev| prev == tag) {
+            return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+        }
+    }
+    Ok(())
+}
+
 /// Host capability probe sent on `join` in one round trip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostProbe {
@@ -203,6 +239,12 @@ pub struct HostProbe {
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
     /// most [`MAX_GPU_SLOT_CLASSES`]. Always encoded and checked on `JoinRequest`.
     pub gpu_classes: Vec<GpuSlotClass>,
+    /// SHA-256 digest of the host's native Vivid KVM machine view (`view=<64-hex>` from
+    /// `rvisor-vivid-monitor --probe`; all-zero when Vivid is unavailable or unreported).
+    pub vivid_machine_view_digest: Digest,
+    /// Curated Vivid CPU generation tags supported by this host (`cpu_tags=<csv>` from
+    /// `rvisor-vivid-monitor --probe`, `#2156`). Empty when Vivid is unavailable or none apply.
+    pub vivid_cpu_tags: Vec<String>,
 }
 
 impl HostProbe {
@@ -312,6 +354,9 @@ pub struct SpawnItem {
     /// Option B AEAD-sealed spawn secrets bundle bound to `(job_id, tenant_id, attempt, epoch)`.
     /// Empty when the job carries no secrets (zero-tax path). Bounded to [`MAX_SEALED_SECRETS_BYTES`].
     pub sealed_secrets: Vec<u8>,
+    /// Optional curated Vivid CPU generation tag (`--cpu-tag <tag>`) for [`JobRuntime::Vivid`]
+    /// boots and snapshot restores (`#2156`). Must be `None` for non-Vivid runtimes.
+    pub vivid_cpu_tag: Option<String>,
 }
 
 impl core::fmt::Debug for SpawnItem {
@@ -332,6 +377,7 @@ impl core::fmt::Debug for SpawnItem {
             .field("environment_id", &self.environment_id)
             .field("mesh_ids", &self.mesh_ids)
             .field("sealed_secrets_len", &self.sealed_secrets.len())
+            .field("vivid_cpu_tag", &self.vivid_cpu_tag)
             .finish()
     }
 }
@@ -700,6 +746,10 @@ pub struct SnapshotResponse {
     pub manifest: BlobId,
     pub dirty_bytes: u64,
     pub message: String,
+    /// Curated Vivid CPU generation tag baked into this snapshot (`#2156`), if any.
+    pub vivid_cpu_tag: Option<String>,
+    /// Host/clamped Vivid machine view digest baked into this snapshot (`#2156`), or all zeros.
+    pub vivid_machine_view_digest: Digest,
 }
 
 /// Outcome of [`ConsoleAttachRequest`] and [`ConsoleReadRequest`].
@@ -880,6 +930,50 @@ pub struct WorkerFsResponse {
     pub outcome: WorkerFsOutcome,
 }
 
+/// Request from the API to read one sandbox attempt's bounded CPU/memory time series (`#1543`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerJobSeriesRequest {
+    pub lease_term: LeaseTerm,
+    pub job_id: JobId,
+    pub attempt: Attempt,
+    pub t0_unix_ms: u64,
+    pub t1_unix_ms: u64,
+    /// [`crate::peer_auth`] MAC over this request; zeros when the sender has no peer key.
+    pub auth: PeerAuth,
+}
+
+/// Outcome discriminator of [`WorkerJobSeriesResponse`] (`#1543`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum WorkerJobSeriesStatus {
+    Points = 1,
+    NeverSampled = 2,
+    Expired = 3,
+    RuntimeHasNoCgroup = 4,
+    Unauthorized = 5,
+}
+
+/// One sampled CPU/memory point from the worker's `job_series` (`#1727`, `#1543`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WorkerJobSeriesPoint {
+    pub t_unix_ms: u64,
+    pub cpu_usec_total: u64,
+    pub memory_bytes: u64,
+    pub memory_peak_bytes: u64,
+}
+
+/// Worker reply to [`WorkerJobSeriesRequest`] (`#1543`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerJobSeriesResponse {
+    pub job_id: JobId,
+    pub attempt: Attempt,
+    pub status: WorkerJobSeriesStatus,
+    pub epoch: PlacementEpoch,
+    pub interval_ms: u64,
+    pub peaks_sampled: bool,
+    pub points: Vec<WorkerJobSeriesPoint>,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -953,6 +1047,10 @@ pub enum WorkerMessage {
     FsWatchClose {
         watch_id: u64,
     },
+    /// Request one sandbox attempt's bounded CPU/memory time series (`#1543`).
+    JobSeriesRequest(WorkerJobSeriesRequest),
+    /// Worker reply carrying bounded CPU/memory time series (`#1543`).
+    JobSeriesResponse(WorkerJobSeriesResponse),
 }
 
 impl WorkerMessage {
@@ -969,6 +1067,8 @@ impl WorkerMessage {
     const MSG_EXEC_HANDLE_REQ: u16 = 35;
     const MSG_EXEC_HANDLE_RESP: u16 = 36;
     const MSG_EXEC_STREAM_EVENT: u16 = 37;
+    const MSG_JOB_SERIES_REQ: u16 = 38;
+    const MSG_JOB_SERIES_RESP: u16 = 39;
     const MSG_JOIN_REQ: u16 = 1;
     const MSG_JOIN_RESP: u16 = 2;
     const MSG_SPAWN_BATCH: u16 = 3;
@@ -1031,6 +1131,18 @@ impl WorkerMessage {
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
                 payload.extend_from_slice(&m.probe.gpu_topology.encode()?);
+                if !m.probe.vivid
+                    && (m.probe.vivid_machine_view_digest != [0; 32]
+                        || !m.probe.vivid_cpu_tags.is_empty())
+                {
+                    return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+                }
+                validate_vivid_cpu_tags(&m.probe.vivid_cpu_tags)?;
+                payload.extend_from_slice(&m.probe.vivid_machine_view_digest);
+                payload.push(m.probe.vivid_cpu_tags.len() as u8);
+                for tag in &m.probe.vivid_cpu_tags {
+                    put_str(&mut payload, tag)?;
+                }
                 validate_gpu_classes(&m.probe.gpu_classes)?;
                 put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
                 for slot in &m.probe.gpu_classes {
@@ -1103,6 +1215,17 @@ impl WorkerMessage {
                     }
                     put_u32(&mut payload, item.sealed_secrets.len() as u32);
                     payload.extend_from_slice(&item.sealed_secrets);
+                    match &item.vivid_cpu_tag {
+                        None => payload.push(0),
+                        Some(tag) => {
+                            if item.runtime != JobRuntime::Vivid {
+                                return Err(WireError::InvalidField("spawn_item.vivid_cpu_tag"));
+                            }
+                            validate_vivid_cpu_tag(tag)?;
+                            payload.push(1);
+                            put_str(&mut payload, tag)?;
+                        }
+                    }
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -1264,6 +1387,15 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.manifest.to_bytes());
                 put_u64(&mut payload, m.dirty_bytes);
                 put_str(&mut payload, &m.message)?;
+                match &m.vivid_cpu_tag {
+                    None => payload.push(0),
+                    Some(tag) => {
+                        validate_vivid_cpu_tag(tag)?;
+                        payload.push(1);
+                        put_str(&mut payload, tag)?;
+                    }
+                }
+                payload.extend_from_slice(&m.vivid_machine_view_digest);
                 Self::MSG_SNAPSHOT_RESP
             }
             Self::ExecRequest(m) => {
@@ -1493,6 +1625,34 @@ impl WorkerMessage {
                 put_u64(&mut payload, *watch_id);
                 Self::MSG_FS_WATCH_CLOSE
             }
+            Self::JobSeriesRequest(m) => {
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u32(&mut payload, m.attempt.0);
+                put_u64(&mut payload, m.t0_unix_ms);
+                put_u64(&mut payload, m.t1_unix_ms);
+                payload.extend_from_slice(&m.auth);
+                Self::MSG_JOB_SERIES_REQ
+            }
+            Self::JobSeriesResponse(m) => {
+                if m.points.len() > MAX_JOB_SERIES_POINTS {
+                    return Err(WireError::InvalidField("job_series_response.points"));
+                }
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u32(&mut payload, m.attempt.0);
+                payload.push(m.status as u8);
+                put_u64(&mut payload, m.epoch.0);
+                put_u64(&mut payload, m.interval_ms);
+                payload.push(u8::from(m.peaks_sampled));
+                put_u32(&mut payload, m.points.len() as u32);
+                for pt in &m.points {
+                    put_u64(&mut payload, pt.t_unix_ms);
+                    put_u64(&mut payload, pt.cpu_usec_total);
+                    put_u64(&mut payload, pt.memory_bytes);
+                    put_u64(&mut payload, pt.memory_peak_bytes);
+                }
+                Self::MSG_JOB_SERIES_RESP
+            }
         };
 
         let payload_len =
@@ -1566,6 +1726,21 @@ impl WorkerMessage {
                 let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
                 let gpu_topology = crate::GpuTopologySummary::decode(&cur.get_array::<18>()?)?;
+                let vivid_machine_view_digest = cur.get_array::<32>()?;
+                let tag_count = usize::from(cur.get_u8()?);
+                if tag_count > MAX_VIVID_CPU_TAGS {
+                    return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+                }
+                let mut vivid_cpu_tags = Vec::with_capacity(tag_count);
+                for _ in 0..tag_count {
+                    vivid_cpu_tags.push(cur.get_str("host_probe.vivid_cpu_tags")?);
+                }
+                if !capabilities.vivid
+                    && (vivid_machine_view_digest != [0; 32] || !vivid_cpu_tags.is_empty())
+                {
+                    return Err(WireError::InvalidField("host_probe.vivid_cpu_tags"));
+                }
+                validate_vivid_cpu_tags(&vivid_cpu_tags)?;
                 let count = cur.get_u16()? as usize;
                 if count > MAX_GPU_SLOT_CLASSES {
                     return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
@@ -1614,6 +1789,8 @@ impl WorkerMessage {
                         warden_build_digest,
                         gpu_topology,
                         gpu_classes,
+                        vivid_machine_view_digest,
+                        vivid_cpu_tags,
                     },
                 })
             }
@@ -1698,6 +1875,23 @@ impl WorkerMessage {
                         return Err(WireError::InvalidField("spawn_item.sealed_secrets"));
                     }
                     let sealed_secrets = cur.get_slice(sealed_len)?.to_vec();
+                    let vivid_cpu_tag = match cur.get_u8()? {
+                        0 => None,
+                        1 => {
+                            if runtime != JobRuntime::Vivid {
+                                return Err(WireError::InvalidField("spawn_item.vivid_cpu_tag"));
+                            }
+                            let tag = cur.get_str("spawn_item.vivid_cpu_tag")?;
+                            validate_vivid_cpu_tag(&tag)?;
+                            Some(tag)
+                        }
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "spawn_item.vivid_cpu_tag",
+                                value: u64::from(v),
+                            });
+                        }
+                    };
                     items.push(SpawnItem {
                         gpu_count,
                         gpu_kind,
@@ -1714,6 +1908,7 @@ impl WorkerMessage {
                         environment_id,
                         mesh_ids,
                         sealed_secrets,
+                        vivid_cpu_tag,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {
@@ -2000,6 +2195,21 @@ impl WorkerMessage {
                 let manifest = BlobId::from_bytes(cur.get_array::<33>()?);
                 let dirty_bytes = cur.get_u64()?;
                 let message = cur.get_str("snapshot_response.message")?;
+                let vivid_cpu_tag = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let tag = cur.get_str("snapshot_response.vivid_cpu_tag")?;
+                        validate_vivid_cpu_tag(&tag)?;
+                        Some(tag)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "snapshot_response.vivid_cpu_tag",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                let vivid_machine_view_digest = cur.get_array::<32>()?;
                 Self::SnapshotResponse(SnapshotResponse {
                     job_id,
                     epoch,
@@ -2008,6 +2218,8 @@ impl WorkerMessage {
                     manifest,
                     dirty_bytes,
                     message,
+                    vivid_cpu_tag,
+                    vivid_machine_view_digest,
                 })
             }
             Self::MSG_EXEC_REQ => Self::ExecRequest(crate::WorkerExecRequest {
@@ -2267,6 +2479,63 @@ impl WorkerMessage {
             Self::MSG_FS_WATCH_CLOSE => Self::FsWatchClose {
                 watch_id: cur.get_u64()?,
             },
+            Self::MSG_JOB_SERIES_REQ => Self::JobSeriesRequest(WorkerJobSeriesRequest {
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                attempt: Attempt(cur.get_u32()?),
+                t0_unix_ms: cur.get_u64()?,
+                t1_unix_ms: cur.get_u64()?,
+                auth: cur.get_array::<PEER_AUTH_LEN>()?,
+            }),
+            Self::MSG_JOB_SERIES_RESP => {
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let attempt = Attempt(cur.get_u32()?);
+                let status = match cur.get_u8()? {
+                    1 => WorkerJobSeriesStatus::Points,
+                    2 => WorkerJobSeriesStatus::NeverSampled,
+                    3 => WorkerJobSeriesStatus::Expired,
+                    4 => WorkerJobSeriesStatus::RuntimeHasNoCgroup,
+                    5 => WorkerJobSeriesStatus::Unauthorized,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "job_series_response.status",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let interval_ms = cur.get_u64()?;
+                let peaks_sampled = cur.get_bool("job_series_response.peaks_sampled")?;
+                let count = cur.get_u32()? as usize;
+                if count > MAX_JOB_SERIES_POINTS {
+                    return Err(WireError::InvalidField("job_series_response.points"));
+                }
+                let needed = count.saturating_mul(32);
+                if cur.remaining() < needed {
+                    return Err(WireError::BufferTooShort {
+                        expected: needed,
+                        actual: cur.remaining(),
+                    });
+                }
+                let mut points = Vec::with_capacity(count);
+                for _ in 0..count {
+                    points.push(WorkerJobSeriesPoint {
+                        t_unix_ms: cur.get_u64()?,
+                        cpu_usec_total: cur.get_u64()?,
+                        memory_bytes: cur.get_u64()?,
+                        memory_peak_bytes: cur.get_u64()?,
+                    });
+                }
+                Self::JobSeriesResponse(WorkerJobSeriesResponse {
+                    job_id,
+                    attempt,
+                    status,
+                    epoch,
+                    interval_ms,
+                    peaks_sampled,
+                    points,
+                })
+            }
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",

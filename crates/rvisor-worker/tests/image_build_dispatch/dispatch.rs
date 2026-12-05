@@ -225,6 +225,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let outcome = spawn_and_wait_ready(&mut conn, 1, 50, &item);
     assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");

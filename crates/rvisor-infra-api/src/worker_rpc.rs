@@ -222,6 +222,32 @@ pub(crate) fn read_console(
     }
 }
 
+/// Read one sandbox attempt's bounded CPU/memory time series from the hosting worker (`#1543`).
+pub(crate) fn read_job_series(
+    listen_addr: &str,
+    req: rvisor_protocol::WorkerJobSeriesRequest,
+    timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+) -> Result<rvisor_protocol::WorkerJobSeriesResponse, WorkerRpcError> {
+    match call(
+        listen_addr,
+        WorkerMessage::JobSeriesRequest(req.clone()),
+        timeout,
+        key,
+        worker_mtls,
+    )?
+    .1
+    {
+        WorkerMessage::JobSeriesResponse(resp)
+            if resp.job_id == req.job_id && resp.attempt == req.attempt =>
+        {
+            Ok(resp)
+        }
+        other => Err(unexpected_reply("JobSeriesRequest", req.job_id, &other)),
+    }
+}
+
 /// [`call`], tried a second time after a clean close without a reply, so that only a worker
 /// that closes twice counts as not speaking the request.
 fn call_console(

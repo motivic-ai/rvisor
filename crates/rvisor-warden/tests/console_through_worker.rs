@@ -283,6 +283,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                 environment_id: 0,
                 mesh_ids: [0; 4],
                 sealed_secrets: Vec::new(),
+                vivid_cpu_tag: None,
             }],
         }),
         7,

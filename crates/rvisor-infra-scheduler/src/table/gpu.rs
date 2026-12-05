@@ -80,6 +80,44 @@ impl WorkerTable {
         self.worker_gpu_topology[idx]
     }
 
+    /// Record a worker's probed Vivid KVM machine view digest and curated CPU generation tags (`#2156`).
+    pub fn set_worker_vivid_view(
+        &mut self,
+        worker_id: WorkerId,
+        machine_view_digest: [u8; 32],
+        cpu_tags: &[String],
+    ) {
+        let Some(idx) = self.index_of(worker_id) else {
+            return;
+        };
+        self.worker_vivid_view_digest[idx] = machine_view_digest;
+        self.worker_vivid_cpu_tags[idx] = cpu_tags.to_vec();
+    }
+
+    /// Return a worker's probed Vivid KVM machine view digest (`[0; 32]` if unknown/unset).
+    #[inline]
+    pub fn vivid_machine_view_digest_of(&self, worker_id: WorkerId) -> [u8; 32] {
+        self.index_of(worker_id)
+            .map_or([0; 32], |idx| self.worker_vivid_view_digest[idx])
+    }
+
+    /// Return a worker's advertised Vivid CPU generation tags (empty if unknown/unset).
+    #[inline]
+    pub fn vivid_cpu_tags_of(&self, worker_id: WorkerId) -> &[String] {
+        self.index_of(worker_id)
+            .map_or(&[], |idx| self.worker_vivid_cpu_tags[idx].as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn worker_vivid_view_digest_at(&self, idx: usize) -> [u8; 32] {
+        self.worker_vivid_view_digest[idx]
+    }
+
+    #[inline]
+    pub(crate) fn worker_vivid_cpu_tags_at(&self, idx: usize) -> &[String] {
+        self.worker_vivid_cpu_tags[idx].as_slice()
+    }
+
     pub(crate) fn free_gpus(&self, idx: usize, kind: GpuKind, batch: &[(GpuKind, u16)]) -> u16 {
         let slots = &self.worker_gpu_slots[idx];
         let total = if slots.is_empty() && kind == GpuKind::ANY {

@@ -94,6 +94,8 @@ impl MockWorker {
                             ),
                             dirty_bytes: 0,
                             message: "Committed".to_owned(),
+                            vivid_cpu_tag: None,
+                            vivid_machine_view_digest: [0; 32],
                         })
                     }
                     WorkerMessage::TerminateRequest(req) => {

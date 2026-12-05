@@ -115,6 +115,7 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     }
 }
 
@@ -881,6 +882,7 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
             environment_id: 0,
             mesh_ids: [0; 4],
             sealed_secrets: Vec::new(),
+            vivid_cpu_tag: None,
         }],
     });
     cp_stream

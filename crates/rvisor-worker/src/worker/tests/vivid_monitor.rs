@@ -102,6 +102,8 @@ exec sleep 20"#,
                 &socket,
                 Path::new("--exit-journal"),
                 &journal,
+                Path::new("--blob-dir"),
+                &shared.blob_dir,
                 Path::new("--kernel=/boot/vmlinux"),
             ]
         );
@@ -262,7 +264,7 @@ fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
         let state = shared.state.lock().unwrap();
         let entry = &state.sandboxes[&item.job_id];
         assert_eq!(entry.record.runtime, JobRuntime::Vivid);
-        assert!(!entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
+        assert!(entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
     });
 }
 
@@ -402,4 +404,264 @@ fn a_vivid_item_needs_a_monitor_and_a_sandbox_source() {
         );
         assert!(shared.state.lock().unwrap().sandboxes.is_empty());
     }
+}
+
+#[test]
+fn vivid_cpu_tag_admission_defaults_and_refuses_unsupported_tag() {
+    let tmp = TestTempDir::new("rvisor-unit-vivid-cpu-tag");
+    let monitor_bin = tmp.0.join("monitor");
+    crate::vivid::write_script(&monitor_bin, "exit 0");
+    let monitor = Monitor::new(
+        VividConfig {
+            monitor_bin,
+            cache_dir: None,
+            initrd: None,
+            upper_mib: 1024,
+            monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+        },
+        crate::vivid::VividCaps {
+            partial_restore: true,
+            overlay: false,
+            agent: false,
+            machine_view_digest: [0x55; 32],
+            cpu_tags: vec!["x86_64-v2".into(), "x86_64-v3".into()],
+        },
+    );
+    let (shared, writer, _replies) = vivid_test_worker(&tmp, Some(monitor), Vec::new());
+
+    // 1. Cold boot with no explicit tag defaults to monitor's last advertised tag (`x86_64-v3`).
+    let mut state = shared.state.lock().unwrap();
+    let cold = vivid_item(JobId::new(3, 60), VIVID_COLD_BOOT);
+    let admission = admit_fresh_item(
+        &shared,
+        &mut state,
+        &writer,
+        1,
+        LeaderTerm(1),
+        now_unix_ms(),
+        Ok(()),
+        cold,
+    )
+    .unwrap();
+    let ItemAdmission::Launch(spec) = admission else {
+        panic!("expected Launch for default cold boot");
+    };
+    assert_eq!(spec.vivid_cpu_tag.as_deref(), Some("x86_64-v3"));
+    assert_eq!(
+        state.sandboxes[&JobId::new(3, 60)].vivid_cpu_tag.as_deref(),
+        Some("x86_64-v3")
+    );
+    assert!(state.sandboxes[&JobId::new(3, 60)].is_checkpointable);
+
+    // 2. Explicit supported tag is honored.
+    let mut explicit = vivid_item(JobId::new(3, 61), VIVID_COLD_BOOT);
+    explicit.vivid_cpu_tag = Some("x86_64-v2".into());
+    let admission = admit_fresh_item(
+        &shared,
+        &mut state,
+        &writer,
+        2,
+        LeaderTerm(1),
+        now_unix_ms(),
+        Ok(()),
+        explicit,
+    )
+    .unwrap();
+    let ItemAdmission::Launch(spec) = admission else {
+        panic!("expected Launch for explicit supported tag");
+    };
+    assert_eq!(spec.vivid_cpu_tag.as_deref(), Some("x86_64-v2"));
+    assert_eq!(
+        state.sandboxes[&JobId::new(3, 61)].vivid_cpu_tag.as_deref(),
+        Some("x86_64-v2")
+    );
+
+    // 3. Explicit unsupported tag is refused with `RefusalReason::UnsupportedBuild`.
+    let mut unsupported = vivid_item(JobId::new(3, 62), VIVID_COLD_BOOT);
+    unsupported.vivid_cpu_tag = Some("x86_64-v4".into());
+    let admission = admit_fresh_item(
+        &shared,
+        &mut state,
+        &writer,
+        3,
+        LeaderTerm(1),
+        now_unix_ms(),
+        Ok(()),
+        unsupported,
+    )
+    .unwrap();
+    assert!(matches!(
+        admission,
+        ItemAdmission::Refuse(RefusalReason::UnsupportedBuild)
+    ));
+    assert!(!state.sandboxes.contains_key(&JobId::new(3, 62)));
+
+    // 4. Manifest restore without explicit tag leaves `vivid_cpu_tag` as `None`.
+    let manifest_item = vivid_item(
+        JobId::new(3, 63),
+        SpawnSource::Manifest {
+            manifest: BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [0x99; 32]),
+            spec: BlobId::ZERO,
+        },
+    );
+    let admission = admit_fresh_item(
+        &shared,
+        &mut state,
+        &writer,
+        4,
+        LeaderTerm(1),
+        now_unix_ms(),
+        Ok(()),
+        manifest_item,
+    )
+    .unwrap();
+    let ItemAdmission::Launch(spec) = admission else {
+        panic!("expected Launch for manifest restore without explicit tag");
+    };
+    assert_eq!(spec.vivid_cpu_tag, None);
+    assert_eq!(state.sandboxes[&JobId::new(3, 63)].vivid_cpu_tag, None);
+}
+
+#[test]
+fn vivid_snapshot_response_carries_cpu_tag_and_machine_view_digest() {
+    use rvisor_blob::{BlobStore, LocalDirStore};
+
+    struct FixedManifestBackend {
+        manifest: BlobId,
+        payload: Vec<u8>,
+    }
+    impl SnapshotBackend for FixedManifestBackend {
+        fn execute_snapshot(
+            &self,
+            task: SnapshotTask<'_>,
+        ) -> Result<crate::exposure::SnapshotExecution, String> {
+            let store = LocalDirStore::open(task.blob_dir).map_err(|e| e.to_string())?;
+            store
+                .put(&self.manifest, &self.payload)
+                .map_err(|e| e.to_string())?;
+            Ok(crate::exposure::SnapshotExecution {
+                manifest: self.manifest,
+                captured_parts: SnapshotParts::FS_AND_MEMORY,
+                cleared_dirty_bytes: 0,
+                uploaded_bytes: 0,
+                elapsed: Duration::from_millis(1),
+                message: "ok".into(),
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("rvisor-unit-vivid-snap-meta");
+    let monitor_bin = tmp.0.join("monitor");
+    crate::vivid::write_script(&monitor_bin, "exit 0");
+    let host_view_digest = [0xAA; 32];
+    let manifest_view_digest = [0xBB; 32];
+    let make_worker = |manifest_digest_byte: u8, payload: Vec<u8>| {
+        let monitor = Monitor::new(
+            VividConfig {
+                monitor_bin: monitor_bin.clone(),
+                cache_dir: None,
+                initrd: None,
+                upper_mib: 1024,
+                monitor_args: Vec::new(),
+            },
+            crate::vivid::VividCaps {
+                partial_restore: true,
+                overlay: false,
+                agent: false,
+                machine_view_digest: host_view_digest,
+                cpu_tags: vec!["x86_64-v3".into()],
+            },
+        );
+        let (mut shared, _writer, _replies) = vivid_test_worker(&tmp, Some(monitor), Vec::new());
+        Arc::get_mut(&mut shared).unwrap().snapshot_backend = Arc::new(FixedManifestBackend {
+            manifest: BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [manifest_digest_byte; 32]),
+            payload,
+        });
+        shared
+    };
+
+    // Case 1: RVVM0001 v1 manifest blob embeds `machine_view_digest` at bytes `[24..56]`:
+    // magic(8) + version(4) + arch(1) + parts(2) + ram_bytes(8) + vcpus(1) = 24 bytes.
+    let mut rvvm_payload = vec![0u8; 64];
+    rvvm_payload[..8].copy_from_slice(b"RVVM0001");
+    rvvm_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+    rvvm_payload[24..56].copy_from_slice(&manifest_view_digest);
+    let shared = make_worker(0x41, rvvm_payload);
+    let job_id = JobId::new(3, 70);
+    let epoch = PlacementEpoch(1);
+    let control = Arc::new(SandboxControl::new());
+    control.mark_ready();
+    {
+        let mut state = shared.state.lock().unwrap();
+        let mut entry = starting_entry(job_id, epoch);
+        entry.record.runtime = JobRuntime::Vivid;
+        entry.control = Arc::clone(&control);
+        entry.is_checkpointable = true;
+        entry.vivid_cpu_tag = Some("x86_64-v3".into());
+        state.sandboxes.insert(job_id, entry);
+    }
+    let resp = shared.handle_snapshot_request_sync(SnapshotRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        job_id,
+        epoch,
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    });
+    assert_eq!(resp.status, SnapshotStatus::Committed);
+    assert_eq!(resp.vivid_cpu_tag.as_deref(), Some("x86_64-v3"));
+    assert_eq!(resp.vivid_machine_view_digest, manifest_view_digest);
+
+    // Case 2: Non-RVVM0001 manifest blob falls back to monitor's `machine_view_digest()`.
+    let shared_fallback = make_worker(0x42, b"plain-manifest".to_vec());
+    let control2 = Arc::new(SandboxControl::new());
+    control2.mark_ready();
+    {
+        let mut state = shared_fallback.state.lock().unwrap();
+        let mut entry = starting_entry(job_id, epoch);
+        entry.record.runtime = JobRuntime::Vivid;
+        entry.control = Arc::clone(&control2);
+        entry.is_checkpointable = true;
+        entry.vivid_cpu_tag = None;
+        state.sandboxes.insert(job_id, entry);
+    }
+    let resp2 = shared_fallback.handle_snapshot_request_sync(SnapshotRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        job_id,
+        epoch,
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    });
+    assert_eq!(resp2.status, SnapshotStatus::Committed);
+    assert_eq!(resp2.vivid_cpu_tag, None);
+    assert_eq!(resp2.vivid_machine_view_digest, host_view_digest);
+
+    // Case 3: Unsupported RVVM0001 manifest version falls back to monitor's `machine_view_digest()`.
+    let mut bad_ver_payload = vec![0u8; 64];
+    bad_ver_payload[..8].copy_from_slice(b"RVVM0001");
+    bad_ver_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bad_ver_payload[24..56].copy_from_slice(&manifest_view_digest);
+    let shared_bad_ver = make_worker(0x43, bad_ver_payload);
+    let control3 = Arc::new(SandboxControl::new());
+    control3.mark_ready();
+    {
+        let mut state = shared_bad_ver.state.lock().unwrap();
+        let mut entry = starting_entry(job_id, epoch);
+        entry.record.runtime = JobRuntime::Vivid;
+        entry.control = Arc::clone(&control3);
+        entry.is_checkpointable = true;
+        entry.vivid_cpu_tag = None;
+        state.sandboxes.insert(job_id, entry);
+    }
+    let resp3 = shared_bad_ver.handle_snapshot_request_sync(SnapshotRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        job_id,
+        epoch,
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts::FS_AND_MEMORY,
+    });
+    assert_eq!(resp3.status, SnapshotStatus::Committed);
+    assert_eq!(resp3.vivid_machine_view_digest, host_view_digest);
 }

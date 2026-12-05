@@ -6,7 +6,7 @@
 //! `LeaderTerm` fencing, tracks two-phase move epochs, and provides O(1) live placement
 //! lookups.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use rvisor_protocol::{
@@ -33,6 +33,14 @@ pub const SHARD_SM_VERSION_V2: ShardStateMachineVersion = 2;
 
 /// Highest (and sole supported) shard state-machine version for this build.
 pub const CURRENT_SHARD_SM_VERSION: ShardStateMachineVersion = SHARD_SM_VERSION_V2;
+
+/// Captured Vivid snapshot compatibility metadata (`#2156`): the optional curated CPU generation
+/// tag baked into the VM config (`--cpu-tag`) and the exact fail-closed `machine_view_digest`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VividSnapshotView {
+    pub cpu_tag: Option<String>,
+    pub machine_view_digest: Digest,
+}
 
 /// Advertised state-machine version capabilities of a shard log replica or Raft group.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -420,6 +428,9 @@ pub struct ShardLog {
     manifest_owners: BTreeSet<(TenantId, Digest)>,
     /// In-memory `JobGroup` membership and fate-sharing registry (`#2901`).
     groups: JobGroupRegistry,
+    /// Durable mapping of Vivid snapshot manifest digest -> captured CPU generation tag and
+    /// fail-closed host machine view digest (`#2156`).
+    snapshot_vivid_views: BTreeMap<Digest, VividSnapshotView>,
     wal: Option<WalStorage>,
 }
 
@@ -437,6 +448,7 @@ impl ShardLog {
             jobs: JobTable::new(),
             manifest_owners: BTreeSet::new(),
             groups: JobGroupRegistry::new(),
+            snapshot_vivid_views: BTreeMap::new(),
             wal: None,
         }
     }

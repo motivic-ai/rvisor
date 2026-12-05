@@ -291,6 +291,8 @@ fn test_probe() -> HostProbe {
         warden_build_digest: [0x11; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 
@@ -426,6 +428,7 @@ fn execute_dispatches_rolls_back_missing_tail_results() {
                     active_placement: None,
                     batch_promote_at: None,
                     gpu_exact_class: None,
+                    vivid_snapshot_view: None,
                 },
             );
             state.enqueue_pending_back(job_id);
@@ -592,6 +595,8 @@ fn untracked_image_build_exit_report_preserves_receipt_embedded() {
             warden_build_digest: [0x11; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         tunnel_addr: String::new(),
     };
@@ -740,6 +745,8 @@ fn telemetry_ingests_monotonic_job_activity_and_notifies_sink() {
             warden_build_digest: [0x11; 32],
             gpu_classes: Vec::new(),
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         tunnel_addr: String::new(),
     };
@@ -895,6 +902,8 @@ fn image_build_malformed_exit_result_downgrades_to_failed_and_acks() {
             warden_build_digest: [0x11; 32],
             gpu_classes: Vec::new(),
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         tunnel_addr: String::new(),
     };
@@ -975,5 +984,149 @@ fn image_build_malformed_exit_result_downgrades_to_failed_and_acks() {
     assert_eq!(q.result, None);
 
     drop(worker);
+    drop(sched);
+}
+
+#[test]
+fn vivid_snapshot_restore_places_only_on_matching_cpu_tag_worker_and_sets_spawn_tag() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use rvisor_protocol::{
+        FrameHeader, HostArch, HostProbe, JoinRequest, PROTOCOL_VERSION, WorkerMessage,
+    };
+
+    let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read payload");
+        full.extend_from_slice(&payload);
+        WorkerMessage::decode_frame(&full)
+            .expect("decode WorkerMessage")
+            .1
+    };
+
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start embedded scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let connect_vivid_worker = |identity: &str, tags: Vec<String>, view: [u8; 32]| {
+        let mut s = TcpStream::connect(sched.local_addr()).expect("connect worker");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let join_req = JoinRequest {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+            identity: identity.to_owned(),
+            listen_addr: "127.0.0.1:0".to_owned(),
+            tunnel_addr: String::new(),
+            probe: HostProbe {
+                arch: HostArch::X86_64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 8192,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: true,
+                vivid: true,
+                vivid_partial_restore: true,
+                kernel_major: 6,
+                kernel_minor: 12,
+                page_size_bytes: 4096,
+                user_va_bits: 47,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
+                gpu_classes: Vec::new(),
+                vivid_machine_view_digest: view,
+                vivid_cpu_tags: tags,
+            },
+        };
+        s.write_all(
+            &WorkerMessage::JoinRequest(join_req)
+                .encode_frame(1)
+                .unwrap(),
+        )
+        .unwrap();
+        let join = match read_msg(&mut s) {
+            WorkerMessage::JoinResponse(r) => r,
+            other => panic!("expected JoinResponse, got {other:?}"),
+        };
+        (s, join)
+    };
+
+    let (mut w_zen, _join_zen) =
+        connect_vivid_worker("vivid-zen4", vec!["amd-zen4".into()], [0xAA; 32]);
+    let (mut w_spr, join_spr) = connect_vivid_worker(
+        "vivid-spr",
+        vec!["intel-ice-lake".into(), "intel-sapphire-rapids".into()],
+        [0xBB; 32],
+    );
+
+    let manifest_digest = [0x77; 32];
+    shared_log
+        .record_snapshot_vivid_view(
+            manifest_digest,
+            rvisor_infra_log::VividSnapshotView {
+                cpu_tag: Some("intel-sapphire-rapids".to_owned()),
+                machine_view_digest: [0xBB; 32],
+            },
+        )
+        .expect("record vivid snapshot view");
+
+    let now = unix_now_ms();
+    let req = JobCreateRequest {
+        request_id: [0xE1; 16],
+        deadline_unix_ms: now + 60_000,
+        manifest_digest,
+        spec_digest: [0; 32],
+        cpu_millis: 1000,
+        memory_mib: 512,
+        tenant_id: 7,
+        runtime: JobRuntime::Vivid,
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::OnDemand,
+            PreemptionOutcome::Terminate,
+            false,
+        ),
+        ..sample_create_request(JobKind::Sandbox)
+    };
+    let job_id = shared_log
+        .append_create(None, req, now)
+        .expect("append vivid restore create")
+        .job_id;
+
+    // Must land on w_spr (advertising intel-sapphire-rapids) with SpawnItem.vivid_cpu_tag set.
+    let batch = match read_msg(&mut w_spr) {
+        WorkerMessage::SpawnBatch(b) => b,
+        other => panic!("expected SpawnBatch on matching vivid-spr worker, got {other:?}"),
+    };
+    assert_eq!(batch.items.len(), 1);
+    let item = &batch.items[0];
+    assert_eq!(item.job_id, job_id);
+    assert_eq!(item.runtime, JobRuntime::Vivid);
+    assert_eq!(item.vivid_cpu_tag.as_deref(), Some("intel-sapphire-rapids"));
+    assert!(matches!(
+        item.source,
+        SpawnSource::Manifest { manifest, .. } if manifest.digest == manifest_digest
+    ));
+
+    // Confirm w_zen did not receive the batch.
+    w_zen
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let mut probe_buf = [0u8; 4];
+    assert!(
+        w_zen.read(&mut probe_buf).is_err(),
+        "mismatched Vivid cpu_tag worker must not receive the restore batch"
+    );
+    assert!(join_spr.worker_id > 0);
+    drop(w_zen);
+    drop(w_spr);
     drop(sched);
 }

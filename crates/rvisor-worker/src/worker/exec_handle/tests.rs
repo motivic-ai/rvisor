@@ -59,6 +59,7 @@ fn register_sandbox(
         is_checkpointable: true,
         has_gpu: false,
         gpu_vram_mib: 0,
+        vivid_cpu_tag: None,
     };
     let mut state = shared.state.lock().unwrap();
     state.sandboxes.insert(job_id, entry);

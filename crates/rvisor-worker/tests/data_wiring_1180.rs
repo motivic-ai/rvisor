@@ -217,6 +217,7 @@ fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> Spaw
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     }
 }
 
@@ -807,6 +808,7 @@ fn bare_runtime_receives_no_data_flags() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     send_worker_msg(
         &mut cp,

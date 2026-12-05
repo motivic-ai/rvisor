@@ -71,6 +71,8 @@ fn connect_and_join(addr: SocketAddr, identity: &str, arch: HostArch) -> (TcpStr
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         listen_addr: "127.0.0.1:9001".to_owned(),
         tunnel_addr: "127.0.0.1:51820".to_owned(),

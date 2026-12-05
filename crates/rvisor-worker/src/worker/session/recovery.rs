@@ -242,6 +242,7 @@ pub(super) fn recover_journal_state(
                         is_checkpointable,
                         has_gpu: false,
                         gpu_vram_mib: 0,
+                        vivid_cpu_tag: None,
                     },
                 );
                 reattached_wardens.push(reattached);

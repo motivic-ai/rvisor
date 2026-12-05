@@ -412,6 +412,22 @@ pub enum ControlMessage {
         removed: bool,
         error: Option<String>,
     },
+    /// Record the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// captured for a Vivid snapshot manifest (`#2156`).
+    RecordSnapshotVividView {
+        manifest: Digest,
+        cpu_tag: Option<String>,
+        machine_view_digest: Digest,
+    },
+    /// Query the baked Vivid compatibility metadata for a Vivid snapshot manifest (`#2156`).
+    QuerySnapshotVividView {
+        manifest: Digest,
+    },
+    QuerySnapshotVividViewReply {
+        found: bool,
+        cpu_tag: Option<String>,
+        machine_view_digest: Digest,
+    },
     /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
     /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
     /// no inline error field.
@@ -470,6 +486,9 @@ impl ControlMessage {
     const MSG_LIST_GROUPS_REPLY: u16 = 47;
     const MSG_REMOVE_GROUP: u16 = 48;
     const MSG_REMOVE_GROUP_REPLY: u16 = 49;
+    const MSG_RECORD_SNAPSHOT_VIVID_VIEW: u16 = 50;
+    const MSG_QUERY_SNAPSHOT_VIVID_VIEW: u16 = 51;
+    const MSG_QUERY_SNAPSHOT_VIVID_VIEW_REPLY: u16 = 52;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -1042,6 +1061,36 @@ impl ControlMessage {
                 payload.push(u8::from(*removed));
                 put_opt_str(&mut payload, error.as_deref())?;
                 Self::MSG_REMOVE_GROUP_REPLY
+            }
+            Self::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => {
+                if let Some(tag) = cpu_tag {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                }
+                payload.extend_from_slice(manifest);
+                put_opt_str(&mut payload, cpu_tag.as_deref())?;
+                payload.extend_from_slice(machine_view_digest);
+                Self::MSG_RECORD_SNAPSHOT_VIVID_VIEW
+            }
+            Self::QuerySnapshotVividView { manifest } => {
+                payload.extend_from_slice(manifest);
+                Self::MSG_QUERY_SNAPSHOT_VIVID_VIEW
+            }
+            Self::QuerySnapshotVividViewReply {
+                found,
+                cpu_tag,
+                machine_view_digest,
+            } => {
+                if let Some(tag) = cpu_tag {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                }
+                payload.push(u8::from(*found));
+                put_opt_str(&mut payload, cpu_tag.as_deref())?;
+                payload.extend_from_slice(machine_view_digest);
+                Self::MSG_QUERY_SNAPSHOT_VIVID_VIEW_REPLY
             }
             Self::Error { message } => {
                 put_str(&mut payload, message)?;
@@ -1734,6 +1783,41 @@ impl ControlMessage {
                 error: cur
                     .get_opt_str("remove_group_reply.has_error", "remove_group_reply.error")?,
             },
+            Self::MSG_RECORD_SNAPSHOT_VIVID_VIEW => {
+                let manifest = cur.get_array::<32>()?;
+                let cpu_tag = cur.get_opt_str(
+                    "record_snapshot_vivid_view.has_cpu_tag",
+                    "record_snapshot_vivid_view.cpu_tag",
+                )?;
+                if let Some(ref tag) = cpu_tag {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                }
+                let machine_view_digest = cur.get_array::<32>()?;
+                Self::RecordSnapshotVividView {
+                    manifest,
+                    cpu_tag,
+                    machine_view_digest,
+                }
+            }
+            Self::MSG_QUERY_SNAPSHOT_VIVID_VIEW => Self::QuerySnapshotVividView {
+                manifest: cur.get_array::<32>()?,
+            },
+            Self::MSG_QUERY_SNAPSHOT_VIVID_VIEW_REPLY => {
+                let found = cur.get_bool("query_snapshot_vivid_view_reply.found")?;
+                let cpu_tag = cur.get_opt_str(
+                    "query_snapshot_vivid_view_reply.has_cpu_tag",
+                    "query_snapshot_vivid_view_reply.cpu_tag",
+                )?;
+                if let Some(ref tag) = cpu_tag {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                }
+                let machine_view_digest = cur.get_array::<32>()?;
+                Self::QuerySnapshotVividViewReply {
+                    found,
+                    cpu_tag,
+                    machine_view_digest,
+                }
+            }
             Self::MSG_ERROR => Self::Error {
                 message: cur.get_str("error.message")?,
             },

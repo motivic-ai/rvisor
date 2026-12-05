@@ -252,6 +252,10 @@ pub fn filter_candidate(
         user_va_bits: candidate.probe.user_va_bits,
         vivid: candidate.probe.vivid,
         vivid_partial_restore: candidate.probe.vivid_partial_restore,
+        vivid_machine_view_digest: candidate.probe.vivid_machine_view_digest,
+        vivid_cpu_tags: &candidate.probe.vivid_cpu_tags,
+        required_vivid_cpu_tag: None,
+        required_vivid_machine_view_digest: None,
         connected: candidate.connected,
         lease_expired: now >= candidate.lease_expires_at,
         effective_free_cpu_millis: candidate.free_cpu_millis,
@@ -262,6 +266,26 @@ pub fn filter_candidate(
         resolved_pinned_region: request.affinity_hint.region_id,
     };
     run_builtin_stages(&ctx)
+}
+
+/// Evaluate all non-bypassable built-in placement filter stages for a candidate worker,
+/// including D11 Vivid `cpu_tag` / `machine_view_digest` compatibility (`#2156`).
+pub fn filter_candidate_with_vivid_view(
+    candidate: &PlacementCandidate<'_>,
+    request: &JobCreateRequest,
+    required_vivid_cpu_tag: Option<&str>,
+    required_vivid_machine_view_digest: Option<[u8; 32]>,
+    excluded_workers: &HashSet<WorkerId>,
+    now: Instant,
+) -> Result<(), FilterReject> {
+    filter_candidate(candidate, request, excluded_workers, now)?;
+    crate::stages::check_vivid_view_compat(
+        request.runtime,
+        &candidate.probe.vivid_cpu_tags,
+        candidate.probe.vivid_machine_view_digest,
+        required_vivid_cpu_tag,
+        required_vivid_machine_view_digest,
+    )
 }
 
 /// Return `true` when `candidate.probe` satisfies `gpu_req` (matching `probe.gpu_classes`,

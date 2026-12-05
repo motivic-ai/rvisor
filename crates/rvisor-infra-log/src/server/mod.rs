@@ -142,3 +142,7 @@ pub struct WorkerNetworks {
     pub network_ids: Vec<u64>,
     pub mesh_ids: Vec<u64>,
 }
+
+/// Captured Vivid snapshot compatibility metadata (`#2156`): re-exported from the durable shard
+/// log state machine so callers share one type across WAL, Raft, and RPC layers.
+pub use crate::log::VividSnapshotView;

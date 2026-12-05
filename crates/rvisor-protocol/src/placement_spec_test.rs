@@ -31,6 +31,8 @@ fn full_placement_spec_roundtrips() {
         ],
         region_fallback: true,
         exact_gpu_class: Some("h100-sxm5-80gb".to_owned()),
+        vivid_cpu_tag: None,
+        vivid_machine_view_digest: None,
     };
     assert!(!spec.is_empty());
     let encoded = spec.encode().expect("encode full");
@@ -107,5 +109,38 @@ fn rejects_oversized_blob_and_trailing_bytes() {
     assert_eq!(
         PlacementSpec::decode(&trailing),
         Err(WireError::TrailingBytes(1))
+    );
+}
+
+#[test]
+fn placement_spec_vivid_cpu_tag_and_view_digest_roundtrip_and_validation() {
+    let spec = PlacementSpec {
+        vivid_cpu_tag: Some("intel-sapphire-rapids".to_owned()),
+        vivid_machine_view_digest: Some([0xAB; 32]),
+        ..PlacementSpec::default()
+    };
+    assert!(!spec.is_empty());
+    let encoded = spec.encode().expect("encode vivid placement spec");
+    let decoded = PlacementSpec::decode(&encoded).expect("decode vivid placement spec");
+    assert_eq!(decoded, spec);
+
+    let zero_digest = PlacementSpec {
+        vivid_machine_view_digest: Some([0; 32]),
+        ..PlacementSpec::default()
+    };
+    assert_eq!(
+        zero_digest.encode(),
+        Err(WireError::InvalidField(
+            "placement_spec.vivid_machine_view_digest"
+        ))
+    );
+
+    let bad_tag = PlacementSpec {
+        vivid_cpu_tag: Some("Bad Tag!".to_owned()),
+        ..PlacementSpec::default()
+    };
+    assert_eq!(
+        bad_tag.encode(),
+        Err(WireError::InvalidField("placement_spec.vivid_cpu_tag"))
     );
 }

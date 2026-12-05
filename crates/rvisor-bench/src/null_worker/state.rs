@@ -432,7 +432,9 @@ impl NullWorkerState {
             | WorkerMessage::FsDataChunk { .. }
             | WorkerMessage::FsWriteChunk { .. }
             | WorkerMessage::FsWatchEvent(_)
-            | WorkerMessage::FsWatchClose { .. } => {}
+            | WorkerMessage::FsWatchClose { .. }
+            | WorkerMessage::JobSeriesRequest(_)
+            | WorkerMessage::JobSeriesResponse(_) => {}
         }
     }
 

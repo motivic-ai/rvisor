@@ -846,6 +846,7 @@ impl ControlPlane {
             environment_id,
             mesh_ids,
             sealed_secrets: Vec::new(),
+            vivid_cpu_tag: None,
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),

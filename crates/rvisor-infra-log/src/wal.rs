@@ -45,6 +45,7 @@ const WAL_KIND_MANIFEST_OWNER: u8 = 5;
 const WAL_KIND_REMOVE_MANIFEST_OWNER: u8 = 6;
 const WAL_KIND_REGISTER_GROUP: u8 = 7;
 const WAL_KIND_REMOVE_GROUP: u8 = 8;
+const WAL_KIND_RECORD_SNAPSHOT_VIVID_VIEW: u8 = 9;
 
 const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
 const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
@@ -98,6 +99,12 @@ pub(crate) enum WalPayload {
     /// Kind 8. Durably removes a registered `JobGroup` (`#2901`).
     RemoveGroup {
         group_id: u64,
+    },
+    /// Kind 9. Durably records a Vivid snapshot's `cpu_tag` and `machine_view_digest` (`#2156`).
+    RecordSnapshotVividView {
+        manifest: Digest,
+        cpu_tag: Option<String>,
+        machine_view_digest: Digest,
     },
 }
 
@@ -688,6 +695,28 @@ fn encode_wal_frame(
             out[payload_start..payload_start + 8].copy_from_slice(&group_id.to_le_bytes());
             8
         }
+        WalPayload::RecordSnapshotVividView {
+            manifest,
+            cpu_tag,
+            machine_view_digest,
+        } => {
+            let tag_bytes: &[u8] = match cpu_tag {
+                Some(tag) => {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                    tag.as_bytes()
+                }
+                None => &[],
+            };
+            let tag_len = u8::try_from(tag_bytes.len())
+                .map_err(|_| LogError::Corruption("WAL vivid cpu_tag length exceeds u8".into()))?;
+            out[body_start + 8] = WAL_KIND_RECORD_SNAPSHOT_VIVID_VIEW;
+            out[payload_start..payload_start + 32].copy_from_slice(manifest);
+            out[payload_start + 32..payload_start + 64].copy_from_slice(machine_view_digest);
+            out[payload_start + 64] = tag_len;
+            out[payload_start + 65..payload_start + 65 + tag_bytes.len()]
+                .copy_from_slice(tag_bytes);
+            65 + tag_bytes.len()
+        }
         WalPayload::RegisterGroup { .. } => {
             return Err(LogError::Corruption(
                 "RegisterGroup must use variable-length WAL encoder".into(),
@@ -919,6 +948,38 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             }
             WalPayload::RemoveGroup {
                 group_id: u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()),
+            }
+        }
+        WAL_KIND_RECORD_SNAPSHOT_VIVID_VIEW => {
+            if payload_bytes.len() < 65 {
+                return Err(LogError::Corruption(format!(
+                    "WAL record snapshot vivid view payload too short: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            let manifest: Digest = payload_bytes[0..32].try_into().unwrap();
+            let machine_view_digest: Digest = payload_bytes[32..64].try_into().unwrap();
+            let tag_len = usize::from(payload_bytes[64]);
+            if payload_bytes.len() != 65 + tag_len {
+                return Err(LogError::Corruption(format!(
+                    "WAL record snapshot vivid view length mismatch: expected {}, got {}",
+                    65 + tag_len,
+                    payload_bytes.len()
+                )));
+            }
+            let cpu_tag = if tag_len == 0 {
+                None
+            } else {
+                let s = std::str::from_utf8(&payload_bytes[65..65 + tag_len]).map_err(|err| {
+                    LogError::Corruption(format!("WAL vivid cpu_tag invalid UTF-8: {err}"))
+                })?;
+                rvisor_protocol::validate_vivid_cpu_tag(s)?;
+                Some(s.to_owned())
+            };
+            WalPayload::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
             }
         }
         other => {

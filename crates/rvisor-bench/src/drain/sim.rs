@@ -98,6 +98,7 @@ pub(super) fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, Stri
             environment_id: 0,
             mesh_ids: [0; 4],
             sealed_secrets: Vec::new(),
+            vivid_cpu_tag: None,
         });
     }
 

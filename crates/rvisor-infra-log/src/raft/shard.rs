@@ -46,6 +46,7 @@ const CMD_MANIFEST_OWNER: u8 = 8;
 const CMD_REMOVE_MANIFEST_OWNER: u8 = 10;
 const CMD_REGISTER_GROUP: u8 = 11;
 const CMD_REMOVE_GROUP: u8 = 12;
+const CMD_RECORD_SNAPSHOT_VIVID_VIEW: u8 = 13;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR: u8 = 1;
@@ -115,6 +116,12 @@ pub enum ShardCommand {
     },
     /// Durably remove a registered `JobGroup` (`#2901`).
     RemoveGroup { group_id: u64 },
+    /// Durably record a Vivid snapshot's `cpu_tag` and `machine_view_digest` (`#2156`).
+    RecordSnapshotVividView {
+        manifest: Digest,
+        cpu_tag: Option<String>,
+        machine_view_digest: Digest,
+    },
 }
 
 impl ShardCommand {
@@ -299,6 +306,29 @@ impl ShardCommand {
                 out.extend_from_slice(&group_id.to_le_bytes());
                 Ok(out)
             }
+            Self::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => {
+                let tag_bytes: &[u8] = match cpu_tag {
+                    Some(tag) => {
+                        rvisor_protocol::validate_vivid_cpu_tag(tag)
+                            .map_err(|e| RaftError::Wire(format!("vivid cpu_tag: {e}")))?;
+                        tag.as_bytes()
+                    }
+                    None => &[],
+                };
+                let tag_len = u8::try_from(tag_bytes.len())
+                    .map_err(|_| RaftError::Wire("vivid cpu_tag length overflow".into()))?;
+                let mut out = Vec::with_capacity(1 + 32 + 32 + 1 + tag_bytes.len());
+                out.push(CMD_RECORD_SNAPSHOT_VIVID_VIEW);
+                out.extend_from_slice(manifest);
+                out.extend_from_slice(machine_view_digest);
+                out.push(tag_len);
+                out.extend_from_slice(tag_bytes);
+                Ok(out)
+            }
         }
     }
 }
@@ -391,6 +421,7 @@ impl StateMachine for ShardStateMachine {
             }
             CMD_REGISTER_GROUP => self.apply_register_group(&payload[1..]),
             CMD_REMOVE_GROUP => self.apply_remove_group(&payload[1..]),
+            CMD_RECORD_SNAPSHOT_VIVID_VIEW => self.apply_record_snapshot_vivid_view(&payload[1..]),
             other => encode_err_reply(&format!("unknown shard command tag: {other}")),
         }
     }
@@ -735,6 +766,39 @@ impl ShardStateMachine {
         let group_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
         match self.log.remove_group(group_id) {
             Ok(removed) => vec![REPLY_OK, u8::from(removed)],
+            Err(e) => encode_err_reply(&e.to_string()),
+        }
+    }
+
+    fn apply_record_snapshot_vivid_view(&mut self, body: &[u8]) -> Vec<u8> {
+        if body.len() < 65 {
+            return encode_err_reply("invalid record_snapshot_vivid_view command length");
+        }
+        let manifest: Digest = body[0..32].try_into().unwrap();
+        let machine_view_digest: Digest = body[32..64].try_into().unwrap();
+        let tag_len = usize::from(body[64]);
+        if body.len() != 65 + tag_len {
+            return encode_err_reply("record_snapshot_vivid_view length mismatch");
+        }
+        let cpu_tag = if tag_len == 0 {
+            None
+        } else {
+            let Ok(s) = std::str::from_utf8(&body[65..65 + tag_len]) else {
+                return encode_err_reply("record_snapshot_vivid_view invalid UTF-8");
+            };
+            if let Err(e) = rvisor_protocol::validate_vivid_cpu_tag(s) {
+                return encode_err_reply(&e.to_string());
+            }
+            Some(s.to_owned())
+        };
+        match self.log.record_snapshot_vivid_view(
+            manifest,
+            crate::log::VividSnapshotView {
+                cpu_tag,
+                machine_view_digest,
+            },
+        ) {
+            Ok(()) => vec![REPLY_OK],
             Err(e) => encode_err_reply(&e.to_string()),
         }
     }
@@ -1151,6 +1215,31 @@ impl ReplicatedShardLog {
     pub fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, RaftError> {
         self.node
             .linearizable_query(move |sm| sm.log.manifest_owned(tenant_id, &manifest))
+    }
+
+    /// Replicate durable recording of a Vivid snapshot's `cpu_tag` and `machine_view_digest` (`#2156`).
+    pub fn record_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+        view: crate::log::VividSnapshotView,
+    ) -> Result<(), RaftError> {
+        let payload = ShardCommand::RecordSnapshotVividView {
+            manifest,
+            cpu_tag: view.cpu_tag,
+            machine_view_digest: view.machine_view_digest,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        check_ok_reply(&receipt.response).map(|_| ())
+    }
+
+    /// Linearizable lookup of the recorded Vivid snapshot compatibility view for `manifest` (`#2156`).
+    pub fn query_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+    ) -> Result<Option<crate::log::VividSnapshotView>, RaftError> {
+        self.node
+            .linearizable_query(move |sm| sm.log.snapshot_vivid_view(&manifest).cloned())
     }
 
     /// Replicate and apply a two-phase [`ShardCommand::MoveBegin`].

@@ -269,6 +269,7 @@ fn is_image_build_spec_envelope_distinguishes_rvbs_from_cold_boot_and_other_kind
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
 
     assert_eq!(
@@ -417,6 +418,7 @@ fn blob_spec_validator_fails_closed_on_non_not_found_errors_and_uses_bounded_rea
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
 
     for mode in [

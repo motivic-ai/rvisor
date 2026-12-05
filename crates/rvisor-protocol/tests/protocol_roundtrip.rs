@@ -597,6 +597,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -659,6 +660,7 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
         environment_id: 3,
         mesh_ids: [MESH_ID_BIT | 0x10, 0, 0, 0],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -812,6 +814,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
         environment_id: 0x1122_3344,
         mesh_ids,
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let batch = |tenant_id, environment_id, mesh_ids| {
         WorkerMessage::SpawnBatch(SpawnBatch {
@@ -831,8 +834,8 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
     let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
-    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes before the GPU request + 4-byte sealed_secrets length.
-    let tail = &v5[v5.len() - 66..v5.len() - 22];
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes before the GPU request + 4-byte sealed_secrets length + 1-byte vivid_cpu_tag length.
+    let tail = &v5[v5.len() - 67..v5.len() - 23];
     assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
     assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
     for (i, m) in mesh_ids.iter().enumerate() {
@@ -872,7 +875,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             Err(WireError::InvalidField(_))
         ));
         let mut mutated = v5.clone();
-        let mesh_start = mutated.len() - 54;
+        let mesh_start = mutated.len() - 55;
         for (i, m) in bad_meshes.iter().enumerate() {
             mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
         }
@@ -913,6 +916,8 @@ fn worker_and_warden_messages_roundtrip() {
                 warden_build_digest: [0x44; 32],
                 gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
                 gpu_classes: Vec::new(),
+                vivid_machine_view_digest: [0; 32],
+                vivid_cpu_tags: Vec::new(),
             },
         }),
         WorkerMessage::JoinResponse(JoinResponse {
@@ -949,6 +954,7 @@ fn worker_and_warden_messages_roundtrip() {
                     environment_id: 5,
                     mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
                     sealed_secrets: Vec::new(),
+                    vivid_cpu_tag: None,
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -972,6 +978,7 @@ fn worker_and_warden_messages_roundtrip() {
                     environment_id: 0,
                     mesh_ids: [0; 4],
                     sealed_secrets: Vec::new(),
+                    vivid_cpu_tag: None,
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -994,6 +1001,7 @@ fn worker_and_warden_messages_roundtrip() {
                     environment_id: 0,
                     mesh_ids: [0; 4],
                     sealed_secrets: Vec::new(),
+                    vivid_cpu_tag: None,
                 },
                 SpawnItem {
                     gpu_count: 0,
@@ -1016,6 +1024,7 @@ fn worker_and_warden_messages_roundtrip() {
                     environment_id: 0,
                     mesh_ids: [0; 4],
                     sealed_secrets: Vec::new(),
+                    vivid_cpu_tag: None,
                 },
             ],
         }),
@@ -1362,6 +1371,8 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
             manifest: BlobId::new(BlobTag::default(), [0x5A; 32]),
             dirty_bytes: 16 * 1024 * 1024,
             message: String::new(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         }),
         WorkerMessage::SnapshotResponse(SnapshotResponse {
             job_id: JobId::new(2, 99),
@@ -1371,6 +1382,8 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
             manifest: BlobId::default(),
             dirty_bytes: 0,
             message: "stale lease".into(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         }),
     ];
 
@@ -1554,6 +1567,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             manifest: BlobId::new(BlobTag::default(), [0xAB; 32]),
             dirty_bytes: 4096,
             message: String::new(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         });
         let resp_frame = resp
             .encode_frame_with_version(PROTOCOL_VERSION, 101)
@@ -1589,6 +1604,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         manifest: BlobId::new(BlobTag::default(), [0xCD; 32]),
         dirty_bytes: 0,
         message: String::new(),
+        vivid_cpu_tag: None,
+        vivid_machine_view_digest: [0; 32],
     })
     .encode_frame_with_version(PROTOCOL_VERSION, 201)
     .expect("encode base response");
@@ -1669,6 +1686,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             manifest: BlobId::default(),
             dirty_bytes: 0,
             message: String::new(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         });
         assert_eq!(
             bad_resp.encode_frame_with_version(PROTOCOL_VERSION, 203),
@@ -1693,6 +1712,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             manifest: BlobId::default(),
             dirty_bytes: 0,
             message: "not committed".into(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         });
         let mut frame = ok_resp
             .encode_frame_with_version(PROTOCOL_VERSION, 300)
@@ -1708,6 +1729,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             manifest: BlobId::default(),
             dirty_bytes: 0,
             message: String::new(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         });
         assert_eq!(
             bad_non_empty.encode_frame_with_version(PROTOCOL_VERSION, 301),
@@ -1726,6 +1749,8 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             manifest: BlobId::default(),
             dirty_bytes: 0,
             message: String::new(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         });
         assert_eq!(
             bad_reserved.encode_frame_with_version(PROTOCOL_VERSION, 302),
@@ -2883,6 +2908,8 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
         warden_build_digest: [0x44; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes,
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     };
 
     // Round-trip across every join frame version (1..=3 and PROTOCOL_VERSION = 4)
@@ -3127,6 +3154,7 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let msg = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(3),
@@ -3148,9 +3176,10 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
     });
     assert!(bad_msg.encode_frame(78).is_err());
 
-    // Corrupted wire bytes (gpu_count[2] + gpu_kind[16] followed by 4-byte sealed_secrets length)
-    // must fail on decode: uppercase, non-zero trailing byte, non-graphic byte, and zero count.
-    let gpu_base = frame.len() - 22;
+    // Corrupted wire bytes (gpu_count[2] + gpu_kind[16] followed by 4-byte sealed_secrets length
+    // and 1-byte vivid_cpu_tag length) must fail on decode: uppercase, non-zero trailing byte,
+    // non-graphic byte, and zero count.
+    let gpu_base = frame.len() - 23;
     for (rel, byte) in [(2, b'L'), (7, b'x'), (2, 0xff)] {
         let mut bad = frame.clone();
         bad[gpu_base + rel] = byte;
@@ -3187,6 +3216,7 @@ fn spawn_item_sealed_secrets_roundtrip_bounds_and_debug_redaction() {
         environment_id: 1,
         mesh_ids: [0; 4],
         sealed_secrets: secret_bytes.clone(),
+        vivid_cpu_tag: None,
     };
 
     let dbg = format!("{item:?}");

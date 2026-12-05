@@ -558,3 +558,44 @@ fn shard_sm_snapshot_rejects_v1_and_round_trips_full_v2_create_fields() {
         req
     );
 }
+
+#[test]
+fn record_snapshot_vivid_view_replicates_and_survives_raft_snapshot() {
+    let mut sm = ShardStateMachine::new(7);
+    let m1 = [0xC1; 32];
+    let m2 = [0xD2; 32];
+    let v1 = crate::log::VividSnapshotView {
+        cpu_tag: Some("amd-epyc-genoa".to_owned()),
+        machine_view_digest: [0x33; 32],
+    };
+    let v2 = crate::log::VividSnapshotView {
+        cpu_tag: None,
+        machine_view_digest: [0x44; 32],
+    };
+
+    let cmd1 = ShardCommand::RecordSnapshotVividView {
+        manifest: m1,
+        cpu_tag: v1.cpu_tag.clone(),
+        machine_view_digest: v1.machine_view_digest,
+    }
+    .encode()
+    .unwrap();
+    let cmd2 = ShardCommand::RecordSnapshotVividView {
+        manifest: m2,
+        cpu_tag: v2.cpu_tag.clone(),
+        machine_view_digest: v2.machine_view_digest,
+    }
+    .encode()
+    .unwrap();
+
+    check_ok_reply(&sm.apply(1, LeaderTerm(1), &cmd1)).unwrap();
+    check_ok_reply(&sm.apply(2, LeaderTerm(1), &cmd2)).unwrap();
+    assert_eq!(sm.shard_log().snapshot_vivid_view(&m1), Some(&v1));
+    assert_eq!(sm.shard_log().snapshot_vivid_view(&m2), Some(&v2));
+
+    let snap = sm.encode_snapshot().unwrap();
+    let mut follower = ShardStateMachine::new(7);
+    follower.restore_snapshot(&snap).unwrap();
+    assert_eq!(follower.shard_log().snapshot_vivid_view(&m1), Some(&v1));
+    assert_eq!(follower.shard_log().snapshot_vivid_view(&m2), Some(&v2));
+}

@@ -26,7 +26,7 @@ use super::view::{
     SandboxView, backend_unavailable_response, format_sandbox_response, job_summary_to_json,
     membership_unavailable_response, membership_worker_to_json, worker_summary_to_json,
 };
-use super::{ApiState, DEFAULT_TENANT_ID, TERMINATE_PLACE_SLICE_MS, VIVID_NO_CHECKPOINT};
+use super::{ApiState, DEFAULT_TENANT_ID, TERMINATE_PLACE_SLICE_MS};
 use crate::worker_rpc::send_terminate_request;
 
 pub(super) fn handle_attach_ticket(
@@ -643,12 +643,11 @@ pub(crate) struct ResumeTarget {
     pub(super) last_snapshot: Option<Digest>,
 }
 
-/// Only a job that ran under a warden has a snapshot to come back from.
+/// Only a sandbox (`rvisor` or `vivid`) has a snapshot to come back from.
 pub(super) const fn runtime_resumable(runtime: JobRuntime) -> Result<(), &'static str> {
     match runtime {
-        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
         JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
-        JobRuntime::Vivid => Err(VIVID_NO_CHECKPOINT),
     }
 }
 

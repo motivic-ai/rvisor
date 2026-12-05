@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, DataError, LockAcquireResp, LockMode, LockRenewResp, ObjectKind,
+    CreateOrOpenReq, CreateOrOpenResp, DataClient, DataError, DictScanResp, FLAG_STALE_OK,
+    LockAcquireResp, LockMode, LockRenewResp, ObjectKind, ObjectScanResp, QueuePeekResp,
 };
 use rvisor_infra_svid::{PeerPolicy, SvidRoleKind, build_mtls_client_config};
 
@@ -40,6 +41,10 @@ pub enum ControlStoreError {
     Encoding(String),
     Blob(String),
     CasMismatch { current: Option<Vec<u8>> },
+    NotFound(String),
+    KindMismatch(String),
+    InvalidArgument(String),
+    Unauthorized(String),
 }
 
 impl fmt::Display for ControlStoreError {
@@ -50,6 +55,10 @@ impl fmt::Display for ControlStoreError {
             Self::Encoding(msg) => write!(f, "control store encoding error: {msg}"),
             Self::Blob(msg) => write!(f, "control store blob error: {msg}"),
             Self::CasMismatch { .. } => f.write_str("control store compare-and-set mismatch"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::KindMismatch(msg) => write!(f, "kind mismatch: {msg}"),
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
         }
     }
 }
@@ -708,6 +717,172 @@ impl ControlStore {
         let req = self.lock_req(name);
         self.run_with_object(&req, |pooled, oid| {
             pooled.client.lock_release(oid, holder_id, fencing_token)
+        })
+    }
+
+    fn run_browse_op<T, F>(&self, mut op: F) -> Result<T, ControlStoreError>
+    where
+        F: FnMut(&mut PooledClient) -> Result<T, DataError>,
+    {
+        let deadline = Instant::now() + self.inner.cfg.failover_budget;
+        let mut backoff = INITIAL_BACKOFF;
+
+        loop {
+            let mut pooled = match self.checkout_or_connect() {
+                Ok(c) => c,
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(ControlStoreError::Unavailable(err));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            };
+
+            match op(&mut pooled) {
+                Ok(val) => {
+                    self.return_client(pooled);
+                    return Ok(val);
+                }
+                Err(DataError::NotFound(msg)) => {
+                    self.return_client(pooled);
+                    return Err(ControlStoreError::NotFound(msg));
+                }
+                Err(DataError::KindMismatch(msg)) => {
+                    self.return_client(pooled);
+                    return Err(ControlStoreError::KindMismatch(msg));
+                }
+                Err(DataError::InvalidArgument(msg)) => {
+                    self.return_client(pooled);
+                    return Err(ControlStoreError::InvalidArgument(msg));
+                }
+                Err(DataError::Unauthorized(msg)) => {
+                    self.return_client(pooled);
+                    return Err(ControlStoreError::Unauthorized(msg));
+                }
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
+                    self.note_not_leader(&pooled.addr, &leader_addr);
+                    if Instant::now() >= deadline {
+                        return Err(ControlStoreError::Unavailable(
+                            "data store has no reachable leader".to_owned(),
+                        ));
+                    }
+                    if !has_hint {
+                        thread::sleep(backoff);
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
+                }
+                Err(DataError::Draining(msg)) => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(ControlStoreError::Unavailable(msg));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(err) if err.outcome_unknown() => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(ControlStoreError::Unavailable(err.to_string()));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                Err(err) => {
+                    self.return_client(pooled);
+                    return Err(ControlStoreError::Unavailable(err.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Scan objects in `namespace` (`#1580`), optionally filtered by `kind_filter` (`0` = any),
+    /// `name_prefix`, and cursor `after_name`.
+    pub fn object_scan(
+        &self,
+        namespace: &str,
+        kind_filter: u8,
+        name_prefix: &str,
+        after_name: Option<&str>,
+        limit: u32,
+        stale_ok: bool,
+    ) -> Result<ObjectScanResp, ControlStoreError> {
+        let kind_opt = if kind_filter == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind_filter).ok_or_else(|| {
+                ControlStoreError::InvalidArgument(format!("unknown object kind {kind_filter}"))
+            })?)
+        };
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.run_browse_op(|pooled| {
+            pooled.client.object_scan_with_flags(
+                namespace,
+                kind_opt,
+                name_prefix,
+                after_name,
+                limit,
+                flags,
+            )
+        })
+    }
+
+    /// Open an existing object by `(namespace, name)` without creating it (`#1580`).
+    /// Pass `kind == 0` to accept any kind.
+    pub fn open_object(
+        &self,
+        namespace: &str,
+        name: &str,
+        kind: u8,
+        stale_ok: bool,
+    ) -> Result<CreateOrOpenResp, ControlStoreError> {
+        let kind_opt = if kind == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind).ok_or_else(|| {
+                ControlStoreError::InvalidArgument(format!("unknown object kind {kind}"))
+            })?)
+        };
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.run_browse_op(|pooled| {
+            pooled
+                .client
+                .open_object_with_flags(namespace, name, kind_opt, flags)
+        })
+    }
+
+    /// Read-only lexicographic scan of a `Dict` object with bounded value previews (`#1580`).
+    pub fn dict_scan(
+        &self,
+        object_id: u64,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<DictScanResp, ControlStoreError> {
+        self.run_browse_op(|pooled| {
+            pooled
+                .client
+                .dict_scan(object_id, prefix, after_key, limit, preview_bytes, stale_ok)
+        })
+    }
+
+    /// Non-consuming peek of waiting and in-flight entries in a `Queue` object (`#1580`).
+    pub fn queue_peek(
+        &self,
+        object_id: u64,
+        after_seq: Option<u64>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<QueuePeekResp, ControlStoreError> {
+        self.run_browse_op(|pooled| {
+            pooled
+                .client
+                .queue_peek(object_id, after_seq, limit, preview_bytes, stale_ok)
         })
     }
 }

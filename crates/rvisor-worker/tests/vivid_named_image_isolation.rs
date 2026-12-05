@@ -214,6 +214,8 @@ exit 0"#,
             partial_restore: true,
             overlay: true,
             agent: true,
+            machine_view_digest: [0; 32],
+            cpu_tags: Vec::new(),
         },
     );
 
@@ -276,6 +278,8 @@ exit 0"#,
         &job1_dir,
         &tmp.path().join("job1.sock"),
         &tmp.path().join("job1.journal"),
+        &blob_dir,
+        None,
         Some(disks1),
     );
     let args2 = monitor_args(
@@ -283,6 +287,8 @@ exit 0"#,
         &job2_dir,
         &tmp.path().join("job2.sock"),
         &tmp.path().join("job2.journal"),
+        &blob_dir,
+        None,
         Some(disks2),
     );
 
@@ -601,6 +607,8 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
             partial_restore: true,
             overlay: true,
             agent: true,
+            machine_view_digest: [0; 32],
+            cpu_tags: Vec::new(),
         },
     );
 
@@ -613,7 +621,15 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
             .prepare_disks(source, &blob_dir, &job_dir)
             .expect("prepare vivid disks")
             .expect("disks present");
-        let args = monitor_args(&monitor, &job_dir, &sock, &journal, Some(disks));
+        let args = monitor_args(
+            &monitor,
+            &job_dir,
+            &sock,
+            &journal,
+            &blob_dir,
+            None,
+            Some(disks),
+        );
         let mut child = ChildGuard::new(
             Command::new(&monitor.bin)
                 .args(&args)

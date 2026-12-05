@@ -9,9 +9,12 @@ use std::time::Duration;
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, SvidRoleKind};
 use rvisor_protocol::{
-    BlobId, MaintenanceNoticeResponse, MaintenanceNoticeStatus, SnapshotParts, SnapshotResponse,
-    SnapshotStatus, TerminateResponse, TerminateStatus, WorkerMessage,
+    BlobId, MaintenanceNoticeResponse, MaintenanceNoticeStatus, PlacementEpoch, SnapshotParts,
+    SnapshotResponse, SnapshotStatus, TerminateResponse, TerminateStatus, WorkerJobSeriesPoint,
+    WorkerJobSeriesRequest, WorkerJobSeriesResponse, WorkerJobSeriesStatus, WorkerMessage,
 };
+
+use crate::job_series::SeriesRead;
 
 use crate::mtls::WorkerMtlsListener;
 use crate::wire::{FrameWriter, SharedMtlsReader, SharedMtlsStream, read_worker_frame};
@@ -278,6 +281,7 @@ pub(super) fn run_connection_loop(
                     | WorkerMessage::ExecRequest(_)
                     | WorkerMessage::ExecHandleRequest(_)
                     | WorkerMessage::FsRequest(_)
+                    | WorkerMessage::JobSeriesRequest(_)
                     | WorkerMessage::MaintenanceNoticeRequest(_)
             )
         {
@@ -446,6 +450,14 @@ pub(super) fn run_connection_loop(
                 );
                 handle_console_read(&shared, hdr.correlation_id, req, authorized, &writer);
             }
+            WorkerMessage::JobSeriesRequest(req) => {
+                let authorized = shared.inbound_peer_authorized(
+                    peer,
+                    peer_addr,
+                    &WorkerMessage::JobSeriesRequest(req.clone()),
+                );
+                handle_job_series_request(&shared, hdr.correlation_id, req, authorized, &writer);
+            }
             WorkerMessage::SnapshotRequest(req) if writer.protocol_version() >= 2 => {
                 if is_inbound_peer
                     && !shared.inbound_peer_authorized(
@@ -462,6 +474,8 @@ pub(super) fn run_connection_loop(
                         manifest: BlobId::ZERO,
                         dirty_bytes: 0,
                         message: String::new(),
+                        vivid_cpu_tag: None,
+                        vivid_machine_view_digest: [0; 32],
                     });
                     let _ = writer.send(&resp, hdr.correlation_id);
                     continue;
@@ -493,6 +507,8 @@ pub(super) fn run_connection_loop(
                         manifest: BlobId::ZERO,
                         dirty_bytes: 0,
                         message: String::new(),
+                        vivid_cpu_tag: None,
+                        vivid_machine_view_digest: [0; 32],
                     });
                     let _ = writer.send(&resp, hdr.correlation_id);
                     continue;
@@ -515,4 +531,96 @@ pub(super) fn run_connection_loop(
             }
         }
     }
+}
+
+fn handle_job_series_request(
+    shared: &WorkerShared,
+    correlation_id: u64,
+    req: WorkerJobSeriesRequest,
+    authorized: bool,
+    writer: &FrameWriter,
+) {
+    let unauthorized = || WorkerJobSeriesResponse {
+        job_id: req.job_id,
+        attempt: req.attempt,
+        status: WorkerJobSeriesStatus::Unauthorized,
+        epoch: PlacementEpoch(0),
+        interval_ms: 0,
+        peaks_sampled: false,
+        points: Vec::new(),
+    };
+    if !authorized {
+        let _ = writer.send(
+            &WorkerMessage::JobSeriesResponse(unauthorized()),
+            correlation_id,
+        );
+        return;
+    }
+    let term_ok = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        req.lease_term == state.lease_term && !state.shutdown
+    };
+    if !term_ok {
+        let _ = writer.send(
+            &WorkerMessage::JobSeriesResponse(unauthorized()),
+            correlation_id,
+        );
+        return;
+    }
+    let resp = match shared.read_job_series(req.job_id, req.attempt, req.t0_unix_ms, req.t1_unix_ms)
+    {
+        SeriesRead::Points {
+            epoch,
+            interval_ms,
+            peaks_sampled,
+            columns,
+        } => {
+            let mut points = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                points.push(WorkerJobSeriesPoint {
+                    t_unix_ms: columns.t_unix_ms[i],
+                    cpu_usec_total: columns.cpu_usec_total[i],
+                    memory_bytes: columns.memory_bytes[i],
+                    memory_peak_bytes: columns.memory_peak_bytes[i],
+                });
+            }
+            WorkerJobSeriesResponse {
+                job_id: req.job_id,
+                attempt: req.attempt,
+                status: WorkerJobSeriesStatus::Points,
+                epoch,
+                interval_ms,
+                peaks_sampled,
+                points,
+            }
+        }
+        SeriesRead::NeverSampled => WorkerJobSeriesResponse {
+            job_id: req.job_id,
+            attempt: req.attempt,
+            status: WorkerJobSeriesStatus::NeverSampled,
+            epoch: PlacementEpoch(0),
+            interval_ms: 0,
+            peaks_sampled: false,
+            points: Vec::new(),
+        },
+        SeriesRead::Expired => WorkerJobSeriesResponse {
+            job_id: req.job_id,
+            attempt: req.attempt,
+            status: WorkerJobSeriesStatus::Expired,
+            epoch: PlacementEpoch(0),
+            interval_ms: 0,
+            peaks_sampled: false,
+            points: Vec::new(),
+        },
+        SeriesRead::RuntimeHasNoCgroup => WorkerJobSeriesResponse {
+            job_id: req.job_id,
+            attempt: req.attempt,
+            status: WorkerJobSeriesStatus::RuntimeHasNoCgroup,
+            epoch: PlacementEpoch(0),
+            interval_ms: 0,
+            peaks_sampled: false,
+            points: Vec::new(),
+        },
+    };
+    let _ = writer.send(&WorkerMessage::JobSeriesResponse(resp), correlation_id);
 }

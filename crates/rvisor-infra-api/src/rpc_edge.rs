@@ -45,9 +45,9 @@ use rvisor_rpc::{RequestContext, RpcError, RpcHandler, ServerStream, StatusCode}
 use crate::directory::{DirectoryError, normalize_dns_label, private_network_id};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
-    ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, RESUME_MISSING_SNAPSHOT_MSG, SnapshotOpError, TerminateOpError,
-    VIVID_NO_CHECKPOINT, execute_snapshot, execute_terminate, extract_placement_ids,
+    ApiState, BARE_NO_CHECKPOINT, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS,
+    DEFAULT_MEMORY_MIB, DEFAULT_TENANT_ID, RESUME_MISSING_SNAPSHOT_MSG, SnapshotOpError,
+    TerminateOpError, execute_snapshot, execute_terminate, extract_placement_ids,
     generate_request_id, is_resume_missing_manifest_error, job_tier_str, manifest_allowed,
     manifest_not_found, now_unix_ms, parse_job_id, resume_target, served_job_policy,
     validate_sandbox_create,
@@ -752,7 +752,7 @@ impl ApiRpcHandler {
         };
         let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
             SnapshotOpError::NotCheckpointable => {
-                RpcError::new(StatusCode::InvalidArgument, VIVID_NO_CHECKPOINT)
+                RpcError::new(StatusCode::InvalidArgument, BARE_NO_CHECKPOINT)
             }
             SnapshotOpError::NotFound => not_found(),
             SnapshotOpError::NotRunning(st) => RpcError::new(

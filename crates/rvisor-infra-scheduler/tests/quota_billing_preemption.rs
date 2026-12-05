@@ -365,6 +365,8 @@ fn cli_data_addr_live_heartbeat_debit_and_quota_exhausted_preemption() {
                 gpu_classes: Vec::new(),
                 gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
                 warden_build_digest: [0; 32],
+                vivid_machine_view_digest: [0; 32],
+                vivid_cpu_tags: Vec::new(),
             },
         }),
         1,

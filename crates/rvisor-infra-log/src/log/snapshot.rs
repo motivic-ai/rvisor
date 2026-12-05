@@ -366,9 +366,10 @@ impl ShardLog {
             );
         }
 
-        // Trailing section, written only when non-empty so older snapshots stay readable.
+        // Trailing sections, written only when non-empty so older snapshots stay readable.
         let mut manifest_owners = BTreeSet::new();
         let mut groups = super::JobGroupRegistry::new();
+        let mut snapshot_vivid_views = std::collections::BTreeMap::new();
         if cur.remaining() != 0 {
             let count = cur.get_u64()?;
             let owners_bytes = (count as usize)
@@ -393,11 +394,6 @@ impl ShardLog {
             }
             if cur.remaining() != 0 {
                 let group_count = cur.get_u64()?;
-                if group_count == 0 {
-                    return Err(LogError::Corruption(
-                        "snapshot has empty trailing job_groups section".into(),
-                    ));
-                }
                 let mut prev_group_id: Option<u64> = None;
                 for _ in 0..group_count {
                     let created_unix_ms = cur.get_u64()?;
@@ -429,6 +425,54 @@ impl ShardLog {
                             LogError::Corruption(format!("snapshot job group invalid: {err}"))
                         })?;
                 }
+                if cur.remaining() != 0 {
+                    let vivid_count = cur.get_u64()?;
+                    if vivid_count == 0 {
+                        return Err(LogError::Corruption(
+                            "snapshot has empty trailing snapshot_vivid_views section".into(),
+                        ));
+                    }
+                    let mut prev_manifest: Option<rvisor_protocol::Digest> = None;
+                    for _ in 0..vivid_count {
+                        let manifest = cur.get_array::<32>()?;
+                        if manifest == [0u8; 32] {
+                            return Err(LogError::Corruption(
+                                "snapshot vivid view has zero manifest digest".into(),
+                            ));
+                        }
+                        if prev_manifest.is_some_and(|prev| prev >= manifest) {
+                            return Err(LogError::Corruption(
+                                "snapshot vivid views are not strictly ascending".into(),
+                            ));
+                        }
+                        prev_manifest = Some(manifest);
+                        let machine_view_digest = cur.get_array::<32>()?;
+                        let tag_len = usize::from(cur.get_u8()?);
+                        let cpu_tag = if tag_len == 0 {
+                            None
+                        } else {
+                            let tag_bytes = cur.get_slice(tag_len)?;
+                            let s = std::str::from_utf8(tag_bytes).map_err(|err| {
+                                LogError::Corruption(format!(
+                                    "snapshot vivid cpu_tag invalid UTF-8: {err}"
+                                ))
+                            })?;
+                            rvisor_protocol::validate_vivid_cpu_tag(s)?;
+                            Some(s.to_owned())
+                        };
+                        snapshot_vivid_views.insert(
+                            manifest,
+                            super::VividSnapshotView {
+                                cpu_tag,
+                                machine_view_digest,
+                            },
+                        );
+                    }
+                } else if group_count == 0 {
+                    return Err(LogError::Corruption(
+                        "snapshot has empty trailing job_groups section".into(),
+                    ));
+                }
             } else if count == 0 {
                 return Err(LogError::Corruption(
                     "snapshot has empty trailing manifest_owners section".into(),
@@ -453,6 +497,7 @@ impl ShardLog {
             jobs,
             manifest_owners,
             groups,
+            snapshot_vivid_views,
             wal: None,
         })
     }
@@ -535,14 +580,17 @@ impl ShardLog {
             }
         }
 
-        if !self.manifest_owners.is_empty() || !self.groups.is_empty() {
+        if !self.manifest_owners.is_empty()
+            || !self.groups.is_empty()
+            || !self.snapshot_vivid_views.is_empty()
+        {
             out.extend_from_slice(&(self.manifest_owners.len() as u64).to_le_bytes());
             for (tenant_id, manifest) in &self.manifest_owners {
                 out.extend_from_slice(&tenant_id.to_le_bytes());
                 out.extend_from_slice(manifest);
             }
         }
-        if !self.groups.is_empty() {
+        if !self.groups.is_empty() || !self.snapshot_vivid_views.is_empty() {
             let sorted = self.groups.sorted_groups();
             out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
             for reg in sorted {
@@ -561,6 +609,25 @@ impl ShardLog {
                 for job_id in &reg.member_job_ids {
                     out.extend_from_slice(&job_id.to_le_bytes());
                 }
+            }
+        }
+        if !self.snapshot_vivid_views.is_empty() {
+            out.extend_from_slice(&(self.snapshot_vivid_views.len() as u64).to_le_bytes());
+            for (manifest, view) in &self.snapshot_vivid_views {
+                let tag_bytes: &[u8] = match &view.cpu_tag {
+                    Some(tag) => {
+                        rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                        tag.as_bytes()
+                    }
+                    None => &[],
+                };
+                let tag_len = u8::try_from(tag_bytes.len()).map_err(|_| {
+                    LogError::Corruption("snapshot vivid cpu_tag length exceeds u8".into())
+                })?;
+                out.extend_from_slice(manifest);
+                out.extend_from_slice(&view.machine_view_digest);
+                out.push(tag_len);
+                out.extend_from_slice(tag_bytes);
             }
         }
 

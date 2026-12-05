@@ -7,6 +7,7 @@ mod create_fork;
 mod create_parse;
 mod ingress;
 mod job_groups;
+mod metrics;
 mod parse_helpers;
 mod snapshot;
 mod tenants;
@@ -100,7 +101,8 @@ pub(super) const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 pub(super) const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
 pub(crate) const VIVID_SANDBOX_ONLY: &str = "runtime `vivid` runs sandboxes only";
-pub(crate) const VIVID_NO_CHECKPOINT: &str = "a `vivid` sandbox cannot be checkpointed yet";
+pub(crate) const BARE_NO_CHECKPOINT: &str =
+    "a `bare` job has no snapshot: it cannot be checkpointed";
 pub(crate) const VIVID_NO_PORTS: &str =
     "runtime `vivid` does not support ports, tunnels, ingress routes or network aliases";
 pub(super) const VIVID_NO_POLICY: &str =
@@ -329,6 +331,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return job_groups::dispatch_job_groups(req, auth, state);
     }
 
+    if req.path == "/v1/data" || req.path.starts_with("/v1/data/") {
+        return crate::data_browse::dispatch_data_browse(req, auth, state);
+    }
+
     if req.path == "/v1/sandboxes" {
         return match req.method.as_str() {
             "POST" => handle_create_sandbox(req, auth, state),
@@ -408,6 +414,7 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     }
                     console::handle_output(id_str, req, auth, state, true)
                 }
+                "metrics" => metrics::handle_get_sandbox_metrics(id_str, req, auth, state),
                 "attach-ticket" => {
                     if req.method != "POST" {
                         return HttpResponse::method_not_allowed(true, "POST", "use POST");
@@ -659,6 +666,9 @@ fn dispatch_internal_listener_inner(
                 return HttpResponse::method_not_allowed(true, "POST", "use POST");
             }
             return crate::data_grants::handle_issue_data_grant(id_str, req, auth, state);
+        }
+        if action == "metrics" {
+            return metrics::handle_get_sandbox_metrics(id_str, req, auth, state);
         }
     }
 

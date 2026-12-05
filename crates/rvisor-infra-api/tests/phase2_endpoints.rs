@@ -198,6 +198,8 @@ impl MockWorker {
                             captured_parts: SnapshotParts::FS_AND_MEMORY,
                             dirty_bytes: 0,
                             message: String::new(),
+                            vivid_cpu_tag: None,
+                            vivid_machine_view_digest: [0; 32],
                         })
                     }
                     other => panic!("unexpected worker message: {other:?}"),

@@ -570,6 +570,27 @@ impl LogHandle {
             })
     }
 
+    /// Query the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// recorded for a Vivid snapshot manifest (`#2156`).
+    pub fn query_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+    ) -> Result<Option<rvisor_infra_log::VividSnapshotView>, String> {
+        self.slow
+            .time("query_snapshot_vivid_view", || match &self.inner {
+                LogHandleInner::Embedded(log) => Ok(log.query_snapshot_vivid_view(&manifest)),
+                #[cfg(test)]
+                LogHandleInner::ShortPlacementBatch { inner, .. } => {
+                    Ok(inner.query_snapshot_vivid_view(&manifest))
+                }
+                LogHandleInner::Remote(remote) => remote
+                    .with_client(&remote.ops_client, |c| {
+                        c.query_snapshot_vivid_view(manifest)
+                    })
+                    .map_err(|e| e.to_string()),
+            })
+    }
+
     /// Register or update a worker entry in the log's ephemeral worker directory.
     pub fn register_worker(&self, worker: WorkerSummary) -> Result<(), String> {
         self.slow.time("register_worker", || match &self.inner {
