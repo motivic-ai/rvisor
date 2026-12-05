@@ -419,7 +419,7 @@ fn standalone_binary_signs_out_of_the_box() {
         "POST",
         "/v1/sandboxes",
         Some(ADMIN),
-        r#"{"tenant_id":5,"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}"#,
+        r#"{"tenant_id":5,"wait":false}"#,
     );
     assert_eq!(sb.status, 201, "body={}", sb.body);
     let sb_job_id = json_str(&sb.body, "job_id").expect("created job_id");

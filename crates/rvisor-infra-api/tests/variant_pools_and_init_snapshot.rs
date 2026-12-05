@@ -344,7 +344,7 @@ fn server_template_variant_pools_isolation_and_ingress_lookup_wire_contract() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/sandboxes",
-        r#"{"tenant_id":10,"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}"#,
+        r#"{"tenant_id":10,"wait":false}"#,
     );
     assert_eq!(sb_70b.status, 201, "body={}", sb_70b.body);
     let sb_70b_id = sb_70b

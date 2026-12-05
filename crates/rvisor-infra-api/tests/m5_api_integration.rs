@@ -6299,7 +6299,7 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tenant_id":10,"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}"#,
+        r#"{"tenant_id":10,"wait":false}"#,
     );
     assert_eq!(created_sb.status, 201, "body={}", created_sb.body);
     let rot_job_id = extract_json_str(&created_sb.body, "job_id").expect("created job_id");

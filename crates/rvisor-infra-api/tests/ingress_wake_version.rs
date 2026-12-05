@@ -30,9 +30,7 @@ fn create_test_sandbox(addr: SocketAddr, tenant_id: u64) -> String {
         Some(ADMIN_KEY),
         "POST",
         "/v1/sandboxes",
-        &format!(
-            r#"{{"tenant_id":{tenant_id},"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111","wait":false}}"#
-        ),
+        &format!(r#"{{"tenant_id":{tenant_id},"wait":false}}"#),
     );
     assert_eq!(resp.status, 201, "create sandbox failed: {}", resp.body);
     json_str(&resp.body, "job_id").expect("created sandbox job_id")
