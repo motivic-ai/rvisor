@@ -219,13 +219,13 @@ fn bench_router_token_resume_ready_push() {
 
     let mut samples_us = Vec::with_capacity(20);
     let mut epoch = 1u64;
+    log.append_placement(
+        TERM,
+        PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(epoch), 0, 0, 1_000),
+    )
+    .expect("initial placement");
     for iter in 0..20u64 {
-        // Place + stop (`ExitReason::Moved`) with a snapshot so the sandbox is resumable.
-        log.append_placement(
-            TERM,
-            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(epoch), 0, 0, 1_000),
-        )
-        .expect("placement");
+        // Stop (`ExitReason::Moved`) with a snapshot so the sandbox is resumable.
         let snap = rvisor_protocol::BlobId::new(
             rvisor_protocol::BlobTag::new(
                 rvisor_protocol::HashAlgorithm::Sha256Leaf,
