@@ -3642,6 +3642,627 @@
           }
         }
       }
+    },
+    "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin": {
+      "post": {
+        "operationId": "exec_stdin",
+        "summary": "Write stdin bytes or EOF to a managed exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ExecStdinRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecStdinResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/data-grants": {
+      "post": {
+        "operationId": "issue_data_grant",
+        "summary": "Issue a signed job-scoped DataGrant for a running sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/IssueDataGrantRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IssuedDataGrantResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/meshes": {
+      "post": {
+        "operationId": "create_mesh",
+        "summary": "Create or get a durable tenant-scoped mesh",
+        "tags": ["meshes"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateMeshRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Mesh" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_meshes",
+        "summary": "List tenant-scoped meshes",
+        "tags": ["meshes"],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MeshListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/meshes/{name}": {
+      "get": {
+        "operationId": "get_mesh",
+        "summary": "Get a tenant-scoped mesh by name",
+        "tags": ["meshes"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Mesh" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_mesh",
+        "summary": "Delete a tenant-scoped mesh by name",
+        "tags": ["meshes"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "operationId": "get_usage",
+        "summary": "Query scoped resource usage aggregates and hourly buckets",
+        "tags": ["usage"],
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "group_by_tag",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "from_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "to_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UsageQueryResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history/jobs/{job_id}": {
+      "get": {
+        "operationId": "get_history_job",
+        "summary": "Get an exited job history record",
+        "tags": ["history"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExitedJobHistoryRecord" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/data/objects": {
+      "get": {
+        "operationId": "list_data_objects",
+        "summary": "List tenant-scoped data objects in a namespace",
+        "tags": ["data"],
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/DataObjectKind" }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "stale_ok",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DataObjectsListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/data/objects/{namespace}/{key}": {
+      "get": {
+        "operationId": "get_data_object",
+        "summary": "Get metadata for a tenant-scoped data object",
+        "tags": ["data"],
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/DataObjectKind" }
+          },
+          {
+            "name": "stale_ok",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DataObjectInfo" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/data/dicts/{namespace}/{name}": {
+      "get": {
+        "operationId": "scan_data_dict",
+        "summary": "Scan entries in a tenant-scoped data dictionary",
+        "tags": ["data"],
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "prefix_b64",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "after_b64",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "preview_bytes",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "stale_ok",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DataDictScanResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/data/queues/{namespace}/{name}/peek": {
+      "get": {
+        "operationId": "peek_data_queue",
+        "summary": "Peek messages in a tenant-scoped data queue",
+        "tags": ["data"],
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "preview_bytes",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "stale_ok",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DataQueuePeekResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/metrics": {
+      "get": {
+        "operationId": "get_sandbox_metrics",
+        "summary": "Fetch runtime CPU and memory metrics for a sandbox",
+        "tags": ["sandboxes"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "from_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "to_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SandboxMetricsResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3742,6 +4363,26 @@
         "type": "string",
         "enum": ["header_exact", "header_dispatch", "path_prefix"]
       },
+      "DataGrantOp": {
+        "type": "string",
+        "enum": ["read", "write", "delete"]
+      },
+      "DataObjectKind": {
+        "type": "string",
+        "enum": ["ring", "queue", "dict", "counter", "lock", "rlock", "rwlock", "future"]
+      },
+      "DataConsistency": {
+        "type": "string",
+        "enum": ["regional", "global"]
+      },
+      "QueuePeekMessageState": {
+        "type": "string",
+        "enum": ["waiting", "in_flight"]
+      },
+      "SandboxMetricsStatus": {
+        "type": "string",
+        "enum": ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+      },
       "ApiErrorEnvelope": {
         "type": "object",
         "required": ["error", "message"],
@@ -3816,7 +4457,10 @@
           "region_fallback": { "type": "boolean" },
           "egress_secrets": { "type": "array", "items": { "$ref": "#/components/schemas/SecretMount" } },
           "env_secrets": { "type": "array", "items": { "type": "string" } },
-          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } }
+          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } },
+          "meshes": { "type": "array", "items": { "type": "string" } },
+          "mesh_ids": { "type": "array", "items": { "type": "integer", "format": "int64" } },
+          "dns_names": { "type": "array", "items": { "type": "string" } }
         }
       },
       "Sandbox": {
@@ -3846,7 +4490,10 @@
           "placed_region": { "type": "string" },
           "egress_secrets": { "type": "array", "items": { "$ref": "#/components/schemas/SecretMount" } },
           "env_secrets": { "type": "array", "items": { "type": "string" } },
-          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } }
+          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } },
+          "meshes": { "type": "array", "items": { "type": "string" } },
+          "mesh_ids": { "type": "array", "items": { "type": "integer", "format": "int64" } },
+          "dns_names": { "type": "array", "items": { "type": "string" } }
         }
       },
       "SandboxListSummary": {
@@ -4848,6 +5495,249 @@
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/ServerTemplate" } },
           "next_cursor": { "type": "string" }
+        }
+      },
+      "ExecStdinRequest": {
+        "type": "object",
+        "properties": {
+          "data_b64": { "type": "string" },
+          "eof": { "type": "boolean" }
+        }
+      },
+      "ExecStdinResponse": {
+        "type": "object",
+        "required": ["exec_id", "bytes_written", "eof"],
+        "properties": {
+          "exec_id": { "type": "string" },
+          "bytes_written": { "type": "integer", "format": "int64" },
+          "eof": { "type": "boolean" }
+        }
+      },
+      "DataGrantEntrySpec": {
+        "type": "object",
+        "required": ["object_id", "kind", "ops"],
+        "properties": {
+          "object_id": { "type": "integer", "format": "int64" },
+          "kind": { "$ref": "#/components/schemas/DataObjectKind" },
+          "ops": { "type": "array", "items": { "$ref": "#/components/schemas/DataGrantOp" } }
+        }
+      },
+      "IssueDataGrantRequest": {
+        "type": "object",
+        "properties": {
+          "audience": { "type": "string" },
+          "namespace": { "type": "string" },
+          "ttl_ms": { "type": "integer", "format": "int64" },
+          "ephemeral_kinds": { "type": "integer", "format": "int32" },
+          "entries": { "type": "array", "items": { "$ref": "#/components/schemas/DataGrantEntrySpec" } }
+        }
+      },
+      "IssuedDataGrantResponse": {
+        "type": "object",
+        "required": ["grant_b64", "kid", "job_id", "incarnation", "attempt", "epoch", "worker_id", "holder", "audience", "namespace", "not_after_unix_ms", "ephemeral_kinds", "entry_count"],
+        "properties": {
+          "grant_b64": { "type": "string" },
+          "kid": { "type": "integer", "format": "int32" },
+          "job_id": { "type": "string" },
+          "incarnation": { "type": "integer", "format": "int64" },
+          "attempt": { "type": "integer", "format": "int32" },
+          "epoch": { "type": "integer", "format": "int64" },
+          "worker_id": { "type": "integer", "format": "int64" },
+          "holder": { "type": "string" },
+          "audience": { "type": "string" },
+          "namespace": { "type": "string" },
+          "not_after_unix_ms": { "type": "integer", "format": "int64" },
+          "ephemeral_kinds": { "type": "integer", "format": "int32" },
+          "entry_count": { "type": "integer", "format": "int64" }
+        }
+      },
+      "CreateMeshRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" }
+        }
+      },
+      "Mesh": {
+        "type": "object",
+        "required": ["mesh_id", "tenant_id", "name", "created_unix_ms"],
+        "properties": {
+          "mesh_id": { "type": "integer", "format": "int64" },
+          "tenant_id": { "type": "integer", "format": "int64" },
+          "name": { "type": "string" },
+          "created_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "MeshListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Mesh" } }
+        }
+      },
+      "UsageTotals": {
+        "type": "object",
+        "required": ["alloc_cpu_core_sec", "alloc_mem_gib_sec", "obs_cpu_core_sec", "obs_mem_gib_sec", "interval_count"],
+        "properties": {
+          "alloc_cpu_core_sec": { "type": "number", "format": "double" },
+          "alloc_mem_gib_sec": { "type": "number", "format": "double" },
+          "obs_cpu_core_sec": { "type": "number", "format": "double" },
+          "obs_mem_gib_sec": { "type": "number", "format": "double" },
+          "interval_count": { "type": "integer", "format": "int64" }
+        }
+      },
+      "UsageHourlyBucket": {
+        "type": "object",
+        "required": ["hour_start_unix_ms", "alloc_cpu_core_sec", "alloc_mem_gib_sec", "obs_cpu_core_sec", "obs_mem_gib_sec", "interval_count"],
+        "properties": {
+          "hour_start_unix_ms": { "type": "integer", "format": "int64" },
+          "group_value": { "type": "string" },
+          "alloc_cpu_core_sec": { "type": "number", "format": "double" },
+          "alloc_mem_gib_sec": { "type": "number", "format": "double" },
+          "obs_cpu_core_sec": { "type": "number", "format": "double" },
+          "obs_mem_gib_sec": { "type": "number", "format": "double" },
+          "interval_count": { "type": "integer", "format": "int64" }
+        }
+      },
+      "UsageQueryResponse": {
+        "type": "object",
+        "required": ["project_id", "from_ms", "to_ms", "totals", "buckets", "hot_cache_hits", "parquet_segments_read"],
+        "properties": {
+          "project_id": { "type": "integer", "format": "int64" },
+          "from_ms": { "type": "integer", "format": "int64" },
+          "to_ms": { "type": "integer", "format": "int64" },
+          "totals": { "$ref": "#/components/schemas/UsageTotals" },
+          "buckets": { "type": "array", "items": { "$ref": "#/components/schemas/UsageHourlyBucket" } },
+          "hot_cache_hits": { "type": "integer", "format": "int64" },
+          "parquet_segments_read": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ExitedJobHistoryRecord": {
+        "type": "object",
+        "required": ["project_id", "job_id", "env", "app_id", "kind", "exit_code", "exit_reason", "started_unix_ms", "exited_unix_ms", "tags_json"],
+        "properties": {
+          "project_id": { "type": "integer", "format": "int64" },
+          "job_id": { "type": "string" },
+          "env": { "type": "string" },
+          "app_id": { "type": "string" },
+          "kind": { "type": "string" },
+          "exit_code": { "type": "integer", "format": "int64" },
+          "exit_reason": { "type": "string" },
+          "started_unix_ms": { "type": "integer", "format": "int64" },
+          "exited_unix_ms": { "type": "integer", "format": "int64" },
+          "tags_json": { "type": "string" }
+        }
+      },
+      "DataObjectSummary": {
+        "type": "object",
+        "required": ["object_id", "kind", "consistency", "name", "count"],
+        "properties": {
+          "object_id": { "type": "integer", "format": "int64" },
+          "kind": { "$ref": "#/components/schemas/DataObjectKind" },
+          "consistency": { "$ref": "#/components/schemas/DataConsistency" },
+          "name": { "type": "string" },
+          "count": { "type": "integer", "format": "int64" }
+        }
+      },
+      "DataObjectsListResponse": {
+        "type": "object",
+        "required": ["namespace", "done", "items"],
+        "properties": {
+          "namespace": { "type": "string" },
+          "done": { "type": "boolean" },
+          "cursor": { "type": "string" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/DataObjectSummary" } }
+        }
+      },
+      "DataObjectInfo": {
+        "type": "object",
+        "required": ["namespace", "name", "object_id", "kind", "consistency"],
+        "properties": {
+          "namespace": { "type": "string" },
+          "name": { "type": "string" },
+          "object_id": { "type": "integer", "format": "int64" },
+          "kind": { "$ref": "#/components/schemas/DataObjectKind" },
+          "consistency": { "$ref": "#/components/schemas/DataConsistency" }
+        }
+      },
+      "DataDictEntry": {
+        "type": "object",
+        "required": ["key_b64", "version", "value_len", "preview_b64"],
+        "properties": {
+          "key": { "type": "string" },
+          "key_b64": { "type": "string" },
+          "version": { "type": "integer", "format": "int64" },
+          "value_len": { "type": "integer", "format": "int64" },
+          "preview_b64": { "type": "string" },
+          "preview_utf8": { "type": "string" }
+        }
+      },
+      "DataDictScanResponse": {
+        "type": "object",
+        "required": ["namespace", "name", "object_id", "done", "dict_version", "live_len", "items"],
+        "properties": {
+          "namespace": { "type": "string" },
+          "name": { "type": "string" },
+          "object_id": { "type": "integer", "format": "int64" },
+          "done": { "type": "boolean" },
+          "dict_version": { "type": "integer", "format": "int64" },
+          "live_len": { "type": "integer", "format": "int64" },
+          "next_cursor_b64": { "type": "string" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/DataDictEntry" } }
+        }
+      },
+      "DataQueuePeekItem": {
+        "type": "object",
+        "required": ["seq", "state", "attempts", "expire_at_unix_ms", "visible_at_unix_ms", "consumer_id", "body_len", "preview_b64"],
+        "properties": {
+          "seq": { "type": "integer", "format": "int64" },
+          "state": { "$ref": "#/components/schemas/QueuePeekMessageState" },
+          "attempts": { "type": "integer", "format": "int32" },
+          "age_ms": { "type": "integer", "format": "int64" },
+          "expire_at_unix_ms": { "type": "integer", "format": "int64" },
+          "visible_at_unix_ms": { "type": "integer", "format": "int64" },
+          "consumer_id": { "type": "string" },
+          "body_len": { "type": "integer", "format": "int64" },
+          "preview_b64": { "type": "string" },
+          "preview_utf8": { "type": "string" }
+        }
+      },
+      "DataQueuePeekResponse": {
+        "type": "object",
+        "required": ["namespace", "name", "object_id", "done", "queued", "in_flight", "items"],
+        "properties": {
+          "namespace": { "type": "string" },
+          "name": { "type": "string" },
+          "object_id": { "type": "integer", "format": "int64" },
+          "done": { "type": "boolean" },
+          "queued": { "type": "integer", "format": "int64" },
+          "in_flight": { "type": "integer", "format": "int64" },
+          "next_after_seq": { "type": "integer", "format": "int64" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/DataQueuePeekItem" } }
+        }
+      },
+      "SandboxMetricsPoint": {
+        "type": "object",
+        "required": ["t_unix_ms", "cpu_usec_total", "memory_bytes", "memory_peak_bytes"],
+        "properties": {
+          "t_unix_ms": { "type": "integer", "format": "int64" },
+          "cpu_usec_total": { "type": "integer", "format": "int64" },
+          "memory_bytes": { "type": "integer", "format": "int64" },
+          "memory_peak_bytes": { "type": "integer", "format": "int64" }
+        }
+      },
+      "SandboxMetricsResponse": {
+        "type": "object",
+        "required": ["job_id", "attempt", "status", "interval_ms", "peaks_sampled", "allocated_cpu_millis", "allocated_memory_mib", "points"],
+        "properties": {
+          "job_id": { "type": "string" },
+          "attempt": { "type": "integer", "format": "int32" },
+          "status": { "$ref": "#/components/schemas/SandboxMetricsStatus" },
+          "interval_ms": { "type": "integer", "format": "int64" },
+          "peaks_sampled": { "type": "boolean" },
+          "allocated_cpu_millis": { "type": "integer", "format": "int64" },
+          "allocated_memory_mib": { "type": "integer", "format": "int64" },
+          "points": { "type": "array", "items": { "$ref": "#/components/schemas/SandboxMetricsPoint" } }
         }
       }
     }

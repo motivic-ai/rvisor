@@ -87,6 +87,21 @@ EXEC_STREAM_EVENT_TYPE_VALUES: Tuple[str, ...] = ("chunk", "truncated", "done",)
 VariantRuleKind = Literal["header_exact", "header_dispatch", "path_prefix"]
 VARIANT_RULE_KIND_VALUES: Tuple[str, ...] = ("header_exact", "header_dispatch", "path_prefix",)
 
+DataGrantOp = Literal["read", "write", "delete"]
+DATA_GRANT_OP_VALUES: Tuple[str, ...] = ("read", "write", "delete",)
+
+DataObjectKind = Literal["ring", "queue", "dict", "counter", "lock", "rlock", "rwlock", "future"]
+DATA_OBJECT_KIND_VALUES: Tuple[str, ...] = ("ring", "queue", "dict", "counter", "lock", "rlock", "rwlock", "future",)
+
+DataConsistency = Literal["regional", "global"]
+DATA_CONSISTENCY_VALUES: Tuple[str, ...] = ("regional", "global",)
+
+QueuePeekMessageState = Literal["waiting", "in_flight"]
+QUEUE_PEEK_MESSAGE_STATE_VALUES: Tuple[str, ...] = ("waiting", "in_flight",)
+
+SandboxMetricsStatus = Literal["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+SANDBOX_METRICS_STATUS_VALUES: Tuple[str, ...] = ("points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed",)
+
 @dataclass
 class ApiErrorEnvelope:
     error: str
@@ -236,6 +251,9 @@ class CreateSandboxRequest:
     egress_secrets: Optional[List[SecretMount]] = None
     env_secrets: Optional[List[str]] = None
     bucket_mounts: Optional[List[CloudBucketMount]] = None
+    meshes: Optional[List[str]] = None
+    mesh_ids: Optional[List[int]] = None
+    dns_names: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -280,6 +298,12 @@ class CreateSandboxRequest:
             out["env_secrets"] = list(self.env_secrets)
         if self.bucket_mounts is not None:
             out["bucket_mounts"] = [_item.to_dict() for _item in self.bucket_mounts]
+        if self.meshes is not None:
+            out["meshes"] = list(self.meshes)
+        if self.mesh_ids is not None:
+            out["mesh_ids"] = list(self.mesh_ids)
+        if self.dns_names is not None:
+            out["dns_names"] = list(self.dns_names)
         return out
 
     @classmethod
@@ -306,6 +330,9 @@ class CreateSandboxRequest:
             egress_secrets=[SecretMount.from_dict(_item) for _item in data["egress_secrets"]] if data.get("egress_secrets") is not None else None,
             env_secrets=list(data["env_secrets"]) if data.get("env_secrets") is not None else None,
             bucket_mounts=[CloudBucketMount.from_dict(_item) for _item in data["bucket_mounts"]] if data.get("bucket_mounts") is not None else None,
+            meshes=list(data["meshes"]) if data.get("meshes") is not None else None,
+            mesh_ids=list(data["mesh_ids"]) if data.get("mesh_ids") is not None else None,
+            dns_names=list(data["dns_names"]) if data.get("dns_names") is not None else None,
         )
 
 @dataclass
@@ -334,6 +361,9 @@ class Sandbox:
     egress_secrets: Optional[List[SecretMount]] = None
     env_secrets: Optional[List[str]] = None
     bucket_mounts: Optional[List[CloudBucketMount]] = None
+    meshes: Optional[List[str]] = None
+    mesh_ids: Optional[List[int]] = None
+    dns_names: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -375,6 +405,12 @@ class Sandbox:
             out["env_secrets"] = list(self.env_secrets)
         if self.bucket_mounts is not None:
             out["bucket_mounts"] = [_item.to_dict() for _item in self.bucket_mounts]
+        if self.meshes is not None:
+            out["meshes"] = list(self.meshes)
+        if self.mesh_ids is not None:
+            out["mesh_ids"] = list(self.mesh_ids)
+        if self.dns_names is not None:
+            out["dns_names"] = list(self.dns_names)
         return out
 
     @classmethod
@@ -404,6 +440,9 @@ class Sandbox:
             egress_secrets=[SecretMount.from_dict(_item) for _item in data["egress_secrets"]] if data.get("egress_secrets") is not None else None,
             env_secrets=list(data["env_secrets"]) if data.get("env_secrets") is not None else None,
             bucket_mounts=[CloudBucketMount.from_dict(_item) for _item in data["bucket_mounts"]] if data.get("bucket_mounts") is not None else None,
+            meshes=list(data["meshes"]) if data.get("meshes") is not None else None,
+            mesh_ids=list(data["mesh_ids"]) if data.get("mesh_ids") is not None else None,
+            dns_names=list(data["dns_names"]) if data.get("dns_names") is not None else None,
         )
 
 @dataclass
@@ -3113,6 +3152,630 @@ class ServerTemplateListResponse:
             next_cursor=data["next_cursor"] if data.get("next_cursor") is not None else None,
         )
 
+@dataclass
+class ExecStdinRequest:
+    data_b64: Optional[str] = None
+    eof: Optional[bool] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.data_b64 is not None:
+            out["data_b64"] = self.data_b64
+        if self.eof is not None:
+            out["eof"] = self.eof
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecStdinRequest:
+        return cls(
+            data_b64=data["data_b64"] if data.get("data_b64") is not None else None,
+            eof=bool(data["eof"]) if data.get("eof") is not None else None,
+        )
+
+@dataclass
+class ExecStdinResponse:
+    exec_id: str
+    bytes_written: int
+    eof: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["exec_id"] = self.exec_id
+        out["bytes_written"] = self.bytes_written
+        out["eof"] = self.eof
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecStdinResponse:
+        return cls(
+            exec_id=data["exec_id"],
+            bytes_written=int(data["bytes_written"]),
+            eof=bool(data["eof"]),
+        )
+
+@dataclass
+class DataGrantEntrySpec:
+    object_id: int
+    kind: DataObjectKind
+    ops: List[DataGrantOp]
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["object_id"] = self.object_id
+        out["kind"] = self.kind
+        out["ops"] = list(self.ops)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataGrantEntrySpec:
+        return cls(
+            object_id=int(data["object_id"]),
+            kind=data["kind"],
+            ops=list(data["ops"]),
+        )
+
+@dataclass
+class IssueDataGrantRequest:
+    audience: Optional[str] = None
+    namespace: Optional[str] = None
+    ttl_ms: Optional[int] = None
+    ephemeral_kinds: Optional[int] = None
+    entries: Optional[List[DataGrantEntrySpec]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.audience is not None:
+            out["audience"] = self.audience
+        if self.namespace is not None:
+            out["namespace"] = self.namespace
+        if self.ttl_ms is not None:
+            out["ttl_ms"] = self.ttl_ms
+        if self.ephemeral_kinds is not None:
+            out["ephemeral_kinds"] = self.ephemeral_kinds
+        if self.entries is not None:
+            out["entries"] = [_item.to_dict() for _item in self.entries]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IssueDataGrantRequest:
+        return cls(
+            audience=data["audience"] if data.get("audience") is not None else None,
+            namespace=data["namespace"] if data.get("namespace") is not None else None,
+            ttl_ms=int(data["ttl_ms"]) if data.get("ttl_ms") is not None else None,
+            ephemeral_kinds=int(data["ephemeral_kinds"]) if data.get("ephemeral_kinds") is not None else None,
+            entries=[DataGrantEntrySpec.from_dict(_item) for _item in data["entries"]] if data.get("entries") is not None else None,
+        )
+
+@dataclass
+class IssuedDataGrantResponse:
+    grant_b64: str
+    kid: int
+    job_id: str
+    incarnation: int
+    attempt: int
+    epoch: int
+    worker_id: int
+    holder: str
+    audience: str
+    namespace: str
+    not_after_unix_ms: int
+    ephemeral_kinds: int
+    entry_count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["grant_b64"] = self.grant_b64
+        out["kid"] = self.kid
+        out["job_id"] = self.job_id
+        out["incarnation"] = self.incarnation
+        out["attempt"] = self.attempt
+        out["epoch"] = self.epoch
+        out["worker_id"] = self.worker_id
+        out["holder"] = self.holder
+        out["audience"] = self.audience
+        out["namespace"] = self.namespace
+        out["not_after_unix_ms"] = self.not_after_unix_ms
+        out["ephemeral_kinds"] = self.ephemeral_kinds
+        out["entry_count"] = self.entry_count
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IssuedDataGrantResponse:
+        return cls(
+            grant_b64=data["grant_b64"],
+            kid=int(data["kid"]),
+            job_id=data["job_id"],
+            incarnation=int(data["incarnation"]),
+            attempt=int(data["attempt"]),
+            epoch=int(data["epoch"]),
+            worker_id=int(data["worker_id"]),
+            holder=data["holder"],
+            audience=data["audience"],
+            namespace=data["namespace"],
+            not_after_unix_ms=int(data["not_after_unix_ms"]),
+            ephemeral_kinds=int(data["ephemeral_kinds"]),
+            entry_count=int(data["entry_count"]),
+        )
+
+@dataclass
+class CreateMeshRequest:
+    name: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CreateMeshRequest:
+        return cls(
+            name=data["name"],
+        )
+
+@dataclass
+class Mesh:
+    mesh_id: int
+    tenant_id: int
+    name: str
+    created_unix_ms: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["mesh_id"] = self.mesh_id
+        out["tenant_id"] = self.tenant_id
+        out["name"] = self.name
+        out["created_unix_ms"] = self.created_unix_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Mesh:
+        return cls(
+            mesh_id=int(data["mesh_id"]),
+            tenant_id=int(data["tenant_id"]),
+            name=data["name"],
+            created_unix_ms=int(data["created_unix_ms"]),
+        )
+
+@dataclass
+class MeshListResponse:
+    items: List[Mesh]
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["items"] = [_item.to_dict() for _item in self.items]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MeshListResponse:
+        return cls(
+            items=[Mesh.from_dict(_item) for _item in data["items"]],
+        )
+
+@dataclass
+class UsageTotals:
+    alloc_cpu_core_sec: float
+    alloc_mem_gib_sec: float
+    obs_cpu_core_sec: float
+    obs_mem_gib_sec: float
+    interval_count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["alloc_cpu_core_sec"] = self.alloc_cpu_core_sec
+        out["alloc_mem_gib_sec"] = self.alloc_mem_gib_sec
+        out["obs_cpu_core_sec"] = self.obs_cpu_core_sec
+        out["obs_mem_gib_sec"] = self.obs_mem_gib_sec
+        out["interval_count"] = self.interval_count
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UsageTotals:
+        return cls(
+            alloc_cpu_core_sec=float(data["alloc_cpu_core_sec"]),
+            alloc_mem_gib_sec=float(data["alloc_mem_gib_sec"]),
+            obs_cpu_core_sec=float(data["obs_cpu_core_sec"]),
+            obs_mem_gib_sec=float(data["obs_mem_gib_sec"]),
+            interval_count=int(data["interval_count"]),
+        )
+
+@dataclass
+class UsageHourlyBucket:
+    hour_start_unix_ms: int
+    alloc_cpu_core_sec: float
+    alloc_mem_gib_sec: float
+    obs_cpu_core_sec: float
+    obs_mem_gib_sec: float
+    interval_count: int
+    group_value: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["hour_start_unix_ms"] = self.hour_start_unix_ms
+        if self.group_value is not None:
+            out["group_value"] = self.group_value
+        out["alloc_cpu_core_sec"] = self.alloc_cpu_core_sec
+        out["alloc_mem_gib_sec"] = self.alloc_mem_gib_sec
+        out["obs_cpu_core_sec"] = self.obs_cpu_core_sec
+        out["obs_mem_gib_sec"] = self.obs_mem_gib_sec
+        out["interval_count"] = self.interval_count
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UsageHourlyBucket:
+        return cls(
+            hour_start_unix_ms=int(data["hour_start_unix_ms"]),
+            alloc_cpu_core_sec=float(data["alloc_cpu_core_sec"]),
+            alloc_mem_gib_sec=float(data["alloc_mem_gib_sec"]),
+            obs_cpu_core_sec=float(data["obs_cpu_core_sec"]),
+            obs_mem_gib_sec=float(data["obs_mem_gib_sec"]),
+            interval_count=int(data["interval_count"]),
+            group_value=data["group_value"] if data.get("group_value") is not None else None,
+        )
+
+@dataclass
+class UsageQueryResponse:
+    project_id: int
+    from_ms: int
+    to_ms: int
+    totals: UsageTotals
+    buckets: List[UsageHourlyBucket]
+    hot_cache_hits: int
+    parquet_segments_read: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["project_id"] = self.project_id
+        out["from_ms"] = self.from_ms
+        out["to_ms"] = self.to_ms
+        out["totals"] = self.totals.to_dict()
+        out["buckets"] = [_item.to_dict() for _item in self.buckets]
+        out["hot_cache_hits"] = self.hot_cache_hits
+        out["parquet_segments_read"] = self.parquet_segments_read
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UsageQueryResponse:
+        return cls(
+            project_id=int(data["project_id"]),
+            from_ms=int(data["from_ms"]),
+            to_ms=int(data["to_ms"]),
+            totals=UsageTotals.from_dict(data["totals"]),
+            buckets=[UsageHourlyBucket.from_dict(_item) for _item in data["buckets"]],
+            hot_cache_hits=int(data["hot_cache_hits"]),
+            parquet_segments_read=int(data["parquet_segments_read"]),
+        )
+
+@dataclass
+class ExitedJobHistoryRecord:
+    project_id: int
+    job_id: str
+    env: str
+    app_id: str
+    kind: str
+    exit_code: int
+    exit_reason: str
+    started_unix_ms: int
+    exited_unix_ms: int
+    tags_json: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["project_id"] = self.project_id
+        out["job_id"] = self.job_id
+        out["env"] = self.env
+        out["app_id"] = self.app_id
+        out["kind"] = self.kind
+        out["exit_code"] = self.exit_code
+        out["exit_reason"] = self.exit_reason
+        out["started_unix_ms"] = self.started_unix_ms
+        out["exited_unix_ms"] = self.exited_unix_ms
+        out["tags_json"] = self.tags_json
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExitedJobHistoryRecord:
+        return cls(
+            project_id=int(data["project_id"]),
+            job_id=data["job_id"],
+            env=data["env"],
+            app_id=data["app_id"],
+            kind=data["kind"],
+            exit_code=int(data["exit_code"]),
+            exit_reason=data["exit_reason"],
+            started_unix_ms=int(data["started_unix_ms"]),
+            exited_unix_ms=int(data["exited_unix_ms"]),
+            tags_json=data["tags_json"],
+        )
+
+@dataclass
+class DataObjectSummary:
+    object_id: int
+    kind: DataObjectKind
+    consistency: DataConsistency
+    name: str
+    count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["object_id"] = self.object_id
+        out["kind"] = self.kind
+        out["consistency"] = self.consistency
+        out["name"] = self.name
+        out["count"] = self.count
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataObjectSummary:
+        return cls(
+            object_id=int(data["object_id"]),
+            kind=data["kind"],
+            consistency=data["consistency"],
+            name=data["name"],
+            count=int(data["count"]),
+        )
+
+@dataclass
+class DataObjectsListResponse:
+    namespace: str
+    done: bool
+    items: List[DataObjectSummary]
+    cursor: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["namespace"] = self.namespace
+        out["done"] = self.done
+        if self.cursor is not None:
+            out["cursor"] = self.cursor
+        out["items"] = [_item.to_dict() for _item in self.items]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataObjectsListResponse:
+        return cls(
+            namespace=data["namespace"],
+            done=bool(data["done"]),
+            items=[DataObjectSummary.from_dict(_item) for _item in data["items"]],
+            cursor=data["cursor"] if data.get("cursor") is not None else None,
+        )
+
+@dataclass
+class DataObjectInfo:
+    namespace: str
+    name: str
+    object_id: int
+    kind: DataObjectKind
+    consistency: DataConsistency
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["namespace"] = self.namespace
+        out["name"] = self.name
+        out["object_id"] = self.object_id
+        out["kind"] = self.kind
+        out["consistency"] = self.consistency
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataObjectInfo:
+        return cls(
+            namespace=data["namespace"],
+            name=data["name"],
+            object_id=int(data["object_id"]),
+            kind=data["kind"],
+            consistency=data["consistency"],
+        )
+
+@dataclass
+class DataDictEntry:
+    key_b64: str
+    version: int
+    value_len: int
+    preview_b64: str
+    key: Optional[str] = None
+    preview_utf8: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.key is not None:
+            out["key"] = self.key
+        out["key_b64"] = self.key_b64
+        out["version"] = self.version
+        out["value_len"] = self.value_len
+        out["preview_b64"] = self.preview_b64
+        if self.preview_utf8 is not None:
+            out["preview_utf8"] = self.preview_utf8
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataDictEntry:
+        return cls(
+            key_b64=data["key_b64"],
+            version=int(data["version"]),
+            value_len=int(data["value_len"]),
+            preview_b64=data["preview_b64"],
+            key=data["key"] if data.get("key") is not None else None,
+            preview_utf8=data["preview_utf8"] if data.get("preview_utf8") is not None else None,
+        )
+
+@dataclass
+class DataDictScanResponse:
+    namespace: str
+    name: str
+    object_id: int
+    done: bool
+    dict_version: int
+    live_len: int
+    items: List[DataDictEntry]
+    next_cursor_b64: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["namespace"] = self.namespace
+        out["name"] = self.name
+        out["object_id"] = self.object_id
+        out["done"] = self.done
+        out["dict_version"] = self.dict_version
+        out["live_len"] = self.live_len
+        if self.next_cursor_b64 is not None:
+            out["next_cursor_b64"] = self.next_cursor_b64
+        out["items"] = [_item.to_dict() for _item in self.items]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataDictScanResponse:
+        return cls(
+            namespace=data["namespace"],
+            name=data["name"],
+            object_id=int(data["object_id"]),
+            done=bool(data["done"]),
+            dict_version=int(data["dict_version"]),
+            live_len=int(data["live_len"]),
+            items=[DataDictEntry.from_dict(_item) for _item in data["items"]],
+            next_cursor_b64=data["next_cursor_b64"] if data.get("next_cursor_b64") is not None else None,
+        )
+
+@dataclass
+class DataQueuePeekItem:
+    seq: int
+    state: QueuePeekMessageState
+    attempts: int
+    expire_at_unix_ms: int
+    visible_at_unix_ms: int
+    consumer_id: str
+    body_len: int
+    preview_b64: str
+    age_ms: Optional[int] = None
+    preview_utf8: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["seq"] = self.seq
+        out["state"] = self.state
+        out["attempts"] = self.attempts
+        if self.age_ms is not None:
+            out["age_ms"] = self.age_ms
+        out["expire_at_unix_ms"] = self.expire_at_unix_ms
+        out["visible_at_unix_ms"] = self.visible_at_unix_ms
+        out["consumer_id"] = self.consumer_id
+        out["body_len"] = self.body_len
+        out["preview_b64"] = self.preview_b64
+        if self.preview_utf8 is not None:
+            out["preview_utf8"] = self.preview_utf8
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataQueuePeekItem:
+        return cls(
+            seq=int(data["seq"]),
+            state=data["state"],
+            attempts=int(data["attempts"]),
+            expire_at_unix_ms=int(data["expire_at_unix_ms"]),
+            visible_at_unix_ms=int(data["visible_at_unix_ms"]),
+            consumer_id=data["consumer_id"],
+            body_len=int(data["body_len"]),
+            preview_b64=data["preview_b64"],
+            age_ms=int(data["age_ms"]) if data.get("age_ms") is not None else None,
+            preview_utf8=data["preview_utf8"] if data.get("preview_utf8") is not None else None,
+        )
+
+@dataclass
+class DataQueuePeekResponse:
+    namespace: str
+    name: str
+    object_id: int
+    done: bool
+    queued: int
+    in_flight: int
+    items: List[DataQueuePeekItem]
+    next_after_seq: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["namespace"] = self.namespace
+        out["name"] = self.name
+        out["object_id"] = self.object_id
+        out["done"] = self.done
+        out["queued"] = self.queued
+        out["in_flight"] = self.in_flight
+        if self.next_after_seq is not None:
+            out["next_after_seq"] = self.next_after_seq
+        out["items"] = [_item.to_dict() for _item in self.items]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataQueuePeekResponse:
+        return cls(
+            namespace=data["namespace"],
+            name=data["name"],
+            object_id=int(data["object_id"]),
+            done=bool(data["done"]),
+            queued=int(data["queued"]),
+            in_flight=int(data["in_flight"]),
+            items=[DataQueuePeekItem.from_dict(_item) for _item in data["items"]],
+            next_after_seq=int(data["next_after_seq"]) if data.get("next_after_seq") is not None else None,
+        )
+
+@dataclass
+class SandboxMetricsPoint:
+    t_unix_ms: int
+    cpu_usec_total: int
+    memory_bytes: int
+    memory_peak_bytes: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["t_unix_ms"] = self.t_unix_ms
+        out["cpu_usec_total"] = self.cpu_usec_total
+        out["memory_bytes"] = self.memory_bytes
+        out["memory_peak_bytes"] = self.memory_peak_bytes
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxMetricsPoint:
+        return cls(
+            t_unix_ms=int(data["t_unix_ms"]),
+            cpu_usec_total=int(data["cpu_usec_total"]),
+            memory_bytes=int(data["memory_bytes"]),
+            memory_peak_bytes=int(data["memory_peak_bytes"]),
+        )
+
+@dataclass
+class SandboxMetricsResponse:
+    job_id: str
+    attempt: int
+    status: SandboxMetricsStatus
+    interval_ms: int
+    peaks_sampled: bool
+    allocated_cpu_millis: int
+    allocated_memory_mib: int
+    points: List[SandboxMetricsPoint]
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["job_id"] = self.job_id
+        out["attempt"] = self.attempt
+        out["status"] = self.status
+        out["interval_ms"] = self.interval_ms
+        out["peaks_sampled"] = self.peaks_sampled
+        out["allocated_cpu_millis"] = self.allocated_cpu_millis
+        out["allocated_memory_mib"] = self.allocated_memory_mib
+        out["points"] = [_item.to_dict() for _item in self.points]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxMetricsResponse:
+        return cls(
+            job_id=data["job_id"],
+            attempt=int(data["attempt"]),
+            status=data["status"],
+            interval_ms=int(data["interval_ms"]),
+            peaks_sampled=bool(data["peaks_sampled"]),
+            allocated_cpu_millis=int(data["allocated_cpu_millis"]),
+            allocated_memory_mib=int(data["allocated_memory_mib"]),
+            points=[SandboxMetricsPoint.from_dict(_item) for _item in data["points"]],
+        )
+
 ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "healthz": {"method": "GET", "path": "/healthz", "tag": "system", "idempotent": False, "request": None, "request_format": "json", "response": "HealthResponse", "response_format": "json"},
     "get_quotas": {"method": "GET", "path": "/v1/quotas", "tag": "system", "idempotent": False, "request": None, "request_format": "json", "response": "QuotasResponse", "response_format": "json"},
@@ -3208,6 +3871,19 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "get_variant_pool": {"method": "GET", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "VariantPool", "response_format": "json"},
     "put_variant_pool": {"method": "PUT", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": "UpsertVariantPoolRequest", "request_format": "json", "response": "VariantPool", "response_format": "json"},
     "delete_variant_pool": {"method": "DELETE", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
+    "exec_stdin": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin", "tag": "exec", "idempotent": False, "request": "ExecStdinRequest", "request_format": "json", "response": "ExecStdinResponse", "response_format": "json"},
+    "issue_data_grant": {"method": "POST", "path": "/v1/sandboxes/{job_id}/data-grants", "tag": "sandboxes", "idempotent": False, "request": "IssueDataGrantRequest", "request_format": "json", "response": "IssuedDataGrantResponse", "response_format": "json"},
+    "create_mesh": {"method": "POST", "path": "/v1/meshes", "tag": "meshes", "idempotent": True, "request": "CreateMeshRequest", "request_format": "json", "response": "Mesh", "response_format": "json"},
+    "list_meshes": {"method": "GET", "path": "/v1/meshes", "tag": "meshes", "idempotent": False, "request": None, "request_format": "json", "response": "MeshListResponse", "response_format": "json"},
+    "get_mesh": {"method": "GET", "path": "/v1/meshes/{name}", "tag": "meshes", "idempotent": False, "request": None, "request_format": "json", "response": "Mesh", "response_format": "json"},
+    "delete_mesh": {"method": "DELETE", "path": "/v1/meshes/{name}", "tag": "meshes", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
+    "get_usage": {"method": "GET", "path": "/v1/usage", "tag": "usage", "idempotent": False, "request": None, "request_format": "json", "response": "UsageQueryResponse", "response_format": "json"},
+    "get_history_job": {"method": "GET", "path": "/v1/history/jobs/{job_id}", "tag": "history", "idempotent": False, "request": None, "request_format": "json", "response": "ExitedJobHistoryRecord", "response_format": "json"},
+    "list_data_objects": {"method": "GET", "path": "/v1/data/objects", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataObjectsListResponse", "response_format": "json"},
+    "get_data_object": {"method": "GET", "path": "/v1/data/objects/{namespace}/{key}", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataObjectInfo", "response_format": "json"},
+    "scan_data_dict": {"method": "GET", "path": "/v1/data/dicts/{namespace}/{name}", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataDictScanResponse", "response_format": "json"},
+    "peek_data_queue": {"method": "GET", "path": "/v1/data/queues/{namespace}/{name}/peek", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataQueuePeekResponse", "response_format": "json"},
+    "get_sandbox_metrics": {"method": "GET", "path": "/v1/sandboxes/{job_id}/metrics", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "SandboxMetricsResponse", "response_format": "json"},
 }
 
 class GeneratedApiError(Exception):
@@ -3869,4 +4545,69 @@ class GeneratedHttpClient:
         _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}/pools/{urllib.parse.quote(str(variant), safe='')}"
         _raw = self._request("DELETE", _url_path)
         return DeleteResponse.from_dict(_raw)
+
+    def exec_stdin(self, job_id: str, exec_id: str, req: Optional[ExecStdinRequest] = None) -> ExecStdinResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/stdin"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return ExecStdinResponse.from_dict(_raw)
+
+    def issue_data_grant(self, job_id: str, req: Optional[IssueDataGrantRequest] = None) -> IssuedDataGrantResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/data-grants"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return IssuedDataGrantResponse.from_dict(_raw)
+
+    def create_mesh(self, req: Optional[CreateMeshRequest] = None, *, idempotency_key: Optional[str] = None) -> Mesh:
+        _url_path = "/v1/meshes"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Mesh.from_dict(_raw)
+
+    def list_meshes(self) -> MeshListResponse:
+        _url_path = "/v1/meshes"
+        _raw = self._request("GET", _url_path)
+        return MeshListResponse.from_dict(_raw)
+
+    def get_mesh(self, name: str) -> Mesh:
+        _url_path = f"/v1/meshes/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return Mesh.from_dict(_raw)
+
+    def delete_mesh(self, name: str) -> DeleteResponse:
+        _url_path = f"/v1/meshes/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
+
+    def get_usage(self, *, app_id: Optional[str] = None, env: Optional[str] = None, tag: Optional[str] = None, group_by_tag: Optional[str] = None, from_ms: Optional[int] = None, to_ms: Optional[int] = None) -> UsageQueryResponse:
+        _url_path = "/v1/usage"
+        _raw = self._request("GET", _url_path, query={"app_id": app_id, "env": env, "tag": tag, "group_by_tag": group_by_tag, "from_ms": from_ms, "to_ms": to_ms})
+        return UsageQueryResponse.from_dict(_raw)
+
+    def get_history_job(self, job_id: str) -> ExitedJobHistoryRecord:
+        _url_path = f"/v1/history/jobs/{urllib.parse.quote(str(job_id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return ExitedJobHistoryRecord.from_dict(_raw)
+
+    def list_data_objects(self, *, namespace: Optional[str] = None, kind: Optional[DataObjectKind] = None, prefix: Optional[str] = None, after: Optional[str] = None, limit: Optional[int] = None, stale_ok: Optional[bool] = None) -> DataObjectsListResponse:
+        _url_path = "/v1/data/objects"
+        _raw = self._request("GET", _url_path, query={"namespace": namespace, "kind": kind, "prefix": prefix, "after": after, "limit": limit, "stale_ok": stale_ok})
+        return DataObjectsListResponse.from_dict(_raw)
+
+    def get_data_object(self, namespace: str, key: str, *, kind: Optional[DataObjectKind] = None, stale_ok: Optional[bool] = None) -> DataObjectInfo:
+        _url_path = f"/v1/data/objects/{urllib.parse.quote(str(namespace), safe='')}/{urllib.parse.quote(str(key), safe='')}"
+        _raw = self._request("GET", _url_path, query={"kind": kind, "stale_ok": stale_ok})
+        return DataObjectInfo.from_dict(_raw)
+
+    def scan_data_dict(self, namespace: str, name: str, *, prefix: Optional[str] = None, prefix_b64: Optional[str] = None, after: Optional[str] = None, after_b64: Optional[str] = None, limit: Optional[int] = None, preview_bytes: Optional[int] = None, stale_ok: Optional[bool] = None) -> DataDictScanResponse:
+        _url_path = f"/v1/data/dicts/{urllib.parse.quote(str(namespace), safe='')}/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("GET", _url_path, query={"prefix": prefix, "prefix_b64": prefix_b64, "after": after, "after_b64": after_b64, "limit": limit, "preview_bytes": preview_bytes, "stale_ok": stale_ok})
+        return DataDictScanResponse.from_dict(_raw)
+
+    def peek_data_queue(self, namespace: str, name: str, *, after_seq: Optional[int] = None, limit: Optional[int] = None, preview_bytes: Optional[int] = None, stale_ok: Optional[bool] = None) -> DataQueuePeekResponse:
+        _url_path = f"/v1/data/queues/{urllib.parse.quote(str(namespace), safe='')}/{urllib.parse.quote(str(name), safe='')}/peek"
+        _raw = self._request("GET", _url_path, query={"after_seq": after_seq, "limit": limit, "preview_bytes": preview_bytes, "stale_ok": stale_ok})
+        return DataQueuePeekResponse.from_dict(_raw)
+
+    def get_sandbox_metrics(self, job_id: str, *, from_unix_ms: Optional[int] = None, to_unix_ms: Optional[int] = None, attempt: Optional[int] = None) -> SandboxMetricsResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/metrics"
+        _raw = self._request("GET", _url_path, query={"from_unix_ms": from_unix_ms, "to_unix_ms": to_unix_ms, "attempt": attempt})
+        return SandboxMetricsResponse.from_dict(_raw)
 

@@ -990,6 +990,370 @@
       "expect_headers": {},
       "mock_status": 200,
       "mock_response": "hello world\n"
+    },
+    {
+      "id": "exec_stdin",
+      "operation": "exec_stdin",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01",
+        "exec_id": "exec-01JEXEC000000000001"
+      },
+      "query": {},
+      "request_body": {
+        "data_b64": "aGVsbG8K",
+        "eof": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stdin",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "exec_id": "exec-01JEXEC000000000001",
+        "bytes_written": 6,
+        "eof": true
+      }
+    },
+    {
+      "id": "data_grant_issue",
+      "operation": "issue_data_grant",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "request_body": {
+        "audience": "rvisor-data-us-east-1",
+        "namespace": "tenant-1",
+        "ttl_ms": 300000,
+        "ephemeral_kinds": 12,
+        "entries": [
+          {
+            "object_id": 42,
+            "kind": "dict",
+            "ops": ["read", "write"]
+          }
+        ]
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/data-grants",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "grant_b64": "UlZHRwAAAA==",
+        "kid": 1,
+        "job_id": "sbx-01JABC1234567890XYZ01",
+        "incarnation": 1,
+        "attempt": 1,
+        "epoch": 2,
+        "worker_id": 1001,
+        "holder": "spiffe://rvisor.local/worker/1001",
+        "audience": "rvisor-data-us-east-1",
+        "namespace": "tenant-1",
+        "not_after_unix_ms": 1733340360000,
+        "ephemeral_kinds": 12,
+        "entry_count": 1
+      }
+    },
+    {
+      "id": "mesh_create",
+      "operation": "create_mesh",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-mesh-001",
+      "request_body": {
+        "name": "train-net"
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/meshes",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-mesh-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "mesh_id": 1001,
+        "tenant_id": 1,
+        "name": "train-net",
+        "created_unix_ms": 1733340100000
+      }
+    },
+    {
+      "id": "usage_get",
+      "operation": "get_usage",
+      "path_params": {},
+      "query": {
+        "app_id": "web-api",
+        "env": "prod",
+        "group_by_tag": "team",
+        "from_ms": 1733300000000,
+        "to_ms": 1733386400000
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/usage",
+      "expect_query": {
+        "app_id": "web-api",
+        "env": "prod",
+        "group_by_tag": "team",
+        "from_ms": "1733300000000",
+        "to_ms": "1733386400000"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "project_id": 1,
+        "from_ms": 1733300000000,
+        "to_ms": 1733386400000,
+        "totals": {
+          "alloc_cpu_core_sec": 3600.0,
+          "alloc_mem_gib_sec": 1800.0,
+          "obs_cpu_core_sec": 1200.5,
+          "obs_mem_gib_sec": 900.25,
+          "interval_count": 12
+        },
+        "buckets": [
+          {
+            "hour_start_unix_ms": 1733302800000,
+            "group_value": "ml",
+            "alloc_cpu_core_sec": 3600.0,
+            "alloc_mem_gib_sec": 1800.0,
+            "obs_cpu_core_sec": 1200.5,
+            "obs_mem_gib_sec": 900.25,
+            "interval_count": 12
+          }
+        ],
+        "hot_cache_hits": 4,
+        "parquet_segments_read": 2
+      }
+    },
+    {
+      "id": "history_job_get",
+      "operation": "get_history_job",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/history/jobs/sbx-01JABC1234567890XYZ01",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "project_id": 1,
+        "job_id": "sbx-01JABC1234567890XYZ01",
+        "env": "prod",
+        "app_id": "web-api",
+        "kind": "sandbox",
+        "exit_code": 0,
+        "exit_reason": "exited",
+        "started_unix_ms": 1733340000000,
+        "exited_unix_ms": 1733340060000,
+        "tags_json": "{\"team\":\"ml\"}"
+      }
+    },
+    {
+      "id": "data_objects_list",
+      "operation": "list_data_objects",
+      "path_params": {},
+      "query": {
+        "namespace": "tenant-1",
+        "kind": "dict",
+        "prefix": "cfg/",
+        "limit": 50,
+        "stale_ok": true
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/data/objects",
+      "expect_query": {
+        "namespace": "tenant-1",
+        "kind": "dict",
+        "prefix": "cfg/",
+        "limit": "50",
+        "stale_ok": "true"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "namespace": "tenant-1",
+        "done": true,
+        "items": [
+          {
+            "object_id": 101,
+            "kind": "dict",
+            "consistency": "regional",
+            "name": "cfg/app",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "data_dict_scan",
+      "operation": "scan_data_dict",
+      "path_params": {
+        "namespace": "tenant-1",
+        "name": "app-config"
+      },
+      "query": {
+        "prefix": "feature.",
+        "limit": 20,
+        "preview_bytes": 64,
+        "stale_ok": false
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/data/dicts/tenant-1/app-config",
+      "expect_query": {
+        "prefix": "feature.",
+        "limit": "20",
+        "preview_bytes": "64",
+        "stale_ok": "false"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "namespace": "tenant-1",
+        "name": "app-config",
+        "object_id": 101,
+        "done": false,
+        "dict_version": 7,
+        "live_len": 12,
+        "next_cursor_b64": "ZmVhdHVyZS54",
+        "items": [
+          {
+            "key": "feature.dark_mode",
+            "key_b64": "ZmVhdHVyZS5kYXJrX21vZGU=",
+            "version": 3,
+            "value_len": 4,
+            "preview_b64": "dHJ1ZQ==",
+            "preview_utf8": "true"
+          }
+        ]
+      }
+    },
+    {
+      "id": "data_queue_peek",
+      "operation": "peek_data_queue",
+      "path_params": {
+        "namespace": "tenant-1",
+        "name": "jobs"
+      },
+      "query": {
+        "after_seq": 10,
+        "limit": 5,
+        "preview_bytes": 64,
+        "stale_ok": true
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/data/queues/tenant-1/jobs/peek",
+      "expect_query": {
+        "after_seq": "10",
+        "limit": "5",
+        "preview_bytes": "64",
+        "stale_ok": "true"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "namespace": "tenant-1",
+        "name": "jobs",
+        "object_id": 202,
+        "done": true,
+        "queued": 1,
+        "in_flight": 0,
+        "next_after_seq": 11,
+        "items": [
+          {
+            "seq": 11,
+            "state": "waiting",
+            "attempts": 0,
+            "age_ms": 250,
+            "expire_at_unix_ms": 1733343600000,
+            "visible_at_unix_ms": 1733340000000,
+            "consumer_id": "",
+            "body_len": 5,
+            "preview_b64": "aGVsbG8=",
+            "preview_utf8": "hello"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sandbox_metrics_get",
+      "operation": "get_sandbox_metrics",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {
+        "from_unix_ms": 1733340000000,
+        "to_unix_ms": 1733340060000,
+        "attempt": 1
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/metrics",
+      "expect_query": {
+        "from_unix_ms": "1733340000000",
+        "to_unix_ms": "1733340060000",
+        "attempt": "1"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "job_id": "sbx-01JABC1234567890XYZ01",
+        "attempt": 1,
+        "status": "points",
+        "interval_ms": 1000,
+        "peaks_sampled": true,
+        "allocated_cpu_millis": 1000,
+        "allocated_memory_mib": 512,
+        "points": [
+          {
+            "t_unix_ms": 1733340001000,
+            "cpu_usec_total": 125000,
+            "memory_bytes": 33554432,
+            "memory_peak_bytes": 67108864
+          }
+        ]
+      }
+    },
+    {
+      "id": "sandbox_create_meshes_dns",
+      "operation": "create_sandbox",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-create-mesh-001",
+      "request_body": {
+        "image": "alpine:3.20",
+        "meshes": ["train-net"],
+        "dns_names": ["worker-0"]
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-create-mesh-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JMESH00000000000001",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "preemption": "move",
+        "created_unix_ms": 1733340110000,
+        "updated_unix_ms": 1733340110000,
+        "meshes": ["train-net"],
+        "mesh_ids": [1001],
+        "dns_names": ["worker-0"]
+      }
     }
   ]
 }

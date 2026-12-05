@@ -119,6 +119,26 @@ values = ["chunk", "truncated", "done"]
 name = "VariantRuleKind"
 values = ["header_exact", "header_dispatch", "path_prefix"]
 
+[[enum]]
+name = "DataGrantOp"
+values = ["read", "write", "delete"]
+
+[[enum]]
+name = "DataObjectKind"
+values = ["ring", "queue", "dict", "counter", "lock", "rlock", "rwlock", "future"]
+
+[[enum]]
+name = "DataConsistency"
+values = ["regional", "global"]
+
+[[enum]]
+name = "QueuePeekMessageState"
+values = ["waiting", "in_flight"]
+
+[[enum]]
+name = "SandboxMetricsStatus"
+values = ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+
 # ---------------------------------------------------------------------------
 # Common, Health & Quotas
 # ---------------------------------------------------------------------------
@@ -196,6 +216,9 @@ fields = [
   { name = "egress_secrets", ty = "list<SecretMount>" },
   { name = "env_secrets", ty = "list<string>" },
   { name = "bucket_mounts", ty = "list<CloudBucketMount>" },
+  { name = "meshes", ty = "list<string>" },
+  { name = "mesh_ids", ty = "list<u64>" },
+  { name = "dns_names", ty = "list<string>" },
 ]
 
 [[model]]
@@ -225,6 +248,9 @@ fields = [
   { name = "egress_secrets", ty = "list<SecretMount>" },
   { name = "env_secrets", ty = "list<string>" },
   { name = "bucket_mounts", ty = "list<CloudBucketMount>" },
+  { name = "meshes", ty = "list<string>" },
+  { name = "mesh_ids", ty = "list<u64>" },
+  { name = "dns_names", ty = "list<string>" },
 ]
 
 [[model]]
@@ -1201,6 +1227,234 @@ name = "ServerTemplateListResponse"
 fields = [
   { name = "items", ty = "list<ServerTemplate>", required = true },
   { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 3B: Exec Stdin, Data Grants, Meshes, Usage & History, Data Browse, Metrics
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "ExecStdinRequest"
+fields = [
+  { name = "data_b64", ty = "string" },
+  { name = "eof", ty = "bool" },
+]
+
+[[model]]
+name = "ExecStdinResponse"
+fields = [
+  { name = "exec_id", ty = "string", required = true },
+  { name = "bytes_written", ty = "u64", required = true },
+  { name = "eof", ty = "bool", required = true },
+]
+
+[[model]]
+name = "DataGrantEntrySpec"
+fields = [
+  { name = "object_id", ty = "u64", required = true },
+  { name = "kind", ty = "DataObjectKind", required = true },
+  { name = "ops", ty = "list<DataGrantOp>", required = true },
+]
+
+[[model]]
+name = "IssueDataGrantRequest"
+fields = [
+  { name = "audience", ty = "string" },
+  { name = "namespace", ty = "string" },
+  { name = "ttl_ms", ty = "u64" },
+  { name = "ephemeral_kinds", ty = "u16" },
+  { name = "entries", ty = "list<DataGrantEntrySpec>" },
+]
+
+[[model]]
+name = "IssuedDataGrantResponse"
+fields = [
+  { name = "grant_b64", ty = "string", required = true },
+  { name = "kid", ty = "u32", required = true },
+  { name = "job_id", ty = "string", required = true },
+  { name = "incarnation", ty = "u64", required = true },
+  { name = "attempt", ty = "u32", required = true },
+  { name = "epoch", ty = "u64", required = true },
+  { name = "worker_id", ty = "u64", required = true },
+  { name = "holder", ty = "string", required = true },
+  { name = "audience", ty = "string", required = true },
+  { name = "namespace", ty = "string", required = true },
+  { name = "not_after_unix_ms", ty = "u64", required = true },
+  { name = "ephemeral_kinds", ty = "u16", required = true },
+  { name = "entry_count", ty = "u64", required = true },
+]
+
+[[model]]
+name = "CreateMeshRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+]
+
+[[model]]
+name = "Mesh"
+fields = [
+  { name = "mesh_id", ty = "u64", required = true },
+  { name = "tenant_id", ty = "u64", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "MeshListResponse"
+fields = [
+  { name = "items", ty = "list<Mesh>", required = true },
+]
+
+[[model]]
+name = "UsageTotals"
+fields = [
+  { name = "alloc_cpu_core_sec", ty = "f64", required = true },
+  { name = "alloc_mem_gib_sec", ty = "f64", required = true },
+  { name = "obs_cpu_core_sec", ty = "f64", required = true },
+  { name = "obs_mem_gib_sec", ty = "f64", required = true },
+  { name = "interval_count", ty = "u64", required = true },
+]
+
+[[model]]
+name = "UsageHourlyBucket"
+fields = [
+  { name = "hour_start_unix_ms", ty = "i64", required = true },
+  { name = "group_value", ty = "string" },
+  { name = "alloc_cpu_core_sec", ty = "f64", required = true },
+  { name = "alloc_mem_gib_sec", ty = "f64", required = true },
+  { name = "obs_cpu_core_sec", ty = "f64", required = true },
+  { name = "obs_mem_gib_sec", ty = "f64", required = true },
+  { name = "interval_count", ty = "u64", required = true },
+]
+
+[[model]]
+name = "UsageQueryResponse"
+fields = [
+  { name = "project_id", ty = "u64", required = true },
+  { name = "from_ms", ty = "i64", required = true },
+  { name = "to_ms", ty = "i64", required = true },
+  { name = "totals", ty = "UsageTotals", required = true },
+  { name = "buckets", ty = "list<UsageHourlyBucket>", required = true },
+  { name = "hot_cache_hits", ty = "u64", required = true },
+  { name = "parquet_segments_read", ty = "u64", required = true },
+]
+
+[[model]]
+name = "ExitedJobHistoryRecord"
+fields = [
+  { name = "project_id", ty = "u64", required = true },
+  { name = "job_id", ty = "string", required = true },
+  { name = "env", ty = "string", required = true },
+  { name = "app_id", ty = "string", required = true },
+  { name = "kind", ty = "string", required = true },
+  { name = "exit_code", ty = "i64", required = true },
+  { name = "exit_reason", ty = "string", required = true },
+  { name = "started_unix_ms", ty = "i64", required = true },
+  { name = "exited_unix_ms", ty = "i64", required = true },
+  { name = "tags_json", ty = "string", required = true },
+]
+
+[[model]]
+name = "DataObjectSummary"
+fields = [
+  { name = "object_id", ty = "u64", required = true },
+  { name = "kind", ty = "DataObjectKind", required = true },
+  { name = "consistency", ty = "DataConsistency", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "count", ty = "u64", required = true },
+]
+
+[[model]]
+name = "DataObjectsListResponse"
+fields = [
+  { name = "namespace", ty = "string", required = true },
+  { name = "done", ty = "bool", required = true },
+  { name = "cursor", ty = "string" },
+  { name = "items", ty = "list<DataObjectSummary>", required = true },
+]
+
+[[model]]
+name = "DataObjectInfo"
+fields = [
+  { name = "namespace", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "object_id", ty = "u64", required = true },
+  { name = "kind", ty = "DataObjectKind", required = true },
+  { name = "consistency", ty = "DataConsistency", required = true },
+]
+
+[[model]]
+name = "DataDictEntry"
+fields = [
+  { name = "key", ty = "string" },
+  { name = "key_b64", ty = "string", required = true },
+  { name = "version", ty = "u64", required = true },
+  { name = "value_len", ty = "u64", required = true },
+  { name = "preview_b64", ty = "string", required = true },
+  { name = "preview_utf8", ty = "string" },
+]
+
+[[model]]
+name = "DataDictScanResponse"
+fields = [
+  { name = "namespace", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "object_id", ty = "u64", required = true },
+  { name = "done", ty = "bool", required = true },
+  { name = "dict_version", ty = "u64", required = true },
+  { name = "live_len", ty = "u64", required = true },
+  { name = "next_cursor_b64", ty = "string" },
+  { name = "items", ty = "list<DataDictEntry>", required = true },
+]
+
+[[model]]
+name = "DataQueuePeekItem"
+fields = [
+  { name = "seq", ty = "u64", required = true },
+  { name = "state", ty = "QueuePeekMessageState", required = true },
+  { name = "attempts", ty = "u32", required = true },
+  { name = "age_ms", ty = "u64" },
+  { name = "expire_at_unix_ms", ty = "u64", required = true },
+  { name = "visible_at_unix_ms", ty = "u64", required = true },
+  { name = "consumer_id", ty = "string", required = true },
+  { name = "body_len", ty = "u64", required = true },
+  { name = "preview_b64", ty = "string", required = true },
+  { name = "preview_utf8", ty = "string" },
+]
+
+[[model]]
+name = "DataQueuePeekResponse"
+fields = [
+  { name = "namespace", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "object_id", ty = "u64", required = true },
+  { name = "done", ty = "bool", required = true },
+  { name = "queued", ty = "u64", required = true },
+  { name = "in_flight", ty = "u64", required = true },
+  { name = "next_after_seq", ty = "u64" },
+  { name = "items", ty = "list<DataQueuePeekItem>", required = true },
+]
+
+[[model]]
+name = "SandboxMetricsPoint"
+fields = [
+  { name = "t_unix_ms", ty = "u64", required = true },
+  { name = "cpu_usec_total", ty = "u64", required = true },
+  { name = "memory_bytes", ty = "u64", required = true },
+  { name = "memory_peak_bytes", ty = "u64", required = true },
+]
+
+[[model]]
+name = "SandboxMetricsResponse"
+fields = [
+  { name = "job_id", ty = "string", required = true },
+  { name = "attempt", ty = "u32", required = true },
+  { name = "status", ty = "SandboxMetricsStatus", required = true },
+  { name = "interval_ms", ty = "u64", required = true },
+  { name = "peaks_sampled", ty = "bool", required = true },
+  { name = "allocated_cpu_millis", ty = "u64", required = true },
+  { name = "allocated_memory_mib", ty = "u64", required = true },
+  { name = "points", ty = "list<SandboxMetricsPoint>", required = true },
 ]
 
 # ---------------------------------------------------------------------------
@@ -2381,3 +2635,186 @@ path_params = [
   { name = "variant", ty = "string" },
 ]
 response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 3B Exec Stdin, Data Grants, Meshes, Usage & History, Data Browse, Metrics
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "exec_stdin"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin"
+tag = "exec"
+summary = "Write stdin bytes or EOF to a managed exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+  { name = "exec_id", ty = "string" },
+]
+request = "ExecStdinRequest"
+response = "ExecStdinResponse"
+
+[[endpoint]]
+name = "issue_data_grant"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/data-grants"
+tag = "sandboxes"
+summary = "Issue a signed job-scoped DataGrant for a running sandbox"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+request = "IssueDataGrantRequest"
+response = "IssuedDataGrantResponse"
+
+[[endpoint]]
+name = "create_mesh"
+method = "POST"
+path = "/v1/meshes"
+tag = "meshes"
+summary = "Create or get a durable tenant-scoped mesh"
+request = "CreateMeshRequest"
+response = "Mesh"
+idempotent = true
+
+[[endpoint]]
+name = "list_meshes"
+method = "GET"
+path = "/v1/meshes"
+tag = "meshes"
+summary = "List tenant-scoped meshes"
+response = "MeshListResponse"
+
+[[endpoint]]
+name = "get_mesh"
+method = "GET"
+path = "/v1/meshes/{name}"
+tag = "meshes"
+summary = "Get a tenant-scoped mesh by name"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "Mesh"
+
+[[endpoint]]
+name = "delete_mesh"
+method = "DELETE"
+path = "/v1/meshes/{name}"
+tag = "meshes"
+summary = "Delete a tenant-scoped mesh by name"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "get_usage"
+method = "GET"
+path = "/v1/usage"
+tag = "usage"
+summary = "Query scoped resource usage aggregates and hourly buckets"
+query_params = [
+  { name = "app_id", ty = "string" },
+  { name = "env", ty = "string" },
+  { name = "tag", ty = "string" },
+  { name = "group_by_tag", ty = "string" },
+  { name = "from_ms", ty = "i64" },
+  { name = "to_ms", ty = "i64" },
+]
+response = "UsageQueryResponse"
+
+[[endpoint]]
+name = "get_history_job"
+method = "GET"
+path = "/v1/history/jobs/{job_id}"
+tag = "history"
+summary = "Get an exited job history record"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+response = "ExitedJobHistoryRecord"
+
+[[endpoint]]
+name = "list_data_objects"
+method = "GET"
+path = "/v1/data/objects"
+tag = "data"
+summary = "List tenant-scoped data objects in a namespace"
+query_params = [
+  { name = "namespace", ty = "string" },
+  { name = "kind", ty = "DataObjectKind" },
+  { name = "prefix", ty = "string" },
+  { name = "after", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "stale_ok", ty = "bool" },
+]
+response = "DataObjectsListResponse"
+
+[[endpoint]]
+name = "get_data_object"
+method = "GET"
+path = "/v1/data/objects/{namespace}/{key}"
+tag = "data"
+summary = "Get metadata for a tenant-scoped data object"
+path_params = [
+  { name = "namespace", ty = "string" },
+  { name = "key", ty = "string" },
+]
+query_params = [
+  { name = "kind", ty = "DataObjectKind" },
+  { name = "stale_ok", ty = "bool" },
+]
+response = "DataObjectInfo"
+
+[[endpoint]]
+name = "scan_data_dict"
+method = "GET"
+path = "/v1/data/dicts/{namespace}/{name}"
+tag = "data"
+summary = "Scan entries in a tenant-scoped data dictionary"
+path_params = [
+  { name = "namespace", ty = "string" },
+  { name = "name", ty = "string" },
+]
+query_params = [
+  { name = "prefix", ty = "string" },
+  { name = "prefix_b64", ty = "string" },
+  { name = "after", ty = "string" },
+  { name = "after_b64", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "preview_bytes", ty = "u32" },
+  { name = "stale_ok", ty = "bool" },
+]
+response = "DataDictScanResponse"
+
+[[endpoint]]
+name = "peek_data_queue"
+method = "GET"
+path = "/v1/data/queues/{namespace}/{name}/peek"
+tag = "data"
+summary = "Peek messages in a tenant-scoped data queue"
+path_params = [
+  { name = "namespace", ty = "string" },
+  { name = "name", ty = "string" },
+]
+query_params = [
+  { name = "after_seq", ty = "u64" },
+  { name = "limit", ty = "u32" },
+  { name = "preview_bytes", ty = "u32" },
+  { name = "stale_ok", ty = "bool" },
+]
+response = "DataQueuePeekResponse"
+
+[[endpoint]]
+name = "get_sandbox_metrics"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/metrics"
+tag = "sandboxes"
+summary = "Fetch runtime CPU and memory metrics for a sandbox"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "from_unix_ms", ty = "u64" },
+  { name = "to_unix_ms", ty = "u64" },
+  { name = "attempt", ty = "u32" },
+]
+response = "SandboxMetricsResponse"

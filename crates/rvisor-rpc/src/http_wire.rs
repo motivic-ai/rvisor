@@ -1872,6 +1872,341 @@ impl WireDecode for VariantRuleKind {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DataGrantOp {
+    Read,
+    Write,
+    Delete,
+}
+
+impl DataGrantOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Delete => "delete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            "delete" => Ok(Self::Delete),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("DataGrantOp"),
+                detail: format!("invalid DataGrantOp value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "DataGrantOp")
+    }
+}
+
+impl fmt::Display for DataGrantOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for DataGrantOp {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataGrantOp {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid DataGrantOp value `{s}`"),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DataObjectKind {
+    Ring,
+    Queue,
+    Dict,
+    Counter,
+    Lock,
+    Rlock,
+    Rwlock,
+    Future,
+}
+
+impl DataObjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Queue => "queue",
+            Self::Dict => "dict",
+            Self::Counter => "counter",
+            Self::Lock => "lock",
+            Self::Rlock => "rlock",
+            Self::Rwlock => "rwlock",
+            Self::Future => "future",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "ring" => Ok(Self::Ring),
+            "queue" => Ok(Self::Queue),
+            "dict" => Ok(Self::Dict),
+            "counter" => Ok(Self::Counter),
+            "lock" => Ok(Self::Lock),
+            "rlock" => Ok(Self::Rlock),
+            "rwlock" => Ok(Self::Rwlock),
+            "future" => Ok(Self::Future),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("DataObjectKind"),
+                detail: format!("invalid DataObjectKind value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "DataObjectKind")
+    }
+}
+
+impl fmt::Display for DataObjectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for DataObjectKind {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataObjectKind {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid DataObjectKind value `{s}`"),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DataConsistency {
+    Regional,
+    Global,
+}
+
+impl DataConsistency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regional => "regional",
+            Self::Global => "global",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "regional" => Ok(Self::Regional),
+            "global" => Ok(Self::Global),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("DataConsistency"),
+                detail: format!("invalid DataConsistency value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "DataConsistency")
+    }
+}
+
+impl fmt::Display for DataConsistency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for DataConsistency {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataConsistency {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid DataConsistency value `{s}`"),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum QueuePeekMessageState {
+    Waiting,
+    InFlight,
+}
+
+impl QueuePeekMessageState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::InFlight => "in_flight",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "waiting" => Ok(Self::Waiting),
+            "in_flight" => Ok(Self::InFlight),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("QueuePeekMessageState"),
+                detail: format!("invalid QueuePeekMessageState value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "QueuePeekMessageState")
+    }
+}
+
+impl fmt::Display for QueuePeekMessageState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for QueuePeekMessageState {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for QueuePeekMessageState {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid QueuePeekMessageState value `{s}`"),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SandboxMetricsStatus {
+    Points,
+    NeverSampled,
+    Expired,
+    RuntimeHasNoCgroup,
+    NotPlaced,
+}
+
+impl SandboxMetricsStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Points => "points",
+            Self::NeverSampled => "never_sampled",
+            Self::Expired => "expired",
+            Self::RuntimeHasNoCgroup => "runtime_has_no_cgroup",
+            Self::NotPlaced => "not_placed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "points" => Ok(Self::Points),
+            "never_sampled" => Ok(Self::NeverSampled),
+            "expired" => Ok(Self::Expired),
+            "runtime_has_no_cgroup" => Ok(Self::RuntimeHasNoCgroup),
+            "not_placed" => Ok(Self::NotPlaced),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("SandboxMetricsStatus"),
+                detail: format!("invalid SandboxMetricsStatus value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "SandboxMetricsStatus")
+    }
+}
+
+impl fmt::Display for SandboxMetricsStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for SandboxMetricsStatus {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for SandboxMetricsStatus {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid SandboxMetricsStatus value `{s}`"),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiErrorEnvelope {
     pub error: String,
@@ -2212,6 +2547,9 @@ pub struct CreateSandboxRequest {
     pub egress_secrets: Option<Vec<SecretMount>>,
     pub env_secrets: Option<Vec<String>>,
     pub bucket_mounts: Option<Vec<CloudBucketMount>>,
+    pub meshes: Option<Vec<String>>,
+    pub mesh_ids: Option<Vec<u64>>,
+    pub dns_names: Option<Vec<String>>,
 }
 
 impl CreateSandboxRequest {
@@ -2278,6 +2616,15 @@ impl CreateSandboxRequest {
         if let Some(val) = &self.bucket_mounts {
             insert_field(&mut map, "bucket_mounts", val);
         }
+        if let Some(val) = &self.meshes {
+            insert_field(&mut map, "meshes", val);
+        }
+        if let Some(val) = &self.mesh_ids {
+            insert_field(&mut map, "mesh_ids", val);
+        }
+        if let Some(val) = &self.dns_names {
+            insert_field(&mut map, "dns_names", val);
+        }
         Value::Object(map)
     }
 
@@ -2309,6 +2656,9 @@ impl CreateSandboxRequest {
             egress_secrets: decode_opt(obj, "egress_secrets")?,
             env_secrets: decode_opt(obj, "env_secrets")?,
             bucket_mounts: decode_opt(obj, "bucket_mounts")?,
+            meshes: decode_opt(obj, "meshes")?,
+            mesh_ids: decode_opt(obj, "mesh_ids")?,
+            dns_names: decode_opt(obj, "dns_names")?,
         })
     }
 
@@ -2367,6 +2717,9 @@ pub struct Sandbox {
     pub egress_secrets: Option<Vec<SecretMount>>,
     pub env_secrets: Option<Vec<String>>,
     pub bucket_mounts: Option<Vec<CloudBucketMount>>,
+    pub meshes: Option<Vec<String>>,
+    pub mesh_ids: Option<Vec<u64>>,
+    pub dns_names: Option<Vec<String>>,
 }
 
 impl Sandbox {
@@ -2424,6 +2777,15 @@ impl Sandbox {
         if let Some(val) = &self.bucket_mounts {
             insert_field(&mut map, "bucket_mounts", val);
         }
+        if let Some(val) = &self.meshes {
+            insert_field(&mut map, "meshes", val);
+        }
+        if let Some(val) = &self.mesh_ids {
+            insert_field(&mut map, "mesh_ids", val);
+        }
+        if let Some(val) = &self.dns_names {
+            insert_field(&mut map, "dns_names", val);
+        }
         Value::Object(map)
     }
 
@@ -2458,6 +2820,9 @@ impl Sandbox {
             egress_secrets: decode_opt(obj, "egress_secrets")?,
             env_secrets: decode_opt(obj, "env_secrets")?,
             bucket_mounts: decode_opt(obj, "bucket_mounts")?,
+            meshes: decode_opt(obj, "meshes")?,
+            mesh_ids: decode_opt(obj, "mesh_ids")?,
+            dns_names: decode_opt(obj, "dns_names")?,
         })
     }
 
@@ -8812,6 +9177,1426 @@ impl WireDecode for ServerTemplateListResponse {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecStdinRequest {
+    pub data_b64: Option<String>,
+    pub eof: Option<bool>,
+}
+
+impl ExecStdinRequest {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(val) = &self.data_b64 {
+            insert_field(&mut map, "data_b64", val);
+        }
+        if let Some(val) = &self.eof {
+            insert_field(&mut map, "eof", val);
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            data_b64: decode_opt(obj, "data_b64")?,
+            eof: decode_opt(obj, "eof")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for ExecStdinRequest {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for ExecStdinRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecStdinResponse {
+    pub exec_id: String,
+    pub bytes_written: u64,
+    pub eof: bool,
+}
+
+impl ExecStdinResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "exec_id", &self.exec_id);
+        insert_field(&mut map, "bytes_written", &self.bytes_written);
+        insert_field(&mut map, "eof", &self.eof);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            exec_id: decode_req(obj, "exec_id")?,
+            bytes_written: decode_req(obj, "bytes_written")?,
+            eof: decode_req(obj, "eof")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for ExecStdinResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for ExecStdinResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataGrantEntrySpec {
+    pub object_id: u64,
+    pub kind: DataObjectKind,
+    pub ops: Vec<DataGrantOp>,
+}
+
+impl DataGrantEntrySpec {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "object_id", &self.object_id);
+        insert_field(&mut map, "kind", &self.kind);
+        insert_field(&mut map, "ops", &self.ops);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            object_id: decode_req(obj, "object_id")?,
+            kind: decode_req(obj, "kind")?,
+            ops: decode_req(obj, "ops")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataGrantEntrySpec {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataGrantEntrySpec {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IssueDataGrantRequest {
+    pub audience: Option<String>,
+    pub namespace: Option<String>,
+    pub ttl_ms: Option<u64>,
+    pub ephemeral_kinds: Option<u16>,
+    pub entries: Option<Vec<DataGrantEntrySpec>>,
+}
+
+impl IssueDataGrantRequest {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(val) = &self.audience {
+            insert_field(&mut map, "audience", val);
+        }
+        if let Some(val) = &self.namespace {
+            insert_field(&mut map, "namespace", val);
+        }
+        if let Some(val) = &self.ttl_ms {
+            insert_field(&mut map, "ttl_ms", val);
+        }
+        if let Some(val) = &self.ephemeral_kinds {
+            insert_field(&mut map, "ephemeral_kinds", val);
+        }
+        if let Some(val) = &self.entries {
+            insert_field(&mut map, "entries", val);
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            audience: decode_opt(obj, "audience")?,
+            namespace: decode_opt(obj, "namespace")?,
+            ttl_ms: decode_opt(obj, "ttl_ms")?,
+            ephemeral_kinds: decode_opt(obj, "ephemeral_kinds")?,
+            entries: decode_opt(obj, "entries")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for IssueDataGrantRequest {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for IssueDataGrantRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IssuedDataGrantResponse {
+    pub grant_b64: String,
+    pub kid: u32,
+    pub job_id: String,
+    pub incarnation: u64,
+    pub attempt: u32,
+    pub epoch: u64,
+    pub worker_id: u64,
+    pub holder: String,
+    pub audience: String,
+    pub namespace: String,
+    pub not_after_unix_ms: u64,
+    pub ephemeral_kinds: u16,
+    pub entry_count: u64,
+}
+
+impl IssuedDataGrantResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "grant_b64", &self.grant_b64);
+        insert_field(&mut map, "kid", &self.kid);
+        insert_field(&mut map, "job_id", &self.job_id);
+        insert_field(&mut map, "incarnation", &self.incarnation);
+        insert_field(&mut map, "attempt", &self.attempt);
+        insert_field(&mut map, "epoch", &self.epoch);
+        insert_field(&mut map, "worker_id", &self.worker_id);
+        insert_field(&mut map, "holder", &self.holder);
+        insert_field(&mut map, "audience", &self.audience);
+        insert_field(&mut map, "namespace", &self.namespace);
+        insert_field(&mut map, "not_after_unix_ms", &self.not_after_unix_ms);
+        insert_field(&mut map, "ephemeral_kinds", &self.ephemeral_kinds);
+        insert_field(&mut map, "entry_count", &self.entry_count);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            grant_b64: decode_req(obj, "grant_b64")?,
+            kid: decode_req(obj, "kid")?,
+            job_id: decode_req(obj, "job_id")?,
+            incarnation: decode_req(obj, "incarnation")?,
+            attempt: decode_req(obj, "attempt")?,
+            epoch: decode_req(obj, "epoch")?,
+            worker_id: decode_req(obj, "worker_id")?,
+            holder: decode_req(obj, "holder")?,
+            audience: decode_req(obj, "audience")?,
+            namespace: decode_req(obj, "namespace")?,
+            not_after_unix_ms: decode_req(obj, "not_after_unix_ms")?,
+            ephemeral_kinds: decode_req(obj, "ephemeral_kinds")?,
+            entry_count: decode_req(obj, "entry_count")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for IssuedDataGrantResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for IssuedDataGrantResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateMeshRequest {
+    pub name: String,
+}
+
+impl CreateMeshRequest {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "name", &self.name);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            name: decode_req(obj, "name")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for CreateMeshRequest {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for CreateMeshRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mesh {
+    pub mesh_id: u64,
+    pub tenant_id: u64,
+    pub name: String,
+    pub created_unix_ms: u64,
+}
+
+impl Mesh {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "mesh_id", &self.mesh_id);
+        insert_field(&mut map, "tenant_id", &self.tenant_id);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            mesh_id: decode_req(obj, "mesh_id")?,
+            tenant_id: decode_req(obj, "tenant_id")?,
+            name: decode_req(obj, "name")?,
+            created_unix_ms: decode_req(obj, "created_unix_ms")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for Mesh {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for Mesh {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshListResponse {
+    pub items: Vec<Mesh>,
+}
+
+impl MeshListResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "items", &self.items);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            items: decode_req(obj, "items")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for MeshListResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for MeshListResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageTotals {
+    pub alloc_cpu_core_sec: f64,
+    pub alloc_mem_gib_sec: f64,
+    pub obs_cpu_core_sec: f64,
+    pub obs_mem_gib_sec: f64,
+    pub interval_count: u64,
+}
+
+impl UsageTotals {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "alloc_cpu_core_sec", &self.alloc_cpu_core_sec);
+        insert_field(&mut map, "alloc_mem_gib_sec", &self.alloc_mem_gib_sec);
+        insert_field(&mut map, "obs_cpu_core_sec", &self.obs_cpu_core_sec);
+        insert_field(&mut map, "obs_mem_gib_sec", &self.obs_mem_gib_sec);
+        insert_field(&mut map, "interval_count", &self.interval_count);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            alloc_cpu_core_sec: decode_req(obj, "alloc_cpu_core_sec")?,
+            alloc_mem_gib_sec: decode_req(obj, "alloc_mem_gib_sec")?,
+            obs_cpu_core_sec: decode_req(obj, "obs_cpu_core_sec")?,
+            obs_mem_gib_sec: decode_req(obj, "obs_mem_gib_sec")?,
+            interval_count: decode_req(obj, "interval_count")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for UsageTotals {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for UsageTotals {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageHourlyBucket {
+    pub hour_start_unix_ms: i64,
+    pub group_value: Option<String>,
+    pub alloc_cpu_core_sec: f64,
+    pub alloc_mem_gib_sec: f64,
+    pub obs_cpu_core_sec: f64,
+    pub obs_mem_gib_sec: f64,
+    pub interval_count: u64,
+}
+
+impl UsageHourlyBucket {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "hour_start_unix_ms", &self.hour_start_unix_ms);
+        if let Some(val) = &self.group_value {
+            insert_field(&mut map, "group_value", val);
+        }
+        insert_field(&mut map, "alloc_cpu_core_sec", &self.alloc_cpu_core_sec);
+        insert_field(&mut map, "alloc_mem_gib_sec", &self.alloc_mem_gib_sec);
+        insert_field(&mut map, "obs_cpu_core_sec", &self.obs_cpu_core_sec);
+        insert_field(&mut map, "obs_mem_gib_sec", &self.obs_mem_gib_sec);
+        insert_field(&mut map, "interval_count", &self.interval_count);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            hour_start_unix_ms: decode_req(obj, "hour_start_unix_ms")?,
+            group_value: decode_opt(obj, "group_value")?,
+            alloc_cpu_core_sec: decode_req(obj, "alloc_cpu_core_sec")?,
+            alloc_mem_gib_sec: decode_req(obj, "alloc_mem_gib_sec")?,
+            obs_cpu_core_sec: decode_req(obj, "obs_cpu_core_sec")?,
+            obs_mem_gib_sec: decode_req(obj, "obs_mem_gib_sec")?,
+            interval_count: decode_req(obj, "interval_count")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for UsageHourlyBucket {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for UsageHourlyBucket {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageQueryResponse {
+    pub project_id: u64,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub totals: UsageTotals,
+    pub buckets: Vec<UsageHourlyBucket>,
+    pub hot_cache_hits: u64,
+    pub parquet_segments_read: u64,
+}
+
+impl UsageQueryResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "project_id", &self.project_id);
+        insert_field(&mut map, "from_ms", &self.from_ms);
+        insert_field(&mut map, "to_ms", &self.to_ms);
+        insert_field(&mut map, "totals", &self.totals);
+        insert_field(&mut map, "buckets", &self.buckets);
+        insert_field(&mut map, "hot_cache_hits", &self.hot_cache_hits);
+        insert_field(
+            &mut map,
+            "parquet_segments_read",
+            &self.parquet_segments_read,
+        );
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            project_id: decode_req(obj, "project_id")?,
+            from_ms: decode_req(obj, "from_ms")?,
+            to_ms: decode_req(obj, "to_ms")?,
+            totals: decode_req(obj, "totals")?,
+            buckets: decode_req(obj, "buckets")?,
+            hot_cache_hits: decode_req(obj, "hot_cache_hits")?,
+            parquet_segments_read: decode_req(obj, "parquet_segments_read")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for UsageQueryResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for UsageQueryResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExitedJobHistoryRecord {
+    pub project_id: u64,
+    pub job_id: String,
+    pub env: String,
+    pub app_id: String,
+    pub kind: String,
+    pub exit_code: i64,
+    pub exit_reason: String,
+    pub started_unix_ms: i64,
+    pub exited_unix_ms: i64,
+    pub tags_json: String,
+}
+
+impl ExitedJobHistoryRecord {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "project_id", &self.project_id);
+        insert_field(&mut map, "job_id", &self.job_id);
+        insert_field(&mut map, "env", &self.env);
+        insert_field(&mut map, "app_id", &self.app_id);
+        insert_field(&mut map, "kind", &self.kind);
+        insert_field(&mut map, "exit_code", &self.exit_code);
+        insert_field(&mut map, "exit_reason", &self.exit_reason);
+        insert_field(&mut map, "started_unix_ms", &self.started_unix_ms);
+        insert_field(&mut map, "exited_unix_ms", &self.exited_unix_ms);
+        insert_field(&mut map, "tags_json", &self.tags_json);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            project_id: decode_req(obj, "project_id")?,
+            job_id: decode_req(obj, "job_id")?,
+            env: decode_req(obj, "env")?,
+            app_id: decode_req(obj, "app_id")?,
+            kind: decode_req(obj, "kind")?,
+            exit_code: decode_req(obj, "exit_code")?,
+            exit_reason: decode_req(obj, "exit_reason")?,
+            started_unix_ms: decode_req(obj, "started_unix_ms")?,
+            exited_unix_ms: decode_req(obj, "exited_unix_ms")?,
+            tags_json: decode_req(obj, "tags_json")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for ExitedJobHistoryRecord {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for ExitedJobHistoryRecord {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataObjectSummary {
+    pub object_id: u64,
+    pub kind: DataObjectKind,
+    pub consistency: DataConsistency,
+    pub name: String,
+    pub count: u64,
+}
+
+impl DataObjectSummary {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "object_id", &self.object_id);
+        insert_field(&mut map, "kind", &self.kind);
+        insert_field(&mut map, "consistency", &self.consistency);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "count", &self.count);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            object_id: decode_req(obj, "object_id")?,
+            kind: decode_req(obj, "kind")?,
+            consistency: decode_req(obj, "consistency")?,
+            name: decode_req(obj, "name")?,
+            count: decode_req(obj, "count")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataObjectSummary {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataObjectSummary {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataObjectsListResponse {
+    pub namespace: String,
+    pub done: bool,
+    pub cursor: Option<String>,
+    pub items: Vec<DataObjectSummary>,
+}
+
+impl DataObjectsListResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "namespace", &self.namespace);
+        insert_field(&mut map, "done", &self.done);
+        if let Some(val) = &self.cursor {
+            insert_field(&mut map, "cursor", val);
+        }
+        insert_field(&mut map, "items", &self.items);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            namespace: decode_req(obj, "namespace")?,
+            done: decode_req(obj, "done")?,
+            cursor: decode_opt(obj, "cursor")?,
+            items: decode_req(obj, "items")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataObjectsListResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataObjectsListResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataObjectInfo {
+    pub namespace: String,
+    pub name: String,
+    pub object_id: u64,
+    pub kind: DataObjectKind,
+    pub consistency: DataConsistency,
+}
+
+impl DataObjectInfo {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "namespace", &self.namespace);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "object_id", &self.object_id);
+        insert_field(&mut map, "kind", &self.kind);
+        insert_field(&mut map, "consistency", &self.consistency);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            namespace: decode_req(obj, "namespace")?,
+            name: decode_req(obj, "name")?,
+            object_id: decode_req(obj, "object_id")?,
+            kind: decode_req(obj, "kind")?,
+            consistency: decode_req(obj, "consistency")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataObjectInfo {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataObjectInfo {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataDictEntry {
+    pub key: Option<String>,
+    pub key_b64: String,
+    pub version: u64,
+    pub value_len: u64,
+    pub preview_b64: String,
+    pub preview_utf8: Option<String>,
+}
+
+impl DataDictEntry {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(val) = &self.key {
+            insert_field(&mut map, "key", val);
+        }
+        insert_field(&mut map, "key_b64", &self.key_b64);
+        insert_field(&mut map, "version", &self.version);
+        insert_field(&mut map, "value_len", &self.value_len);
+        insert_field(&mut map, "preview_b64", &self.preview_b64);
+        if let Some(val) = &self.preview_utf8 {
+            insert_field(&mut map, "preview_utf8", val);
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            key: decode_opt(obj, "key")?,
+            key_b64: decode_req(obj, "key_b64")?,
+            version: decode_req(obj, "version")?,
+            value_len: decode_req(obj, "value_len")?,
+            preview_b64: decode_req(obj, "preview_b64")?,
+            preview_utf8: decode_opt(obj, "preview_utf8")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataDictEntry {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataDictEntry {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataDictScanResponse {
+    pub namespace: String,
+    pub name: String,
+    pub object_id: u64,
+    pub done: bool,
+    pub dict_version: u64,
+    pub live_len: u64,
+    pub next_cursor_b64: Option<String>,
+    pub items: Vec<DataDictEntry>,
+}
+
+impl DataDictScanResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "namespace", &self.namespace);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "object_id", &self.object_id);
+        insert_field(&mut map, "done", &self.done);
+        insert_field(&mut map, "dict_version", &self.dict_version);
+        insert_field(&mut map, "live_len", &self.live_len);
+        if let Some(val) = &self.next_cursor_b64 {
+            insert_field(&mut map, "next_cursor_b64", val);
+        }
+        insert_field(&mut map, "items", &self.items);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            namespace: decode_req(obj, "namespace")?,
+            name: decode_req(obj, "name")?,
+            object_id: decode_req(obj, "object_id")?,
+            done: decode_req(obj, "done")?,
+            dict_version: decode_req(obj, "dict_version")?,
+            live_len: decode_req(obj, "live_len")?,
+            next_cursor_b64: decode_opt(obj, "next_cursor_b64")?,
+            items: decode_req(obj, "items")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataDictScanResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataDictScanResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataQueuePeekItem {
+    pub seq: u64,
+    pub state: QueuePeekMessageState,
+    pub attempts: u32,
+    pub age_ms: Option<u64>,
+    pub expire_at_unix_ms: u64,
+    pub visible_at_unix_ms: u64,
+    pub consumer_id: String,
+    pub body_len: u64,
+    pub preview_b64: String,
+    pub preview_utf8: Option<String>,
+}
+
+impl DataQueuePeekItem {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "seq", &self.seq);
+        insert_field(&mut map, "state", &self.state);
+        insert_field(&mut map, "attempts", &self.attempts);
+        if let Some(val) = &self.age_ms {
+            insert_field(&mut map, "age_ms", val);
+        }
+        insert_field(&mut map, "expire_at_unix_ms", &self.expire_at_unix_ms);
+        insert_field(&mut map, "visible_at_unix_ms", &self.visible_at_unix_ms);
+        insert_field(&mut map, "consumer_id", &self.consumer_id);
+        insert_field(&mut map, "body_len", &self.body_len);
+        insert_field(&mut map, "preview_b64", &self.preview_b64);
+        if let Some(val) = &self.preview_utf8 {
+            insert_field(&mut map, "preview_utf8", val);
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            seq: decode_req(obj, "seq")?,
+            state: decode_req(obj, "state")?,
+            attempts: decode_req(obj, "attempts")?,
+            age_ms: decode_opt(obj, "age_ms")?,
+            expire_at_unix_ms: decode_req(obj, "expire_at_unix_ms")?,
+            visible_at_unix_ms: decode_req(obj, "visible_at_unix_ms")?,
+            consumer_id: decode_req(obj, "consumer_id")?,
+            body_len: decode_req(obj, "body_len")?,
+            preview_b64: decode_req(obj, "preview_b64")?,
+            preview_utf8: decode_opt(obj, "preview_utf8")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataQueuePeekItem {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataQueuePeekItem {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataQueuePeekResponse {
+    pub namespace: String,
+    pub name: String,
+    pub object_id: u64,
+    pub done: bool,
+    pub queued: u64,
+    pub in_flight: u64,
+    pub next_after_seq: Option<u64>,
+    pub items: Vec<DataQueuePeekItem>,
+}
+
+impl DataQueuePeekResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "namespace", &self.namespace);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "object_id", &self.object_id);
+        insert_field(&mut map, "done", &self.done);
+        insert_field(&mut map, "queued", &self.queued);
+        insert_field(&mut map, "in_flight", &self.in_flight);
+        if let Some(val) = &self.next_after_seq {
+            insert_field(&mut map, "next_after_seq", val);
+        }
+        insert_field(&mut map, "items", &self.items);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            namespace: decode_req(obj, "namespace")?,
+            name: decode_req(obj, "name")?,
+            object_id: decode_req(obj, "object_id")?,
+            done: decode_req(obj, "done")?,
+            queued: decode_req(obj, "queued")?,
+            in_flight: decode_req(obj, "in_flight")?,
+            next_after_seq: decode_opt(obj, "next_after_seq")?,
+            items: decode_req(obj, "items")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for DataQueuePeekResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for DataQueuePeekResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxMetricsPoint {
+    pub t_unix_ms: u64,
+    pub cpu_usec_total: u64,
+    pub memory_bytes: u64,
+    pub memory_peak_bytes: u64,
+}
+
+impl SandboxMetricsPoint {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "t_unix_ms", &self.t_unix_ms);
+        insert_field(&mut map, "cpu_usec_total", &self.cpu_usec_total);
+        insert_field(&mut map, "memory_bytes", &self.memory_bytes);
+        insert_field(&mut map, "memory_peak_bytes", &self.memory_peak_bytes);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            t_unix_ms: decode_req(obj, "t_unix_ms")?,
+            cpu_usec_total: decode_req(obj, "cpu_usec_total")?,
+            memory_bytes: decode_req(obj, "memory_bytes")?,
+            memory_peak_bytes: decode_req(obj, "memory_peak_bytes")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for SandboxMetricsPoint {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for SandboxMetricsPoint {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxMetricsResponse {
+    pub job_id: String,
+    pub attempt: u32,
+    pub status: SandboxMetricsStatus,
+    pub interval_ms: u64,
+    pub peaks_sampled: bool,
+    pub allocated_cpu_millis: u64,
+    pub allocated_memory_mib: u64,
+    pub points: Vec<SandboxMetricsPoint>,
+}
+
+impl SandboxMetricsResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "job_id", &self.job_id);
+        insert_field(&mut map, "attempt", &self.attempt);
+        insert_field(&mut map, "status", &self.status);
+        insert_field(&mut map, "interval_ms", &self.interval_ms);
+        insert_field(&mut map, "peaks_sampled", &self.peaks_sampled);
+        insert_field(&mut map, "allocated_cpu_millis", &self.allocated_cpu_millis);
+        insert_field(&mut map, "allocated_memory_mib", &self.allocated_memory_mib);
+        insert_field(&mut map, "points", &self.points);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            job_id: decode_req(obj, "job_id")?,
+            attempt: decode_req(obj, "attempt")?,
+            status: decode_req(obj, "status")?,
+            interval_ms: decode_req(obj, "interval_ms")?,
+            peaks_sampled: decode_req(obj, "peaks_sampled")?,
+            allocated_cpu_millis: decode_req(obj, "allocated_cpu_millis")?,
+            allocated_memory_mib: decode_req(obj, "allocated_memory_mib")?,
+            points: decode_req(obj, "points")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for SandboxMetricsResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for SandboxMetricsResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EndpointSpec {
     pub name: &'static str,
@@ -9670,6 +11455,123 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
+    EndpointSpec {
+        name: "exec_stdin",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin",
+        tag: "exec",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "issue_data_grant",
+        method: "POST",
+        path_template: "/v1/sandboxes/{job_id}/data-grants",
+        tag: "sandboxes",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "create_mesh",
+        method: "POST",
+        path_template: "/v1/meshes",
+        tag: "meshes",
+        idempotent: true,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "list_meshes",
+        method: "GET",
+        path_template: "/v1/meshes",
+        tag: "meshes",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_mesh",
+        method: "GET",
+        path_template: "/v1/meshes/{name}",
+        tag: "meshes",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "delete_mesh",
+        method: "DELETE",
+        path_template: "/v1/meshes/{name}",
+        tag: "meshes",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_usage",
+        method: "GET",
+        path_template: "/v1/usage",
+        tag: "usage",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_history_job",
+        method: "GET",
+        path_template: "/v1/history/jobs/{job_id}",
+        tag: "history",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "list_data_objects",
+        method: "GET",
+        path_template: "/v1/data/objects",
+        tag: "data",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_data_object",
+        method: "GET",
+        path_template: "/v1/data/objects/{namespace}/{key}",
+        tag: "data",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "scan_data_dict",
+        method: "GET",
+        path_template: "/v1/data/dicts/{namespace}/{name}",
+        tag: "data",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "peek_data_queue",
+        method: "GET",
+        path_template: "/v1/data/queues/{namespace}/{name}/peek",
+        tag: "data",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_sandbox_metrics",
+        method: "GET",
+        path_template: "/v1/sandboxes/{job_id}/metrics",
+        tag: "sandboxes",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
 ];
 
 pub mod endpoints {
@@ -10218,5 +12120,83 @@ pub mod endpoints {
         let name = percent_encode_segment(name);
         let variant = percent_encode_segment(variant);
         format!("/v1/server-templates/{name}/pools/{variant}")
+    }
+
+    pub const EXEC_STDIN_METHOD: &str = "POST";
+    pub fn exec_stdin_path(job_id: &str, exec_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        let exec_id = percent_encode_segment(exec_id);
+        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/stdin")
+    }
+
+    pub const ISSUE_DATA_GRANT_METHOD: &str = "POST";
+    pub fn issue_data_grant_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/data-grants")
+    }
+
+    pub const CREATE_MESH_METHOD: &str = "POST";
+    pub fn create_mesh_path() -> String {
+        String::from("/v1/meshes")
+    }
+
+    pub const LIST_MESHES_METHOD: &str = "GET";
+    pub fn list_meshes_path() -> String {
+        String::from("/v1/meshes")
+    }
+
+    pub const GET_MESH_METHOD: &str = "GET";
+    pub fn get_mesh_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/meshes/{name}")
+    }
+
+    pub const DELETE_MESH_METHOD: &str = "DELETE";
+    pub fn delete_mesh_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/meshes/{name}")
+    }
+
+    pub const GET_USAGE_METHOD: &str = "GET";
+    pub fn get_usage_path() -> String {
+        String::from("/v1/usage")
+    }
+
+    pub const GET_HISTORY_JOB_METHOD: &str = "GET";
+    pub fn get_history_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/history/jobs/{job_id}")
+    }
+
+    pub const LIST_DATA_OBJECTS_METHOD: &str = "GET";
+    pub fn list_data_objects_path() -> String {
+        String::from("/v1/data/objects")
+    }
+
+    pub const GET_DATA_OBJECT_METHOD: &str = "GET";
+    pub fn get_data_object_path(namespace: &str, key: &str) -> String {
+        let namespace = percent_encode_segment(namespace);
+        let key = percent_encode_segment(key);
+        format!("/v1/data/objects/{namespace}/{key}")
+    }
+
+    pub const SCAN_DATA_DICT_METHOD: &str = "GET";
+    pub fn scan_data_dict_path(namespace: &str, name: &str) -> String {
+        let namespace = percent_encode_segment(namespace);
+        let name = percent_encode_segment(name);
+        format!("/v1/data/dicts/{namespace}/{name}")
+    }
+
+    pub const PEEK_DATA_QUEUE_METHOD: &str = "GET";
+    pub fn peek_data_queue_path(namespace: &str, name: &str) -> String {
+        let namespace = percent_encode_segment(namespace);
+        let name = percent_encode_segment(name);
+        format!("/v1/data/queues/{namespace}/{name}/peek")
+    }
+
+    pub const GET_SANDBOX_METRICS_METHOD: &str = "GET";
+    pub fn get_sandbox_metrics_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/sandboxes/{job_id}/metrics")
     }
 }

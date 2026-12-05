@@ -163,6 +163,47 @@ fn conformance_spec_operations_match_generated_rust_wire() {
         http_wire::endpoints::set_function_init_snapshot_path("img-resize"),
         "/v1/functions/img-resize/init-snapshot"
     );
+    assert_eq!(
+        http_wire::endpoints::exec_stdin_path(
+            "sbx-01JABC1234567890XYZ01",
+            "exec-01JEXEC000000000001"
+        ),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stdin"
+    );
+    assert_eq!(
+        http_wire::endpoints::issue_data_grant_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/data-grants"
+    );
+    assert_eq!(http_wire::endpoints::create_mesh_path(), "/v1/meshes");
+    assert_eq!(
+        http_wire::endpoints::get_mesh_path("train-net"),
+        "/v1/meshes/train-net"
+    );
+    assert_eq!(http_wire::endpoints::get_usage_path(), "/v1/usage");
+    assert_eq!(
+        http_wire::endpoints::get_history_job_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/history/jobs/sbx-01JABC1234567890XYZ01"
+    );
+    assert_eq!(
+        http_wire::endpoints::list_data_objects_path(),
+        "/v1/data/objects"
+    );
+    assert_eq!(
+        http_wire::endpoints::get_data_object_path("tenant-1", "cfg"),
+        "/v1/data/objects/tenant-1/cfg"
+    );
+    assert_eq!(
+        http_wire::endpoints::scan_data_dict_path("tenant-1", "app-config"),
+        "/v1/data/dicts/tenant-1/app-config"
+    );
+    assert_eq!(
+        http_wire::endpoints::peek_data_queue_path("tenant-1", "jobs"),
+        "/v1/data/queues/tenant-1/jobs/peek"
+    );
+    assert_eq!(
+        http_wire::endpoints::get_sandbox_metrics_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/metrics"
+    );
 
     // Verify endpoint body format metadata.
     let fs_read = http_wire::ENDPOINTS
@@ -233,6 +274,9 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
             region: Some("us-west-2".to_owned()),
             credentials_secret: None,
         }]),
+        meshes: Some(vec!["train-net".to_owned()]),
+        mesh_ids: None,
+        dns_names: Some(vec!["worker-0".to_owned()]),
     };
 
     let json = create_req.to_json();
@@ -301,6 +345,39 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
     assert_eq!(
         http_wire::ServerTemplate::from_json_str(&tpl_json).expect("decode ServerTemplate"),
         tpl
+    );
+
+    // Wave 3B nullable optional fields decode cleanly from explicit JSON `null`.
+    let dict_scan = http_wire::DataDictScanResponse::from_json_str(
+        r#"{"namespace":"tenant-1","name":"app-config","object_id":101,"done":true,"dict_version":7,"live_len":1,"next_cursor_b64":null,"items":[{"key":null,"key_b64":"AA==","version":1,"value_len":2,"preview_b64":"//8=","preview_utf8":null}]}"#,
+    )
+    .expect("decode DataDictScanResponse with nulls");
+    assert_eq!(dict_scan.next_cursor_b64, None);
+    assert_eq!(dict_scan.items.len(), 1);
+    assert_eq!(dict_scan.items[0].key, None);
+    assert_eq!(dict_scan.items[0].preview_utf8, None);
+
+    let queue_peek = http_wire::DataQueuePeekResponse::from_json_str(
+        r#"{"namespace":"tenant-1","name":"jobs","object_id":202,"done":true,"queued":1,"in_flight":0,"next_after_seq":null,"items":[{"seq":1,"state":"waiting","attempts":0,"age_ms":null,"expire_at_unix_ms":100,"visible_at_unix_ms":50,"consumer_id":"","body_len":2,"preview_b64":"//8=","preview_utf8":null}]}"#,
+    )
+    .expect("decode DataQueuePeekResponse with nulls");
+    assert_eq!(queue_peek.next_after_seq, None);
+    assert_eq!(queue_peek.items[0].age_ms, None);
+    assert_eq!(queue_peek.items[0].preview_utf8, None);
+
+    let objects_list = http_wire::DataObjectsListResponse::from_json_str(
+        r#"{"namespace":"tenant-1","done":true,"cursor":null,"items":[]}"#,
+    )
+    .expect("decode DataObjectsListResponse with null cursor");
+    assert_eq!(objects_list.cursor, None);
+
+    let metrics = http_wire::SandboxMetricsResponse::from_json_str(
+        r#"{"job_id":"sbx-01","attempt":1,"status":"never_sampled","interval_ms":1000,"peaks_sampled":false,"allocated_cpu_millis":1000,"allocated_memory_mib":512,"points":[]}"#,
+    )
+    .expect("decode SandboxMetricsResponse");
+    assert_eq!(
+        metrics.status,
+        http_wire::SandboxMetricsStatus::NeverSampled
     );
 
     // Strict rejection cases.

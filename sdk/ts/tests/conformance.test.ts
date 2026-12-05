@@ -128,6 +128,24 @@ function invokeOperation(
       return api.setFunctionInitSnapshot(String(p["name"]), body, opts);
     case "fs_read_file":
       return api.fsReadFile(String(p["job_id"]), q, opts);
+    case "exec_stdin":
+      return api.execStdin(String(p["job_id"]), String(p["exec_id"]), body, opts);
+    case "issue_data_grant":
+      return api.issueDataGrant(String(p["job_id"]), body, opts);
+    case "create_mesh":
+      return api.createMesh(body, opts);
+    case "get_usage":
+      return api.getUsage(q, opts);
+    case "get_history_job":
+      return api.getHistoryJob(String(p["job_id"]), opts);
+    case "list_data_objects":
+      return api.listDataObjects(q, opts);
+    case "scan_data_dict":
+      return api.scanDataDict(String(p["namespace"]), String(p["name"]), q, opts);
+    case "peek_data_queue":
+      return api.peekDataQueue(String(p["namespace"]), String(p["name"]), q, opts);
+    case "get_sandbox_metrics":
+      return api.getSandboxMetrics(String(p["job_id"]), q, opts);
     default:
       throw new Error(`Unhandled conformance operation: ${c.operation}`);
   }
@@ -374,7 +392,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
   });
 
   test("generated schema metadata includes HTTP endpoints and RVRP constants", () => {
-    assert.equal(HTTP_ENDPOINTS.length, 94);
+    assert.equal(HTTP_ENDPOINTS.length, 107);
     assert.equal(RVRP_PROTOCOL_VERSION, 2);
     assert.equal(RVRP_METHODS.CreateSandbox, 1);
     assert.equal(RVRP_METHODS.SnapshotSandbox, 7);

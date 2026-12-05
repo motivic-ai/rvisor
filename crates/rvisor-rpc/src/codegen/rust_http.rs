@@ -137,11 +137,16 @@ pub fn emit_rust_http(schema: &HttpSchema) -> String {
             for f in &model.fields {
                 let ident = rust_ident(&f.name);
                 if f.required {
-                    let _ = writeln!(
-                        out,
-                        "        insert_field(&mut map, {:?}, &self.{ident});",
-                        f.name
-                    );
+                    let args = format!("&mut map, {:?}, &self.{ident}", f.name);
+                    if args.len() > 60 {
+                        out.push_str("        insert_field(\n");
+                        out.push_str("            &mut map,\n");
+                        let _ = writeln!(out, "            {:?},", f.name);
+                        let _ = writeln!(out, "            &self.{ident},");
+                        out.push_str("        );\n");
+                    } else {
+                        let _ = writeln!(out, "        insert_field({args});");
+                    }
                 } else {
                     let _ = writeln!(out, "        if let Some(val) = &self.{ident} {{");
                     let _ = writeln!(

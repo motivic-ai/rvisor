@@ -78,6 +78,21 @@ export const EXEC_STREAM_EVENT_TYPE_VALUES = ["chunk", "truncated", "done"] as c
 export type VariantRuleKind = "header_exact" | "header_dispatch" | "path_prefix";
 export const VARIANT_RULE_KIND_VALUES = ["header_exact", "header_dispatch", "path_prefix"] as const;
 
+export type DataGrantOp = "read" | "write" | "delete";
+export const DATA_GRANT_OP_VALUES = ["read", "write", "delete"] as const;
+
+export type DataObjectKind = "ring" | "queue" | "dict" | "counter" | "lock" | "rlock" | "rwlock" | "future";
+export const DATA_OBJECT_KIND_VALUES = ["ring", "queue", "dict", "counter", "lock", "rlock", "rwlock", "future"] as const;
+
+export type DataConsistency = "regional" | "global";
+export const DATA_CONSISTENCY_VALUES = ["regional", "global"] as const;
+
+export type QueuePeekMessageState = "waiting" | "in_flight";
+export const QUEUE_PEEK_MESSAGE_STATE_VALUES = ["waiting", "in_flight"] as const;
+
+export type SandboxMetricsStatus = "points" | "never_sampled" | "expired" | "runtime_has_no_cgroup" | "not_placed";
+export const SANDBOX_METRICS_STATUS_VALUES = ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"] as const;
+
 export interface ApiErrorEnvelope {
   error: string;
   message: string;
@@ -135,6 +150,9 @@ export interface CreateSandboxRequest {
   egress_secrets?: SecretMount[];
   env_secrets?: string[];
   bucket_mounts?: CloudBucketMount[];
+  meshes?: string[];
+  mesh_ids?: number[];
+  dns_names?: string[];
 }
 
 export interface Sandbox {
@@ -162,6 +180,9 @@ export interface Sandbox {
   egress_secrets?: SecretMount[];
   env_secrets?: string[];
   bucket_mounts?: CloudBucketMount[];
+  meshes?: string[];
+  mesh_ids?: number[];
+  dns_names?: string[];
 }
 
 export interface SandboxListSummary {
@@ -904,6 +925,188 @@ export interface ServerTemplateListResponse {
   next_cursor?: string;
 }
 
+export interface ExecStdinRequest {
+  data_b64?: string;
+  eof?: boolean;
+}
+
+export interface ExecStdinResponse {
+  exec_id: string;
+  bytes_written: number;
+  eof: boolean;
+}
+
+export interface DataGrantEntrySpec {
+  object_id: number;
+  kind: DataObjectKind;
+  ops: DataGrantOp[];
+}
+
+export interface IssueDataGrantRequest {
+  audience?: string;
+  namespace?: string;
+  ttl_ms?: number;
+  ephemeral_kinds?: number;
+  entries?: DataGrantEntrySpec[];
+}
+
+export interface IssuedDataGrantResponse {
+  grant_b64: string;
+  kid: number;
+  job_id: string;
+  incarnation: number;
+  attempt: number;
+  epoch: number;
+  worker_id: number;
+  holder: string;
+  audience: string;
+  namespace: string;
+  not_after_unix_ms: number;
+  ephemeral_kinds: number;
+  entry_count: number;
+}
+
+export interface CreateMeshRequest {
+  name: string;
+}
+
+export interface Mesh {
+  mesh_id: number;
+  tenant_id: number;
+  name: string;
+  created_unix_ms: number;
+}
+
+export interface MeshListResponse {
+  items: Mesh[];
+}
+
+export interface UsageTotals {
+  alloc_cpu_core_sec: number;
+  alloc_mem_gib_sec: number;
+  obs_cpu_core_sec: number;
+  obs_mem_gib_sec: number;
+  interval_count: number;
+}
+
+export interface UsageHourlyBucket {
+  hour_start_unix_ms: number;
+  group_value?: string;
+  alloc_cpu_core_sec: number;
+  alloc_mem_gib_sec: number;
+  obs_cpu_core_sec: number;
+  obs_mem_gib_sec: number;
+  interval_count: number;
+}
+
+export interface UsageQueryResponse {
+  project_id: number;
+  from_ms: number;
+  to_ms: number;
+  totals: UsageTotals;
+  buckets: UsageHourlyBucket[];
+  hot_cache_hits: number;
+  parquet_segments_read: number;
+}
+
+export interface ExitedJobHistoryRecord {
+  project_id: number;
+  job_id: string;
+  env: string;
+  app_id: string;
+  kind: string;
+  exit_code: number;
+  exit_reason: string;
+  started_unix_ms: number;
+  exited_unix_ms: number;
+  tags_json: string;
+}
+
+export interface DataObjectSummary {
+  object_id: number;
+  kind: DataObjectKind;
+  consistency: DataConsistency;
+  name: string;
+  count: number;
+}
+
+export interface DataObjectsListResponse {
+  namespace: string;
+  done: boolean;
+  cursor?: string;
+  items: DataObjectSummary[];
+}
+
+export interface DataObjectInfo {
+  namespace: string;
+  name: string;
+  object_id: number;
+  kind: DataObjectKind;
+  consistency: DataConsistency;
+}
+
+export interface DataDictEntry {
+  key?: string;
+  key_b64: string;
+  version: number;
+  value_len: number;
+  preview_b64: string;
+  preview_utf8?: string;
+}
+
+export interface DataDictScanResponse {
+  namespace: string;
+  name: string;
+  object_id: number;
+  done: boolean;
+  dict_version: number;
+  live_len: number;
+  next_cursor_b64?: string;
+  items: DataDictEntry[];
+}
+
+export interface DataQueuePeekItem {
+  seq: number;
+  state: QueuePeekMessageState;
+  attempts: number;
+  age_ms?: number;
+  expire_at_unix_ms: number;
+  visible_at_unix_ms: number;
+  consumer_id: string;
+  body_len: number;
+  preview_b64: string;
+  preview_utf8?: string;
+}
+
+export interface DataQueuePeekResponse {
+  namespace: string;
+  name: string;
+  object_id: number;
+  done: boolean;
+  queued: number;
+  in_flight: number;
+  next_after_seq?: number;
+  items: DataQueuePeekItem[];
+}
+
+export interface SandboxMetricsPoint {
+  t_unix_ms: number;
+  cpu_usec_total: number;
+  memory_bytes: number;
+  memory_peak_bytes: number;
+}
+
+export interface SandboxMetricsResponse {
+  job_id: string;
+  attempt: number;
+  status: SandboxMetricsStatus;
+  interval_ms: number;
+  peaks_sampled: boolean;
+  allocated_cpu_millis: number;
+  allocated_memory_mib: number;
+  points: SandboxMetricsPoint[];
+}
+
 export interface ListSandboxesQuery {
   cursor?: string;
   limit?: number;
@@ -1023,6 +1226,52 @@ export interface ListNamedImagesQuery {
 export interface ListServerTemplatesQuery {
   cursor?: string;
   limit?: number;
+}
+
+export interface GetUsageQuery {
+  app_id?: string;
+  env?: string;
+  tag?: string;
+  group_by_tag?: string;
+  from_ms?: number;
+  to_ms?: number;
+}
+
+export interface ListDataObjectsQuery {
+  namespace?: string;
+  kind?: DataObjectKind;
+  prefix?: string;
+  after?: string;
+  limit?: number;
+  stale_ok?: boolean;
+}
+
+export interface GetDataObjectQuery {
+  kind?: DataObjectKind;
+  stale_ok?: boolean;
+}
+
+export interface ScanDataDictQuery {
+  prefix?: string;
+  prefix_b64?: string;
+  after?: string;
+  after_b64?: string;
+  limit?: number;
+  preview_bytes?: number;
+  stale_ok?: boolean;
+}
+
+export interface PeekDataQueueQuery {
+  after_seq?: number;
+  limit?: number;
+  preview_bytes?: number;
+  stale_ok?: boolean;
+}
+
+export interface GetSandboxMetricsQuery {
+  from_unix_ms?: number;
+  to_unix_ms?: number;
+  attempt?: number;
 }
 
 export interface RequestOptions {
@@ -1155,6 +1404,19 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "get_variant_pool", method: "GET", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "put_variant_pool", method: "PUT", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "delete_variant_pool", method: "DELETE", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_stdin", method: "POST", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "issue_data_grant", method: "POST", path: "/v1/sandboxes/{job_id}/data-grants", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "create_mesh", method: "POST", path: "/v1/meshes", tag: "meshes", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "list_meshes", method: "GET", path: "/v1/meshes", tag: "meshes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_mesh", method: "GET", path: "/v1/meshes/{name}", tag: "meshes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "delete_mesh", method: "DELETE", path: "/v1/meshes/{name}", tag: "meshes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_usage", method: "GET", path: "/v1/usage", tag: "usage", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_history_job", method: "GET", path: "/v1/history/jobs/{job_id}", tag: "history", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "list_data_objects", method: "GET", path: "/v1/data/objects", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_data_object", method: "GET", path: "/v1/data/objects/{namespace}/{key}", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "scan_data_dict", method: "GET", path: "/v1/data/dicts/{namespace}/{name}", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "peek_data_queue", method: "GET", path: "/v1/data/queues/{namespace}/{name}/peek", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_sandbox_metrics", method: "GET", path: "/v1/sandboxes/{job_id}/metrics", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
 ] as const;
 
 export class GeneratedApiClient {
@@ -1538,6 +1800,58 @@ export class GeneratedApiClient {
 
   async deleteVariantPool(name: string, variant: string, options?: RequestOptions): Promise<DeleteResponse> {
     return this.transport.request<DeleteResponse>("DELETE", `/v1/server-templates/${encodeURIComponent(String(name))}/pools/${encodeURIComponent(String(variant))}`, { ...options });
+  }
+
+  async execStdin(jobId: string, execId: string, body?: ExecStdinRequest, options?: RequestOptions): Promise<ExecStdinResponse> {
+    return this.transport.request<ExecStdinResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/stdin`, { body, ...options });
+  }
+
+  async issueDataGrant(jobId: string, body?: IssueDataGrantRequest, options?: RequestOptions): Promise<IssuedDataGrantResponse> {
+    return this.transport.request<IssuedDataGrantResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/data-grants`, { body, ...options });
+  }
+
+  async createMesh(body?: CreateMeshRequest, options?: RequestOptions): Promise<Mesh> {
+    return this.transport.request<Mesh>("POST", "/v1/meshes", { body, ...options });
+  }
+
+  async listMeshes(options?: RequestOptions): Promise<MeshListResponse> {
+    return this.transport.request<MeshListResponse>("GET", "/v1/meshes", { ...options });
+  }
+
+  async getMesh(name: string, options?: RequestOptions): Promise<Mesh> {
+    return this.transport.request<Mesh>("GET", `/v1/meshes/${encodeURIComponent(String(name))}`, { ...options });
+  }
+
+  async deleteMesh(name: string, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/meshes/${encodeURIComponent(String(name))}`, { ...options });
+  }
+
+  async getUsage(query?: GetUsageQuery, options?: RequestOptions): Promise<UsageQueryResponse> {
+    return this.transport.request<UsageQueryResponse>("GET", "/v1/usage", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getHistoryJob(jobId: string, options?: RequestOptions): Promise<ExitedJobHistoryRecord> {
+    return this.transport.request<ExitedJobHistoryRecord>("GET", `/v1/history/jobs/${encodeURIComponent(String(jobId))}`, { ...options });
+  }
+
+  async listDataObjects(query?: ListDataObjectsQuery, options?: RequestOptions): Promise<DataObjectsListResponse> {
+    return this.transport.request<DataObjectsListResponse>("GET", "/v1/data/objects", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getDataObject(namespace: string, key: string, query?: GetDataObjectQuery, options?: RequestOptions): Promise<DataObjectInfo> {
+    return this.transport.request<DataObjectInfo>("GET", `/v1/data/objects/${encodeURIComponent(String(namespace))}/${encodeURIComponent(String(key))}`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async scanDataDict(namespace: string, name: string, query?: ScanDataDictQuery, options?: RequestOptions): Promise<DataDictScanResponse> {
+    return this.transport.request<DataDictScanResponse>("GET", `/v1/data/dicts/${encodeURIComponent(String(namespace))}/${encodeURIComponent(String(name))}`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async peekDataQueue(namespace: string, name: string, query?: PeekDataQueueQuery, options?: RequestOptions): Promise<DataQueuePeekResponse> {
+    return this.transport.request<DataQueuePeekResponse>("GET", `/v1/data/queues/${encodeURIComponent(String(namespace))}/${encodeURIComponent(String(name))}/peek`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getSandboxMetrics(jobId: string, query?: GetSandboxMetricsQuery, options?: RequestOptions): Promise<SandboxMetricsResponse> {
+    return this.transport.request<SandboxMetricsResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/metrics`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
 }

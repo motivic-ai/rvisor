@@ -13,9 +13,9 @@ fn parses_production_http_schema_and_enforces_2906_invariants() {
     let schema = parse_http_schema(HTTP_SCHEMA).expect("parse rvisor_http.toml");
     assert_eq!(schema.api_name, "rvisor");
     assert_eq!(schema.base_path, "/v1");
-    assert!(schema.enums.len() >= 24);
-    assert!(schema.models.len() >= 74);
-    assert_eq!(schema.endpoints.len(), 94);
+    assert!(schema.enums.len() >= 29);
+    assert!(schema.models.len() >= 95);
+    assert_eq!(schema.endpoints.len(), 107);
 
     // #2906 Part 2 invariants: zero compat shims, no /v1/frontend/*, no queue_object_id/next_revision.
     for ep in &schema.endpoints {
@@ -217,6 +217,15 @@ fn emitters_are_deterministic_and_include_key_symbols() {
     assert!(rs1.contains("pub fn put_named_image_path("));
     assert!(rs1.contains("pub fn create_server_template_path("));
     assert!(rs1.contains("pub fn set_function_init_snapshot_path("));
+    assert!(rs1.contains("pub fn exec_stdin_path("));
+    assert!(rs1.contains("pub fn issue_data_grant_path("));
+    assert!(rs1.contains("pub fn create_mesh_path("));
+    assert!(rs1.contains("pub fn get_usage_path("));
+    assert!(rs1.contains("pub fn get_history_job_path("));
+    assert!(rs1.contains("pub fn list_data_objects_path("));
+    assert!(rs1.contains("pub fn scan_data_dict_path("));
+    assert!(rs1.contains("pub fn peek_data_queue_path("));
+    assert!(rs1.contains("pub fn get_sandbox_metrics_path("));
     assert!(rs1.contains("response_format: BodyFormat::Bytes"));
     assert!(rs1.contains("response_format: BodyFormat::Ndjson"));
 
