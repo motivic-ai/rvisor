@@ -501,6 +501,27 @@ fn control_socket_managed_exec_handle_lifecycle() {
     assert_eq!(slice.stderr, b"err-line\n");
     assert!(slice.done);
 
+    // 3b. ExecOutput with max_bytes == 0 defaults to MAX_EXEC_OUTPUT_BYTES.
+    send_msg(
+        &mut conn,
+        corr,
+        &WardenControlMessage::ExecOutput {
+            exec_id,
+            stdout_offset: 0,
+            stderr_offset: 0,
+            max_bytes: 0,
+        },
+    );
+    let (hdr, msg) = recv_msg(&mut conn);
+    assert_eq!(hdr.correlation_id, corr);
+    corr += 1;
+    let WardenControlMessage::ExecOutputSlice(default_slice) = msg else {
+        panic!("expected ExecOutputSlice for max_bytes=0, got {msg:?}");
+    };
+    assert_eq!(default_slice.stdout, b"out-line\n");
+    assert_eq!(default_slice.stderr, b"err-line\n");
+    assert!(default_slice.done);
+
     // 4. ExecSubscribe replays chunks + Done
     let mut sub_conn = connect_with_retry(&sock_path, SOCKET_CONNECT_TIMEOUT);
     send_msg(

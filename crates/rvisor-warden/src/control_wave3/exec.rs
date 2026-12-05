@@ -20,11 +20,28 @@ use crate::exec::{
 };
 use crate::runtime::RunningSandbox;
 
-use super::{ClientReply, MAX_WAVE3_ERROR_BYTES, Wave3ControlState, errno_code, truncate_error};
+use super::{
+    ClientReply, ConcurrencySlotGuard, MAX_WAVE3_ERROR_BYTES, Wave3ControlState, errno_code,
+    send_unary_reply, truncate_error, try_acquire_slot,
+};
+
+/// Maximum concurrent `warden-exec-stream` forwarder threads per sandbox.
+pub(crate) const MAX_ACTIVE_EXEC_STREAMS: usize = 64;
 
 /// Poll interval used by `warden-exec-stream` forwarder threads so shutdown
 /// signals are observed promptly without blocking teardown.
 const EXEC_STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Resolve wire `max_bytes` for `ExecOutput`: `0` requests the protocol default
+/// (`MAX_EXEC_OUTPUT_BYTES`), matching `rvisor-infra-api` and `rvisor-guest`.
+#[inline]
+pub(crate) fn effective_exec_output_max_bytes(max_bytes: u32) -> usize {
+    if max_bytes == 0 {
+        MAX_EXEC_OUTPUT_BYTES
+    } else {
+        (max_bytes as usize).min(MAX_EXEC_OUTPUT_BYTES)
+    }
+}
 
 /// Map an [`ExecError`] to the negative POSIX errno expected by `rvisor-worker`.
 pub(crate) fn exec_error_code(err: &ExecError) -> i32 {
@@ -177,8 +194,10 @@ fn reply_exec_error(server: &ControlHandle, client_id: u64, correlation_id: u64,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stream_forwarder(
     state: &mut Wave3ControlState,
+    slot: ConcurrencySlotGuard,
     server: ControlHandle,
     exec_id: u64,
     client_id: u64,
@@ -189,6 +208,7 @@ fn spawn_stream_forwarder(
     let handle = thread::Builder::new()
         .name("warden-exec-stream".into())
         .spawn(move || {
+            let _slot = slot;
             forward_exec_stream(
                 &server,
                 &shutdown,
@@ -233,7 +253,11 @@ fn forward_exec_stream(
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if !server.is_client_connected(client_id) {
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -249,6 +273,22 @@ pub(crate) fn handle_exec_start(
 ) {
     let opts = build_start_options(&request);
     let want_stream = request.stream;
+    let stream_slot = if want_stream {
+        match try_acquire_slot(&state.active_exec_streams, MAX_ACTIVE_EXEC_STREAMS) {
+            Some(slot) => Some(slot),
+            None => {
+                let _ = server.reply_error(
+                    client_id,
+                    correlation_id,
+                    errno_code(Errno::EBUSY),
+                    "too many active exec output streams",
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     match sandbox.exec_manager().start(request.exec, opts) {
         Ok(handle) => {
             let exec_id = handle.id().as_u64();
@@ -270,13 +310,14 @@ pub(crate) fn handle_exec_start(
                 correlation_id,
                 &WardenControlMessage::ExecStarted { exec_id, pid },
             );
-            if let Some(rx_res) = stream_rx
+            if let (Some(slot), Some(rx_res)) = (stream_slot, stream_rx)
                 && matches!(sent, Ok(true))
             {
                 match rx_res {
                     Ok(rx) => {
                         if let Err(err) = spawn_stream_forwarder(
                             state,
+                            slot,
                             server.clone(),
                             exec_id,
                             client_id,
@@ -330,7 +371,8 @@ pub(crate) fn handle_exec_poll(
 ) {
     match sandbox.exec_manager().poll(ExecId::new(exec_id)) {
         Ok(status) => {
-            let _ = server.send_client_message(
+            send_unary_reply(
+                server,
                 client_id,
                 correlation_id,
                 &WardenControlMessage::ExecStatus(convert_exec_status(status)),
@@ -349,13 +391,14 @@ pub(crate) fn handle_exec_output(
     max_bytes: u32,
     reply: ClientReply,
 ) {
-    let clamped = (max_bytes as usize).min(MAX_EXEC_OUTPUT_BYTES);
+    let clamped = effective_exec_output_max_bytes(max_bytes);
     match sandbox
         .exec_manager()
         .output(ExecId::new(exec_id), stdout_offset, stderr_offset, clamped)
     {
         Ok(slice) => {
-            let _ = server.send_client_message(
+            send_unary_reply(
+                server,
                 reply.client_id,
                 reply.correlation_id,
                 &WardenControlMessage::ExecOutputSlice(convert_exec_output_slice(exec_id, slice)),
@@ -394,6 +437,15 @@ pub(crate) fn handle_exec_subscribe(
     stderr_offset: u64,
     reply: ClientReply,
 ) {
+    let Some(slot) = try_acquire_slot(&state.active_exec_streams, MAX_ACTIVE_EXEC_STREAMS) else {
+        let _ = server.reply_error(
+            reply.client_id,
+            reply.correlation_id,
+            errno_code(Errno::EBUSY),
+            "too many active exec output streams",
+        );
+        return;
+    };
     match sandbox.exec_manager().subscribe_stream(
         ExecId::new(exec_id),
         stdout_offset,
@@ -402,6 +454,7 @@ pub(crate) fn handle_exec_subscribe(
         Ok(rx) => {
             if let Err(err) = spawn_stream_forwarder(
                 state,
+                slot,
                 server.clone(),
                 exec_id,
                 reply.client_id,

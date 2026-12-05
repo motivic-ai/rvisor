@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_protocol::WardenControlMessage;
+use rvisor_warden_control::ControlHandle;
 
 use crate::direct_fs::SandboxWriteStream;
 
@@ -42,6 +44,7 @@ pub(crate) struct Wave3ControlState {
     pub(crate) write_streams: HashMap<(u64, u64), SandboxWriteStream>,
     pub(crate) watches: HashMap<(u64, u64), ActiveWatch>,
     pub(crate) active_fs_readers: Arc<AtomicUsize>,
+    pub(crate) active_exec_streams: Arc<AtomicUsize>,
     pub(crate) shutdown: Arc<AtomicBool>,
     bg_threads: Vec<JoinHandle<()>>,
 }
@@ -54,6 +57,7 @@ impl Wave3ControlState {
             write_streams: HashMap::new(),
             watches: HashMap::new(),
             active_fs_readers: Arc::new(AtomicUsize::new(0)),
+            active_exec_streams: Arc::new(AtomicUsize::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             bg_threads: Vec::new(),
         }
@@ -93,6 +97,13 @@ impl Wave3ControlState {
             .retain(|_, watch| !watch.exited.load(Ordering::Acquire));
     }
 
+    /// Drop write streams belonging to disconnected control clients so abrupt
+    /// client drops never leak stream slots or uncommitted atomic temp files.
+    pub(crate) fn prune_disconnected_write_streams(&mut self, server: &ControlHandle) {
+        self.write_streams
+            .retain(|&(client_id, _), _| server.is_client_connected(client_id));
+    }
+
     /// Drop all active write streams (cleaning up uncommitted atomic temps),
     /// signal all active watches and streaming threads to stop, and join them.
     pub(crate) fn shutdown(&mut self) {
@@ -110,6 +121,59 @@ impl Wave3ControlState {
 impl Drop for Wave3ControlState {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// RAII concurrency slot guard decrementing an [`AtomicUsize`] on drop.
+pub(crate) struct ConcurrencySlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConcurrencySlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Atomically reserve one slot up to `limit`, returning `None` when saturated.
+pub(crate) fn try_acquire_slot(
+    counter: &Arc<AtomicUsize>,
+    limit: usize,
+) -> Option<ConcurrencySlotGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ConcurrencySlotGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Send a unary response message; if wire encoding fails (for example an
+/// oversized symlink target), reply `-EIO` so the caller never hangs.
+pub(crate) fn send_unary_reply(
+    server: &ControlHandle,
+    client_id: u64,
+    correlation_id: u64,
+    msg: &WardenControlMessage,
+) {
+    if let Err(err) = server.send_client_message(client_id, correlation_id, msg) {
+        let _ = server.reply_error(
+            client_id,
+            correlation_id,
+            errno_code(Errno::EIO),
+            truncate_error(
+                &format!("failed to encode control response: {err}"),
+                MAX_WAVE3_ERROR_BYTES,
+            ),
+        );
     }
 }
 

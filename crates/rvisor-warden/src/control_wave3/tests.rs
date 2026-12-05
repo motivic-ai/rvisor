@@ -1,13 +1,15 @@
 //! Unit tests for Wave 3A control-socket wire conversions, error-code mappings,
 //! and bounded state management.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
-    MAX_EXEC_ERROR_LEN, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExec, WardenExecStart, WardenExecState,
-    WardenExecStreamEvent, WardenExecStreamKind, WardenFsFileKind, WardenFsWatchEventKind,
-    WardenMaintenanceKind,
+    MAX_EXEC_ERROR_LEN, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExec,
+    WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenExecStreamKind,
+    WardenFsFileKind, WardenFsWatchEventKind, WardenMaintenanceKind,
 };
 use rvisor_warden_guestfs::MaintenanceKind;
 
@@ -21,11 +23,11 @@ use crate::exec::{
 
 use super::exec::{
     build_start_options, convert_exec_output_slice, convert_exec_state, convert_exec_status,
-    convert_stream_events, exec_error_code,
+    convert_stream_events, effective_exec_output_max_bytes, exec_error_code,
 };
 use super::fs::{convert_dir_entry, convert_file_kind, convert_stat, convert_watch_event};
 use super::maintenance::convert_maintenance_kind;
-use super::{Wave3ControlState, errno_code, truncate_error};
+use super::{Wave3ControlState, errno_code, truncate_error, try_acquire_slot};
 
 #[test]
 fn maintenance_kind_conversion_covers_all_variants() {
@@ -288,4 +290,23 @@ fn wave3_state_allocates_monotonic_ids_and_truncates_utf8_cleanly() {
     let truncated = truncate_error("héllo world", 7);
     assert!(truncated.len() <= 7);
     assert!(truncated.ends_with("..."));
+}
+
+#[test]
+fn exec_output_zero_max_bytes_defaults_and_concurrency_slot_bounds_and_releases() {
+    assert_eq!(effective_exec_output_max_bytes(0), MAX_EXEC_OUTPUT_BYTES);
+    assert_eq!(effective_exec_output_max_bytes(128), 128);
+    assert_eq!(
+        effective_exec_output_max_bytes(u32::MAX),
+        MAX_EXEC_OUTPUT_BYTES
+    );
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let s1 = try_acquire_slot(&counter, 2).expect("slot 1");
+    let s2 = try_acquire_slot(&counter, 2).expect("slot 2");
+    assert!(try_acquire_slot(&counter, 2).is_none());
+    drop(s1);
+    let s3 = try_acquire_slot(&counter, 2).expect("slot 3 after drop");
+    drop((s2, s3));
+    assert_eq!(counter.load(Ordering::Acquire), 0);
 }

@@ -1,7 +1,7 @@
 //! Direct sandbox filesystem CRUD, streaming I/O, and watch control-socket dispatch (`#2893`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -20,7 +20,10 @@ use crate::direct_fs::{
 };
 use crate::runtime::RunningSandbox;
 
-use super::{ActiveWatch, MAX_WAVE3_ERROR_BYTES, Wave3ControlState, errno_code, truncate_error};
+use super::{
+    ActiveWatch, MAX_WAVE3_ERROR_BYTES, Wave3ControlState, errno_code, send_unary_reply,
+    truncate_error, try_acquire_slot,
+};
 
 /// Maximum concurrent open filesystem write streams per sandbox.
 pub(crate) const MAX_ACTIVE_FS_STREAMS: usize = 64;
@@ -33,16 +36,6 @@ pub(crate) const MAX_ACTIVE_FS_WATCHES: usize = 64;
 
 /// Poll interval used by `warden-fs-watch` threads so stop/shutdown signals are observed promptly.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-struct ReaderSlotGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for ReaderSlotGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 struct WatchExitGuard {
     exited: Arc<AtomicBool>,
@@ -137,23 +130,6 @@ fn reply_fs_errno(
     );
 }
 
-fn try_acquire_reader_slot(counter: &Arc<AtomicUsize>) -> Option<ReaderSlotGuard> {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_ACTIVE_FS_READERS {
-            return None;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                return Some(ReaderSlotGuard {
-                    counter: Arc::clone(counter),
-                });
-            }
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
 pub(crate) fn handle_fs_request(
     sandbox: &RunningSandbox,
     server: &ControlHandle,
@@ -177,7 +153,8 @@ pub(crate) fn handle_fs_request(
             };
             match res {
                 Ok(st) => {
-                    let _ = server.send_client_message(
+                    send_unary_reply(
+                        server,
                         client_id,
                         correlation_id,
                         &WardenControlMessage::FsResponse(WardenFsResponse::Stat(convert_stat(st))),
@@ -202,7 +179,8 @@ pub(crate) fn handle_fs_request(
                         return;
                     }
                     let wire_entries = entries.into_iter().map(convert_dir_entry).collect();
-                    let _ = server.send_client_message(
+                    send_unary_reply(
+                        server,
                         client_id,
                         correlation_id,
                         &WardenControlMessage::FsResponse(WardenFsResponse::Entries(wire_entries)),
@@ -276,7 +254,8 @@ pub(crate) fn handle_fs_request(
             max_bytes,
             as_root,
         } => {
-            let Some(slot) = try_acquire_reader_slot(&state.active_fs_readers) else {
+            let Some(slot) = try_acquire_slot(&state.active_fs_readers, MAX_ACTIVE_FS_READERS)
+            else {
                 let _ = server.reply_error(
                     client_id,
                     correlation_id,
@@ -344,6 +323,7 @@ pub(crate) fn handle_fs_request(
             create_parents,
             as_root,
         } => {
+            state.prune_disconnected_write_streams(server);
             if state.write_streams.len() >= MAX_ACTIVE_FS_STREAMS {
                 let _ = server.reply_error(
                     client_id,
@@ -632,7 +612,11 @@ fn pump_watch_stream(
                     break;
                 }
             }
-            Err(WatchRecvError::Timeout) => continue,
+            Err(WatchRecvError::Timeout) => {
+                if !server.is_client_connected(client_id) {
+                    break;
+                }
+            }
             Err(WatchRecvError::Disconnected) => break,
         }
     }
