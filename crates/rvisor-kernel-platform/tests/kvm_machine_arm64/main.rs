@@ -12,4 +12,5 @@ mod dirty_huge_and_missing;
 mod helpers;
 mod lifecycle_and_io;
 mod nisv;
+mod rollback;
 mod save_restore;

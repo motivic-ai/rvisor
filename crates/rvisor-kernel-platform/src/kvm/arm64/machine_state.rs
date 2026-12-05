@@ -35,7 +35,7 @@ const CONFIG_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
 const MAX_VCPUS: usize = 512;
 
 // Written last per vCPU: counters first, then compare values, then control registers.
-const DEFERRED_TIMER_REGS: [u64; 6] = [
+pub(super) const DEFERRED_TIMER_REGS: [u64; 6] = [
     KVM_REG_ARM_TIMER_CNT,
     KVM_REG_ARM_PTIMER_CNT,
     KVM_REG_ARM_TIMER_CVAL,
@@ -150,7 +150,11 @@ pub(super) fn get_one_reg_bytes(
     }
 }
 
-fn set_one_reg_bytes(vcpu_fd: RawFd, id: u64, bytes: &[u8]) -> Result<(), PlatformError> {
+pub(super) fn set_one_reg_bytes(
+    vcpu_fd: RawFd,
+    id: u64,
+    bytes: &[u8],
+) -> Result<(), PlatformError> {
     if bytes.len() <= 256 {
         let mut buf = AlignedRegBuf([0u8; 256]);
         buf.0[..bytes.len()].copy_from_slice(bytes);
@@ -271,23 +275,23 @@ fn push_uapi_section<T: UapiPod>(out: &mut Vec<u8>, val: &T) -> Result<(), Platf
     push_section(out, uapi_as_bytes(val))
 }
 
-struct SavedReg {
-    id: u64,
-    value: Vec<u8>,
+pub(super) struct SavedReg {
+    pub(super) id: u64,
+    pub(super) value: Vec<u8>,
 }
 
-struct DecodedVcpuState {
-    mp_state: KvmMpState,
-    events: KvmVcpuEvents,
-    regs: Vec<SavedReg>,
+pub(super) struct DecodedVcpuState {
+    pub(super) mp_state: KvmMpState,
+    pub(super) events: KvmVcpuEvents,
+    pub(super) regs: Vec<SavedReg>,
 }
 
-struct DecodedState {
-    vcpus: Vec<DecodedVcpuState>,
-    gic_dist: GicDistState,
-    gic_redists: Vec<GicRedistState>,
-    gic_cpu_sysregs: Vec<GicCpuSysregsState>,
-    gic_line_levels: GicLineLevelsState,
+pub(super) struct DecodedState {
+    pub(super) vcpus: Vec<DecodedVcpuState>,
+    pub(super) gic_dist: GicDistState,
+    pub(super) gic_redists: Vec<GicRedistState>,
+    pub(super) gic_cpu_sysregs: Vec<GicCpuSysregsState>,
+    pub(super) gic_line_levels: GicLineLevelsState,
 }
 
 pub(super) fn save(m: &Machine<Arm64>, out: &mut Vec<u8>) -> Result<(), PlatformError> {
@@ -446,7 +450,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode_state(
+pub(super) fn decode_state(
     state: &[u8],
     expected_config: &(Arm64VmConfig, Vec<Arm64VcpuConfig>),
 ) -> Result<DecodedState, PlatformError> {
@@ -515,7 +519,7 @@ fn decode_state(
 
 /// Compare the saved vCPU register set against the destination's `KVM_GET_REG_LIST`
 /// independent of kernel iteration order, matching [`super::machine_view::compare`].
-fn reg_lists_match(saved: &[SavedReg], mut dest_ids: Vec<u64>) -> bool {
+pub(super) fn reg_lists_match(saved: &[SavedReg], mut dest_ids: Vec<u64>) -> bool {
     if saved.len() != dest_ids.len() {
         return false;
     }

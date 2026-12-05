@@ -4,7 +4,9 @@ pub mod cpu_profile;
 pub mod machine;
 mod machine_state;
 mod machine_view;
+mod rollback;
 mod uapi;
+mod vgic_rollback;
 mod vgic_state;
 
 pub use cpu_profile::{Arm64CpuTag, Arm64IdRegSnapshot, probe_supported_cpu_tags};

@@ -44,7 +44,7 @@ const CNTFRQ_EL0: u64 = arm64_sys_reg(3, 3, 14, 0, 0);
 const DCZID_EL0: u64 = arm64_sys_reg(3, 3, 0, 0, 7);
 const ICC_CTLR_FIXED_FIELDS: u64 = 0x000c_ff00;
 
-fn identification_reg(id: u64) -> bool {
+pub(super) fn identification_reg(id: u64) -> bool {
     let coproc = (id & KVM_REG_ARM_COPROC_MASK) >> KVM_REG_ARM_COPROC_SHIFT;
     matches!(
         coproc,

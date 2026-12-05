@@ -282,6 +282,39 @@ pub trait MachineArch {
 
     /// Restores the ISA state after [`Self::prepare_restore`] succeeds for the same blob.
     fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError>;
+
+    /// Validates a saved CPU model and ISA state blob for **in-place rollback**
+    /// onto a paused, settled machine whose vCPUs may already have executed guest
+    /// code. Unlike [`Self::prepare_restore`], this accepts machines with
+    /// `has_run() == true` provided every vCPU is parked and settled.
+    fn prepare_rollback(
+        m: &Machine<Self>,
+        view: &[u8],
+        _state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        if view != Self::machine_view(m) {
+            return Err(PlatformError::InvalidArgument.into());
+        }
+        Err(PlatformError::Unsupported.into())
+    }
+
+    /// Resets live vCPU, interrupt-controller, and timer state on a paused,
+    /// settled machine and restores `state` in place, after
+    /// [`Self::prepare_rollback`] succeeds for the same blob.
+    fn rollback_state(m: &Machine<Self>, _state: &[u8]) -> Result<(), PlatformError> {
+        let _ = m;
+        Err(PlatformError::Unsupported)
+    }
+
+    /// Convenience wrapper calling [`Self::prepare_rollback`] (against `m`'s own
+    /// [`Self::machine_view`]) followed by [`Self::rollback_state`].
+    fn rollback(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        Self::prepare_rollback(m, Self::machine_view(m), state).map_err(|err| match err {
+            MachineRestoreError::Platform(e) => e,
+            MachineRestoreError::Mismatch(_) => PlatformError::InvalidArgument,
+        })?;
+        Self::rollback_state(m, state)
+    }
 }
 
 /// Guest exit reason decoded from `struct kvm_run`.
