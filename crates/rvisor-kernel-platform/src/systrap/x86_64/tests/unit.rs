@@ -99,6 +99,10 @@ fn fp_taken_off_a_thread_is_stored_before_the_thread_is_released() {
             .expect("sync a");
         a_state.lock_inner().fp[XMM0].fill(STALE);
         lease
+            .thread
+            .fp_dirty_from_guest
+            .store(true, Ordering::Release);
+        lease
     };
 
     drop(put_a_on_a_thread(0xa1));

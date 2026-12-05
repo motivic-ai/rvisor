@@ -49,6 +49,13 @@ pub(super) struct StubThread {
     pub(super) busy: AtomicBool,
     pub(super) ready: AtomicBool,
     pub(super) fp_owner: AtomicU32,
+    /// True while this thread's hardware/signal-frame FP state is guaranteed to match
+    /// `default_fp_image()` (guest-visible components: `FCW=0x037f`, `MXCSR=0x1f80`,
+    /// all vector registers zeroed).
+    pub(super) fp_is_default: AtomicBool,
+    /// True if guest code has executed on this thread (or the stub was adopted via live
+    /// handover) since its FP state was last read or written by the warden.
+    pub(super) fp_dirty_from_guest: AtomicBool,
     pub(super) sigsys_exits: AtomicU64,
     pub(super) patched_exits: AtomicU64,
     pub(super) ud_exits: AtomicU64,
@@ -205,6 +212,10 @@ pub(super) struct StubProcess {
     pub(super) _reply_fd: OwnedFd,
     pub(super) _mm_req_fd: OwnedFd,
     pub(super) _rw_shm_fd: OwnedFd,
+    #[cfg(test)]
+    pub(super) fp_get_rpc_count: AtomicU64,
+    #[cfg(test)]
+    pub(super) fp_set_rpc_count: AtomicU64,
 }
 
 // SAFETY: The raw pointers stay mapped for the lifetime of `StubProcess` (owned
@@ -339,6 +350,10 @@ impl StubProcess {
             _reply_fd: reply_fd,
             _mm_req_fd: mm_req_fd,
             _rw_shm_fd: rw_shm_fd,
+            #[cfg(test)]
+            fp_get_rpc_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fp_set_rpc_count: AtomicU64::new(0),
         };
 
         // Thread 0 replies 0 on the reply memfd once its MM filter is installed and slot 0
@@ -400,6 +415,8 @@ impl StubProcess {
             busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             fp_owner: AtomicU32::new(0),
+            fp_is_default: AtomicBool::new(true),
+            fp_dirty_from_guest: AtomicBool::new(false),
             sigsys_exits: AtomicU64::new(0),
             patched_exits: AtomicU64::new(0),
             ud_exits: AtomicU64::new(0),
@@ -473,6 +490,8 @@ impl StubProcess {
             busy: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             fp_owner: AtomicU32::new(0),
+            fp_is_default: AtomicBool::new(true),
+            fp_dirty_from_guest: AtomicBool::new(false),
             sigsys_exits: AtomicU64::new(0),
             patched_exits: AtomicU64::new(0),
             ud_exits: AtomicU64::new(0),
@@ -632,7 +651,7 @@ impl StubProcess {
         })
     }
 
-    fn wake_waiters(&self) {
+    pub(super) fn wake_waiters(&self) {
         if self.waiters.load(Ordering::SeqCst) != 0 {
             let _pool = self.lock_pool();
             self.pool_cv.notify_all();

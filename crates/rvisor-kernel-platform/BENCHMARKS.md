@@ -4,6 +4,66 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## x86-64 `SeccompTrapPlatform::protect_batch` (`MM_CMD_MPROTECT_BATCH`, #1483)
+
+Compares looped per-range `Platform::protect` against batched `Platform::protect_batch` (`MM_CMD_MPROTECT_BATCH`, `MAX_MPROTECT_BATCH = 128`) on x86-64 `SeccompTrapPlatform` across 4–128 distinct 4 KiB pages alternating `Prot::READ` and `Prot::READ | Prot::WRITE`.
+
+### Environment
+
+- **Host hardware:** AMD Ryzen Zen 4 (x86-64, 32 vCPUs, 78 GiB RAM, 4 KiB host pages)
+- **OS:** WSL2 Linux x86-64
+- **Toolchain & build profile:** `rustc 1.100.0`, `bench` profile (`--release` optimised)
+- **Measured commit:** `247c943ad` (3 back-to-back invocations)
+
+Not measured here: bare-metal x86-64 Linux and end-to-end `fork()` wall time with `rvisor-kernel-mm` wired to `protect_batch`.
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench systrap_batch_protect
+```
+
+### Three-Run Summary (median of 3 back-to-back runs' p50 ns with min–max)
+
+| Batch Size | Looped `protect` p50 ns | `protect_batch` p50 ns | Speedup |
+|---:|---:|---:|---:|
+| 4 | 4,338 (4,248–4,368) | **2,725** (2,655–2,735) | **1.60×** (1.59–1.60×) |
+| 16 | 17,142 (17,142–17,403) | **9,167** (9,027–9,258) | **1.88×** (1.87–1.90×) |
+| 64 | 70,213 (69,722–71,304) | **35,257** (34,856–35,657) | **2.00×** (1.98–2.01×) |
+| 128 | 321,427 (316,342–323,872) | **101,152** (100,173–102,343) | **3.16×** (3.16–3.18×) |
+
+### Raw Output (3 Back-to-Back Runs)
+
+```text
+--- run 1 ---
+batch_size | seq_med_ns | batch_med_ns | speedup
+-----------+------------+--------------+--------
+         4 |       4368 |         2735 |   1.60x
+        16 |      17403 |         9258 |   1.88x
+        64 |      71304 |        35657 |   2.00x
+       128 |     323872 |       102343 |   3.16x
+--- run 2 ---
+batch_size | seq_med_ns | batch_med_ns | speedup
+-----------+------------+--------------+--------
+         4 |       4248 |         2655 |   1.60x
+        16 |      17142 |         9027 |   1.90x
+        64 |      70213 |        34856 |   2.01x
+       128 |     316342 |       100173 |   3.16x
+--- run 3 ---
+batch_size | seq_med_ns | batch_med_ns | speedup
+-----------+------------+--------------+--------
+         4 |       4338 |         2725 |   1.59x
+        16 |      17142 |         9167 |   1.87x
+        64 |      69722 |        35257 |   1.98x
+       128 |     321427 |       101152 |   3.18x
+```
+
+### Decision
+
+Keep `MM_CMD_MPROTECT_BATCH` with `MAX_MPROTECT_BATCH = 128` inline in `MmReqPage` (`128 * 24 = 3,072` B): spreads across all three runs are tight (<3%) and non-overlapping, delivering 1.60× at 4 ranges, 2.00× at 64 ranges, and 3.16× at 128 ranges.
+
+---
+
 ## Arm64 `SeccompTrapPlatform::protect_batch` (`CMD_MPROTECT_BATCH`, #1483)
 
 Compares looped per-range `Platform::protect` against batched `Platform::protect_batch` (`CMD_MPROTECT_BATCH`) on arm64 `SeccompTrapPlatform` (`spin_ns = 50_000`, `adaptive = true`, `stub_pool_size = 0`) across 1–256 distinct 4 KiB pages alternating `Prot::READ` and `Prot::READ | Prot::WRITE`.

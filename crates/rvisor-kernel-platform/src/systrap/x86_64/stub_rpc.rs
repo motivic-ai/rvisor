@@ -16,7 +16,7 @@ use super::super::common::{
 };
 use super::abi::{
     CMD_CLOSE, CMD_MMAP_FD, CMD_MMAP_INSTALL, FD_CACHE_BASE, FD_CACHE_SLOTS, FP_BUF_MAX,
-    host_xsave, mm_range_pieces, rdtsc,
+    MAX_MPROTECT_BATCH, MM_CMD_MPROTECT_BATCH, MprotectBatchOp, host_xsave, mm_range_pieces, rdtsc,
 };
 use super::stub::{CachedFd, MmInner, StubMmapArgs, StubProcess, StubThread};
 use crate::host::OwnedFd;
@@ -549,6 +549,35 @@ impl StubProcess {
         self.mm_range_rpc_locked(&mut mm, CMD_MPROTECT, addr, len, prot)
     }
 
+    /// Apply `ops` in chunks of up to [`MAX_MPROTECT_BATCH`] using one
+    /// [`MM_CMD_MPROTECT_BATCH`] RPC per chunk.
+    pub(super) fn rpc_mprotect_batch(&self, ops: &[MprotectBatchOp]) -> Result<(), PlatformError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut mm = self.lock_mm();
+        for chunk in ops.chunks(MAX_MPROTECT_BATCH) {
+            if mm.stub_gone {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            // SAFETY: Caller holds `mm_lock`, and Thread 0 replied to the previous request,
+            // so it is parked waiting on `mm_req.mm_seq` and not reading `mprotect_batch`.
+            unsafe {
+                let dst = &raw mut (*self.mm_req_ptr).mprotect_batch as *mut MprotectBatchOp;
+                for (i, &op) in chunk.iter().enumerate() {
+                    core::ptr::write_volatile(dst.add(i), op);
+                }
+            }
+            self.mm_rpc_locked(
+                &mut mm,
+                MM_CMD_MPROTECT_BATCH,
+                [chunk.len() as u64, 0, 0, 0, 0, 0],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn rpc_munmap(&self, addr: u64, len: u64) -> Result<(), PlatformError> {
         let mut mm = self.lock_mm();
         self.mm_range_rpc_locked(&mut mm, CMD_MUNMAP, addr, len, 0)?;
@@ -559,6 +588,8 @@ impl StubProcess {
     }
 
     pub(super) fn rpc_get_fp(&self, t: &StubThread) -> Result<Vec<u8>, PlatformError> {
+        #[cfg(test)]
+        self.fp_get_rpc_count.fetch_add(1, Ordering::Relaxed);
         // SAFETY: Caller holds the lease on `t`, which is parked in its command loop.
         unsafe {
             core::ptr::write_volatile(&raw mut (*t.shm).cmd, CMD_GET_FP);
@@ -581,6 +612,8 @@ impl StubProcess {
     }
 
     pub(super) fn rpc_set_fp(&self, t: &StubThread, image: &[u8]) -> Result<(), PlatformError> {
+        #[cfg(test)]
+        self.fp_set_rpc_count.fetch_add(1, Ordering::Relaxed);
         let xs = host_xsave();
         let mut buf = [0u8; FP_BUF_MAX];
         xs.filter(image, xs.guest_mask, &mut buf);

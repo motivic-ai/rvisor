@@ -18,7 +18,7 @@ use super::super::common::{
 };
 use super::stub_asm::{
     __rvisor_stub_code_end, __rvisor_stub_code_start, __rvisor_stub_entry, __rvisor_stub_mm_start,
-    __rvisor_stub_vcpu_start,
+    __rvisor_stub_vcpu_futex_ret, __rvisor_stub_vcpu_start,
 };
 use crate::host::OwnedFd;
 use crate::sys::{self, MAP_NORESERVE};
@@ -183,11 +183,16 @@ const _: () = {
 // x86-64-specific MM opcodes, exit kind, and Linux x86-64 ABI constants
 // ---------------------------------------------------------------------------
 
-// x86-64 MM-thread opcodes 8..=11 (shifted by +1 vs arm64 because `CMD_CLONE_VCPU` is 8).
+// x86-64 MM-thread opcodes 8..=12 (shifted by +1 vs arm64 because `CMD_CLONE_VCPU` is 8).
 pub(super) const CMD_CLONE_VCPU: u32 = 8;
 pub(super) const CMD_MMAP_INSTALL: u32 = 9;
 pub(super) const CMD_MMAP_FD: u32 = 10;
 pub(super) const CMD_CLOSE: u32 = 11;
+/// Batched `mprotect`: applies `mm_arg0` (`<= MAX_MPROTECT_BATCH`) entries from
+/// `MmReqPage::mprotect_batch` in one MM-thread RPC.
+pub(super) const MM_CMD_MPROTECT_BATCH: u32 = 12;
+/// Maximum `mprotect` entries carried in one [`MmReqPage`] batch RPC (`128 * 24 = 3072` bytes).
+pub(super) const MAX_MPROTECT_BATCH: usize = 128;
 
 /// A syscall that entered through a patched site (no `SIGSYS`).
 pub(super) const EXIT_SYSCALL_PATCHED: u32 = 5;
@@ -408,6 +413,18 @@ pub(super) struct MmReqPage {
     /// OS PID of the stub process, written by Blue before returning from `spawn()` and
     /// cross-checked by Green during `import_space_live`.
     pub(super) stub_pid: u32,
+    pub(super) _pad_batch: u32,
+    /// Inline batch buffer for [`MM_CMD_MPROTECT_BATCH`] (`mm_arg0` = entry count).
+    pub(super) mprotect_batch: [MprotectBatchOp; MAX_MPROTECT_BATCH],
+}
+
+/// One `(addr, len, prot)` entry in [`MmReqPage::mprotect_batch`].
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct MprotectBatchOp {
+    pub(super) addr: u64,
+    pub(super) len: u64,
+    pub(super) prot: u64,
 }
 
 /// Linux `stack_t`.
@@ -526,6 +543,15 @@ const _: () = {
     assert!(core::mem::size_of::<MsgHdr>() == 56);
     assert!(core::mem::size_of::<CmsgFdBuf>() == 24);
     assert!(core::mem::size_of::<MmReqPage>() == MM_REQ_SIZE);
+    assert!(core::mem::size_of::<MprotectBatchOp>() == 24);
+    assert!(offset_of!(MprotectBatchOp, addr) == 0);
+    assert!(offset_of!(MprotectBatchOp, len) == 8);
+    assert!(offset_of!(MprotectBatchOp, prot) == 16);
+    assert!(
+        offset_of!(MmReqPage, mprotect_batch)
+            + MAX_MPROTECT_BATCH * core::mem::size_of::<MprotectBatchOp>()
+            <= MM_REQ_SIZE
+    );
     assert!(offset_of!(MmReqPage, mm_seq) == 0x000);
     assert!(offset_of!(MmReqPage, mm_cmd) == 0x004);
     assert!(offset_of!(MmReqPage, has_fsgsbase) == 0x008);
@@ -685,6 +711,13 @@ pub(super) fn host_xsave() -> &'static HostXsave {
     XS.get_or_init(|| HostXsave::detect(FP_BUF_MAX))
 }
 
+/// Cached architectural initial FP image (`FCW = 0x037f`, `MXCSR = 0x1f80`, all vector
+/// registers zeroed) matching what `__rvisor_stub_entry` loads before cloning vCPU threads.
+pub(super) fn default_fp_image() -> &'static [u8] {
+    static IMG: OnceLock<Vec<u8>> = OnceLock::new();
+    IMG.get_or_init(|| host_xsave().init_image())
+}
+
 /// Detect host hardware `MXCSR_MASK` via `fxsave64` so `set_fp_state` can never `#GP`.
 pub(super) fn host_mxcsr_mask() -> u32 {
     static CACHED: OnceLock<u32> = OnceLock::new();
@@ -798,6 +831,18 @@ pub(super) fn stub_section_offsets() -> (u64, u64, u64, u64) {
         (vcpu_start - start) as u64,
         (end - start) as u64,
     )
+}
+
+/// Byte offset from `__rvisor_stub_code_start` to the instruction immediately
+/// following `syscall` in `.Lst_cmd_futex_loop`, matching `rip` reported by
+/// `/proc/<pid>/task/<tid>/syscall` while a vCPU thread is blocked in `FUTEX_WAIT`.
+pub(super) fn stub_vcpu_futex_ret_offset() -> u64 {
+    let start = (&raw const __rvisor_stub_code_start) as usize;
+    let vcpu_start = (&raw const __rvisor_stub_vcpu_start) as usize;
+    let ret = (&raw const __rvisor_stub_vcpu_futex_ret) as usize;
+    let end = (&raw const __rvisor_stub_code_end) as usize;
+    assert!(ret > vcpu_start && ret < end);
+    (ret - start) as u64
 }
 
 pub(super) fn random_probe_start_slot() -> u64 {
