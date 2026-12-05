@@ -1,6 +1,8 @@
-//! musl-static x86-64 guest for `gpu_chardev.rs`. `argv[1]`: `nvidia` reads the
-//! `NV_ESC_CARD_INFO` table in the driver's layout and opens the GPU nodes (`nvidia-hold`
-//! then sleeps 30 s), `dxg` queries the one visible `/dev/dxg` adapter, `none` lists
+//! musl-static x86-64 guest for `gpu_chardev.rs` and `gpu_snapshot.rs`. `argv[1]`:
+//! `nvidia` reads the `NV_ESC_CARD_INFO` table in the driver's layout and opens/closes
+//! the GPU nodes (`nvidia-hold` then sleeps 30 s with no open GPU FDs; `nvidia-hold-uvm`
+//! reopens `/dev/nvidia-uvm` and holds it open while sleeping 30 s to exercise active
+//! CUDA/UVM detection), `dxg` queries the one visible `/dev/dxg` adapter, `none` lists
 //! `/dev`. Prints `start`, then `key=value` lines; exit codes 10+ pinpoint a failing step.
 
 #![no_main]
@@ -147,7 +149,12 @@ fn none() -> Result<(), c_int> {
         .map_err(|_| 31)?;
     names.sort();
     println!("dev={}", names.join(","));
-    for path in ["/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm", "/dev/dxg"] {
+    for path in [
+        "/dev/nvidiactl",
+        "/dev/nvidia0",
+        "/dev/nvidia-uvm",
+        "/dev/dxg",
+    ] {
         match open(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             _ => return Err(32),
@@ -169,6 +176,13 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         b"nvidia-hold" => nvidia().map(|()| {
             println!("held");
             std::thread::sleep(std::time::Duration::from_secs(30));
+        }),
+        b"nvidia-hold-uvm" => nvidia().and_then(|()| {
+            let uvm = open("/dev/nvidia-uvm").map_err(|_| 15)?;
+            println!("held");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(uvm);
+            Ok(())
         }),
         b"dxg" => dxg(),
         b"none" => none(),
