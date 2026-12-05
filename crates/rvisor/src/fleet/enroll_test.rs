@@ -245,13 +245,22 @@ fn mint_enroll_and_trust_bundle_roundtrip_over_http1() {
     assert!(toml.contains("\"nvidia.com/gpu\" = \"h100\""));
     assert!(toml.contains("arch = \"x86_64\""));
     assert!(!toml.contains("BEGIN PRIVATE KEY"));
+
+    // Verify canonical worker.toml parses cleanly via rvisor-worker's #3100 loader.
+    let loaded = rvisor_worker::load_worker_toml(&written.config_path).unwrap();
+    assert_eq!(loaded.region.as_deref(), Some("us-east-1"));
+    assert_eq!(loaded.worker.identity.as_deref(), Some("worker-0001"));
+    assert_eq!(loaded.svid.trust_domain.as_deref(), Some("rvisor.test"));
 }
 
 #[test]
 fn enrollment_url_and_token_validation_rejects_malformed_inputs() {
+    let ok_https = ParsedHttpUrl::parse("https://enroll.local:8443").unwrap();
+    assert_eq!(ok_https.connect_addr, "enroll.local:8443");
+
     for bad_url in [
         "",
-        "https://enroll.local:8443",
+        "ftp://enroll.local:8443",
         "http://127.0.0.1:8080/a b",
         "http://127.0.0.1:8080\r\nX-Inject: 1",
         "http://127.0.0.1:8080?foo=bar",
@@ -264,12 +273,12 @@ fn enrollment_url_and_token_validation_rejects_malformed_inputs() {
         "http://:8080",
     ] {
         assert!(
-            parse_http_base_url(bad_url).is_err(),
+            ParsedHttpUrl::parse(bad_url).is_err(),
             "expected `{bad_url}` to be rejected"
         );
     }
 
-    let ok_v6 = parse_http_base_url("http://[::1]:9090/enroll/").unwrap();
+    let ok_v6 = ParsedHttpUrl::parse("http://[::1]:9090/enroll/").unwrap();
     assert_eq!(ok_v6.connect_addr, "[::1]:9090");
     assert_eq!(ok_v6.base_path, "/enroll");
 
@@ -283,7 +292,7 @@ fn enrollment_url_and_token_validation_rejects_malformed_inputs() {
 }
 
 #[test]
-fn render_enrolled_worker_toml_strips_control_chars_from_spiffe_uri_comment() {
+fn build_enrolled_worker_config_strips_control_chars_from_spiffe_uri_comment() {
     let bundle = EnrolledWorkerBundle {
         version: "1".to_owned(),
         worker_id: "worker-0002".to_owned(),
@@ -307,7 +316,7 @@ fn render_enrolled_worker_toml_strips_control_chars_from_spiffe_uri_comment() {
         trust_bundle_path: PathBuf::from("/etc/rvisor/svid/trust-bundle.pem"),
         config_path: PathBuf::from("/etc/rvisor/worker.toml"),
     };
-    let toml = render_enrolled_worker_toml(
+    let cfg = build_enrolled_worker_config(
         &bundle,
         &paths,
         &WorkerArtifactWriteOptions {
@@ -324,6 +333,7 @@ fn render_enrolled_worker_toml_strips_control_chars_from_spiffe_uri_comment() {
             hardware_labels: BTreeMap::new(),
         },
     );
+    let toml = cfg.render_toml();
     assert!(!toml.contains("\nspot = true\r"));
     assert!(toml.contains("\nspot = false\n"));
 }

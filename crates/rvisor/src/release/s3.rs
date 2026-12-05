@@ -1,13 +1,11 @@
-//! Pure-Rust AWS Signature Version 4 (HMAC-SHA256) presigning and HTTP/1.1 S3 PUT uploader.
-
-use std::io::BufReader;
-use std::net::TcpStream;
-use std::time::Duration;
+//! Pure-Rust AWS Signature Version 4 (HMAC-SHA256) presigning and HTTP/1.1 + HTTPS S3 PUT uploader.
 
 use ring::hmac;
 use rvisor_common::clock::{Clock, SystemClock};
 use rvisor_common::hex;
-use rvisor_common::http1::{HttpLimits, HttpRequest, percent_encode, read_response, write_request};
+use rvisor_common::http1::{HttpRequest, percent_encode};
+
+use crate::fleet::https::{HttpClientOptions, ParsedHttpUrl, send_http_request};
 
 use super::manifest::sha256_bytes;
 
@@ -272,33 +270,25 @@ pub fn sign_put_headers(
     })
 }
 
-/// Upload a release bundle over plain HTTP/1.1 (`http://` endpoint, e.g. local MinIO or mock S3).
+/// Transport options for [`upload_signed_put`].
+#[derive(Clone, Debug, Default)]
+pub struct S3UploadOptions<'a> {
+    /// Optional custom trust-anchor CA PEM bytes for private/self-signed HTTPS S3 endpoints.
+    pub ca_cert_pem: Option<&'a [u8]>,
+}
+
+/// Upload a release bundle over HTTP/1.1 or HTTPS (`rustls`) using SigV4-signed `PUT` requests.
 ///
 /// Uploads binary/tarball artifacts first, then `SHA256SUMS`, then `manifest.json` last so
 /// concurrent readers only observe a complete release once `manifest.json` lands.
-pub fn upload_release_http(
+pub fn upload_signed_put(
     loc: &S3Location,
     key_prefix: &str,
     files: &[(String, Vec<u8>, &'static str)],
     creds: &S3Credentials,
     ts: &SigV4Timestamp,
+    opts: &S3UploadOptions<'_>,
 ) -> Result<Vec<String>, String> {
-    let endpoint = loc
-        .endpoint
-        .as_deref()
-        .ok_or_else(|| "upload_release_http requires an explicit `http://` endpoint".to_owned())?;
-    let (scheme, host_port) = parse_endpoint_scheme_host(endpoint)?;
-    if scheme != "http" {
-        return Err(format!(
-            "upload_release_http only supports plain `http://` endpoints (got `{scheme}://`)"
-        ));
-    }
-    let connect_addr = if host_port.contains(':') {
-        host_port
-    } else {
-        format!("{host_port}:80")
-    };
-
     // Enforce atomic commit order: regular artifacts -> SHA256SUMS -> manifest.json last.
     let mut ordered: Vec<&(String, Vec<u8>, &'static str)> = files.iter().collect();
     ordered.sort_by_key(|(name, _, _)| match name.as_str() {
@@ -306,6 +296,11 @@ pub fn upload_release_http(
         "SHA256SUMS" => (1u8, name.as_str()),
         _ => (0u8, name.as_str()),
     });
+
+    let http_opts = HttpClientOptions {
+        ca_cert_pem: opts.ca_cert_pem,
+        ..HttpClientOptions::default()
+    };
 
     let clean_prefix = key_prefix.trim_matches('/');
     let mut uploaded = Vec::with_capacity(ordered.len());
@@ -318,23 +313,16 @@ pub fn upload_release_http(
         };
         let digest = sha256_bytes(bytes);
         let signed = sign_put_headers(loc, &key, &digest, content_type, creds, ts)?;
-
-        let mut stream = TcpStream::connect(&connect_addr)
-            .map_err(|e| format!("failed to connect to S3 endpoint `{connect_addr}`: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let target_url = ParsedHttpUrl::parse(&format!("{}://{}", signed.scheme, signed.host))?;
 
         let mut req = HttpRequest::new("PUT", &signed.target_path);
         req.headers = signed.headers;
         req.headers
             .push(("Content-Length".to_owned(), bytes.len().to_string()));
         req.body = bytes.clone();
-        write_request(&mut stream, &req)
-            .map_err(|e| format!("failed to send S3 PUT for `{key}`: {e}"))?;
 
-        let mut reader = BufReader::new(stream);
-        let resp = read_response(&mut reader, &HttpLimits::default())
-            .map_err(|e| format!("failed to read S3 PUT response for `{key}`: {e}"))?;
+        let resp = send_http_request(&target_url, &req, &http_opts)
+            .map_err(|e| format!("S3 PUT `{key}` transport failed: {e}"))?;
         if !(200..300).contains(&resp.status) {
             let body = String::from_utf8_lossy(&resp.body);
             return Err(format!(
@@ -348,6 +336,26 @@ pub fn upload_release_http(
     }
 
     Ok(uploaded)
+}
+
+/// Upload a release bundle over HTTP/1.1 or HTTPS using default WebPKI roots.
+///
+/// Convenience wrapper around [`upload_signed_put`] with [`S3UploadOptions::default`].
+pub fn upload_release_http(
+    loc: &S3Location,
+    key_prefix: &str,
+    files: &[(String, Vec<u8>, &'static str)],
+    creds: &S3Credentials,
+    ts: &SigV4Timestamp,
+) -> Result<Vec<String>, String> {
+    upload_signed_put(
+        loc,
+        key_prefix,
+        files,
+        creds,
+        ts,
+        &S3UploadOptions::default(),
+    )
 }
 
 fn credential_scope(date_stamp: &str, region: &str) -> String {

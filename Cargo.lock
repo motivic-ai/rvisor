@@ -1038,6 +1038,8 @@ version = "0.1.0"
 dependencies = [
  "ring",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-common",
  "rvisor-image",
@@ -1048,6 +1050,7 @@ dependencies = [
  "rvisor-worker",
  "signal-hook",
  "tempfile",
+ "webpki-roots",
 ]
 
 [[package]]
