@@ -18,8 +18,8 @@ IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 JobTier = Literal["on-demand", "spot", "batch"]
 JOB_TIER_VALUES: Tuple[str, ...] = ("on-demand", "spot", "batch",)
 
-JobRuntime = Literal["rvisor", "vivid", "bare"]
-JOB_RUNTIME_VALUES: Tuple[str, ...] = ("rvisor", "vivid", "bare",)
+JobRuntime = Literal["warden", "vivid", "bare"]
+JOB_RUNTIME_VALUES: Tuple[str, ...] = ("warden", "vivid", "bare",)
 
 PreemptionOutcome = Literal["move", "stop", "terminate"]
 PREEMPTION_OUTCOME_VALUES: Tuple[str, ...] = ("move", "stop", "terminate",)
@@ -99,8 +99,11 @@ DATA_CONSISTENCY_VALUES: Tuple[str, ...] = ("regional", "global",)
 QueuePeekMessageState = Literal["waiting", "in_flight"]
 QUEUE_PEEK_MESSAGE_STATE_VALUES: Tuple[str, ...] = ("waiting", "in_flight",)
 
-SandboxMetricsStatus = Literal["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
-SANDBOX_METRICS_STATUS_VALUES: Tuple[str, ...] = ("points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed",)
+JobMetricsStatus = Literal["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+JOB_METRICS_STATUS_VALUES: Tuple[str, ...] = ("points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed",)
+
+FsDiffFileKind = Literal["regular", "directory", "symlink", "fifo", "socket", "char_dev", "block_dev", "other"]
+FS_DIFF_FILE_KIND_VALUES: Tuple[str, ...] = ("regular", "directory", "symlink", "fifo", "socket", "char_dev", "block_dev", "other",)
 
 @dataclass
 class ApiErrorEnvelope:
@@ -184,8 +187,32 @@ class TierQuota:
         )
 
 @dataclass
-class QuotasResponse:
-    tenant_id: str
+class ProjectRecord:
+    id: str
+    name: str
+    created_unix_ms: int
+    updated_unix_ms: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["id"] = self.id
+        out["name"] = self.name
+        out["created_unix_ms"] = self.created_unix_ms
+        out["updated_unix_ms"] = self.updated_unix_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProjectRecord:
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            created_unix_ms=int(data["created_unix_ms"]),
+            updated_unix_ms=int(data["updated_unix_ms"]),
+        )
+
+@dataclass
+class ProjectQuotaSnapshot:
+    project_id: str
     max_vcpus: float
     used_vcpus: float
     max_ram_mib: int
@@ -198,7 +225,7 @@ class QuotasResponse:
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
-        out["tenant_id"] = self.tenant_id
+        out["project_id"] = self.project_id
         out["max_vcpus"] = self.max_vcpus
         out["used_vcpus"] = self.used_vcpus
         out["max_ram_mib"] = self.max_ram_mib
@@ -214,9 +241,9 @@ class QuotasResponse:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> QuotasResponse:
+    def from_dict(cls, data: Mapping[str, Any]) -> ProjectQuotaSnapshot:
         return cls(
-            tenant_id=data["tenant_id"],
+            project_id=data["project_id"],
             max_vcpus=float(data["max_vcpus"]),
             used_vcpus=float(data["used_vcpus"]),
             max_ram_mib=int(data["max_ram_mib"]),
@@ -597,38 +624,74 @@ class ForkSandboxRequest:
         )
 
 @dataclass
-class SnapshotSandboxRequest:
+class SnapshotJobRequest:
     mode: SnapshotMode
+    gpu: Optional[bool] = None
     name: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         out["mode"] = self.mode
+        if self.gpu is not None:
+            out["gpu"] = self.gpu
         if self.name is not None:
             out["name"] = self.name
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SnapshotSandboxRequest:
+    def from_dict(cls, data: Mapping[str, Any]) -> SnapshotJobRequest:
         return cls(
             mode=data["mode"],
+            gpu=bool(data["gpu"]) if data.get("gpu") is not None else None,
             name=data["name"] if data.get("name") is not None else None,
+        )
+
+@dataclass
+class SnapshotGpuMeta:
+    vendor: str
+    gpu_class: str
+    driver_version: str
+    compute_capability: str
+    runtime_version: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["vendor"] = self.vendor
+        out["gpu_class"] = self.gpu_class
+        out["driver_version"] = self.driver_version
+        out["compute_capability"] = self.compute_capability
+        out["runtime_version"] = self.runtime_version
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SnapshotGpuMeta:
+        return cls(
+            vendor=data["vendor"],
+            gpu_class=data["gpu_class"],
+            driver_version=data["driver_version"],
+            compute_capability=data["compute_capability"],
+            runtime_version=data["runtime_version"],
         )
 
 @dataclass
 class Snapshot:
     id: str
-    sandbox_id: str
+    job_id: str
     mode: SnapshotMode
+    gpu: bool
     size_bytes: int
     created_unix_ms: int
+    gpu_meta: Optional[SnapshotGpuMeta] = None
     name: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         out["id"] = self.id
-        out["sandbox_id"] = self.sandbox_id
+        out["job_id"] = self.job_id
         out["mode"] = self.mode
+        out["gpu"] = self.gpu
+        if self.gpu_meta is not None:
+            out["gpu_meta"] = self.gpu_meta.to_dict()
         out["size_bytes"] = self.size_bytes
         out["created_unix_ms"] = self.created_unix_ms
         if self.name is not None:
@@ -639,10 +702,12 @@ class Snapshot:
     def from_dict(cls, data: Mapping[str, Any]) -> Snapshot:
         return cls(
             id=data["id"],
-            sandbox_id=data["sandbox_id"],
+            job_id=data["job_id"],
             mode=data["mode"],
+            gpu=bool(data["gpu"]),
             size_bytes=int(data["size_bytes"]),
             created_unix_ms=int(data["created_unix_ms"]),
+            gpu_meta=SnapshotGpuMeta.from_dict(data["gpu_meta"]) if data.get("gpu_meta") is not None else None,
             name=data["name"] if data.get("name") is not None else None,
         )
 
@@ -652,6 +717,7 @@ class CloneSnapshotRequest:
     vcpus: Optional[float] = None
     ram_mib: Optional[int] = None
     tier: Optional[JobTier] = None
+    count: Optional[int] = None
     wait: Optional[bool] = None
     wait_timeout_ms: Optional[int] = None
 
@@ -665,6 +731,8 @@ class CloneSnapshotRequest:
             out["ram_mib"] = self.ram_mib
         if self.tier is not None:
             out["tier"] = self.tier
+        if self.count is not None:
+            out["count"] = self.count
         if self.wait is not None:
             out["wait"] = self.wait
         if self.wait_timeout_ms is not None:
@@ -678,8 +746,132 @@ class CloneSnapshotRequest:
             vcpus=float(data["vcpus"]) if data.get("vcpus") is not None else None,
             ram_mib=int(data["ram_mib"]) if data.get("ram_mib") is not None else None,
             tier=data["tier"] if data.get("tier") is not None else None,
+            count=int(data["count"]) if data.get("count") is not None else None,
             wait=bool(data["wait"]) if data.get("wait") is not None else None,
             wait_timeout_ms=int(data["wait_timeout_ms"]) if data.get("wait_timeout_ms") is not None else None,
+        )
+
+@dataclass
+class RollbackJobRequest:
+    snapshot_id: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["snapshot_id"] = self.snapshot_id
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RollbackJobRequest:
+        return cls(
+            snapshot_id=data["snapshot_id"],
+        )
+
+@dataclass
+class RollbackJobResponse:
+    job_id: str
+    snapshot_id: str
+    sandbox_epoch: int
+    restored_gpu: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["job_id"] = self.job_id
+        out["snapshot_id"] = self.snapshot_id
+        out["sandbox_epoch"] = self.sandbox_epoch
+        out["restored_gpu"] = self.restored_gpu
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RollbackJobResponse:
+        return cls(
+            job_id=data["job_id"],
+            snapshot_id=data["snapshot_id"],
+            sandbox_epoch=int(data["sandbox_epoch"]),
+            restored_gpu=bool(data["restored_gpu"]),
+        )
+
+@dataclass
+class ExportJobImageRequest:
+    name: str
+    tag: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        if self.tag is not None:
+            out["tag"] = self.tag
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExportJobImageRequest:
+        return cls(
+            name=data["name"],
+            tag=data["tag"] if data.get("tag") is not None else None,
+        )
+
+@dataclass
+class FsDiffEntry:
+    path: str
+    kind: FsDiffFileKind
+    size: int
+    mode: int
+    delta_bytes: int
+    old_size: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["path"] = self.path
+        out["kind"] = self.kind
+        out["size"] = self.size
+        if self.old_size is not None:
+            out["old_size"] = self.old_size
+        out["mode"] = self.mode
+        out["delta_bytes"] = self.delta_bytes
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsDiffEntry:
+        return cls(
+            path=data["path"],
+            kind=data["kind"],
+            size=int(data["size"]),
+            mode=int(data["mode"]),
+            delta_bytes=int(data["delta_bytes"]),
+            old_size=int(data["old_size"]) if data.get("old_size") is not None else None,
+        )
+
+@dataclass
+class JobDiffResponse:
+    job_id: str
+    added: List[FsDiffEntry]
+    modified: List[FsDiffEntry]
+    deleted: List[FsDiffEntry]
+    total_delta_bytes: int
+    patch_truncated: bool
+    patch: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["job_id"] = self.job_id
+        out["added"] = [_item.to_dict() for _item in self.added]
+        out["modified"] = [_item.to_dict() for _item in self.modified]
+        out["deleted"] = [_item.to_dict() for _item in self.deleted]
+        out["total_delta_bytes"] = self.total_delta_bytes
+        if self.patch is not None:
+            out["patch"] = self.patch
+        out["patch_truncated"] = self.patch_truncated
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> JobDiffResponse:
+        return cls(
+            job_id=data["job_id"],
+            added=[FsDiffEntry.from_dict(_item) for _item in data["added"]],
+            modified=[FsDiffEntry.from_dict(_item) for _item in data["modified"]],
+            deleted=[FsDiffEntry.from_dict(_item) for _item in data["deleted"]],
+            total_delta_bytes=int(data["total_delta_bytes"]),
+            patch_truncated=bool(data["patch_truncated"]),
+            patch=data["patch"] if data.get("patch") is not None else None,
         )
 
 @dataclass
@@ -704,23 +896,23 @@ class SandboxLogEntry:
         )
 
 @dataclass
-class SandboxLogsResponse:
-    sandbox_id: str
+class LogsResponse:
+    job_id: str
     entries: List[SandboxLogEntry]
     truncated: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
-        out["sandbox_id"] = self.sandbox_id
+        out["job_id"] = self.job_id
         out["entries"] = [_item.to_dict() for _item in self.entries]
         if self.truncated is not None:
             out["truncated"] = self.truncated
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SandboxLogsResponse:
+    def from_dict(cls, data: Mapping[str, Any]) -> LogsResponse:
         return cls(
-            sandbox_id=data["sandbox_id"],
+            job_id=data["job_id"],
             entries=[SandboxLogEntry.from_dict(_item) for _item in data["entries"]],
             truncated=bool(data["truncated"]) if data.get("truncated") is not None else None,
         )
@@ -805,7 +997,7 @@ class PutTunnelRequest:
 @dataclass
 class Tunnel:
     id: str
-    sandbox_id: str
+    job_id: str
     port: int
     auth: TunnelAuth
     url: str
@@ -816,7 +1008,7 @@ class Tunnel:
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         out["id"] = self.id
-        out["sandbox_id"] = self.sandbox_id
+        out["job_id"] = self.job_id
         out["port"] = self.port
         out["auth"] = self.auth
         out["url"] = self.url
@@ -830,7 +1022,7 @@ class Tunnel:
     def from_dict(cls, data: Mapping[str, Any]) -> Tunnel:
         return cls(
             id=data["id"],
-            sandbox_id=data["sandbox_id"],
+            job_id=data["job_id"],
             port=int(data["port"]),
             auth=data["auth"],
             url=data["url"],
@@ -869,6 +1061,8 @@ class CreateFunctionRequest:
     init_snapshot: Optional[bool] = None
     init_snapshot_id: Optional[str] = None
     base_snapshot_id: Optional[str] = None
+    default_variant: Optional[str] = None
+    variant_rules: Optional[List[VariantRule]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -896,6 +1090,10 @@ class CreateFunctionRequest:
             out["init_snapshot_id"] = self.init_snapshot_id
         if self.base_snapshot_id is not None:
             out["base_snapshot_id"] = self.base_snapshot_id
+        if self.default_variant is not None:
+            out["default_variant"] = self.default_variant
+        if self.variant_rules is not None:
+            out["variant_rules"] = [_item.to_dict() for _item in self.variant_rules]
         return out
 
     @classmethod
@@ -914,6 +1112,8 @@ class CreateFunctionRequest:
             init_snapshot=bool(data["init_snapshot"]) if data.get("init_snapshot") is not None else None,
             init_snapshot_id=data["init_snapshot_id"] if data.get("init_snapshot_id") is not None else None,
             base_snapshot_id=data["base_snapshot_id"] if data.get("base_snapshot_id") is not None else None,
+            default_variant=data["default_variant"] if data.get("default_variant") is not None else None,
+            variant_rules=[VariantRule.from_dict(_item) for _item in data["variant_rules"]] if data.get("variant_rules") is not None else None,
         )
 
 @dataclass
@@ -930,6 +1130,8 @@ class UpdateFunctionRequest:
     init_snapshot: Optional[bool] = None
     init_snapshot_id: Optional[str] = None
     base_snapshot_id: Optional[str] = None
+    default_variant: Optional[str] = None
+    variant_rules: Optional[List[VariantRule]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -957,6 +1159,10 @@ class UpdateFunctionRequest:
             out["init_snapshot_id"] = self.init_snapshot_id
         if self.base_snapshot_id is not None:
             out["base_snapshot_id"] = self.base_snapshot_id
+        if self.default_variant is not None:
+            out["default_variant"] = self.default_variant
+        if self.variant_rules is not None:
+            out["variant_rules"] = [_item.to_dict() for _item in self.variant_rules]
         return out
 
     @classmethod
@@ -974,6 +1180,8 @@ class UpdateFunctionRequest:
             init_snapshot=bool(data["init_snapshot"]) if data.get("init_snapshot") is not None else None,
             init_snapshot_id=data["init_snapshot_id"] if data.get("init_snapshot_id") is not None else None,
             base_snapshot_id=data["base_snapshot_id"] if data.get("base_snapshot_id") is not None else None,
+            default_variant=data["default_variant"] if data.get("default_variant") is not None else None,
+            variant_rules=[VariantRule.from_dict(_item) for _item in data["variant_rules"]] if data.get("variant_rules") is not None else None,
         )
 
 @dataclass
@@ -1037,6 +1245,9 @@ class FunctionPool:
     init_snapshot: Optional[bool] = None
     init_snapshot_id: Optional[str] = None
     base_snapshot_id: Optional[str] = None
+    default_variant: Optional[str] = None
+    variant_rules: Optional[List[VariantRule]] = None
+    variants: Optional[List[VariantPool]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -1059,6 +1270,12 @@ class FunctionPool:
             out["init_snapshot_id"] = self.init_snapshot_id
         if self.base_snapshot_id is not None:
             out["base_snapshot_id"] = self.base_snapshot_id
+        if self.default_variant is not None:
+            out["default_variant"] = self.default_variant
+        if self.variant_rules is not None:
+            out["variant_rules"] = [_item.to_dict() for _item in self.variant_rules]
+        if self.variants is not None:
+            out["variants"] = [_item.to_dict() for _item in self.variants]
         out["created_unix_ms"] = self.created_unix_ms
         out["updated_unix_ms"] = self.updated_unix_ms
         return out
@@ -1082,6 +1299,9 @@ class FunctionPool:
             init_snapshot=bool(data["init_snapshot"]) if data.get("init_snapshot") is not None else None,
             init_snapshot_id=data["init_snapshot_id"] if data.get("init_snapshot_id") is not None else None,
             base_snapshot_id=data["base_snapshot_id"] if data.get("base_snapshot_id") is not None else None,
+            default_variant=data["default_variant"] if data.get("default_variant") is not None else None,
+            variant_rules=[VariantRule.from_dict(_item) for _item in data["variant_rules"]] if data.get("variant_rules") is not None else None,
+            variants=[VariantPool.from_dict(_item) for _item in data["variants"]] if data.get("variants") is not None else None,
         )
 
 @dataclass
@@ -2641,7 +2861,7 @@ class CloudBucketMount:
 
 @dataclass
 class BillingUsageSummary:
-    tenant_id: str
+    project_id: str
     period_start_unix_ms: int
     period_end_unix_ms: int
     cpu_ms: int
@@ -2654,7 +2874,7 @@ class BillingUsageSummary:
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
-        out["tenant_id"] = self.tenant_id
+        out["project_id"] = self.project_id
         out["period_start_unix_ms"] = self.period_start_unix_ms
         out["period_end_unix_ms"] = self.period_end_unix_ms
         out["cpu_ms"] = self.cpu_ms
@@ -2670,7 +2890,7 @@ class BillingUsageSummary:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> BillingUsageSummary:
         return cls(
-            tenant_id=data["tenant_id"],
+            project_id=data["project_id"],
             period_start_unix_ms=int(data["period_start_unix_ms"]),
             period_end_unix_ms=int(data["period_end_unix_ms"]),
             cpu_ms=int(data["cpu_ms"]),
@@ -2949,7 +3169,7 @@ class VariantRule:
 @dataclass
 class VariantPool:
     variant: str
-    template_name: str
+    function_name: str
     service_id: str
     init_snapshot: bool
     env: Dict[str, str]
@@ -2962,7 +3182,7 @@ class VariantPool:
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         out["variant"] = self.variant
-        out["template_name"] = self.template_name
+        out["function_name"] = self.function_name
         out["service_id"] = self.service_id
         out["init_snapshot"] = self.init_snapshot
         if self.init_snapshot_id is not None:
@@ -2979,7 +3199,7 @@ class VariantPool:
     def from_dict(cls, data: Mapping[str, Any]) -> VariantPool:
         return cls(
             variant=data["variant"],
-            template_name=data["template_name"],
+            function_name=data["function_name"],
             service_id=data["service_id"],
             init_snapshot=bool(data["init_snapshot"]),
             env=dict(data["env"]),
@@ -3032,124 +3252,20 @@ class UpsertVariantPoolRequest:
 
 @dataclass
 class VariantPoolListResponse:
-    template_name: str
+    function_name: str
     items: List[VariantPool]
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
-        out["template_name"] = self.template_name
+        out["function_name"] = self.function_name
         out["items"] = [_item.to_dict() for _item in self.items]
         return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> VariantPoolListResponse:
         return cls(
-            template_name=data["template_name"],
+            function_name=data["function_name"],
             items=[VariantPool.from_dict(_item) for _item in data["items"]],
-        )
-
-@dataclass
-class ServerTemplate:
-    name: str
-    service_id: str
-    init_snapshot: bool
-    variant_rules: List[VariantRule]
-    pools: List[VariantPool]
-    created_unix_ms: int
-    updated_unix_ms: int
-    base_image: Optional[str] = None
-    base_snapshot_id: Optional[str] = None
-    default_variant: Optional[str] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        out["name"] = self.name
-        out["service_id"] = self.service_id
-        if self.base_image is not None:
-            out["base_image"] = self.base_image
-        if self.base_snapshot_id is not None:
-            out["base_snapshot_id"] = self.base_snapshot_id
-        out["init_snapshot"] = self.init_snapshot
-        if self.default_variant is not None:
-            out["default_variant"] = self.default_variant
-        out["variant_rules"] = [_item.to_dict() for _item in self.variant_rules]
-        out["pools"] = [_item.to_dict() for _item in self.pools]
-        out["created_unix_ms"] = self.created_unix_ms
-        out["updated_unix_ms"] = self.updated_unix_ms
-        return out
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ServerTemplate:
-        return cls(
-            name=data["name"],
-            service_id=data["service_id"],
-            init_snapshot=bool(data["init_snapshot"]),
-            variant_rules=[VariantRule.from_dict(_item) for _item in data["variant_rules"]],
-            pools=[VariantPool.from_dict(_item) for _item in data["pools"]],
-            created_unix_ms=int(data["created_unix_ms"]),
-            updated_unix_ms=int(data["updated_unix_ms"]),
-            base_image=data["base_image"] if data.get("base_image") is not None else None,
-            base_snapshot_id=data["base_snapshot_id"] if data.get("base_snapshot_id") is not None else None,
-            default_variant=data["default_variant"] if data.get("default_variant") is not None else None,
-        )
-
-@dataclass
-class UpsertServerTemplateRequest:
-    name: Optional[str] = None
-    service_id: Optional[str] = None
-    base_image: Optional[str] = None
-    base_snapshot_id: Optional[str] = None
-    init_snapshot: Optional[bool] = None
-    default_variant: Optional[str] = None
-    variant_rules: Optional[List[VariantRule]] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        if self.name is not None:
-            out["name"] = self.name
-        if self.service_id is not None:
-            out["service_id"] = self.service_id
-        if self.base_image is not None:
-            out["base_image"] = self.base_image
-        if self.base_snapshot_id is not None:
-            out["base_snapshot_id"] = self.base_snapshot_id
-        if self.init_snapshot is not None:
-            out["init_snapshot"] = self.init_snapshot
-        if self.default_variant is not None:
-            out["default_variant"] = self.default_variant
-        if self.variant_rules is not None:
-            out["variant_rules"] = [_item.to_dict() for _item in self.variant_rules]
-        return out
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> UpsertServerTemplateRequest:
-        return cls(
-            name=data["name"] if data.get("name") is not None else None,
-            service_id=data["service_id"] if data.get("service_id") is not None else None,
-            base_image=data["base_image"] if data.get("base_image") is not None else None,
-            base_snapshot_id=data["base_snapshot_id"] if data.get("base_snapshot_id") is not None else None,
-            init_snapshot=bool(data["init_snapshot"]) if data.get("init_snapshot") is not None else None,
-            default_variant=data["default_variant"] if data.get("default_variant") is not None else None,
-            variant_rules=[VariantRule.from_dict(_item) for _item in data["variant_rules"]] if data.get("variant_rules") is not None else None,
-        )
-
-@dataclass
-class ServerTemplateListResponse:
-    items: List[ServerTemplate]
-    next_cursor: Optional[str] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        out["items"] = [_item.to_dict() for _item in self.items]
-        if self.next_cursor is not None:
-            out["next_cursor"] = self.next_cursor
-        return out
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ServerTemplateListResponse:
-        return cls(
-            items=[ServerTemplate.from_dict(_item) for _item in data["items"]],
-            next_cursor=data["next_cursor"] if data.get("next_cursor") is not None else None,
         )
 
 @dataclass
@@ -3315,14 +3431,14 @@ class CreateMeshRequest:
 @dataclass
 class Mesh:
     mesh_id: int
-    tenant_id: int
+    project_id: int
     name: str
     created_unix_ms: int
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         out["mesh_id"] = self.mesh_id
-        out["tenant_id"] = self.tenant_id
+        out["project_id"] = self.project_id
         out["name"] = self.name
         out["created_unix_ms"] = self.created_unix_ms
         return out
@@ -3331,7 +3447,7 @@ class Mesh:
     def from_dict(cls, data: Mapping[str, Any]) -> Mesh:
         return cls(
             mesh_id=int(data["mesh_id"]),
-            tenant_id=int(data["tenant_id"]),
+            project_id=int(data["project_id"]),
             name=data["name"],
             created_unix_ms=int(data["created_unix_ms"]),
         )
@@ -3717,7 +3833,7 @@ class DataQueuePeekResponse:
         )
 
 @dataclass
-class SandboxMetricsPoint:
+class JobMetricsPoint:
     t_unix_ms: int
     cpu_usec_total: int
     memory_bytes: int
@@ -3732,7 +3848,7 @@ class SandboxMetricsPoint:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SandboxMetricsPoint:
+    def from_dict(cls, data: Mapping[str, Any]) -> JobMetricsPoint:
         return cls(
             t_unix_ms=int(data["t_unix_ms"]),
             cpu_usec_total=int(data["cpu_usec_total"]),
@@ -3741,15 +3857,15 @@ class SandboxMetricsPoint:
         )
 
 @dataclass
-class SandboxMetricsResponse:
+class JobMetricsResponse:
     job_id: str
     attempt: int
-    status: SandboxMetricsStatus
+    status: JobMetricsStatus
     interval_ms: int
     peaks_sampled: bool
     allocated_cpu_millis: int
     allocated_memory_mib: int
-    points: List[SandboxMetricsPoint]
+    points: List[JobMetricsPoint]
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -3764,7 +3880,7 @@ class SandboxMetricsResponse:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SandboxMetricsResponse:
+    def from_dict(cls, data: Mapping[str, Any]) -> JobMetricsResponse:
         return cls(
             job_id=data["job_id"],
             attempt=int(data["attempt"]),
@@ -3773,32 +3889,36 @@ class SandboxMetricsResponse:
             peaks_sampled=bool(data["peaks_sampled"]),
             allocated_cpu_millis=int(data["allocated_cpu_millis"]),
             allocated_memory_mib=int(data["allocated_memory_mib"]),
-            points=[SandboxMetricsPoint.from_dict(_item) for _item in data["points"]],
+            points=[JobMetricsPoint.from_dict(_item) for _item in data["points"]],
         )
 
 ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "healthz": {"method": "GET", "path": "/healthz", "tag": "system", "idempotent": False, "request": None, "request_format": "json", "response": "HealthResponse", "response_format": "json"},
-    "get_quotas": {"method": "GET", "path": "/v1/quotas", "tag": "system", "idempotent": False, "request": None, "request_format": "json", "response": "QuotasResponse", "response_format": "json"},
+    "get_quotas": {"method": "GET", "path": "/v1/quotas", "tag": "system", "idempotent": False, "request": None, "request_format": "json", "response": "ProjectQuotaSnapshot", "response_format": "json"},
     "create_sandbox": {"method": "POST", "path": "/v1/sandboxes", "tag": "sandboxes", "idempotent": True, "request": "CreateSandboxRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
     "list_sandboxes": {"method": "GET", "path": "/v1/sandboxes", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "SandboxListResponse", "response_format": "json"},
-    "get_sandbox": {"method": "GET", "path": "/v1/sandboxes/{id}", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "Sandbox", "response_format": "json"},
-    "delete_sandbox": {"method": "DELETE", "path": "/v1/sandboxes/{id}", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "terminate_sandbox": {"method": "POST", "path": "/v1/sandboxes/{id}/terminate", "tag": "sandboxes", "idempotent": False, "request": "TerminateSandboxRequest", "request_format": "json", "response": "TerminateSandboxResponse", "response_format": "json"},
-    "resume_sandbox": {"method": "POST", "path": "/v1/sandboxes/{id}/resume", "tag": "sandboxes", "idempotent": True, "request": "ResumeSandboxRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
-    "fork_sandbox": {"method": "POST", "path": "/v1/sandboxes/{id}/fork", "tag": "sandboxes", "idempotent": True, "request": "ForkSandboxRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
-    "snapshot_sandbox": {"method": "POST", "path": "/v1/sandboxes/{id}/snapshot", "tag": "sandboxes", "idempotent": True, "request": "SnapshotSandboxRequest", "request_format": "json", "response": "Snapshot", "response_format": "json"},
-    "get_sandbox_logs": {"method": "GET", "path": "/v1/sandboxes/{id}/logs", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "SandboxLogsResponse", "response_format": "json"},
-    "exec_sandbox": {"method": "POST", "path": "/v1/sandboxes/{id}/exec", "tag": "sandboxes", "idempotent": False, "request": "ExecSandboxRequest", "request_format": "json", "response": "ExecSandboxResponse", "response_format": "json"},
+    "list_jobs": {"method": "GET", "path": "/v1/jobs", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "SandboxListResponse", "response_format": "json"},
+    "get_job": {"method": "GET", "path": "/v1/jobs/{job_id}", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "Sandbox", "response_format": "json"},
+    "delete_job": {"method": "DELETE", "path": "/v1/jobs/{job_id}", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
+    "terminate_job": {"method": "POST", "path": "/v1/jobs/{job_id}/terminate", "tag": "jobs", "idempotent": False, "request": "TerminateSandboxRequest", "request_format": "json", "response": "TerminateSandboxResponse", "response_format": "json"},
+    "resume_job": {"method": "POST", "path": "/v1/jobs/{job_id}/resume", "tag": "jobs", "idempotent": True, "request": "ResumeSandboxRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
+    "fork_job": {"method": "POST", "path": "/v1/jobs/{job_id}/fork", "tag": "jobs", "idempotent": True, "request": "ForkSandboxRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
+    "snapshot_job": {"method": "POST", "path": "/v1/jobs/{job_id}/snapshot", "tag": "jobs", "idempotent": True, "request": "SnapshotJobRequest", "request_format": "json", "response": "Snapshot", "response_format": "json"},
+    "rollback_job": {"method": "POST", "path": "/v1/jobs/{job_id}/rollback", "tag": "jobs", "idempotent": True, "request": "RollbackJobRequest", "request_format": "json", "response": "RollbackJobResponse", "response_format": "json"},
+    "export_job_image": {"method": "POST", "path": "/v1/jobs/{job_id}/image", "tag": "jobs", "idempotent": True, "request": "ExportJobImageRequest", "request_format": "json", "response": "NamedImage", "response_format": "json"},
+    "diff_job": {"method": "GET", "path": "/v1/jobs/{job_id}/diff", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "JobDiffResponse", "response_format": "json"},
+    "get_job_logs": {"method": "GET", "path": "/v1/jobs/{job_id}/logs", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "LogsResponse", "response_format": "json"},
+    "exec_job": {"method": "POST", "path": "/v1/jobs/{job_id}/exec", "tag": "jobs", "idempotent": False, "request": "ExecSandboxRequest", "request_format": "json", "response": "ExecSandboxResponse", "response_format": "json"},
     "list_named_snapshots": {"method": "GET", "path": "/v1/snapshots", "tag": "snapshots", "idempotent": False, "request": None, "request_format": "json", "response": "NamedSnapshotListResponse", "response_format": "json"},
     "get_named_snapshot": {"method": "GET", "path": "/v1/snapshots/{snapshot_id}", "tag": "snapshots", "idempotent": False, "request": None, "request_format": "json", "response": "NamedSnapshot", "response_format": "json"},
     "put_named_snapshot": {"method": "PUT", "path": "/v1/snapshots/{snapshot_id}", "tag": "snapshots", "idempotent": False, "request": "PutNamedSnapshotRequest", "request_format": "json", "response": "NamedSnapshot", "response_format": "json"},
     "clone_snapshot": {"method": "POST", "path": "/v1/snapshots/{snapshot_id}/clone", "tag": "snapshots", "idempotent": True, "request": "CloneSnapshotRequest", "request_format": "json", "response": "Sandbox", "response_format": "json"},
     "delete_snapshot": {"method": "DELETE", "path": "/v1/snapshots/{snapshot_id}", "tag": "snapshots", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "put_tunnel": {"method": "PUT", "path": "/v1/sandboxes/{id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": "PutTunnelRequest", "request_format": "json", "response": "Tunnel", "response_format": "json"},
-    "list_tunnels": {"method": "GET", "path": "/v1/sandboxes/{id}/tunnels", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "TunnelListResponse", "response_format": "json"},
-    "get_tunnel": {"method": "GET", "path": "/v1/sandboxes/{id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "Tunnel", "response_format": "json"},
-    "delete_tunnel": {"method": "DELETE", "path": "/v1/sandboxes/{id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "rotate_tunnel": {"method": "POST", "path": "/v1/sandboxes/{id}/tunnels/{port}/rotate", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "Tunnel", "response_format": "json"},
+    "put_tunnel": {"method": "PUT", "path": "/v1/jobs/{job_id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": "PutTunnelRequest", "request_format": "json", "response": "Tunnel", "response_format": "json"},
+    "list_tunnels": {"method": "GET", "path": "/v1/jobs/{job_id}/tunnels", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "TunnelListResponse", "response_format": "json"},
+    "get_tunnel": {"method": "GET", "path": "/v1/jobs/{job_id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "Tunnel", "response_format": "json"},
+    "delete_tunnel": {"method": "DELETE", "path": "/v1/jobs/{job_id}/tunnels/{port}", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
+    "rotate_tunnel": {"method": "POST", "path": "/v1/jobs/{job_id}/tunnels/{port}/rotate", "tag": "tunnels", "idempotent": False, "request": None, "request_format": "json", "response": "Tunnel", "response_format": "json"},
     "create_function": {"method": "POST", "path": "/v1/functions", "tag": "functions", "idempotent": True, "request": "CreateFunctionRequest", "request_format": "json", "response": "FunctionPool", "response_format": "json"},
     "list_functions": {"method": "GET", "path": "/v1/functions", "tag": "functions", "idempotent": False, "request": None, "request_format": "json", "response": "FunctionListResponse", "response_format": "json"},
     "get_function": {"method": "GET", "path": "/v1/functions/{name}", "tag": "functions", "idempotent": False, "request": None, "request_format": "json", "response": "FunctionPool", "response_format": "json"},
@@ -3807,6 +3927,10 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "rollback_function": {"method": "POST", "path": "/v1/functions/{name}/rollback", "tag": "functions", "idempotent": False, "request": "RollbackFunctionRequest", "request_format": "json", "response": "FunctionPool", "response_format": "json"},
     "admit_function": {"method": "POST", "path": "/v1/functions/{name}/admissions", "tag": "functions", "idempotent": False, "request": "FunctionAdmissionRequest", "request_format": "json", "response": "FunctionAdmissionResponse", "response_format": "json"},
     "set_function_init_snapshot": {"method": "POST", "path": "/v1/functions/{name}/init-snapshot", "tag": "functions", "idempotent": False, "request": "SetInitSnapshotRequest", "request_format": "json", "response": "FunctionPool", "response_format": "json"},
+    "list_function_variants": {"method": "GET", "path": "/v1/functions/{name}/variants", "tag": "functions", "idempotent": False, "request": None, "request_format": "json", "response": "VariantPoolListResponse", "response_format": "json"},
+    "get_function_variant": {"method": "GET", "path": "/v1/functions/{name}/variants/{variant}", "tag": "functions", "idempotent": False, "request": None, "request_format": "json", "response": "VariantPool", "response_format": "json"},
+    "put_function_variant": {"method": "PUT", "path": "/v1/functions/{name}/variants/{variant}", "tag": "functions", "idempotent": False, "request": "UpsertVariantPoolRequest", "request_format": "json", "response": "VariantPool", "response_format": "json"},
+    "delete_function_variant": {"method": "DELETE", "path": "/v1/functions/{name}/variants/{variant}", "tag": "functions", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
     "create_workflow": {"method": "POST", "path": "/v1/workflows", "tag": "workflows", "idempotent": True, "request": "CreateWorkflowRequest", "request_format": "json", "response": "Workflow", "response_format": "json"},
     "list_workflows": {"method": "GET", "path": "/v1/workflows", "tag": "workflows", "idempotent": False, "request": None, "request_format": "json", "response": "WorkflowListResponse", "response_format": "json"},
     "get_workflow": {"method": "GET", "path": "/v1/workflows/{name}", "tag": "workflows", "idempotent": False, "request": None, "request_format": "json", "response": "Workflow", "response_format": "json"},
@@ -3822,7 +3946,7 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "delete_cron_trigger": {"method": "DELETE", "path": "/v1/triggers/cron/{id}", "tag": "cron", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
     "create_image_build_context": {"method": "POST", "path": "/v1/image-builds/contexts", "tag": "image-builds", "idempotent": False, "request": "CreateImageBuildContextRequest", "request_format": "json", "response": "ImageBuildContext", "response_format": "json"},
     "create_image_build": {"method": "POST", "path": "/v1/image-builds", "tag": "image-builds", "idempotent": True, "request": "CreateImageBuildRequest", "request_format": "json", "response": "ImageBuild", "response_format": "json"},
-    "get_image_build": {"method": "GET", "path": "/v1/image-builds/{id}", "tag": "image-builds", "idempotent": False, "request": None, "request_format": "json", "response": "ImageBuild", "response_format": "json"},
+    "get_image_build": {"method": "GET", "path": "/v1/image-builds/{job_id}", "tag": "image-builds", "idempotent": False, "request": None, "request_format": "json", "response": "ImageBuild", "response_format": "json"},
     "list_aliases": {"method": "GET", "path": "/v1/aliases", "tag": "aliases", "idempotent": False, "request": None, "request_format": "json", "response": "AliasListResponse", "response_format": "json"},
     "put_alias": {"method": "PUT", "path": "/v1/aliases/{alias}", "tag": "aliases", "idempotent": False, "request": "PutAliasRequest", "request_format": "json", "response": "AliasBinding", "response_format": "json"},
     "delete_alias": {"method": "DELETE", "path": "/v1/aliases/{alias}", "tag": "aliases", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
@@ -3839,19 +3963,19 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "list_job_groups": {"method": "GET", "path": "/v1/job-groups", "tag": "job-groups", "idempotent": False, "request": None, "request_format": "json", "response": "JobGroupListResponse", "response_format": "json"},
     "get_job_group": {"method": "GET", "path": "/v1/job-groups/{group_id}", "tag": "job-groups", "idempotent": False, "request": None, "request_format": "json", "response": "JobGroup", "response_format": "json"},
     "delete_job_group": {"method": "DELETE", "path": "/v1/job-groups/{group_id}", "tag": "job-groups", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "fs_stat": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/stat", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsStat", "response_format": "json"},
-    "fs_ls": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/ls", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsLsResponse", "response_format": "json"},
-    "fs_mkdir": {"method": "POST", "path": "/v1/sandboxes/{job_id}/fs/mkdir", "tag": "fs", "idempotent": False, "request": "FsMkdirRequest", "request_format": "json", "response": "FsOpResponse", "response_format": "json"},
-    "fs_rm": {"method": "DELETE", "path": "/v1/sandboxes/{job_id}/fs", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "fs_mv": {"method": "POST", "path": "/v1/sandboxes/{job_id}/fs/mv", "tag": "fs", "idempotent": False, "request": "FsMvRequest", "request_format": "json", "response": "FsOpResponse", "response_format": "json"},
-    "fs_read_file": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/file", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": None, "response_format": "bytes"},
-    "fs_write_file": {"method": "PUT", "path": "/v1/sandboxes/{job_id}/fs/file", "tag": "fs", "idempotent": False, "request": None, "request_format": "bytes", "response": "FsOpResponse", "response_format": "json"},
-    "fs_watch": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/watch", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsWatchEvent", "response_format": "ndjson"},
-    "exec_start": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/start", "tag": "exec", "idempotent": False, "request": "ExecStartRequest", "request_format": "json", "response": "ExecStartedResponse", "response_format": "json"},
-    "exec_poll": {"method": "GET", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecStatusResponse", "response_format": "json"},
-    "exec_output": {"method": "GET", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/output", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecOutputResponse", "response_format": "json"},
-    "exec_kill": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/kill", "tag": "exec", "idempotent": False, "request": "ExecKillRequest", "request_format": "json", "response": "ExecKillResponse", "response_format": "json"},
-    "exec_stream": {"method": "GET", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/stream", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecStreamEvent", "response_format": "ndjson"},
+    "fs_stat": {"method": "GET", "path": "/v1/jobs/{job_id}/fs/stat", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsStat", "response_format": "json"},
+    "fs_ls": {"method": "GET", "path": "/v1/jobs/{job_id}/fs/ls", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsLsResponse", "response_format": "json"},
+    "fs_mkdir": {"method": "POST", "path": "/v1/jobs/{job_id}/fs/mkdir", "tag": "fs", "idempotent": False, "request": "FsMkdirRequest", "request_format": "json", "response": "FsOpResponse", "response_format": "json"},
+    "fs_rm": {"method": "DELETE", "path": "/v1/jobs/{job_id}/fs", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
+    "fs_mv": {"method": "POST", "path": "/v1/jobs/{job_id}/fs/mv", "tag": "fs", "idempotent": False, "request": "FsMvRequest", "request_format": "json", "response": "FsOpResponse", "response_format": "json"},
+    "fs_read_file": {"method": "GET", "path": "/v1/jobs/{job_id}/fs/file", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": None, "response_format": "bytes"},
+    "fs_write_file": {"method": "PUT", "path": "/v1/jobs/{job_id}/fs/file", "tag": "fs", "idempotent": False, "request": None, "request_format": "bytes", "response": "FsOpResponse", "response_format": "json"},
+    "fs_watch": {"method": "GET", "path": "/v1/jobs/{job_id}/fs/watch", "tag": "fs", "idempotent": False, "request": None, "request_format": "json", "response": "FsWatchEvent", "response_format": "ndjson"},
+    "exec_start": {"method": "POST", "path": "/v1/jobs/{job_id}/exec/start", "tag": "exec", "idempotent": False, "request": "ExecStartRequest", "request_format": "json", "response": "ExecStartedResponse", "response_format": "json"},
+    "exec_get": {"method": "GET", "path": "/v1/jobs/{job_id}/exec/{exec_id}", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecStatusResponse", "response_format": "json"},
+    "exec_output": {"method": "GET", "path": "/v1/jobs/{job_id}/exec/{exec_id}/output", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecOutputResponse", "response_format": "json"},
+    "exec_kill": {"method": "POST", "path": "/v1/jobs/{job_id}/exec/{exec_id}/kill", "tag": "exec", "idempotent": False, "request": "ExecKillRequest", "request_format": "json", "response": "ExecKillResponse", "response_format": "json"},
+    "exec_stream": {"method": "GET", "path": "/v1/jobs/{job_id}/exec/{exec_id}/stream", "tag": "exec", "idempotent": False, "request": None, "request_format": "json", "response": "ExecStreamEvent", "response_format": "ndjson"},
     "put_secret": {"method": "PUT", "path": "/v1/secrets/{name}", "tag": "secrets", "idempotent": False, "request": "PutSecretRequest", "request_format": "json", "response": "SecretMetadata", "response_format": "json"},
     "list_secrets": {"method": "GET", "path": "/v1/secrets", "tag": "secrets", "idempotent": False, "request": None, "request_format": "json", "response": "SecretListResponse", "response_format": "json"},
     "get_secret": {"method": "GET", "path": "/v1/secrets/{name}", "tag": "secrets", "idempotent": False, "request": None, "request_format": "json", "response": "SecretMetadata", "response_format": "json"},
@@ -3862,17 +3986,8 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "get_named_image": {"method": "GET", "path": "/v1/images/{name}", "tag": "images", "idempotent": False, "request": None, "request_format": "json", "response": "NamedImage", "response_format": "json"},
     "put_named_image": {"method": "PUT", "path": "/v1/images/{name}", "tag": "images", "idempotent": False, "request": "PutNamedImageRequest", "request_format": "json", "response": "NamedImage", "response_format": "json"},
     "delete_named_image": {"method": "DELETE", "path": "/v1/images/{name}", "tag": "images", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "list_server_templates": {"method": "GET", "path": "/v1/server-templates", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "ServerTemplateListResponse", "response_format": "json"},
-    "create_server_template": {"method": "POST", "path": "/v1/server-templates", "tag": "server-templates", "idempotent": True, "request": "UpsertServerTemplateRequest", "request_format": "json", "response": "ServerTemplate", "response_format": "json"},
-    "get_server_template": {"method": "GET", "path": "/v1/server-templates/{name}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "ServerTemplate", "response_format": "json"},
-    "put_server_template": {"method": "PUT", "path": "/v1/server-templates/{name}", "tag": "server-templates", "idempotent": False, "request": "UpsertServerTemplateRequest", "request_format": "json", "response": "ServerTemplate", "response_format": "json"},
-    "delete_server_template": {"method": "DELETE", "path": "/v1/server-templates/{name}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "list_variant_pools": {"method": "GET", "path": "/v1/server-templates/{name}/pools", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "VariantPoolListResponse", "response_format": "json"},
-    "get_variant_pool": {"method": "GET", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "VariantPool", "response_format": "json"},
-    "put_variant_pool": {"method": "PUT", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": "UpsertVariantPoolRequest", "request_format": "json", "response": "VariantPool", "response_format": "json"},
-    "delete_variant_pool": {"method": "DELETE", "path": "/v1/server-templates/{name}/pools/{variant}", "tag": "server-templates", "idempotent": False, "request": None, "request_format": "json", "response": "DeleteResponse", "response_format": "json"},
-    "exec_stdin": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin", "tag": "exec", "idempotent": False, "request": "ExecStdinRequest", "request_format": "json", "response": "ExecStdinResponse", "response_format": "json"},
-    "issue_data_grant": {"method": "POST", "path": "/v1/sandboxes/{job_id}/data-grants", "tag": "sandboxes", "idempotent": False, "request": "IssueDataGrantRequest", "request_format": "json", "response": "IssuedDataGrantResponse", "response_format": "json"},
+    "exec_stdin": {"method": "POST", "path": "/v1/jobs/{job_id}/exec/{exec_id}/stdin", "tag": "exec", "idempotent": False, "request": "ExecStdinRequest", "request_format": "json", "response": "ExecStdinResponse", "response_format": "json"},
+    "issue_data_grant": {"method": "POST", "path": "/v1/jobs/{job_id}/data-grants", "tag": "jobs", "idempotent": False, "request": "IssueDataGrantRequest", "request_format": "json", "response": "IssuedDataGrantResponse", "response_format": "json"},
     "create_mesh": {"method": "POST", "path": "/v1/meshes", "tag": "meshes", "idempotent": True, "request": "CreateMeshRequest", "request_format": "json", "response": "Mesh", "response_format": "json"},
     "list_meshes": {"method": "GET", "path": "/v1/meshes", "tag": "meshes", "idempotent": False, "request": None, "request_format": "json", "response": "MeshListResponse", "response_format": "json"},
     "get_mesh": {"method": "GET", "path": "/v1/meshes/{name}", "tag": "meshes", "idempotent": False, "request": None, "request_format": "json", "response": "Mesh", "response_format": "json"},
@@ -3883,7 +3998,7 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "get_data_object": {"method": "GET", "path": "/v1/data/objects/{namespace}/{key}", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataObjectInfo", "response_format": "json"},
     "scan_data_dict": {"method": "GET", "path": "/v1/data/dicts/{namespace}/{name}", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataDictScanResponse", "response_format": "json"},
     "peek_data_queue": {"method": "GET", "path": "/v1/data/queues/{namespace}/{name}/peek", "tag": "data", "idempotent": False, "request": None, "request_format": "json", "response": "DataQueuePeekResponse", "response_format": "json"},
-    "get_sandbox_metrics": {"method": "GET", "path": "/v1/sandboxes/{job_id}/metrics", "tag": "sandboxes", "idempotent": False, "request": None, "request_format": "json", "response": "SandboxMetricsResponse", "response_format": "json"},
+    "get_job_metrics": {"method": "GET", "path": "/v1/jobs/{job_id}/metrics", "tag": "jobs", "idempotent": False, "request": None, "request_format": "json", "response": "JobMetricsResponse", "response_format": "json"},
 }
 
 class GeneratedApiError(Exception):
@@ -4082,10 +4197,10 @@ class GeneratedHttpClient:
         _raw = self._request("GET", _url_path)
         return HealthResponse.from_dict(_raw)
 
-    def get_quotas(self) -> QuotasResponse:
+    def get_quotas(self) -> ProjectQuotaSnapshot:
         _url_path = "/v1/quotas"
         _raw = self._request("GET", _url_path)
-        return QuotasResponse.from_dict(_raw)
+        return ProjectQuotaSnapshot.from_dict(_raw)
 
     def create_sandbox(self, req: Optional[CreateSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
         _url_path = "/v1/sandboxes"
@@ -4097,43 +4212,63 @@ class GeneratedHttpClient:
         _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit, "after": after, "state": state})
         return SandboxListResponse.from_dict(_raw)
 
-    def get_sandbox(self, id: str) -> Sandbox:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
+    def list_jobs(self, *, state: Optional[SandboxState] = None, kind: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None) -> SandboxListResponse:
+        _url_path = "/v1/jobs"
+        _raw = self._request("GET", _url_path, query={"state": state, "kind": kind, "limit": limit, "cursor": cursor})
+        return SandboxListResponse.from_dict(_raw)
+
+    def get_job(self, job_id: str) -> Sandbox:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}"
         _raw = self._request("GET", _url_path)
         return Sandbox.from_dict(_raw)
 
-    def delete_sandbox(self, id: str) -> DeleteResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
+    def delete_job(self, job_id: str) -> DeleteResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}"
         _raw = self._request("DELETE", _url_path)
         return DeleteResponse.from_dict(_raw)
 
-    def terminate_sandbox(self, id: str, req: Optional[TerminateSandboxRequest] = None) -> TerminateSandboxResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/terminate"
+    def terminate_job(self, job_id: str, req: Optional[TerminateSandboxRequest] = None) -> TerminateSandboxResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/terminate"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return TerminateSandboxResponse.from_dict(_raw)
 
-    def resume_sandbox(self, id: str, req: Optional[ResumeSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/resume"
+    def resume_job(self, job_id: str, req: Optional[ResumeSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/resume"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
         return Sandbox.from_dict(_raw)
 
-    def fork_sandbox(self, id: str, req: Optional[ForkSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/fork"
+    def fork_job(self, job_id: str, req: Optional[ForkSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fork"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
         return Sandbox.from_dict(_raw)
 
-    def snapshot_sandbox(self, id: str, req: Optional[SnapshotSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Snapshot:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/snapshot"
+    def snapshot_job(self, job_id: str, req: Optional[SnapshotJobRequest] = None, *, idempotency_key: Optional[str] = None) -> Snapshot:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/snapshot"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
         return Snapshot.from_dict(_raw)
 
-    def get_sandbox_logs(self, id: str, *, tail: Optional[int] = None, follow: Optional[bool] = None, since_unix_ms: Optional[int] = None) -> SandboxLogsResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/logs"
-        _raw = self._request("GET", _url_path, query={"tail": tail, "follow": follow, "since_unix_ms": since_unix_ms})
-        return SandboxLogsResponse.from_dict(_raw)
+    def rollback_job(self, job_id: str, req: Optional[RollbackJobRequest] = None, *, idempotency_key: Optional[str] = None) -> RollbackJobResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/rollback"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return RollbackJobResponse.from_dict(_raw)
 
-    def exec_sandbox(self, id: str, req: Optional[ExecSandboxRequest] = None) -> ExecSandboxResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/exec"
+    def export_job_image(self, job_id: str, req: Optional[ExportJobImageRequest] = None, *, idempotency_key: Optional[str] = None) -> NamedImage:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/image"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return NamedImage.from_dict(_raw)
+
+    def diff_job(self, job_id: str, *, since: Optional[str] = None, include_patch: Optional[bool] = None, max_patch_bytes: Optional[int] = None) -> JobDiffResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/diff"
+        _raw = self._request("GET", _url_path, query={"since": since, "include_patch": include_patch, "max_patch_bytes": max_patch_bytes})
+        return JobDiffResponse.from_dict(_raw)
+
+    def get_job_logs(self, job_id: str, *, tail: Optional[int] = None, follow: Optional[bool] = None, since_unix_ms: Optional[int] = None) -> LogsResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/logs"
+        _raw = self._request("GET", _url_path, query={"tail": tail, "follow": follow, "since_unix_ms": since_unix_ms})
+        return LogsResponse.from_dict(_raw)
+
+    def exec_job(self, job_id: str, req: Optional[ExecSandboxRequest] = None) -> ExecSandboxResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return ExecSandboxResponse.from_dict(_raw)
 
@@ -4162,28 +4297,28 @@ class GeneratedHttpClient:
         _raw = self._request("DELETE", _url_path)
         return DeleteResponse.from_dict(_raw)
 
-    def put_tunnel(self, id: str, port: int, req: Optional[PutTunnelRequest] = None) -> Tunnel:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+    def put_tunnel(self, job_id: str, port: int, req: Optional[PutTunnelRequest] = None) -> Tunnel:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
         _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
         return Tunnel.from_dict(_raw)
 
-    def list_tunnels(self, id: str) -> TunnelListResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels"
+    def list_tunnels(self, job_id: str) -> TunnelListResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/tunnels"
         _raw = self._request("GET", _url_path)
         return TunnelListResponse.from_dict(_raw)
 
-    def get_tunnel(self, id: str, port: int) -> Tunnel:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+    def get_tunnel(self, job_id: str, port: int) -> Tunnel:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
         _raw = self._request("GET", _url_path)
         return Tunnel.from_dict(_raw)
 
-    def delete_tunnel(self, id: str, port: int) -> DeleteResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+    def delete_tunnel(self, job_id: str, port: int) -> DeleteResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
         _raw = self._request("DELETE", _url_path)
         return DeleteResponse.from_dict(_raw)
 
-    def rotate_tunnel(self, id: str, port: int) -> Tunnel:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}/rotate"
+    def rotate_tunnel(self, job_id: str, port: int) -> Tunnel:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}/rotate"
         _raw = self._request("POST", _url_path)
         return Tunnel.from_dict(_raw)
 
@@ -4226,6 +4361,26 @@ class GeneratedHttpClient:
         _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/init-snapshot"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return FunctionPool.from_dict(_raw)
+
+    def list_function_variants(self, name: str) -> VariantPoolListResponse:
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/variants"
+        _raw = self._request("GET", _url_path)
+        return VariantPoolListResponse.from_dict(_raw)
+
+    def get_function_variant(self, name: str, variant: str) -> VariantPool:
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/variants/{urllib.parse.quote(str(variant), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return VariantPool.from_dict(_raw)
+
+    def put_function_variant(self, name: str, variant: str, req: Optional[UpsertVariantPoolRequest] = None) -> VariantPool:
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/variants/{urllib.parse.quote(str(variant), safe='')}"
+        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
+        return VariantPool.from_dict(_raw)
+
+    def delete_function_variant(self, name: str, variant: str) -> DeleteResponse:
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/variants/{urllib.parse.quote(str(variant), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def create_workflow(self, req: Optional[CreateWorkflowRequest] = None, *, idempotency_key: Optional[str] = None) -> Workflow:
         _url_path = "/v1/workflows"
@@ -4302,8 +4457,8 @@ class GeneratedHttpClient:
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
         return ImageBuild.from_dict(_raw)
 
-    def get_image_build(self, id: str) -> ImageBuild:
-        _url_path = f"/v1/image-builds/{urllib.parse.quote(str(id), safe='')}"
+    def get_image_build(self, job_id: str) -> ImageBuild:
+        _url_path = f"/v1/image-builds/{urllib.parse.quote(str(job_id), safe='')}"
         _raw = self._request("GET", _url_path)
         return ImageBuild.from_dict(_raw)
 
@@ -4388,66 +4543,66 @@ class GeneratedHttpClient:
         return DeleteResponse.from_dict(_raw)
 
     def fs_stat(self, job_id: str, *, path: Optional[str] = None, follow_symlinks: Optional[bool] = None, as_root: Optional[bool] = None) -> FsStat:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/stat"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/stat"
         _raw = self._request("GET", _url_path, query={"path": path, "follow_symlinks": follow_symlinks, "as_root": as_root})
         return FsStat.from_dict(_raw)
 
     def fs_ls(self, job_id: str, *, path: Optional[str] = None, as_root: Optional[bool] = None) -> FsLsResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/ls"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/ls"
         _raw = self._request("GET", _url_path, query={"path": path, "as_root": as_root})
         return FsLsResponse.from_dict(_raw)
 
     def fs_mkdir(self, job_id: str, req: Optional[FsMkdirRequest] = None) -> FsOpResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/mkdir"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/mkdir"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return FsOpResponse.from_dict(_raw)
 
     def fs_rm(self, job_id: str, *, path: Optional[str] = None, recursive: Optional[bool] = None, force: Optional[bool] = None, as_root: Optional[bool] = None) -> DeleteResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs"
         _raw = self._request("DELETE", _url_path, query={"path": path, "recursive": recursive, "force": force, "as_root": as_root})
         return DeleteResponse.from_dict(_raw)
 
     def fs_mv(self, job_id: str, req: Optional[FsMvRequest] = None) -> FsOpResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/mv"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/mv"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return FsOpResponse.from_dict(_raw)
 
     def fs_read_file(self, job_id: str, *, path: Optional[str] = None, offset: Optional[int] = None, max_bytes: Optional[int] = None, as_root: Optional[bool] = None) -> bytes:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/file"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/file"
         return self._request_bytes("GET", _url_path, query={"path": path, "offset": offset, "max_bytes": max_bytes, "as_root": as_root})
 
     def fs_write_file(self, job_id: str, data: bytes, *, path: Optional[str] = None, atomic: Optional[bool] = None, mode: Optional[int] = None, create_parents: Optional[bool] = None, as_root: Optional[bool] = None) -> FsOpResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/file"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/file"
         _raw = self._send_bytes("PUT", _url_path, data, query={"path": path, "atomic": atomic, "mode": mode, "create_parents": create_parents, "as_root": as_root})
         return FsOpResponse.from_dict(_raw)
 
     def fs_watch(self, job_id: str, *, path: Optional[str] = None, recursive: Optional[bool] = None, as_root: Optional[bool] = None) -> List[FsWatchEvent]:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/watch"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/fs/watch"
         _items = self._request_ndjson("GET", _url_path, query={"path": path, "recursive": recursive, "as_root": as_root})
         return [FsWatchEvent.from_dict(_item) for _item in _items]
 
     def exec_start(self, job_id: str, req: Optional[ExecStartRequest] = None) -> ExecStartedResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/start"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/start"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return ExecStartedResponse.from_dict(_raw)
 
-    def exec_poll(self, job_id: str, exec_id: str) -> ExecStatusResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}"
+    def exec_get(self, job_id: str, exec_id: str) -> ExecStatusResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}"
         _raw = self._request("GET", _url_path)
         return ExecStatusResponse.from_dict(_raw)
 
     def exec_output(self, job_id: str, exec_id: str, *, stdout_offset: Optional[int] = None, stderr_offset: Optional[int] = None, max_bytes: Optional[int] = None) -> ExecOutputResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/output"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/output"
         _raw = self._request("GET", _url_path, query={"stdout_offset": stdout_offset, "stderr_offset": stderr_offset, "max_bytes": max_bytes})
         return ExecOutputResponse.from_dict(_raw)
 
     def exec_kill(self, job_id: str, exec_id: str, req: Optional[ExecKillRequest] = None) -> ExecKillResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/kill"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/kill"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return ExecKillResponse.from_dict(_raw)
 
     def exec_stream(self, job_id: str, exec_id: str, *, stdout_offset: Optional[int] = None, stderr_offset: Optional[int] = None) -> List[ExecStreamEvent]:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/stream"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/stream"
         _items = self._request_ndjson("GET", _url_path, query={"stdout_offset": stdout_offset, "stderr_offset": stderr_offset})
         return [ExecStreamEvent.from_dict(_item) for _item in _items]
 
@@ -4501,58 +4656,13 @@ class GeneratedHttpClient:
         _raw = self._request("DELETE", _url_path)
         return DeleteResponse.from_dict(_raw)
 
-    def list_server_templates(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> ServerTemplateListResponse:
-        _url_path = "/v1/server-templates"
-        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
-        return ServerTemplateListResponse.from_dict(_raw)
-
-    def create_server_template(self, req: Optional[UpsertServerTemplateRequest] = None, *, idempotency_key: Optional[str] = None) -> ServerTemplate:
-        _url_path = "/v1/server-templates"
-        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return ServerTemplate.from_dict(_raw)
-
-    def get_server_template(self, name: str) -> ServerTemplate:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}"
-        _raw = self._request("GET", _url_path)
-        return ServerTemplate.from_dict(_raw)
-
-    def put_server_template(self, name: str, req: Optional[UpsertServerTemplateRequest] = None) -> ServerTemplate:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}"
-        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
-        return ServerTemplate.from_dict(_raw)
-
-    def delete_server_template(self, name: str) -> DeleteResponse:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}"
-        _raw = self._request("DELETE", _url_path)
-        return DeleteResponse.from_dict(_raw)
-
-    def list_variant_pools(self, name: str) -> VariantPoolListResponse:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}/pools"
-        _raw = self._request("GET", _url_path)
-        return VariantPoolListResponse.from_dict(_raw)
-
-    def get_variant_pool(self, name: str, variant: str) -> VariantPool:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}/pools/{urllib.parse.quote(str(variant), safe='')}"
-        _raw = self._request("GET", _url_path)
-        return VariantPool.from_dict(_raw)
-
-    def put_variant_pool(self, name: str, variant: str, req: Optional[UpsertVariantPoolRequest] = None) -> VariantPool:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}/pools/{urllib.parse.quote(str(variant), safe='')}"
-        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
-        return VariantPool.from_dict(_raw)
-
-    def delete_variant_pool(self, name: str, variant: str) -> DeleteResponse:
-        _url_path = f"/v1/server-templates/{urllib.parse.quote(str(name), safe='')}/pools/{urllib.parse.quote(str(variant), safe='')}"
-        _raw = self._request("DELETE", _url_path)
-        return DeleteResponse.from_dict(_raw)
-
     def exec_stdin(self, job_id: str, exec_id: str, req: Optional[ExecStdinRequest] = None) -> ExecStdinResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/stdin"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/stdin"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return ExecStdinResponse.from_dict(_raw)
 
     def issue_data_grant(self, job_id: str, req: Optional[IssueDataGrantRequest] = None) -> IssuedDataGrantResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/data-grants"
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/data-grants"
         _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
         return IssuedDataGrantResponse.from_dict(_raw)
 
@@ -4606,8 +4716,8 @@ class GeneratedHttpClient:
         _raw = self._request("GET", _url_path, query={"after_seq": after_seq, "limit": limit, "preview_bytes": preview_bytes, "stale_ok": stale_ok})
         return DataQueuePeekResponse.from_dict(_raw)
 
-    def get_sandbox_metrics(self, job_id: str, *, from_unix_ms: Optional[int] = None, to_unix_ms: Optional[int] = None, attempt: Optional[int] = None) -> SandboxMetricsResponse:
-        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/metrics"
+    def get_job_metrics(self, job_id: str, *, from_unix_ms: Optional[int] = None, to_unix_ms: Optional[int] = None, attempt: Optional[int] = None) -> JobMetricsResponse:
+        _url_path = f"/v1/jobs/{urllib.parse.quote(str(job_id), safe='')}/metrics"
         _raw = self._request("GET", _url_path, query={"from_unix_ms": from_unix_ms, "to_unix_ms": to_unix_ms, "attempt": attempt})
-        return SandboxMetricsResponse.from_dict(_raw)
+        return JobMetricsResponse.from_dict(_raw)
 
