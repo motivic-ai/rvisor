@@ -6,9 +6,14 @@
 //! requests without ending a running machine.
 
 mod agent;
+mod answers;
+mod mux;
+mod outbound;
 
-use agent::{Agent, Answers, Destination};
+use agent::{Agent, PollOutcome};
+use answers::{Answers, Destination};
 use core::fmt;
+use mux::GuestCommand;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -301,20 +306,13 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     "rvisor-vivid-monitor: ignoring ConsoleResize ({rows}x{cols}) while idle"
                 );
             }
-            Ok(Some(ControlCommand::NotifyMaintenance {
-                client_id,
-                correlation_id,
-                ..
-            })) => {
-                refuse_unsupported(
-                    &server.handle(),
+            Ok(Some(
+                ControlCommand::NotifyMaintenance {
                     client_id,
                     correlation_id,
-                    "NotifyMaintenance is not supported by rvisor-vivid-monitor",
-                );
-            }
-            Ok(Some(
-                ControlCommand::ExecStart {
+                    ..
+                }
+                | ControlCommand::ExecStart {
                     client_id,
                     correlation_id,
                     ..
@@ -338,17 +336,8 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     client_id,
                     correlation_id,
                     ..
-                },
-            )) => {
-                refuse_unsupported(
-                    &server.handle(),
-                    client_id,
-                    correlation_id,
-                    "managed exec handles are not supported by rvisor-vivid-monitor",
-                );
-            }
-            Ok(Some(
-                ControlCommand::FsRequest {
+                }
+                | ControlCommand::FsRequest {
                     client_id,
                     correlation_id,
                     ..
@@ -357,16 +346,19 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                     client_id,
                     correlation_id,
                     ..
-                },
-            )) => {
-                refuse_unsupported(
-                    &server.handle(),
+                }
+                | ControlCommand::FsWriteAbort {
                     client_id,
                     correlation_id,
-                    "direct filesystem access is not supported by rvisor-vivid-monitor",
-                );
-            }
-            Ok(Some(ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. })) => {
+                    ..
+                }
+                | ControlCommand::FsWatchClose {
+                    client_id,
+                    correlation_id,
+                    ..
+                },
+            )) => {
+                refuse_guest_command(&server.handle(), client_id, correlation_id);
             }
             Err(ControlError::Shutdown) => {
                 server.shutdown();
@@ -435,13 +427,175 @@ fn supervise<'scope>(
                     };
                     // The server admits an Exec only after Ready, which follows the hello.
                     if let Some(agent) = &mut agent {
-                        agent.enqueue(dest, request, admitted_at);
+                        agent.enqueue_exec(dest, request, admitted_at);
                     } else if config.agent_timeout.is_some() {
-                        answers.fail(dest, "guest agent disconnected");
+                        answers.fail_exec(dest, "guest agent disconnected");
                     } else {
                         answers.refuse_exec(dest);
                     }
                 }
+                Ok(Some(ControlCommand::NotifyMaintenance {
+                    notice,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::NotifyMaintenance(notice),
+                ),
+                Ok(Some(ControlCommand::ExecStart {
+                    request,
+                    admitted_at: _,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::ExecStart(request),
+                ),
+                Ok(Some(ControlCommand::ExecPoll {
+                    exec_id,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::ExecPoll { exec_id },
+                ),
+                Ok(Some(ControlCommand::ExecOutput {
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    max_bytes,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::ExecOutput {
+                        exec_id,
+                        stdout_offset,
+                        stderr_offset,
+                        max_bytes,
+                    },
+                ),
+                Ok(Some(ControlCommand::ExecKill {
+                    exec_id,
+                    signo,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::ExecKill { exec_id, signo },
+                ),
+                Ok(Some(ControlCommand::ExecSubscribe {
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::ExecSubscribe {
+                        exec_id,
+                        stdout_offset,
+                        stderr_offset,
+                    },
+                ),
+                Ok(Some(ControlCommand::FsRequest {
+                    request,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::FsRequest(request),
+                ),
+                Ok(Some(ControlCommand::FsWriteChunk {
+                    stream_id,
+                    data,
+                    finish,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::FsWriteChunk {
+                        stream_id,
+                        data,
+                        finish,
+                    },
+                ),
+                Ok(Some(ControlCommand::FsWriteAbort {
+                    stream_id,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::FsWriteAbort { stream_id },
+                ),
+                Ok(Some(ControlCommand::FsWatchClose {
+                    watch_id,
+                    client_id,
+                    correlation_id,
+                })) => dispatch_guest_command(
+                    &mut agent,
+                    config.agent_timeout.is_some(),
+                    &answers,
+                    Destination {
+                        client_id,
+                        correlation_id,
+                    },
+                    GuestCommand::FsWatchClose { watch_id },
+                ),
                 Ok(Some(ControlCommand::Snapshot {
                     client_id,
                     correlation_id,
@@ -464,71 +618,6 @@ fn supervise<'scope>(
                 Ok(Some(ControlCommand::StartFromManifest(_))) => {
                     eprintln!("rvisor-vivid-monitor: unexpected StartFromManifest while running");
                 }
-                Ok(Some(ControlCommand::NotifyMaintenance {
-                    client_id,
-                    correlation_id,
-                    ..
-                })) => answers.refuse_unsupported(
-                    Destination {
-                        client_id,
-                        correlation_id,
-                    },
-                    "NotifyMaintenance is not supported by rvisor-vivid-monitor",
-                ),
-                Ok(Some(
-                    ControlCommand::ExecStart {
-                        client_id,
-                        correlation_id,
-                        ..
-                    }
-                    | ControlCommand::ExecPoll {
-                        client_id,
-                        correlation_id,
-                        ..
-                    }
-                    | ControlCommand::ExecOutput {
-                        client_id,
-                        correlation_id,
-                        ..
-                    }
-                    | ControlCommand::ExecKill {
-                        client_id,
-                        correlation_id,
-                        ..
-                    }
-                    | ControlCommand::ExecSubscribe {
-                        client_id,
-                        correlation_id,
-                        ..
-                    },
-                )) => answers.refuse_unsupported(
-                    Destination {
-                        client_id,
-                        correlation_id,
-                    },
-                    "managed exec handles are not supported by rvisor-vivid-monitor",
-                ),
-                Ok(Some(
-                    ControlCommand::FsRequest {
-                        client_id,
-                        correlation_id,
-                        ..
-                    }
-                    | ControlCommand::FsWriteChunk {
-                        client_id,
-                        correlation_id,
-                        ..
-                    },
-                )) => answers.refuse_unsupported(
-                    Destination {
-                        client_id,
-                        correlation_id,
-                    },
-                    "direct filesystem access is not supported by rvisor-vivid-monitor",
-                ),
-                Ok(Some(
-                    ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. },
-                )) => {}
                 Ok(None) => break,
                 Err(_) => {
                     stop_now = true;
@@ -562,11 +651,14 @@ fn supervise<'scope>(
 
         if let Some(session) = &mut agent {
             match session.poll(&answers) {
-                Ok(true) => {
+                Ok(PollOutcome::Hello) => {
                     notify_ready(server, &mut machine)?;
                     startup = None;
                 }
-                Ok(false) => {}
+                Ok(PollOutcome::Busy) => {
+                    wait = Duration::ZERO;
+                }
+                Ok(PollOutcome::Idle) => {}
                 Err(_) if startup.is_some() => {
                     return failed_agent_start(server, &mut machine, "channel closed");
                 }
@@ -639,6 +731,22 @@ fn notify_ready(
     })
 }
 
+fn dispatch_guest_command(
+    agent: &mut Option<Agent>,
+    agent_configured: bool,
+    answers: &Answers<'_, '_>,
+    dest: Destination,
+    cmd: GuestCommand,
+) {
+    if let Some(agent) = agent {
+        agent.forward(dest, cmd, answers);
+    } else if agent_configured {
+        answers.reply_error(dest, -5, "guest agent disconnected");
+    } else {
+        answers.refuse_guest_command(dest);
+    }
+}
+
 fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent: bool) {
     while let Ok(Some(command)) = server.try_recv_command() {
         match command {
@@ -652,35 +760,17 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
                     correlation_id,
                 };
                 if agent {
-                    answers.fail(dest, "machine ended");
+                    answers.fail_exec(dest, "machine ended");
                 } else {
                     answers.refuse_exec(dest);
                 }
             }
-            ControlCommand::Snapshot {
-                client_id,
-                correlation_id,
-                ..
-            } => answers.refuse_snapshot(Destination {
-                client_id,
-                correlation_id,
-            }),
-            ControlCommand::Terminate(_)
-            | ControlCommand::ConsoleResize { .. }
-            | ControlCommand::StartColdBoot(_)
-            | ControlCommand::StartFromManifest(_) => {}
             ControlCommand::NotifyMaintenance {
                 client_id,
                 correlation_id,
                 ..
-            } => answers.refuse_unsupported(
-                Destination {
-                    client_id,
-                    correlation_id,
-                },
-                "NotifyMaintenance is not supported by rvisor-vivid-monitor",
-            ),
-            ControlCommand::ExecStart {
+            }
+            | ControlCommand::ExecStart {
                 client_id,
                 correlation_id,
                 ..
@@ -704,14 +794,8 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
                 client_id,
                 correlation_id,
                 ..
-            } => answers.refuse_unsupported(
-                Destination {
-                    client_id,
-                    correlation_id,
-                },
-                "managed exec handles are not supported by rvisor-vivid-monitor",
-            ),
-            ControlCommand::FsRequest {
+            }
+            | ControlCommand::FsRequest {
                 client_id,
                 correlation_id,
                 ..
@@ -720,14 +804,39 @@ fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent:
                 client_id,
                 correlation_id,
                 ..
-            } => answers.refuse_unsupported(
-                Destination {
+            }
+            | ControlCommand::FsWriteAbort {
+                client_id,
+                correlation_id,
+                ..
+            }
+            | ControlCommand::FsWatchClose {
+                client_id,
+                correlation_id,
+                ..
+            } => {
+                let dest = Destination {
                     client_id,
                     correlation_id,
-                },
-                "direct filesystem access is not supported by rvisor-vivid-monitor",
-            ),
-            ControlCommand::FsWriteAbort { .. } | ControlCommand::FsWatchClose { .. } => {}
+                };
+                if agent {
+                    answers.reply_error(dest, -5, "machine ended");
+                } else {
+                    answers.refuse_guest_command(dest);
+                }
+            }
+            ControlCommand::Snapshot {
+                client_id,
+                correlation_id,
+                ..
+            } => answers.refuse_snapshot(Destination {
+                client_id,
+                correlation_id,
+            }),
+            ControlCommand::Terminate(_)
+            | ControlCommand::ConsoleResize { .. }
+            | ControlCommand::StartColdBoot(_)
+            | ControlCommand::StartFromManifest(_) => {}
         }
     }
 }
@@ -1029,13 +1138,13 @@ fn refuse_snapshot(control: &ControlHandle, client_id: u64, correlation_id: u64)
     );
 }
 
-fn refuse_unsupported(
-    control: &ControlHandle,
-    client_id: u64,
-    correlation_id: u64,
-    message: &'static str,
-) {
-    let _ = control.reply_error(client_id, correlation_id, error_codes::EOPNOTSUPP, message);
+fn refuse_guest_command(control: &ControlHandle, client_id: u64, correlation_id: u64) {
+    let _ = control.reply_error(
+        client_id,
+        correlation_id,
+        error_codes::EOPNOTSUPP,
+        "guest command requires a running Vivid guest agent",
+    );
 }
 
 fn create_parent_dir(path: &Path, context: &'static str) -> Result<(), MonitorError> {
