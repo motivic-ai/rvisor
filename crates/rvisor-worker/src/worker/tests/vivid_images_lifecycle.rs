@@ -340,12 +340,12 @@ fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
     let cache = cached(&tmp, image);
     let a = item(1, source);
     let ad = w.start(a.clone());
-    w.ready(&[a.clone()]);
+    w.ready(std::slice::from_ref(&a));
     let before = cache.metadata().unwrap();
     w.store.delete(&image, None).unwrap();
     let b = item(2, source);
     let bd = w.start(b.clone());
-    w.ready(&[b.clone()]);
+    w.ready(std::slice::from_ref(&b));
     for (job, dir) in [(a.clone(), &ad), (b.clone(), &bd)] {
         assert_args(&w, job, dir, cfg.initrd.as_deref(), &operator);
         let lower = dir.join("lower.erofs").metadata().unwrap();
