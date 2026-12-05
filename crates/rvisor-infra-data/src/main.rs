@@ -134,12 +134,13 @@ fn usage() -> &'static str {
        --tls-shard <shard>              Expected SPIFFE log shard segment (default: data)\n\
        --tls-server-name <sni>          TLS SNI server name for outbound peer links (default: rvisor-data.internal)\n\
        --tls-client-roles <csv>         Comma-separated allowed RVDT client roles (default: worker,switch,edge,api,scheduler,log,membership,autoscaler)\n\
-       --tls-reload-interval-ms <ms>    On-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables; Unix SIGHUP always triggers immediate reload)\n\
+       --tls-reload-interval-ms <ms>    On-disk SVID PEM hot-reload poll interval in ms (default: 5000, 0 disables; Unix only, where SIGHUP also triggers immediate reload)\n\
        --data-grant-keys <file>         Keys that sign job grants, one `<kid>:<64 hex>` line each; a worker peer then needs a grant naming audience `<trust domain>/<shard>` (requires --tls-*)\n\n\
-     Certificate rotation: while --tls-* is enabled, --tls-cert, --tls-key, and --tls-trust-bundle\n\
-     are reloaded from disk on --tls-reload-interval-ms (unless 0) and on Unix SIGHUP without\n\
-     dropping connections or restarting listeners. Invalid, mismatched, or wrong-role/region/shard\n\
-     replacement files are rejected and the previously active credentials stay in service.\n\n\
+     Certificate rotation (Unix only): while --tls-* is enabled, --tls-cert, --tls-key, and\n\
+     --tls-trust-bundle are reloaded from disk on --tls-reload-interval-ms (unless 0) and on\n\
+     SIGHUP without dropping connections or restarting listeners. Invalid, mismatched, or\n\
+     wrong-role/region/shard replacement files are rejected and the previously active credentials\n\
+     stay in service.\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -921,7 +922,7 @@ fn run() -> Result<(), String> {
         server = server
             .with_tls_config(server_tls)
             .map_err(|e| format!("failed to enable TLS on listener: {e}"))?
-            .with_tls_peer_identity(&mtls.trust_domain, &mtls.expected_shard);
+            .with_tls_peer_identity(mtls.trust_domain(), mtls.expected_shard());
     }
     if let Some(raft_log) = &raft_log {
         server = server.with_raft_shutdown(Arc::clone(raft_log));

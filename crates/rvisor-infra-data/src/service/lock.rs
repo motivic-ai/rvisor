@@ -165,6 +165,12 @@ impl DataService {
         r.finish()?;
 
         let entry = self.lookup_lock_object(ctx, caller, object_id, Opcode::LockRelease)?;
+        let holder_session_id = parse_session_holder_id(holder_id);
+        if entry.meta.reserved_namespace && holder_session_id.is_some() {
+            return Err(DataError::InvalidArgument(
+                "session-bound lock holders are not permitted in reserved namespaces".into(),
+            ));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::LockRelease, flags, payload)?;
             out.write_raw(&resp);
@@ -174,7 +180,6 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let holder_session_id = parse_session_holder_id(holder_id);
         let _session_gate = holder_session_id.map(|_| {
             self.session_lifecycle_gate
                 .read()
@@ -232,6 +237,12 @@ impl DataService {
         r.finish()?;
 
         let entry = self.lookup_lock_object(ctx, caller, object_id, Opcode::LockRenew)?;
+        let holder_session_id = parse_session_holder_id(holder_id);
+        if entry.meta.reserved_namespace && holder_session_id.is_some() {
+            return Err(DataError::InvalidArgument(
+                "session-bound lock holders are not permitted in reserved namespaces".into(),
+            ));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::LockRenew, flags, payload)?;
             out.write_raw(&resp);
@@ -241,7 +252,6 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let holder_session_id = parse_session_holder_id(holder_id);
         let _session_gate = holder_session_id.map(|_| {
             self.session_lifecycle_gate
                 .read()

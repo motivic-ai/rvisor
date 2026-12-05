@@ -560,6 +560,7 @@ class _RvisorLock:
                 wait_ms = min(max_wait_ms, max(1, int(math.ceil(rem_s * 1000.0))))
 
             idx, client = self._adapter._current_target()
+            t0 = time.monotonic()
             try:
                 res = client.lock_acquire(
                     self._object_id, self._holder_id, lock_mode.EXCLUSIVE,
@@ -570,9 +571,11 @@ class _RvisorLock:
                     self._token = tok
                 return tok
             except errs.LockContendedError:
-                if deadline is None or time.monotonic() >= deadline:
+                now = time.monotonic()
+                if deadline is None or now >= deadline:
                     return None
-                time.sleep(0.005)
+                if (now - t0) < (wait_ms / 1000.0) - 1e-6:
+                    time.sleep(min(0.005, max(0.0, deadline - now)))
             except Exception as exc:
                 raise self._adapter._translate_error(
                     exc, used_idx=idx, sdk_may_retry_on_reused=False

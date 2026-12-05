@@ -2046,6 +2046,13 @@ fn session_bound_lock_holder_in_reserved_namespace_refused_for_every_caller() {
             "res-rlock",
         ))
         .expect("create reserved rlock");
+    let res_rwlock = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RWLock,
+            RESERVED_NS,
+            "res-rwlock",
+        ))
+        .expect("create reserved rwlock");
     let ord_lock = api
         .create_or_open(&CreateOrOpenReq::named(
             ObjectKind::Lock,
@@ -2056,6 +2063,8 @@ fn session_bound_lock_holder_in_reserved_namespace_refused_for_every_caller() {
 
     let bare_holder = format!("session:{sid}");
     let suffixed_holder = format!("session:{sid}:x");
+    let nonexistent_bare = "session:999999";
+    let nonexistent_suffixed = "session:999999:x";
 
     for (label, client) in [
         ("api", &mut api),
@@ -2063,12 +2072,38 @@ fn session_bound_lock_holder_in_reserved_namespace_refused_for_every_caller() {
         ("plaintext", &mut plain),
     ] {
         for holder in [&bare_holder, &suffixed_holder] {
-            for lock_id in [res_lock.object_id, res_rlock.object_id] {
+            for (lock_id, mode) in [
+                (res_lock.object_id, LockMode::Exclusive),
+                (res_rlock.object_id, LockMode::Reentrant),
+                (res_rwlock.object_id, LockMode::Exclusive),
+                (res_rwlock.object_id, LockMode::Shared),
+            ] {
                 let err = client
-                    .lock_acquire(lock_id, holder, LockMode::Exclusive, 30_000, 0)
+                    .lock_acquire(lock_id, holder, mode, 30_000, 0)
                     .expect_err(&format!(
                         "{label} session-bound acquire ({holder}) on reserved lock must fail"
                     ));
+                assert_invalid_argument(&err);
+            }
+        }
+
+        // LockRenew and LockRelease with a session-bound holder_id (even for a nonexistent
+        // session id) must return InvalidArgument BEFORE session lookup (NotFound).
+        for holder in [nonexistent_bare, nonexistent_suffixed] {
+            for lock_id in [
+                res_lock.object_id,
+                res_rlock.object_id,
+                res_rwlock.object_id,
+            ] {
+                let err = client
+                    .lock_renew(lock_id, holder, 1, 30_000)
+                    .expect_err(&format!(
+                        "{label} session-bound renew ({holder}) on reserved lock must fail"
+                    ));
+                assert_invalid_argument(&err);
+                let err = client.lock_release(lock_id, holder, 1).expect_err(&format!(
+                    "{label} session-bound release ({holder}) on reserved lock must fail"
+                ));
                 assert_invalid_argument(&err);
             }
         }
@@ -2100,21 +2135,20 @@ fn session_bound_lock_holder_in_reserved_namespace_refused_for_every_caller() {
         "",
     );
 
-    // Ordinary holder_id on reserved lock works.
-    let grant = api
-        .lock_acquire(
-            res_lock.object_id,
-            "controller-1",
-            LockMode::Exclusive,
-            30_000,
-            0,
-        )
-        .expect("ordinary holder on reserved lock");
-    assert_eq!(
-        api.lock_release(res_lock.object_id, "controller-1", grant.fencing_token)
-            .expect("release reserved lock"),
-        0
-    );
+    // Ordinary holder_id and near-session holder IDs (`session:01`, `session:+1`, `Session:1`)
+    // are treated as ordinary non-session holders and accepted on reserved locks.
+    for holder in ["controller-1", "session:01", "session:+1", "Session:1"] {
+        let grant = api
+            .lock_acquire(res_lock.object_id, holder, LockMode::Exclusive, 30_000, 0)
+            .unwrap_or_else(|e| {
+                panic!("ordinary/near-session holder {holder} must succeed: {e:?}")
+            });
+        assert_eq!(
+            api.lock_release(res_lock.object_id, holder, grant.fencing_token)
+                .unwrap_or_else(|e| panic!("release {holder} must succeed: {e:?}")),
+            0
+        );
+    }
 
     // Session-bound holders still work in an ordinary namespace.
     let g1 = api
@@ -2370,14 +2404,26 @@ fn autoscaler_cannot_move_reserved_ring_cursors_but_anonymous_fetch_works() {
     let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-ring"));
     let auto_cfg = make_client_cfg(&authority, &SvidRole::autoscaler(REGION_US, "as-ring"));
 
-    let handle =
-        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
-            .expect("bind_tcp_tls")
-            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
-            .spawn();
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 64,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open service with 64-byte spill threshold"),
+    );
+    let handle = DataServer::bind_tcp_tls("127.0.0.1:0", svc, srv_cfg)
+        .expect("bind_tcp_tls")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .spawn();
     let addr = tcp_addr(handle.bound_addr());
 
-    let mut api = DataClient::connect_tcp_tls_default_name(addr, api_cfg).expect("api");
+    let mut api =
+        DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&api_cfg)).expect("api");
     let mut autoscaler =
         DataClient::connect_tcp_tls_default_name(addr, auto_cfg).expect("autoscaler");
 
@@ -2438,6 +2484,36 @@ fn autoscaler_cannot_move_reserved_ring_cursors_but_anonymous_fetch_works() {
     assert_eq!(anon_all.items.len(), 4);
     assert_eq!(anon_all.items[0].payload, b"e0");
 
+    // `autoscaler` CAN read spilled-to-blob entries (> 64 bytes) with empty reader_id.
+    let spilled_payload = vec![b'S'; 128];
+    let spilled_resp = api
+        .ring_append_batch(ring.object_id, &[spilled_payload.as_slice()], false)
+        .expect("append spilled ring entry");
+    let spilled_seq = spilled_resp.first_seq;
+    let anon_spilled = autoscaler
+        .ring_fetch(ring.object_id, "", spilled_seq, 1, 4096, 0)
+        .expect("autoscaler anonymous ring_fetch on spilled entry");
+    assert_eq!(anon_spilled.items.len(), 1);
+    assert_eq!(anon_spilled.items[0].payload, spilled_payload);
+
+    // `autoscaler` CAN park on the long-poll wait path with empty reader_id and receive
+    // newly appended entries.
+    let wait_from_seq = spilled_seq + 1;
+    let ring_id = ring.object_id;
+    let writer_cfg = Arc::clone(&api_cfg);
+    let writer = thread::spawn(move || {
+        let mut api2 = DataClient::connect_tcp_tls_default_name(addr, writer_cfg).expect("api2");
+        thread::sleep(Duration::from_millis(30));
+        api2.ring_append_batch(ring_id, &[b"parked-event"], false)
+            .expect("append parked event");
+    });
+    let anon_parked = autoscaler
+        .ring_fetch(ring.object_id, "", wait_from_seq, 4, 4096, 2_000)
+        .expect("autoscaler anonymous ring_fetch parked wait");
+    writer.join().expect("writer thread");
+    assert_eq!(anon_parked.items.len(), 1);
+    assert_eq!(anon_parked.items[0].payload, b"parked-event");
+
     // `api`'s cursor for "ctrl" is completely unchanged: its next fetch starts at e1.
     let next = api
         .ring_fetch(ring.object_id, "ctrl", u64::MAX, 2, 4096, 0)
@@ -2450,6 +2526,124 @@ fn autoscaler_cannot_move_reserved_ring_cursors_but_anonymous_fetch_works() {
         vec![b"e1".as_slice(), b"e2".as_slice()]
     );
 
+    drop(autoscaler);
+    drop(api);
+    handle.shutdown();
+}
+
+#[test]
+fn list_objects_kind_filter_and_auth_precedence() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-list"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-list"));
+    let auto_cfg = make_client_cfg(&authority, &SvidRole::autoscaler(REGION_US, "as-list"));
+    let worker_cfg = make_client_cfg(&authority, &SvidRole::worker(REGION_US, "w-list"));
+
+    let handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let mut api = DataClient::connect_tcp_tls_default_name(addr, api_cfg).expect("api");
+    let mut autoscaler =
+        DataClient::connect_tcp_tls_default_name(addr, auto_cfg).expect("autoscaler");
+    let mut worker = DataClient::connect_tcp_tls_default_name(addr, worker_cfg).expect("worker");
+
+    let res_dict = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "res-dict",
+        ))
+        .expect("create reserved dict");
+    let res_counter = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            RESERVED_NS,
+            "res-counter",
+        ))
+        .expect("create reserved counter");
+    let ord_dict = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "tenant.app",
+            "ord-dict",
+        ))
+        .expect("create ordinary dict");
+    let _ord_counter = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "tenant.app",
+            "ord-counter",
+        ))
+        .expect("create ordinary counter");
+
+    // Global list with kind_filter = Dict: api & autoscaler see both dicts, worker sees only ordinary.
+    for (label, client) in [("api", &mut api), ("autoscaler", &mut autoscaler)] {
+        let dicts = client
+            .list_objects("", Some(ObjectKind::Dict))
+            .expect("list dicts");
+        let ids: Vec<u64> = dicts.iter().map(|o| o.object_id).collect();
+        assert_eq!(ids.len(), 2, "{label} should see 2 dicts: {dicts:?}");
+        assert!(ids.contains(&res_dict.object_id));
+        assert!(ids.contains(&ord_dict.object_id));
+    }
+    let worker_dicts = worker
+        .list_objects("", Some(ObjectKind::Dict))
+        .expect("worker list dicts");
+    assert_eq!(worker_dicts.len(), 1);
+    assert_eq!(worker_dicts[0].object_id, ord_dict.object_id);
+
+    // Reserved-namespace list with kind_filter = Counter: api & autoscaler see reserved counter,
+    // worker is refused with Unauthorized.
+    for client in [&mut api, &mut autoscaler] {
+        let counters = client
+            .list_objects(RESERVED_NS, Some(ObjectKind::Counter))
+            .expect("list reserved counters");
+        assert_eq!(counters.len(), 1);
+        assert_eq!(counters[0].object_id, res_counter.object_id);
+    }
+    assert_unauthorized_for_role(
+        &worker
+            .list_objects(RESERVED_NS, Some(ObjectKind::Counter))
+            .expect_err("worker list reserved counters"),
+        "worker",
+        "res-counter",
+    );
+
+    // Invalid kind_filter (255) on reserved namespace: refused role (`worker`) must get
+    // Unauthorized BEFORE filter validation (InvalidArgument), while permitted role (`api`)
+    // reaches filter validation and gets InvalidArgument.
+    let mut bad_filter_payload = BinWriter::with_capacity(32);
+    bad_filter_payload.write_str(RESERVED_NS);
+    bad_filter_payload.write_u8(255);
+
+    worker
+        .send_pipelined(Opcode::ListObjects, 0, bad_filter_payload.as_slice())
+        .expect("send bad filter worker");
+    worker.flush().expect("flush worker");
+    assert_unauthorized_for_role(
+        &worker
+            .recv_raw()
+            .expect_err("worker bad filter on reserved ns must be Unauthorized"),
+        "worker",
+        "",
+    );
+
+    api.send_pipelined(Opcode::ListObjects, 0, bad_filter_payload.as_slice())
+        .expect("send bad filter api");
+    api.flush().expect("flush api");
+    assert_invalid_argument(
+        &api.recv_raw()
+            .expect_err("api bad filter on reserved ns must be InvalidArgument"),
+    );
+
+    drop(worker);
     drop(autoscaler);
     drop(api);
     handle.shutdown();

@@ -366,10 +366,16 @@ pub fn session_holder_id(session_id: u64) -> String {
 
 /// Extract the owning `session_id` from a session-bound lock `holder_id`
 /// (`"session:<id>"` or `"session:<id>:<suffix>"`).
+///
+/// Only canonical unsigned decimal `<id>` values are recognized (no leading `+` or leading zeros
+/// such as `session:01` or `session:+1`).
 pub fn parse_session_holder_id(holder_id: &str) -> Option<u64> {
     let rest = holder_id.strip_prefix("session:")?;
     let id_part = rest.split(':').next()?;
-    if id_part.is_empty() {
+    if id_part.is_empty()
+        || !id_part.bytes().all(|b| b.is_ascii_digit())
+        || (id_part.len() > 1 && id_part.starts_with('0'))
+    {
         return None;
     }
     id_part.parse::<u64>().ok()

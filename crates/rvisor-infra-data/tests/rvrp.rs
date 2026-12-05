@@ -673,10 +673,13 @@ impl RawConn {
         let BoundAddress::Tcp(addr) = server.bound_addr() else {
             unreachable!()
         };
-        let stream = TcpStream::connect(addr).expect("connect");
+        let stream = TcpStream::connect_timeout(addr, Duration::from_secs(5)).expect("connect");
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut c = Self {
             stream,
