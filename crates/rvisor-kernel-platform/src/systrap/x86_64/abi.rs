@@ -18,7 +18,7 @@ use super::super::common::{
 };
 use super::stub_asm::{
     __rvisor_stub_code_end, __rvisor_stub_code_start, __rvisor_stub_entry, __rvisor_stub_mm_start,
-    __rvisor_stub_vcpu_start,
+    __rvisor_stub_vcpu_futex_ret, __rvisor_stub_vcpu_start,
 };
 use crate::host::OwnedFd;
 use crate::sys::{self, MAP_NORESERVE};
@@ -831,6 +831,18 @@ pub(super) fn stub_section_offsets() -> (u64, u64, u64, u64) {
         (vcpu_start - start) as u64,
         (end - start) as u64,
     )
+}
+
+/// Byte offset from `__rvisor_stub_code_start` to the instruction immediately
+/// following `syscall` in `.Lst_cmd_futex_loop`, matching `rip` reported by
+/// `/proc/<pid>/task/<tid>/syscall` while a vCPU thread is blocked in `FUTEX_WAIT`.
+pub(super) fn stub_vcpu_futex_ret_offset() -> u64 {
+    let start = (&raw const __rvisor_stub_code_start) as usize;
+    let vcpu_start = (&raw const __rvisor_stub_vcpu_start) as usize;
+    let ret = (&raw const __rvisor_stub_vcpu_futex_ret) as usize;
+    let end = (&raw const __rvisor_stub_code_end) as usize;
+    assert!(ret > vcpu_start && ret < end);
+    (ret - start) as u64
 }
 
 pub(super) fn random_probe_start_slot() -> u64 {

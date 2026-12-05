@@ -38,6 +38,7 @@ unsafe extern "C" {
     pub(super) static __rvisor_stub_entry: u8;
     pub(super) static __rvisor_stub_mm_start: u8;
     pub(super) static __rvisor_stub_vcpu_start: u8;
+    pub(super) static __rvisor_stub_vcpu_futex_ret: u8;
     pub(super) static __rvisor_stub_code_end: u8;
     pub(super) fn __rvisor_systrap_spawner_loop() -> !;
 }
@@ -1049,6 +1050,8 @@ global_asm!(
     "xor r8d, r8d",
     "xor r9d, r9d",
     "syscall",
+    ".globl __rvisor_stub_vcpu_futex_ret",
+    "__rvisor_stub_vcpu_futex_ret:",
     "mov dword ptr [r12 + {OFF_STUB_SLEEPING}], 0",
     "jmp .Lst_cmd_futex_loop",
 

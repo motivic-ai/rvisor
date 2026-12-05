@@ -579,22 +579,23 @@ impl Platform for SeccompTrapPlatform {
                     && v.live_slot.load(Ordering::Relaxed) == slot
             });
             let alive = needs_pull && !stub.proc_dead() && !stub.poll_stub_exited();
-            let fp = match stub.lease_if_owner(slot, owner, false) {
+            let lease = stub.lease_if_owner(slot, owner, false);
+            let fp = match lease.as_ref() {
                 Some(lease)
                     if alive && lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) =>
                 {
-                    let pulled = stub.rpc_get_fp(lease.thread).ok();
-                    if pulled.is_some() {
-                        lease
-                            .thread
-                            .fp_dirty_from_guest
-                            .store(false, Ordering::Release);
-                    }
-                    pulled
+                    stub.rpc_get_fp(lease.thread).ok()
                 }
                 _ => None,
             };
+            let pulled = fp.is_some();
             self.store_pulled_fp(owner, space, slot, fp);
+            if pulled && let Some(lease) = lease {
+                lease
+                    .thread
+                    .fp_dirty_from_guest
+                    .store(false, Ordering::Release);
+            }
         }
 
         // The caller may reuse the guest's frames as soon as this returns, so the stub must
@@ -905,18 +906,20 @@ impl Platform for SeccompTrapPlatform {
                 if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
                     let live_fp = stub.rpc_get_fp(lease.thread)?;
                     let is_default = live_fp.as_slice() == default_fp_image();
-                    lease
-                        .thread
-                        .fp_dirty_from_guest
-                        .store(false, Ordering::Release);
-                    if is_default {
-                        lease.thread.fp_is_default.store(true, Ordering::Release);
-                    }
                     out[..sz].copy_from_slice(&live_fp);
                     let mut vi = vcpu_state.lock_inner();
                     if !vi.fp_dirty_to_stub {
                         vi.fp_is_default = is_default;
                         vi.fp = live_fp;
+                        // Clear `fp_dirty_from_guest` only after `vi.fp` holds the pulled
+                        // state so concurrent `set_fp_state` cannot skip against stale `vi.fp`.
+                        lease
+                            .thread
+                            .fp_dirty_from_guest
+                            .store(false, Ordering::Release);
+                        if is_default {
+                            lease.thread.fp_is_default.store(true, Ordering::Release);
+                        }
                     }
                 } else {
                     out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
@@ -1164,17 +1167,20 @@ impl SeccompTrapPlatform {
                 return Err(PlatformError::Backend(Errno::EBUSY.raw()));
             }
             let pulled = if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
-                let fp = other_stub.rpc_get_fp(lease.thread)?;
+                Some(other_stub.rpc_get_fp(lease.thread)?)
+            } else {
+                None
+            };
+            let did_pull = pulled.is_some();
+            // Store before releasing and before clearing `fp_dirty_from_guest` so a concurrent
+            // `set_fp_state` cannot observe `!fp_dirty_from_guest` with stale `vi.fp`.
+            self.store_pulled_fp(vcpu, other_space, slot, pulled);
+            if did_pull {
                 lease
                     .thread
                     .fp_dirty_from_guest
                     .store(false, Ordering::Release);
-                Some(fp)
-            } else {
-                None
-            };
-            // Store before releasing: until then the thread holds the only current copy.
-            self.store_pulled_fp(vcpu, other_space, slot, pulled);
+            }
             #[cfg(test)]
             run_fp_handoff_hook();
             other_stub.set_fp_owner(lease.thread, None);
@@ -1318,17 +1324,20 @@ impl SeccompTrapPlatform {
             && other != vcpu
         {
             let saved = if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
-                let fp = stub.rpc_get_fp(lease.thread)?;
+                Some(stub.rpc_get_fp(lease.thread)?)
+            } else {
+                None
+            };
+            let did_save = saved.is_some();
+            // Store before releasing and before clearing `fp_dirty_from_guest` so a concurrent
+            // `set_fp_state(other, ...)` cannot observe `!fp_dirty_from_guest` with stale `vi.fp`.
+            self.store_pulled_fp(other, space, lease.thread.slot, saved);
+            if did_save {
                 lease
                     .thread
                     .fp_dirty_from_guest
                     .store(false, Ordering::Release);
-                Some(fp)
-            } else {
-                None
-            };
-            // Store before releasing: `other` waits for this thread only while it owns it.
-            self.store_pulled_fp(other, space, lease.thread.slot, saved);
+            }
             #[cfg(test)]
             run_fp_handoff_hook();
             stub.set_fp_owner(lease.thread, None);
