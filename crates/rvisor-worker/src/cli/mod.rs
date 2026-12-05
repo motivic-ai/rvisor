@@ -183,7 +183,8 @@ impl Personality {
             }
             Self::ImageBuild => {
                 "Usage: rvisor-worker --personality image-build --control-socket <path> --blob-dir <dir> \
-                 --exit-journal <path> --job-dir <dir>\n\n\
+                 --exit-journal <path> --job-dir <dir> [--build-cache-dir <dir>] [--registry-dir <dir>] \
+                 [--tenant-id <u64>]\n\n\
                  Started by the worker for one image build job: executes the build spec against \
                  the shared blob store, persists the receipt id, and speaks the warden control protocol.\n"
             }

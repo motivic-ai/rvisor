@@ -16,6 +16,7 @@
 //!                        [--leader-term <u64>]
 //!                        [--batch-room-shards <u16>]
 //!                        [--membership-addr <host:port>]
+//!                        [--data-addr <host:port>]
 //!                        [--tunnel-key-file <path>]
 //!                        [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem>
 //!                         --tls-trust-domain <domain> --tls-region <region>
@@ -37,15 +38,20 @@ use std::time::Duration;
 
 use rvisor_common::cli::{DurabilityMode, format_version};
 use rvisor_common::fs::write_addr_file;
+use rvisor_infra_data::DataClient;
 use rvisor_infra_log::{LogMtlsConnector, SyncMode};
 use rvisor_infra_membership::MembershipMtlsConnector;
 use rvisor_infra_scheduler::{
     BuiltinPlacementFallback, DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, HookChain, HookChainHandle, LogMode,
-    PlacementHardGuardrail, SchedulerConfig, SchedulerMtlsConfig, SchedulerServer,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, DataClientQuotaBackend, HookChain,
+    HookChainHandle, LogMode, PlacementHardGuardrail, QuotaBillingConfig, QuotaBillingEnforcer,
+    SchedulerConfig, SchedulerMtlsConfig, SchedulerServer,
 };
 use rvisor_infra_svid::service::ServicePemBootstrap;
-use rvisor_infra_svid::{PemSvidReloader, SvidId, SvidPemPaths, SvidRole, SvidRoleKind};
+use rvisor_infra_svid::{
+    PeerPolicy, PemSvidReloader, RotatingSvidStore, SvidId, SvidPemPaths, SvidRole, SvidRoleKind,
+    TrustBundleStore, build_mtls_client_config,
+};
 use rvisor_protocol::{BINARY_VERSION_TAG, LeaderTerm, ShardId};
 
 #[cfg(unix)]
@@ -103,6 +109,7 @@ struct CliArgs {
     leader_term: LeaderTerm,
     batch_room_shards: u16,
     membership_addrs: Vec<SocketAddr>,
+    data_addr: Option<String>,
     tunnel_key_file: Option<PathBuf>,
     tls: Option<TlsCliArgs>,
 }
@@ -112,11 +119,12 @@ fn usage() -> &'static str {
      [--durability <disk|memory>] [--region <region>] [--placement-policy <builtin|hook-chain>] \
      [--addr-file <path>] [--lease-duration-ms <ms>] [--fence-margin-ms <ms>] \
      [--shard-id <u16>] [--leader-term <u64>] [--batch-room-shards <u16>] \
-     [--membership-addr <host:port>] [--tunnel-key-file <path>] \
+     [--membership-addr <host:port>] [--data-addr <host:port>] [--tunnel-key-file <path>] \
      [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> \
      --tls-trust-domain <domain> --tls-region <region> [--tls-log-shard <name>]] \
      [-V | --version] [-h | --help]\n\
      \x20 --durability <disk|memory>  Explicit storage durability mode ('memory' opts into ephemeral in-memory log without --state-dir).\n\
+     \x20 --data-addr <host:port>     rvisor-infra-data endpoint for live heartbeat DictDebit quota billing.\n\
      \x20 --tunnel-key-file <path>    Cluster dataplane tunnel key as 64 hex chars (optional trailing newline); omit to draw a random key at startup. A fleet with more than one scheduler process must pass the same file to each."
 }
 
@@ -225,6 +233,7 @@ fn parse_args_from(raw_args: &[String]) -> Result<CliAction, String> {
     let mut leader_term = LeaderTerm(1);
     let mut batch_room_shards: u16 = 1;
     let mut membership_addrs: Vec<SocketAddr> = Vec::new();
+    let mut data_addr: Option<String> = None;
     let mut tunnel_key_file: Option<PathBuf> = None;
 
     let mut tls_cert: Option<PathBuf> = None;
@@ -318,6 +327,13 @@ fn parse_args_from(raw_args: &[String]) -> Result<CliAction, String> {
             "--membership-addr" => {
                 let raw = next_val("--membership-addr", "<host:port>")?;
                 parse_membership_addrs(&raw, &mut membership_addrs)?;
+            }
+            "--data-addr" => {
+                let val = next_val("--data-addr", "<host:port>")?;
+                if val.trim().is_empty() {
+                    return Err("--data-addr must be non-empty".to_string());
+                }
+                data_addr = Some(val);
             }
             "--tunnel-key-file" => {
                 tunnel_key_file = Some(PathBuf::from(next_val("--tunnel-key-file", "<path>")?));
@@ -456,6 +472,7 @@ fn parse_args_from(raw_args: &[String]) -> Result<CliAction, String> {
         leader_term,
         batch_room_shards,
         membership_addrs,
+        data_addr,
         tunnel_key_file,
         tls,
     })))
@@ -482,10 +499,18 @@ fn validate_scheduler_leaf_identity(svid_id: &SvidId, expected_region: &str) -> 
     }
 }
 
+struct DataMtlsCredentials {
+    trust_domain: String,
+    region: String,
+    resolver: Arc<RotatingSvidStore>,
+    trust_bundle: TrustBundleStore,
+}
+
 struct LoadedSchedulerMtls {
     listener_config: SchedulerMtlsConfig,
     log_connector: Option<LogMtlsConnector>,
     membership_connector: Option<MembershipMtlsConnector>,
+    data_credentials: Option<DataMtlsCredentials>,
     reloader: PemSvidReloader,
 }
 
@@ -493,6 +518,7 @@ fn load_and_build_mtls(
     tls: &TlsCliArgs,
     has_remote_log: bool,
     has_membership: bool,
+    has_data_addr: bool,
 ) -> Result<LoadedSchedulerMtls, String> {
     let paths = SvidPemPaths::new(
         &tls.cert_path,
@@ -549,12 +575,50 @@ fn load_and_build_mtls(
         None
     };
 
+    let data_credentials = if has_data_addr {
+        Some(DataMtlsCredentials {
+            trust_domain: tls.trust_domain.clone(),
+            region: tls.region.clone(),
+            resolver: Arc::clone(reloader.resolver()),
+            trust_bundle: reloader.trust_bundle().clone(),
+        })
+    } else {
+        None
+    };
+
     Ok(LoadedSchedulerMtls {
         listener_config,
         log_connector,
         membership_connector,
+        data_credentials,
         reloader,
     })
+}
+
+fn connect_billing_data_client(
+    addr: &str,
+    mtls: Option<&DataMtlsCredentials>,
+) -> Result<DataClient, String> {
+    if let Some(creds) = mtls {
+        let sa = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("invalid --data-addr '{addr}': {e}"))?
+            .next()
+            .ok_or_else(|| format!("invalid --data-addr '{addr}': resolved to no addresses"))?;
+        let policy =
+            PeerPolicy::roles_in_region(&creds.trust_domain, &creds.region, [SvidRoleKind::Log]);
+        let client_cfg = build_mtls_client_config(
+            Arc::clone(&creds.resolver),
+            creds.trust_bundle.clone(),
+            policy,
+        )
+        .map_err(|e| format!("failed to build data mTLS client config: {e}"))?;
+        DataClient::connect_tcp_tls_default_name(sa, client_cfg)
+            .map_err(|e| format!("failed to connect to --data-addr '{addr}' over mTLS: {e}"))
+    } else {
+        DataClient::connect_str(addr)
+            .map_err(|e| format!("failed to connect to --data-addr '{addr}': {e}"))
+    }
 }
 
 #[cfg(unix)]
@@ -579,11 +643,12 @@ fn run() -> Result<(), String> {
     #[cfg(unix)]
     let mut _svid_reload_handle: Option<rvisor_infra_svid::PemSvidReloadHandle> = None;
 
-    let (mtls_config, log_mtls, membership_mtls) = if let Some(ref tls) = cli.tls {
+    let (mtls_config, log_mtls, membership_mtls, data_mtls) = if let Some(ref tls) = cli.tls {
         let loaded = load_and_build_mtls(
             tls,
             cli.log_addr.is_some(),
             !cli.membership_addrs.is_empty(),
+            cli.data_addr.is_some(),
         )?;
         #[cfg(unix)]
         {
@@ -610,9 +675,10 @@ fn run() -> Result<(), String> {
             Some(loaded.listener_config),
             loaded.log_connector,
             loaded.membership_connector,
+            loaded.data_credentials,
         )
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let log_mode = if let Some(addr) = cli.log_addr {
@@ -644,6 +710,16 @@ fn run() -> Result<(), String> {
     cfg.mtls = mtls_config;
     cfg.log_mtls = log_mtls;
     cfg.membership_mtls = membership_mtls;
+    if let Some(ref data_addr) = cli.data_addr {
+        let client = connect_billing_data_client(data_addr, data_mtls.as_ref())?;
+        let backend = DataClientQuotaBackend::open_or_create_default(client)
+            .map_err(|e| format!("failed to open billing quota dict on '{data_addr}': {e}"))?;
+        let enforcer = Arc::new(QuotaBillingEnforcer::new(
+            Arc::new(backend),
+            QuotaBillingConfig::default(),
+        ));
+        cfg = cfg.with_billing(enforcer);
+    }
     if cli.placement_policy == PlacementPolicyMode::HookChain {
         let chain = HookChain::new(
             Vec::new(),

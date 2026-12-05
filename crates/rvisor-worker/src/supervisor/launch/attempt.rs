@@ -38,149 +38,153 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
     start_deadline: Instant,
     can_retry_gpu: bool,
 ) -> LaunchAttemptOutcome {
-    let (mut child, mut stream, is_prestarted_pool) =
-        if let Some(prestarted) = spec.prestarted.take() {
-            let (child, stream, _sock, _ej) = prestarted.into_parts();
-            let child_pid = child.id();
-            shared.record_sandbox_process_identity(
-                spec.item.job_id,
-                spec.item.attempt,
-                spec.item.epoch,
-                child_pid,
-                process_start_ticks(child_pid).unwrap_or(0),
-            );
-            (child, stream, true)
-        } else {
-            let _ = fs::remove_file(&spec.socket_path);
-            let _ = fs::remove_file(&spec.exit_journal_path);
+    let (mut child, mut stream, is_prestarted_pool) = if let Some(prestarted) =
+        spec.prestarted.take()
+    {
+        let (child, stream, _sock, _ej) = prestarted.into_parts();
+        let child_pid = child.id();
+        shared.record_sandbox_process_identity(
+            spec.item.job_id,
+            spec.item.attempt,
+            spec.item.epoch,
+            child_pid,
+            process_start_ticks(child_pid).unwrap_or(0),
+        );
+        (child, stream, true)
+    } else {
+        let _ = fs::remove_file(&spec.socket_path);
+        let _ = fs::remove_file(&spec.exit_journal_path);
 
-            let mut cmd = Command::new(&spec.warden_bin);
-            match (runtime, shared.vivid()) {
-                (JobRuntime::Vivid, Some(vivid)) => {
-                    let dir = crate::bare::job_dir(&spec.exit_journal_path);
-                    if let Err(err) = fs::create_dir(&dir) {
-                        let message =
-                            format!("failed to create job directory {}: {err}", dir.display());
+        let mut cmd = Command::new(&spec.warden_bin);
+        match (runtime, shared.vivid()) {
+            (JobRuntime::Vivid, Some(vivid)) => {
+                let dir = crate::bare::job_dir(&spec.exit_journal_path);
+                if let Err(err) = fs::create_dir(&dir) {
+                    let message =
+                        format!("failed to create job directory {}: {err}", dir.display());
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: None,
+                        code: -1,
+                        message,
+                    };
+                }
+                // Made by this launch, and from here its to remove.
+                let dir = &*spec.job_dir.insert(dir);
+                let disks = match vivid.prepare_disks(spec.item.source, &spec.blob_dir, dir) {
+                    Ok(disks) => disks,
+                    Err(message) => {
                         return LaunchAttemptOutcome::TerminalFailure {
                             child: None,
                             code: -1,
                             message,
                         };
                     }
-                    // Made by this launch, and from here its to remove.
-                    let dir = &*spec.job_dir.insert(dir);
-                    let disks = match vivid.prepare_disks(spec.item.source, &spec.blob_dir, dir) {
-                        Ok(disks) => disks,
-                        Err(message) => {
-                            return LaunchAttemptOutcome::TerminalFailure {
-                                child: None,
-                                code: -1,
-                                message,
-                            };
-                        }
-                    };
-                    if disks.is_some() && Instant::now() >= start_deadline {
-                        return LaunchAttemptOutcome::TerminalFailure {
-                            child: None,
-                            code: -1,
-                            message: CREATE_DEADLINE_PASSED.into(),
-                        };
-                    }
-                    cmd.args(crate::vivid::monitor_args(
-                        vivid,
-                        dir,
-                        &spec.socket_path,
-                        &spec.exit_journal_path,
-                        disks,
-                    ));
-                }
-                (JobRuntime::Vivid, None) => {
+                };
+                if disks.is_some() && Instant::now() >= start_deadline {
                     return LaunchAttemptOutcome::TerminalFailure {
                         child: None,
                         code: -1,
-                        message: "this worker has no vivid monitor".into(),
+                        message: CREATE_DEADLINE_PASSED.into(),
                     };
                 }
-                (JobRuntime::Bare | JobRuntime::Rvisor, _) => {
-                    if let Some(ref dir) = spec.job_dir {
-                        let personality =
-                            if matches!(spec.item.source, SpawnSource::ImageBuild { .. }) {
-                                "image-build"
-                            } else {
-                                "bare"
-                            };
-                        cmd.args(["--personality", personality, "--job-dir"])
-                            .arg(dir);
-                    }
-                    if runtime == JobRuntime::Rvisor
-                        && let Some(ref pager_sock) = spec.pager_sock
-                    {
-                        cmd.arg("--pager-socket").arg(pager_sock);
-                    }
-                    cmd.args(net::warden_nic_args(
-                        job_net(shared, spec).is_some(),
-                        &spec.socket_path,
-                    ))
-                    .args(gpu_warden_args)
-                    .args(data_warden_args)
-                    .arg("--control-socket")
-                    .arg(&spec.socket_path)
-                    .arg("--blob-dir")
-                    .arg(&spec.blob_dir)
-                    .arg("--exit-journal")
-                    .arg(&spec.exit_journal_path);
-                }
+                cmd.args(crate::vivid::monitor_args(
+                    vivid,
+                    dir,
+                    &spec.socket_path,
+                    &spec.exit_journal_path,
+                    disks,
+                ));
             }
-            let console_hub = shared.consoles().filter(|_| spec.console.is_some());
-            let mut child = match cmd
-                .stdin(console::warden_stdin(console_hub))
-                .stdout(console::warden_stdout(
-                    console_hub,
-                    spec.inherit_warden_stdout,
-                ))
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
-                Ok(mut c) => {
-                    if let (Some(hub), Some(console)) = (console_hub, &spec.console) {
-                        hub.adopt(&mut c, console);
+            (JobRuntime::Vivid, None) => {
+                return LaunchAttemptOutcome::TerminalFailure {
+                    child: None,
+                    code: -1,
+                    message: "this worker has no vivid monitor".into(),
+                };
+            }
+            (JobRuntime::Bare | JobRuntime::Rvisor, _) => {
+                if let Some(ref dir) = spec.job_dir {
+                    let is_image_build = matches!(spec.item.source, SpawnSource::ImageBuild { .. });
+                    let personality = if is_image_build {
+                        "image-build"
+                    } else {
+                        "bare"
+                    };
+                    cmd.args(["--personality", personality, "--job-dir"])
+                        .arg(dir);
+                    if is_image_build {
+                        cmd.args(["--tenant-id", &spec.item.tenant_id.to_string()]);
                     }
-                    let child_pid = c.id();
-                    shared.record_sandbox_process_identity(
-                        spec.item.job_id,
-                        spec.item.attempt,
-                        spec.item.epoch,
-                        child_pid,
-                        process_start_ticks(child_pid).unwrap_or(0),
-                    );
-                    c
                 }
-                Err(err) => {
-                    return LaunchAttemptOutcome::RetryableFailure {
-                        child: None,
-                        code: -1,
-                        message: format!(
-                            "failed to spawn warden `{}`: {err}",
-                            spec.warden_bin.display()
-                        ),
-                        after_spawn_ran: false,
-                    };
+                if runtime == JobRuntime::Rvisor
+                    && let Some(ref pager_sock) = spec.pager_sock
+                {
+                    cmd.arg("--pager-socket").arg(pager_sock);
                 }
-            };
-
-            let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
-                Ok(s) => s,
-                Err((code, msg)) => {
-                    return LaunchAttemptOutcome::RetryableFailure {
-                        child: Some(child),
-                        code,
-                        message: msg,
-                        after_spawn_ran: false,
-                    };
+                cmd.args(net::warden_nic_args(
+                    job_net(shared, spec).is_some(),
+                    &spec.socket_path,
+                ))
+                .args(gpu_warden_args)
+                .args(data_warden_args)
+                .arg("--control-socket")
+                .arg(&spec.socket_path)
+                .arg("--blob-dir")
+                .arg(&spec.blob_dir)
+                .arg("--exit-journal")
+                .arg(&spec.exit_journal_path);
+            }
+        }
+        let console_hub = shared.consoles().filter(|_| spec.console.is_some());
+        let mut child = match cmd
+            .stdin(console::warden_stdin(console_hub))
+            .stdout(console::warden_stdout(
+                console_hub,
+                spec.inherit_warden_stdout,
+            ))
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(mut c) => {
+                if let (Some(hub), Some(console)) = (console_hub, &spec.console) {
+                    hub.adopt(&mut c, console);
                 }
-            };
-            (child, stream, false)
+                let child_pid = c.id();
+                shared.record_sandbox_process_identity(
+                    spec.item.job_id,
+                    spec.item.attempt,
+                    spec.item.epoch,
+                    child_pid,
+                    process_start_ticks(child_pid).unwrap_or(0),
+                );
+                c
+            }
+            Err(err) => {
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: None,
+                    code: -1,
+                    message: format!(
+                        "failed to spawn warden `{}`: {err}",
+                        spec.warden_bin.display()
+                    ),
+                    after_spawn_ran: false,
+                };
+            }
         };
+
+        let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code,
+                    message: msg,
+                    after_spawn_ran: false,
+                };
+            }
+        };
+        (child, stream, false)
+    };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
     // Fence check #2: abort before sending the start message, and read the worker's lease

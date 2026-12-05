@@ -16,7 +16,8 @@ pub const QUOTA_EXHAUSTED_REASON: &str = "quota_exhausted";
 pub const DEFAULT_QUOTA_GRACE_MS: u32 = 5_000;
 
 pub use backend::{
-    DataClientQuotaBackend, InMemoryQuotaBackend, QuotaDebitBackend, QuotaDebitError,
+    DEFAULT_BILLING_DICT, DEFAULT_BILLING_NAMESPACE, DataClientQuotaBackend, InMemoryQuotaBackend,
+    QuotaDebitBackend, QuotaDebitError,
 };
 pub use enforcer::{
     ActiveBilledJob, HeartbeatBillingReport, PreemptionAction, QuotaAdmissionDenied,

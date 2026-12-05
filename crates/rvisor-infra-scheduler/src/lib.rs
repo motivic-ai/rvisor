@@ -52,10 +52,11 @@ pub use batch::{
     discover_membership_shard_count_with_mtls, effective_batch_room_shards,
 };
 pub use billing::{
-    ActiveBilledJob, BillingRateCard, DEFAULT_QUOTA_GRACE_MS, DataClientQuotaBackend,
-    HeartbeatBillingReport, InMemoryQuotaBackend, PreemptionAction, QUOTA_EXHAUSTED_REASON,
-    QuotaAdmissionDenied, QuotaBillingConfig, QuotaBillingEnforcer, QuotaDebitBackend,
-    QuotaDebitError, compute_heartbeat_debit, heartbeat_debit_id, tenant_account_key,
+    ActiveBilledJob, BillingRateCard, DEFAULT_BILLING_DICT, DEFAULT_BILLING_NAMESPACE,
+    DEFAULT_QUOTA_GRACE_MS, DataClientQuotaBackend, HeartbeatBillingReport, InMemoryQuotaBackend,
+    PreemptionAction, QUOTA_EXHAUSTED_REASON, QuotaAdmissionDenied, QuotaBillingConfig,
+    QuotaBillingEnforcer, QuotaDebitBackend, QuotaDebitError, compute_heartbeat_debit,
+    heartbeat_debit_id, tenant_account_key,
 };
 pub use blackout::{
     BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,

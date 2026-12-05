@@ -345,7 +345,7 @@ fn load_and_build_mtls_rejects_wrong_role_and_blocks_wrong_region_reload() {
         .issue_leaf(&api_id, now - 60, DEFAULT_LEAF_TTL_SECS)
         .expect("api leaf");
     write_svid_pem_files(&paths, &api_leaf, &bundle).expect("write api pems");
-    let err = load_and_build_mtls(&tls_args, true, false)
+    let err = load_and_build_mtls(&tls_args, true, false, false)
         .err()
         .expect("api leaf must fail");
     assert!(err.contains("expected Scheduler"), "err={err}");
@@ -360,9 +360,10 @@ fn load_and_build_mtls_rejects_wrong_role_and_blocks_wrong_region_reload() {
         .issue_leaf(&sched_id, now - 60, DEFAULT_LEAF_TTL_SECS)
         .expect("sched leaf");
     write_svid_pem_files(&paths, &sched_leaf, &bundle).expect("write sched pems");
-    let loaded = load_and_build_mtls(&tls_args, true, true).expect("valid scheduler mtls");
+    let loaded = load_and_build_mtls(&tls_args, true, true, true).expect("valid scheduler mtls");
     assert!(loaded.log_connector.is_some());
     assert!(loaded.membership_connector.is_some());
+    assert!(loaded.data_credentials.is_some());
 
     // Overwriting PEMs with a wrong-region scheduler leaf must fail reload cleanly.
     let wrong_region_id = SvidId::from_role(
@@ -384,4 +385,40 @@ fn load_and_build_mtls_rejects_wrong_role_and_blocks_wrong_region_reload() {
     );
     assert_eq!(loaded.reloader.reloads_failed(), 1);
     assert_eq!(loaded.reloader.reloads_succeeded(), 0);
+}
+
+#[test]
+fn parses_data_addr_flag_and_rejects_empty() {
+    let default_cli = expect_run(&s(&["--listen=127.0.0.1:0", "--durability=memory"]));
+    assert_eq!(default_cli.data_addr, None);
+
+    let separate = expect_run(&s(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--durability",
+        "memory",
+        "--data-addr",
+        "127.0.0.1:7440",
+    ]));
+    assert_eq!(separate.data_addr.as_deref(), Some("127.0.0.1:7440"));
+
+    let inline = expect_run(&s(&[
+        "--listen=127.0.0.1:0",
+        "--durability=memory",
+        "--data-addr=10.0.0.9:7440",
+    ]));
+    assert_eq!(inline.data_addr.as_deref(), Some("10.0.0.9:7440"));
+
+    for bad in ["", "   "] {
+        let err = parse_args_from(&s(&[
+            "--listen=127.0.0.1:0",
+            "--durability=memory",
+            "--data-addr",
+            bad,
+        ]))
+        .expect_err("empty --data-addr must fail");
+        assert!(err.contains("--data-addr"), "err={err}");
+    }
+
+    assert!(usage().contains("--data-addr"));
 }

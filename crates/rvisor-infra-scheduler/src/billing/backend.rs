@@ -6,12 +6,23 @@ use std::fmt;
 use std::sync::Mutex;
 
 use rvisor_infra_data::{
-    DICT_DEBIT_FLAG_CREATE_IF_MISSING, DICT_DEBIT_FLAG_SATURATING, DataClient, DictDebitItem,
-    DictDebitOutcome, DictDebitStatus, QuotaAccountValue,
+    CreateOrOpenReq, DICT_DEBIT_FLAG_CREATE_IF_MISSING, DICT_DEBIT_FLAG_SATURATING, DataClient,
+    DictDebitItem, DictDebitOutcome, DictDebitStatus, ObjectKind, QuotaAccountValue,
 };
 use rvisor_protocol::TenantId;
 
 use super::rates::tenant_account_key;
+
+/// Default `rvisor-infra-data` namespace for control-plane billing quota dicts.
+///
+/// Matches `rvisor_infra_api::billing::DEFAULT_BILLING_NAMESPACE` verbatim so API admission
+/// checks/top-ups and scheduler heartbeat enforcement share one `Dict` object.
+pub const DEFAULT_BILLING_NAMESPACE: &str = "rvisor.control";
+
+/// Default `rvisor-infra-data` dict name for tenant quota balances.
+///
+/// Matches `rvisor_infra_api::billing::DEFAULT_BILLING_DICT` verbatim.
+pub const DEFAULT_BILLING_DICT: &str = "rvisor.billing.quotas";
 
 /// Error returned by a [`QuotaDebitBackend`] operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -72,6 +83,34 @@ pub struct DataClientQuotaBackend {
 }
 
 impl DataClientQuotaBackend {
+    /// Open or create the default control-plane billing quota `Dict`
+    /// ([`DEFAULT_BILLING_NAMESPACE`] / [`DEFAULT_BILLING_DICT`]) on `client` with
+    /// `durable_default = true`.
+    pub fn open_or_create_default(client: DataClient) -> Result<Self, QuotaDebitError> {
+        Self::open_or_create_in_namespace(client, DEFAULT_BILLING_NAMESPACE, DEFAULT_BILLING_DICT)
+    }
+
+    /// Open or create the billing quota `Dict` named `dict_name` in
+    /// [`DEFAULT_BILLING_NAMESPACE`] with `durable_default = true`.
+    pub fn open_or_create(client: DataClient, dict_name: &str) -> Result<Self, QuotaDebitError> {
+        Self::open_or_create_in_namespace(client, DEFAULT_BILLING_NAMESPACE, dict_name)
+    }
+
+    /// Open or create the billing quota `Dict` named `dict_name` in `namespace` with
+    /// `durable_default = true`.
+    pub fn open_or_create_in_namespace(
+        mut client: DataClient,
+        namespace: &str,
+        dict_name: &str,
+    ) -> Result<Self, QuotaDebitError> {
+        let mut req = CreateOrOpenReq::named(ObjectKind::Dict, namespace, dict_name);
+        req.durable_default = true;
+        let resp = client.create_or_open(&req).map_err(|err| {
+            QuotaDebitError::DataClient(format!("open billing quotas dict: {err}"))
+        })?;
+        Ok(Self::new(client, resp.object_id, true))
+    }
+
     /// Wrap a connected [`DataClient`] targeting `Dict` `object_id`.
     pub fn new(client: DataClient, object_id: u64, durable: bool) -> Self {
         Self {

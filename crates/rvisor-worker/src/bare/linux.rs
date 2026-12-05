@@ -18,11 +18,16 @@ use rustix::process::{
     set_parent_process_death_signal, waitid,
 };
 use rvisor_blob::{BlobStore, LocalDirStore};
-use rvisor_protocol::{BlobClass, ExitReason, ExitRecord, RECORD_VERSION, WardenStartColdBoot};
+use rvisor_image::BuildCacheStore;
+use rvisor_infra_registry::ManifestRegistry;
+use rvisor_protocol::{
+    BlobClass, ExitReason, ExitRecord, RECORD_VERSION, TenantId, WardenStartColdBoot,
+};
 use rvisor_warden_control::{ControlCommand, ExitJournal, WardenControlServer, WardenTerminate};
 
 use crate::image_build::{
     ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildOutcome,
+    NamedRegistryBaseResolver,
 };
 use crate::journal::now_unix_ms;
 
@@ -43,28 +48,39 @@ pub(super) fn run_image_build(args: &[String]) -> Result<(), String> {
     run_image_build_supervisor(args)
 }
 
+#[derive(Debug)]
 struct SupervisorArgs {
     control_socket: PathBuf,
     blob_dir: PathBuf,
     exit_journal: PathBuf,
     job_dir: PathBuf,
+    build_cache_dir: Option<PathBuf>,
+    registry_dir: Option<PathBuf>,
+    tenant_id: TenantId,
 }
 
 fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
     let (mut sock, mut blob, mut journal, mut dir) = (None, None, None, None);
+    let (mut build_cache_dir, mut registry_dir) = (None, None);
+    let mut tenant_id: TenantId = 0;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let slot = match flag.as_str() {
-            "--control-socket" => &mut sock,
-            "--blob-dir" => &mut blob,
-            "--exit-journal" => &mut journal,
-            "--job-dir" => &mut dir,
+        let mut value = || it.next().ok_or_else(|| format!("{flag} requires a value"));
+        match flag.as_str() {
+            "--control-socket" => sock = Some(PathBuf::from(value()?)),
+            "--blob-dir" => blob = Some(PathBuf::from(value()?)),
+            "--exit-journal" => journal = Some(PathBuf::from(value()?)),
+            "--job-dir" => dir = Some(PathBuf::from(value()?)),
+            "--build-cache-dir" => build_cache_dir = Some(PathBuf::from(value()?)),
+            "--registry-dir" => registry_dir = Some(PathBuf::from(value()?)),
+            "--tenant-id" => {
+                let raw = value()?;
+                tenant_id = raw
+                    .parse::<TenantId>()
+                    .map_err(|e| format!("invalid --tenant-id `{raw}`: {e}"))?;
+            }
             other => return Err(format!("unknown argument `{other}`")),
-        };
-        let value = it
-            .next()
-            .ok_or_else(|| format!("{flag} requires a value"))?;
-        *slot = Some(PathBuf::from(value));
+        }
     }
     let need = |v: Option<PathBuf>, flag: &str| v.ok_or_else(|| format!("{flag} is required"));
     Ok(SupervisorArgs {
@@ -72,6 +88,9 @@ fn parse_supervisor_args(args: &[String]) -> Result<SupervisorArgs, String> {
         blob_dir: need(blob, "--blob-dir")?,
         exit_journal: need(journal, "--exit-journal")?,
         job_dir: need(dir, "--job-dir")?,
+        build_cache_dir,
+        registry_dir,
+        tenant_id,
     })
 }
 
@@ -208,6 +227,45 @@ fn run_image_build_supervisor(args: &[String]) -> Result<(), String> {
     finish_exit(server, &args.exit_journal, record)
 }
 
+fn default_build_cache_dir(blob_dir: &Path) -> PathBuf {
+    blob_dir.join("build-cache")
+}
+
+fn default_registry_dir(blob_dir: &Path) -> PathBuf {
+    blob_dir.join("registry")
+}
+
+fn build_image_build_runner(
+    args: &SupervisorArgs,
+    store: Arc<dyn BlobStore>,
+) -> Result<ImageBuildJobRunner, String> {
+    let cache_dir = args
+        .build_cache_dir
+        .clone()
+        .unwrap_or_else(|| default_build_cache_dir(&args.blob_dir));
+    let cache_store = BuildCacheStore::open(&cache_dir)
+        .map_err(|e| format!("build cache dir `{}`: {e}", cache_dir.display()))?;
+
+    let mut runner = ImageBuildJobRunner::new(store, ImageBuildConfig::new())
+        .with_cache_store(Arc::new(cache_store));
+
+    let registry_dir = match &args.registry_dir {
+        Some(dir) => Some(dir.clone()),
+        None => {
+            let candidate = default_registry_dir(&args.blob_dir);
+            candidate.is_dir().then_some(candidate)
+        }
+    };
+    if let Some(dir) = registry_dir {
+        let registry = ManifestRegistry::open(&dir)
+            .map_err(|e| format!("registry dir `{}`: {e}", dir.display()))?;
+        let resolver = NamedRegistryBaseResolver::new(Arc::new(registry), args.tenant_id);
+        runner = runner.with_base_resolver(Arc::new(resolver));
+    }
+
+    Ok(runner)
+}
+
 /// Run the image build directly against the worker's shared blob store (no per-build step
 /// store) so step images can be reused across workers; blobs of a failed build remain
 /// unreferenced and are left to collection.
@@ -222,19 +280,21 @@ fn launch_image_build(
     ),
     String,
 > {
-    let store =
+    let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(&args.blob_dir).map_err(|e| format!("blob dir: {e}"))?);
+    let runner = build_image_build_runner(args, store)?;
     fs::create_dir_all(&args.job_dir).map_err(|e| format!("job dir: {e}"))?;
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = Arc::clone(&cancel);
     let job_id = start.job_id;
     let spec_blob = start.spec_blob;
+    let tenant_id = args.tenant_id;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name(format!("imgbuild-{}-{}", job_id.shard, job_id.sequence))
         .spawn(move || {
-            let runner = ImageBuildJobRunner::new(store, ImageBuildConfig::new());
-            let _ = tx.send(runner.execute_job(job_id, spec_blob, cancel_thread));
+            let _ =
+                tx.send(runner.execute_job_for_tenant(job_id, tenant_id, spec_blob, cancel_thread));
         })
         .map_err(|e| format!("spawn build thread: {e}"))?;
     Ok((rx, cancel))
@@ -429,3 +489,7 @@ fn run_exec(args: &[String]) -> Result<(), String> {
     }
     Err(format!("exec {exe}: {}", cmd.exec()))
 }
+
+#[cfg(test)]
+#[path = "linux_test.rs"]
+mod tests;

@@ -101,7 +101,7 @@ pub(crate) fn advertise(
     }
 }
 
-pub(crate) struct Monitor {
+pub struct Monitor {
     pub bin: PathBuf,
     args: Vec<String>,
     images: Result<ImageCache, String>,
@@ -153,7 +153,7 @@ fn link_job_lower(
 }
 
 impl Monitor {
-    pub(crate) fn new(config: VividConfig, caps: VividCaps) -> Self {
+    pub fn new(config: VividConfig, caps: VividCaps) -> Self {
         let images = (|| {
             let dir = config.cache_dir.ok_or("missing --vivid-cache-dir")?;
             let initrd = config.initrd.ok_or("missing --vivid-initrd")?;
@@ -187,7 +187,7 @@ impl Monitor {
         self.images.as_ref().ok().map(|c| c.dir.as_path())
     }
 
-    pub(crate) fn prepare_disks(
+    pub fn prepare_disks(
         &self,
         source: SpawnSource,
         blob_dir: &Path,
@@ -225,10 +225,10 @@ impl Monitor {
     }
 }
 
-pub(crate) struct Disks {
-    initrd: PathBuf,
-    lower: PathBuf,
-    upper: PathBuf,
+pub struct Disks {
+    pub initrd: PathBuf,
+    pub lower: PathBuf,
+    pub upper: PathBuf,
 }
 
 /// Whether this process may execute the file at `path`. The mode bits alone do not say: an
@@ -332,7 +332,7 @@ fn read_probe(
 
 /// The monitor's arguments for one job, before the configured ones. Not a warden's: the
 /// monitor refuses every warden flag it does not know.
-pub(crate) fn monitor_args(
+pub fn monitor_args(
     monitor: &Monitor,
     job_dir: &Path,
     control_socket: &Path,
