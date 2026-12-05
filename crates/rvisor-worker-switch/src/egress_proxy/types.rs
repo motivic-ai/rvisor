@@ -54,6 +54,8 @@ pub enum EgressProxyError {
     InvalidSecretRule(String),
     /// No sandbox is currently registered for the given [`JobId`].
     SandboxNotFound(JobId),
+    /// A sandbox is already registered for the given [`JobId`].
+    SandboxAlreadyRegistered(JobId),
     /// Key generation, CSPRNG, or X.509 signing failed.
     Crypto(String),
     /// TLS configuration or certificate parsing failed.
@@ -69,6 +71,9 @@ impl fmt::Display for EgressProxyError {
             Self::InvalidHostPattern(msg) => write!(f, "invalid allow_host pattern: {msg}"),
             Self::InvalidSecretRule(msg) => write!(f, "invalid egress secret rule: {msg}"),
             Self::SandboxNotFound(job_id) => write!(f, "sandbox not registered: {job_id:?}"),
+            Self::SandboxAlreadyRegistered(job_id) => {
+                write!(f, "sandbox already registered: {job_id}")
+            }
             Self::Crypto(msg) => write!(f, "egress proxy crypto error: {msg}"),
             Self::Tls(msg) => write!(f, "egress proxy tls error: {msg}"),
             Self::Io(err) => write!(f, "egress proxy io error: {err}"),

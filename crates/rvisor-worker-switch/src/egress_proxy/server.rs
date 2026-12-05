@@ -365,6 +365,9 @@ impl EgressProxyServer {
         for rule in &rules {
             rule.validate()?;
         }
+        if self.core.sandboxes.read().unwrap().contains_key(&job_id) {
+            return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
+        }
 
         let ca = EphemeralCa::generate()?;
         let token = generate_proxy_token()?;
@@ -394,7 +397,11 @@ impl EgressProxyServer {
             leaf_cache: Mutex::new(HashMap::new()),
         });
 
-        self.core.sandboxes.write().unwrap().insert(job_id, entry);
+        let mut map = self.core.sandboxes.write().unwrap();
+        if map.contains_key(&job_id) {
+            return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
+        }
+        map.insert(job_id, entry);
         Ok(handle)
     }
 
@@ -419,6 +426,9 @@ impl EgressProxyServer {
     ) -> Result<(), EgressProxyError> {
         for rule in &rules {
             rule.validate()?;
+        }
+        if self.core.sandboxes.read().unwrap().contains_key(&job_id) {
+            return Err(EgressProxyError::SandboxAlreadyRegistered(job_id));
         }
         let Some(entry) = self.core.get_sandbox(job_id) else {
             return Err(EgressProxyError::SandboxNotFound(job_id));

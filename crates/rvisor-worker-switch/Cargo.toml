@@ -67,3 +67,7 @@ harness = false
 [[bench]]
 name = "activity_telemetry_bench"
 harness = false
+
+[[bench]]
+name = "secrets_mitm_ab_bench"
+harness = false

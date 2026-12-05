@@ -2,8 +2,8 @@
 //! `rvisor-worker --personality switch` in the single static worker bundle.
 
 use std::fs::File;
-use std::io::Read;
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +15,11 @@ use rvisor_protocol::BINARY_VERSION_TAG;
 use crate::address::{AddressConfig, parse_ipv6_prefix48};
 use crate::crypto::{derive_subkey, intra_region_mac_key};
 use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
+use crate::egress_proxy::{
+    DEFAULT_EGRESS_PROXY_GATEWAY_IP, EgressProxyAdminServer, EgressProxyConfig, EgressProxyServer,
+};
 use crate::location::InMemoryLocationDirectory;
+use crate::policy::IpCidr;
 use crate::switch::{Switch, SwitchConfig, SystemMonotonicClock};
 use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 
@@ -31,6 +35,14 @@ Options:
   --private-prefix <ipv6/48>  Private sandbox /48 IPv6 prefix (default: fd00:7276::/48)
   --control-prefix <ipv6/48>  Control-endpoint /48 IPv6 prefix (default: fd00:7276:1::/48)
   --tunnel-key-file <path>    64 hex digits, required to start without --self-check
+  --egress-proxy-listen <ip:port>
+                              Bind switch-hosted MITM egress secret-injection proxy
+  --egress-proxy-admin-socket <path>
+                              Unix-socket admin RPC for egress proxy (requires --egress-proxy-listen)
+  --egress-proxy-gateway-ip <ip>
+                              Sandbox-visible egress proxy gateway IP (default: 100.64.0.1)
+  --egress-proxy-allow-private-upstreams
+                              Allow private/loopback upstreams on egress proxy (testing only)
   --self-check                Bind, validate config, print bound address, and exit 0
   -V, --version               Print version and exit
   -h, --help                  Print this help message and exit";
@@ -47,6 +59,10 @@ struct CliOptions<'a> {
     addr_cfg: AddressConfig,
     self_check: bool,
     tunnel_key_file: Option<&'a Path>,
+    egress_proxy_listen: Option<SocketAddr>,
+    egress_proxy_admin_socket: Option<&'a Path>,
+    egress_proxy_gateway_ip: Option<IpAddr>,
+    egress_proxy_allow_private_upstreams: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -89,6 +105,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
     let mut addr_cfg = AddressConfig::default();
     let mut self_check = false;
     let mut tunnel_key_file = None;
+    let mut egress_proxy_listen = None;
+    let mut egress_proxy_admin_socket = None;
+    let mut egress_proxy_gateway_ip = None;
+    let mut egress_proxy_allow_private_upstreams = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -133,6 +153,27 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
                 let val = take_value(args, &mut i, "--control-prefix", inline_val)?;
                 addr_cfg.control_prefix = parse_ipv6_prefix48(val)?;
             }
+            "--egress-proxy-listen" => {
+                let val = take_value(args, &mut i, "--egress-proxy-listen", inline_val)?;
+                let addr = rvisor_common::cli::parse_socket_addr(val)
+                    .map_err(|e| format!("invalid --egress-proxy-listen `{val}`: {e}"))?;
+                egress_proxy_listen = Some(addr);
+            }
+            "--egress-proxy-admin-socket" => {
+                let path = take_value(args, &mut i, "--egress-proxy-admin-socket", inline_val)?;
+                egress_proxy_admin_socket = Some(Path::new(path));
+            }
+            "--egress-proxy-gateway-ip" => {
+                let val = take_value(args, &mut i, "--egress-proxy-gateway-ip", inline_val)?;
+                let ip = val
+                    .parse::<IpAddr>()
+                    .map_err(|e| format!("invalid --egress-proxy-gateway-ip `{val}`: {e}"))?;
+                egress_proxy_gateway_ip = Some(ip);
+            }
+            "--egress-proxy-allow-private-upstreams" if inline_val.is_none() => {
+                egress_proxy_allow_private_upstreams = true;
+                i += 1;
+            }
             _ => {
                 return Err(format!(
                     "unknown argument `{raw}` (run with --help for usage)"
@@ -143,6 +184,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
 
     addr_cfg.validate().map_err(str::to_owned)?;
 
+    if egress_proxy_admin_socket.is_some() && egress_proxy_listen.is_none() {
+        return Err("--egress-proxy-admin-socket requires --egress-proxy-listen".to_owned());
+    }
+    if egress_proxy_gateway_ip.is_some() && egress_proxy_listen.is_none() {
+        return Err("--egress-proxy-gateway-ip requires --egress-proxy-listen".to_owned());
+    }
+
     Ok(CliAction::Run(CliOptions {
         worker_id,
         region_id,
@@ -150,6 +198,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
         addr_cfg,
         self_check,
         tunnel_key_file,
+        egress_proxy_listen,
+        egress_proxy_admin_socket,
+        egress_proxy_gateway_ip,
+        egress_proxy_allow_private_upstreams,
     }))
 }
 
@@ -192,6 +244,7 @@ fn build_switch_config(
     address_config: AddressConfig,
     tunnel_key_file: Option<&Path>,
     self_check: bool,
+    egress_proxy_gateway_ip: Option<IpAddr>,
 ) -> Result<SwitchConfig, String> {
     let tunnel_key = match tunnel_key_file {
         Some(path) => read_tunnel_key_file(path)?,
@@ -214,6 +267,13 @@ fn build_switch_config(
     );
     cfg.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&tunnel_key));
     cfg.address_config = address_config;
+    if let Some(gw_ip) = egress_proxy_gateway_ip {
+        let cidr = match gw_ip {
+            IpAddr::V4(v4) => IpCidr::v4(v4, 32),
+            IpAddr::V6(v6) => IpCidr::v6(v6, 128),
+        };
+        cfg.special_egress_allow.push(cidr);
+    }
     Ok(cfg)
 }
 
@@ -231,12 +291,18 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         CliAction::Run(opts) => opts,
     };
 
+    let gateway_ip = opts.egress_proxy_listen.map(|_| {
+        opts.egress_proxy_gateway_ip
+            .unwrap_or(DEFAULT_EGRESS_PROXY_GATEWAY_IP)
+    });
+
     let cfg = build_switch_config(
         opts.worker_id,
         opts.region_id,
         opts.addr_cfg,
         opts.tunnel_key_file,
         opts.self_check,
+        gateway_ip,
     )?;
 
     let transport = Arc::new(
@@ -256,16 +322,63 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("failed to initialize switch: {e}"))?;
 
-    println!(
+    let egress_proxy = match opts.egress_proxy_listen {
+        Some(listen_addr) => {
+            let proxy = EgressProxyServer::start(EgressProxyConfig {
+                listen_addr,
+                allow_private_upstreams: opts.egress_proxy_allow_private_upstreams,
+                ..EgressProxyConfig::default()
+            })
+            .map_err(|e| format!("failed to start egress proxy on {listen_addr}: {e}"))?;
+            Some(Arc::new(proxy))
+        }
+        None => None,
+    };
+
+    let mut egress_proxy_admin = match (opts.egress_proxy_admin_socket, egress_proxy.as_ref()) {
+        (Some(sock_path), Some(proxy)) => {
+            let gw = gateway_ip.unwrap_or(DEFAULT_EGRESS_PROXY_GATEWAY_IP);
+            let admin =
+                EgressProxyAdminServer::start(sock_path, Arc::clone(proxy), gw).map_err(|e| {
+                    format!(
+                        "failed to start egress proxy admin socket {}: {e}",
+                        sock_path.display()
+                    )
+                })?;
+            Some(admin)
+        }
+        _ => None,
+    };
+
+    let mut ready_line = format!(
         "rvisor-worker-switch ready worker_id={} region_id={} tunnel={bound}",
         opts.worker_id, opts.region_id
     );
+    if let Some(ref proxy) = egress_proxy {
+        ready_line.push_str(&format!(" egress_proxy={}", proxy.local_addr()));
+    }
+    if let Some(ref admin) = egress_proxy_admin {
+        ready_line.push_str(&format!(
+            " egress_proxy_admin={}",
+            admin.socket_path().display()
+        ));
+    }
+    println!("{ready_line}");
+    let _ = std::io::stdout().flush();
 
     if opts.self_check {
+        if let Some(mut admin) = egress_proxy_admin.take() {
+            admin.shutdown();
+        }
+        drop(egress_proxy);
         return Ok(());
     }
 
     switch.run();
+    if let Some(mut admin) = egress_proxy_admin.take() {
+        admin.shutdown();
+    }
+    drop(egress_proxy);
     Ok(())
 }
 
