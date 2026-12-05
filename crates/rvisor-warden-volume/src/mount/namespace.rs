@@ -41,6 +41,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         &self,
         dir_inode: InodeId,
     ) -> Result<DirLeaseEpoch, VolumeClientError> {
+        self.ensure_writable()?;
         let _acquire_guard = InFlightAcquireGuard::try_enter(
             &self.recall_state,
             LeaseTarget::Dir(dir_inode),
@@ -82,6 +83,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     .install_lease(dir_inode, epoch, ino_start, ino_count, ownership);
                 self.session.track_dir_lease(dir_inode, epoch);
                 self.clear_possible_orphan_on_acquire(target, observed_seq);
+                self.notify_lease_waiter();
                 Ok(epoch)
             }
             Err(err) => {
@@ -120,6 +122,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         match resp {
             VolumeResponse::Attr { attr } => {
                 self.update_cached_attr_only(&attr);
+                self.dir_leases.refresh_local_dir_attr(parent, name, &attr);
                 Ok(attr)
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Attr")),
@@ -202,6 +205,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         mtime_unix_ms: Option<u64>,
         atime_unix_ms: Option<u64>,
     ) -> Result<InodeAttr, VolumeClientError> {
+        self.ensure_writable()?;
         if let Some(root) = self.dir_leases.unpublished_file_root(inode) {
             self.flush_dir_batch(root)?;
         }
@@ -227,6 +231,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     }
                     entry.attr = attr.clone();
                 }
+                drop(cache);
+                self.dir_leases.refresh_local_attr_by_inode(&attr);
                 Ok(attr)
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Attr")),
@@ -292,6 +298,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         gid: u32,
         kind: NewEntry<'_>,
     ) -> Result<InodeAttr, VolumeClientError> {
+        self.ensure_writable()?;
         let now_ms = now_unix_ms();
         let mut absent_at_epoch = None;
         loop {
@@ -398,6 +405,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         name: &str,
         is_dir: bool,
     ) -> Result<(), VolumeClientError> {
+        self.ensure_writable()?;
         loop {
             match self.dir_leases.try_unlink_local(parent, name, is_dir) {
                 LocalUnlinkOutcome::Done {
@@ -474,6 +482,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         new_parent: InodeId,
         new_name: &str,
     ) -> Result<InodeAttr, VolumeClientError> {
+        self.ensure_writable()?;
         let roots = self
             .dir_leases
             .affected_roots_sorted(&[old_parent, new_parent]);
@@ -707,8 +716,25 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             }
                         }
                     }
-                    self.dir_leases
+                    let affected_dirs = self
+                        .dir_leases
                         .complete_flush_batch(batch.root_dir, &batch.ops);
+                    // Evict stale cached directory attrs for directories whose children were
+                    // mutated in this committed batch (`#2305`) so subsequent `getattr`/`lookup`
+                    // refreshes authoritative `nlink` and `mtime` from the service without
+                    // overwriting any concurrent `setattr`.
+                    if !affected_dirs.is_empty() {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        for dir_ino in affected_dirs {
+                            if cache
+                                .inodes
+                                .get(&dir_ino)
+                                .is_some_and(|e| e.attr.kind == FileKind::Directory)
+                            {
+                                cache.inodes.remove(&dir_ino);
+                            }
+                        }
+                    }
                     total_applied = total_applied.saturating_add(applied);
                     max_ops = default_max_ops;
 

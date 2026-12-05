@@ -323,7 +323,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         self.flush_pending_releases_for_target(LeaseTarget::File(inode))?;
 
         let first_mode = requested_mode.unwrap_or(LeaseMode::Exclusive);
-        match self.send_acquire_file_lease_once(inode, first_mode) {
+        let res = match self.send_acquire_file_lease_once(inode, first_mode) {
             Ok(granted) => Ok(granted),
             Err(VolumeClientError::LeasePendingRecall { .. })
                 if requested_mode.is_none() && first_mode == LeaseMode::Exclusive =>
@@ -331,7 +331,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 self.send_acquire_file_lease_once(inode, LeaseMode::SharedWrite)
             }
             Err(err) => Err(err),
+        };
+        if res.is_ok() {
+            self.notify_lease_waiter();
         }
+        res
     }
 
     /// Pack dirty page snapshots contiguously into one `upload_extent_data` call and return

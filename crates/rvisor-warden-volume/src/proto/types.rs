@@ -2,7 +2,9 @@
 
 use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
-use super::{DirLeaseEpoch, ExtentVersion, InodeId, LeaseEpoch, LockOwner, SessionId, VolumeId};
+use super::{
+    DirLeaseEpoch, ExtentVersion, InodeId, LeaseEpoch, LockOwner, SessionId, SnapshotId, VolumeId,
+};
 
 /// Per-volume `fsync` durability policy.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -569,6 +571,26 @@ pub enum VolumeRequest {
         after_offset: Option<u64>,
         max_bytes: u32,
     },
+    /// Commit a content-addressed volume snapshot (matches `rvisor-infra-volume` tag `23`).
+    SnapshotVolume {
+        volume_id: VolumeId,
+        quiesce: bool,
+    },
+    /// Open a read-only session pinned to an immutable snapshot root (tag `33`).
+    OpenSnapshotSession {
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        snapshot_root: BlobId,
+    },
+    /// Long-poll for pending recall notices up to `timeout_ms` (tag `34`).
+    WaitRecalls {
+        volume_id: VolumeId,
+        job_id: JobId,
+        timeout_ms: u32,
+    },
 }
 
 /// RPC response payloads returned by the volume metadata service or relay.
@@ -640,6 +662,12 @@ pub enum VolumeResponse {
         size: u64,
         extents: Vec<Extent>,
         has_more: bool,
+    },
+    /// Committed content-addressed snapshot root returned by `SnapshotVolume` (tag `15`).
+    Snapshot {
+        snapshot_id: SnapshotId,
+        root_blob: BlobId,
+        log_index: u64,
     },
 }
 

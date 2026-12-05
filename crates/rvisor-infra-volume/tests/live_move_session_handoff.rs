@@ -911,13 +911,16 @@ fn a_directory_created_under_a_lease_reports_its_creation_attributes_until_reval
         assert_eq!(flush.join().unwrap(), 2);
     });
 
-    assert_eq!(mount.lookup(ROOT_INODE, "p").unwrap(), p);
-    assert_eq!(calls(), before + 1);
-    let published = mount.getattr(p.inode).unwrap();
+    // After PublishDirBatch completes (#2305), the overlay attr for `p` is invalidated so the
+    // very next `lookup` refreshes canonical attributes (`nlink == 3`) from the service and
+    // repopulates the cache.
+    let published = mount.lookup(ROOT_INODE, "p").unwrap();
     assert_eq!(published.nlink, 3);
     assert_eq!(calls(), before + 2);
     assert_eq!(mount.lookup(ROOT_INODE, "p").unwrap(), published);
     assert_eq!(calls(), before + 2);
+    assert_eq!(mount.getattr(p.inode).unwrap(), published);
+    assert_eq!(calls(), before + 3);
 }
 
 #[test]

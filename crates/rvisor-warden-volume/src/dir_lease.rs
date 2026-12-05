@@ -88,6 +88,10 @@ struct DirLeaseEntry {
     pending_ops: Vec<DirBatchOp>,
     batch_started_at: Option<Instant>,
     local_entries: HashMap<InodeId, BTreeMap<String, LocalDirEntry>>,
+    /// Published directory inodes whose overlay `InodeAttr` (e.g., `nlink`, `mtime`) was
+    /// mutated by a committed `PublishDirBatch` and must be refreshed from the volume service
+    /// on the next `lookup` (`#2305`).
+    stale_dir_attrs: HashSet<InodeId>,
     /// Non-zero while a recall or inode-range replenishment is draining `pending_ops` before
     /// releasing this lease; blocks new local mutations so none are buffered after the flush.
     draining: usize,
@@ -131,6 +135,7 @@ impl DirLeaseEntry {
             self.nested_dirs.remove(&dir_ino);
             self.complete_dirs.remove(&dir_ino);
             self.local_entries.remove(&dir_ino);
+            self.stale_dir_attrs.remove(&dir_ino);
         }
         detached
     }
@@ -502,6 +507,7 @@ impl DirLeaseManager {
                 pending_ops: Vec::new(),
                 batch_started_at: None,
                 local_entries: HashMap::new(),
+                stale_dir_attrs: HashSet::new(),
                 draining: 0,
             },
         );
@@ -825,7 +831,16 @@ impl DirLeaseManager {
             && let Some(local) = entry.local_entries.get(&parent).and_then(|m| m.get(name))
         {
             return match local {
-                LocalDirEntry::Present(attr) => LocalLookupResult::Hit(attr.clone()),
+                LocalDirEntry::Present(attr) => {
+                    if attr.kind == FileKind::Directory
+                        && entry.stale_dir_attrs.contains(&attr.inode)
+                        && !st.unpublished_dirs.contains(&attr.inode)
+                    {
+                        LocalLookupResult::Miss
+                    } else {
+                        LocalLookupResult::Hit(attr.clone())
+                    }
+                }
                 LocalDirEntry::Tombstone => LocalLookupResult::Tombstoned,
             };
         }
@@ -1011,22 +1026,93 @@ impl DirLeaseManager {
         })
     }
 
-    /// Record that `flushed_ops` were committed by `PublishDirBatch`, clearing unpublished
-    /// markers for those files and nested directories.
-    pub fn complete_flush_batch(&self, root_dir: InodeId, flushed_ops: &[DirBatchOp]) {
+    /// Refresh a published directory's cached overlay `InodeAttr` after an authoritative
+    /// `Lookup` or `Setattr` reply from the service, clearing its `stale_dir_attrs` marker
+    /// (`#2305`).
+    pub fn refresh_local_dir_attr(&self, parent: InodeId, name: &str, attr: &InodeAttr) {
+        if attr.kind != FileKind::Directory {
+            return;
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight_flush_ops.remove(&root_dir);
-        for op in flushed_ops {
-            match op {
-                DirBatchOp::CreateFile { inode, .. } | DirBatchOp::Symlink { inode, .. } => {
-                    st.unpublished_files.remove(inode);
+        let Some(&root_dir) = st.dir_to_root.get(&parent) else {
+            return;
+        };
+        if let Some(entry) = st.leases.get_mut(&root_dir) {
+            if let Some(LocalDirEntry::Present(existing)) = entry
+                .local_entries
+                .get_mut(&parent)
+                .and_then(|m| m.get_mut(name))
+                && existing.inode == attr.inode
+            {
+                *existing = attr.clone();
+            }
+            entry.stale_dir_attrs.remove(&attr.inode);
+        }
+    }
+
+    /// Update any cached overlay `InodeAttr` matching `attr.inode` after an authoritative
+    /// `Setattr` reply, clearing its `stale_dir_attrs` marker (`#2305`).
+    pub fn refresh_local_attr_by_inode(&self, attr: &InodeAttr) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&root_dir) = st.dir_to_root.get(&attr.parent) else {
+            return;
+        };
+        if let Some(entry) = st.leases.get_mut(&root_dir) {
+            if let Some(children) = entry.local_entries.get_mut(&attr.parent) {
+                for val in children.values_mut() {
+                    if let LocalDirEntry::Present(existing) = val
+                        && existing.inode == attr.inode
+                    {
+                        *existing = attr.clone();
+                        break;
+                    }
                 }
-                DirBatchOp::Mkdir { inode, .. } => {
-                    st.unpublished_dirs.remove(inode);
-                }
-                DirBatchOp::Unlink { .. } | DirBatchOp::Setattr { .. } => {}
+            }
+            if attr.kind == FileKind::Directory {
+                entry.stale_dir_attrs.remove(&attr.inode);
             }
         }
+    }
+
+    /// Record that `flushed_ops` were committed by `PublishDirBatch`, clearing unpublished
+    /// markers for those files and nested directories and marking every directory whose
+    /// entries were mutated in the batch as needing an authoritative attr refresh (`#2305`).
+    ///
+    /// Returns the list of affected parent directory inodes so the caller can also evict
+    /// stale cached directory attributes from the inode cache.
+    pub fn complete_flush_batch(
+        &self,
+        root_dir: InodeId,
+        flushed_ops: &[DirBatchOp],
+    ) -> Vec<InodeId> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_flush_ops.remove(&root_dir);
+        let mut affected_dirs = HashSet::new();
+        for op in flushed_ops {
+            match op {
+                DirBatchOp::CreateFile { parent, inode, .. }
+                | DirBatchOp::Symlink { parent, inode, .. } => {
+                    st.unpublished_files.remove(inode);
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Mkdir { parent, inode, .. } => {
+                    st.unpublished_dirs.remove(inode);
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Unlink { parent, .. } => {
+                    affected_dirs.insert(*parent);
+                }
+                DirBatchOp::Setattr { inode, .. } => {
+                    affected_dirs.insert(*inode);
+                }
+            }
+        }
+        if let Some(entry) = st.leases.get_mut(&root_dir) {
+            for &dir_ino in &affected_dirs {
+                entry.stale_dir_attrs.insert(dir_ino);
+            }
+        }
+        affected_dirs.into_iter().collect()
     }
 
     /// Re-queue `ops` at the front of `root_dir`'s pending queue if a flush failed transiently.
@@ -1269,6 +1355,7 @@ impl DirLeaseManager {
                         Some(now)
                     },
                     local_entries,
+                    stale_dir_attrs: HashSet::new(),
                     draining: 0,
                 },
             );

@@ -110,6 +110,16 @@ pub(super) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             w.put_u16(14);
             w.put_u32(*applied);
         }
+        VolumeResponse::Snapshot {
+            snapshot_id,
+            root_blob,
+            log_index,
+        } => {
+            w.put_u16(15);
+            w.put_u64(*snapshot_id);
+            w.put_blob_id(root_blob);
+            w.put_u64(*log_index);
+        }
         VolumeResponse::Recalls { notices } => {
             w.put_u16(20);
             w.put_len(notices.len())?;
@@ -239,6 +249,11 @@ pub(super) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
         }),
         14 => Ok(VolumeResponse::PublishDirBatch {
             applied: r.get_u32()?,
+        }),
+        15 => Ok(VolumeResponse::Snapshot {
+            snapshot_id: r.get_u64()?,
+            root_blob: r.get_blob_id()?,
+            log_index: r.get_u64()?,
         }),
         20 => {
             let n = r.get_len(26)?;

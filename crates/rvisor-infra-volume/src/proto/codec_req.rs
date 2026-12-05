@@ -355,6 +355,32 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             w.put_opt_u64(*after_offset);
             w.put_u32(*max_bytes);
         }
+        VolumeRequest::OpenSnapshotSession {
+            volume_id,
+            tenant_id,
+            job_id,
+            placement_epoch,
+            client_instance,
+            snapshot_root,
+        } => {
+            w.put_u16(33);
+            w.put_u64(*volume_id);
+            w.put_u64(*tenant_id);
+            w.put_job_id(*job_id);
+            w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
+            w.put_blob_id(snapshot_root);
+        }
+        VolumeRequest::WaitRecalls {
+            volume_id,
+            job_id,
+            timeout_ms,
+        } => {
+            w.put_u16(34);
+            w.put_u64(*volume_id);
+            w.put_job_id(*job_id);
+            w.put_u32(*timeout_ms);
+        }
     }
     Ok(())
 }
@@ -603,6 +629,19 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
             inode: r.get_u64()?,
             after_offset: r.get_opt_u64()?,
             max_bytes: r.get_u32()?,
+        }),
+        33 => Ok(VolumeRequest::OpenSnapshotSession {
+            volume_id: r.get_u64()?,
+            tenant_id: r.get_u64()?,
+            job_id: r.get_job_id()?,
+            placement_epoch: PlacementEpoch(r.get_u64()?),
+            client_instance: r.get_u64()?,
+            snapshot_root: r.get_blob_id()?,
+        }),
+        34 => Ok(VolumeRequest::WaitRecalls {
+            volume_id: r.get_u64()?,
+            job_id: r.get_job_id()?,
+            timeout_ms: r.get_u32()?,
         }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",

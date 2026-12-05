@@ -6,15 +6,15 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use crate::cache::{ActiveFileLease, DirtyPage, InodeCacheEntry, PAGE_SIZE, VolumeCacheState};
 use crate::dir_lease::{DirLeaseManager, LocalLookupResult};
 use crate::error::VolumeClientError;
-use crate::proto::{DirBatchOp, HeldLease};
+use crate::proto::{DirBatchOp, HeldLease, InodeId, LeaseEpoch, OpenHandle};
 use crate::session::VolumeSession;
 use crate::snapshot::{
-    SnapshotDirtyExtent, SnapshotDirtyInode, SnapshotFileLease, SnapshotInodeLocks,
-    SnapshotOpenHandle, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
+    OpenVolumeInodeDesc, SnapshotDirtyExtent, SnapshotDirtyInode, SnapshotFileLease,
+    SnapshotInodeLocks, SnapshotOpenHandle, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
 };
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
-use super::recall_state::LeaseRecallState;
+use super::recall_state::{LeaseRecallState, PendingRelease};
 use super::{MountConfig, SharedVolumeMount, placeholder_regular_attr};
 
 impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U, R> {
@@ -299,6 +299,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
             recall_done_cv: Condvar::new(),
+            lease_wait_gen: Mutex::new(0),
+            lease_acquired_cv: Condvar::new(),
         };
         Ok((mount, revoked_leases))
     }
@@ -402,6 +404,113 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
             recall_done_cv: Condvar::new(),
+            lease_wait_gen: Mutex::new(0),
+            lease_acquired_cv: Condvar::new(),
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Stateless inode-ID stop & resume (`#1710` Slice 2)
+    // -----------------------------------------------------------------------
+
+    /// Release every held file lease (even for inodes with open handles) and every empty-batch
+    /// directory lease cleanly after `sync_mount()` has flushed all dirty state.
+    pub(super) fn release_all_leases_for_stop(&self) -> Result<(), VolumeClientError> {
+        let mut first_err: Option<VolumeClientError> = None;
+
+        // 1. Retry any previously unconfirmed pending releases.
+        let pending: Vec<PendingRelease> = {
+            let rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.pending_releases.iter().copied().collect()
+        };
+        for item in pending {
+            if let Err(err) = self.send_pending_release(item)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        // 2. Release every directory lease whose pending batch is empty.
+        for root_dir in self.dir_leases.empty_batch_lease_roots() {
+            if let Err(err) = self.maybe_release_idle_dir_lease(root_dir)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        // 3. Release every held file lease regardless of open handles (all dirty data was
+        //    already flushed by `sync_mount()`).
+        let mut file_leases: Vec<(InodeId, LeaseEpoch)> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.lease.map(|l| (ino, l.epoch)))
+                .collect()
+        };
+        file_leases.sort_unstable();
+        for (inode, epoch) in file_leases {
+            if let Err(err) = self.release_file_lease_epoch(inode, epoch)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Prepare this mount for a stateless sandbox stop (`#1710` Slice 2):
+    ///
+    /// 1. Flushes all dirty extents and pending directory-lease batches (`sync_mount`).
+    /// 2. Releases all held file and directory leases (`release_all_leases_for_stop`) so no
+    ///    stale lease epochs are carried across stop/resume.
+    /// 3. Returns deterministic [`OpenVolumeInodeDesc`] entries for all currently open handles.
+    pub fn prepare_stateless_stop(&self) -> Result<Vec<OpenVolumeInodeDesc>, VolumeClientError> {
+        if !self.config.is_read_only() {
+            let _ = self.sync_mount()?;
+            self.release_all_leases_for_stop()?;
+        }
+
+        let mut handles: Vec<(OpenHandle, OpenVolumeInodeDesc)> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .handles
+                .iter()
+                .map(|(&handle, open)| {
+                    (
+                        handle,
+                        OpenVolumeInodeDesc::from_open_flags(open.inode, 0, open.flags),
+                    )
+                })
+                .collect()
+        };
+        handles.sort_by_key(|(h, _)| *h);
+        Ok(handles.into_iter().map(|(_, desc)| desc).collect())
+    }
+
+    /// Re-open a list of [`OpenVolumeInodeDesc`] handles fresh against the live (or snapshot)
+    /// volume without carrying any stale lease epochs (`#1710` Slice 2).
+    ///
+    /// If an inode was deleted by another sandbox while stopped, its entry returns
+    /// `Err(VolumeClientError::NotFound(_))` cleanly while all other open inodes still succeed.
+    pub fn reopen_stateless_inodes(
+        &self,
+        descs: &[OpenVolumeInodeDesc],
+    ) -> Result<Vec<Result<OpenHandle, VolumeClientError>>, VolumeClientError> {
+        let mut results = Vec::with_capacity(descs.len());
+        for desc in descs {
+            let res = match self.getattr(desc.inode) {
+                Ok(_) => self.open(desc.inode, desc.to_open_flags()),
+                Err(err) => Err(err),
+            };
+            results.push(res);
+        }
+        Ok(results)
     }
 }

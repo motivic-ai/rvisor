@@ -1,8 +1,15 @@
+use std::time::Duration;
+
+use rvisor_protocol::BlobId;
+
 use crate::error::VolumeClientError;
-use crate::mount::SharedVolumeMount;
-use crate::proto::{DirEntry, InodeAttr, InodeId, OpenFlags as VolOpenFlags, OpenHandle};
+use crate::mount::{SharedVolumeMount, VolumeCommitResult};
+use crate::proto::{
+    ByteRangeLock, DirEntry, InodeAttr, InodeId, LockKind, LockOwner, LockResult,
+    OpenFlags as VolOpenFlags, OpenHandle, VolumeId,
+};
 use crate::recall::RecallOutcome;
-use crate::snapshot::VolumeMountSnapshot;
+use crate::snapshot::{OpenVolumeInodeDesc, VolumeMountSnapshot};
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
 pub(super) trait VolumeMountOps: Send + Sync {
@@ -91,7 +98,50 @@ pub(super) trait VolumeMountOps: Send + Sync {
         &self,
         poll_service: bool,
     ) -> Result<Vec<RecallOutcome>, VolumeClientError>;
+    fn wait_and_handle_recalls(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError>;
+    fn wake_recall_waiter(&self);
     fn export_mount_state(&self) -> VolumeMountSnapshot;
+    fn volume_id(&self) -> VolumeId;
+    fn is_read_only(&self) -> bool;
+    fn snapshot_root(&self) -> Option<BlobId>;
+    fn commit(&self) -> Result<VolumeCommitResult, VolumeClientError>;
+    fn reload(&self) -> Result<(), VolumeClientError>;
+    fn lock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<LockResult, VolumeClientError>;
+    fn unlock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        start: u64,
+        len: u64,
+    ) -> Result<(), VolumeClientError>;
+    fn query_lock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ByteRangeLock>, VolumeClientError>;
+    fn release_owner_locks(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+    ) -> Result<(), VolumeClientError>;
+    fn prepare_stateless_stop(&self) -> Result<Vec<OpenVolumeInodeDesc>, VolumeClientError>;
+    fn reopen_stateless_inodes(
+        &self,
+        descs: &[OpenVolumeInodeDesc],
+    ) -> Result<Vec<Result<OpenHandle, VolumeClientError>>, VolumeClientError>;
 }
 
 impl<T, U, R> VolumeMountOps for SharedVolumeMount<T, U, R>
@@ -283,7 +333,89 @@ where
         SharedVolumeMount::poll_and_handle_recalls(self, poll_service)
     }
 
+    fn wait_and_handle_recalls(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        SharedVolumeMount::wait_and_handle_recalls(self, timeout)
+    }
+
+    fn wake_recall_waiter(&self) {
+        SharedVolumeMount::wake_recall_waiter(self)
+    }
+
     fn export_mount_state(&self) -> VolumeMountSnapshot {
         SharedVolumeMount::export_mount_state(self)
+    }
+
+    fn volume_id(&self) -> VolumeId {
+        SharedVolumeMount::config(self).volume_id
+    }
+
+    fn is_read_only(&self) -> bool {
+        SharedVolumeMount::is_read_only(self)
+    }
+
+    fn snapshot_root(&self) -> Option<BlobId> {
+        SharedVolumeMount::config(self).snapshot_root
+    }
+
+    fn commit(&self) -> Result<VolumeCommitResult, VolumeClientError> {
+        SharedVolumeMount::commit(self)
+    }
+
+    fn reload(&self) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::reload(self)
+    }
+
+    fn lock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<LockResult, VolumeClientError> {
+        SharedVolumeMount::lock(self, inode, owner, kind, start, len)
+    }
+
+    fn unlock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        start: u64,
+        len: u64,
+    ) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::unlock(self, inode, owner, start, len)
+    }
+
+    fn query_lock(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<ByteRangeLock>, VolumeClientError> {
+        SharedVolumeMount::query_lock(self, inode, owner, kind, start, len)
+    }
+
+    fn release_owner_locks(
+        &self,
+        inode: InodeId,
+        owner: LockOwner,
+    ) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::release_owner_locks(self, inode, owner)
+    }
+
+    fn prepare_stateless_stop(&self) -> Result<Vec<OpenVolumeInodeDesc>, VolumeClientError> {
+        SharedVolumeMount::prepare_stateless_stop(self)
+    }
+
+    fn reopen_stateless_inodes(
+        &self,
+        descs: &[OpenVolumeInodeDesc],
+    ) -> Result<Vec<Result<OpenHandle, VolumeClientError>>, VolumeClientError> {
+        SharedVolumeMount::reopen_stateless_inodes(self, descs)
     }
 }

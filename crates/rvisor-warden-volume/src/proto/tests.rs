@@ -138,3 +138,53 @@ fn create_file_extent_capacity_matches_encoded_frame_and_dir_batch_prefix() {
         Err(WireError::FrameTooLarge { .. })
     ));
 }
+
+#[test]
+fn d12_new_wire_opcodes_roundtrip() {
+    use rvisor_protocol::{BlobId, JobId, PlacementEpoch};
+
+    let root = BlobId::from_bytes([0x5a; BlobId::WIRE_LEN]);
+    let msgs = vec![
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 7,
+            seq: 1,
+            request: VolumeRequest::SnapshotVolume {
+                volume_id: 11,
+                quiesce: true,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::OpenSnapshotSession {
+                volume_id: 11,
+                tenant_id: 2,
+                job_id: JobId::new(3, 4),
+                placement_epoch: PlacementEpoch(5),
+                client_instance: 77,
+                snapshot_root: root,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 7,
+            seq: 0,
+            request: VolumeRequest::WaitRecalls {
+                volume_id: 11,
+                job_id: JobId::new(3, 4),
+                timeout_ms: 5_000,
+            },
+        }),
+        VolumeMessage::Response(Ok(VolumeResponse::Snapshot {
+            snapshot_id: 9,
+            root_blob: root,
+            log_index: 42,
+        })),
+    ];
+
+    for (i, msg) in msgs.into_iter().enumerate() {
+        let frame = msg.encode_frame(i as u64 + 1).expect("encode");
+        let (hdr, decoded) = VolumeMessage::decode_frame(&frame).expect("decode");
+        assert_eq!(hdr.correlation_id, i as u64 + 1);
+        assert_eq!(decoded, msg);
+    }
+}

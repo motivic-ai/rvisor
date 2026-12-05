@@ -21,6 +21,7 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }

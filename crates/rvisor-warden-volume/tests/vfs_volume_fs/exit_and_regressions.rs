@@ -1884,7 +1884,7 @@ fn sync_mount_waits_for_in_flight_dir_batch_flush_and_reports_failure() {
 }
 
 #[test]
-fn volume_fs_flush_all_and_release_idle_and_has_local_symlinks() {
+fn volume_fs_flush_all_and_release_idle() {
     let server = SharedMockVolumeServer::new(1802);
     let blobs = MockBlobStore::new();
     let sb = SandboxVfs::new();
@@ -1898,9 +1898,6 @@ fn volume_fs_flush_all_and_release_idle_and_has_local_symlinks() {
         JobId::new(18, 2),
         false,
     );
-
-    assert!(!handle.has_local_symlinks());
-    assert!(!handle.volume_fs().has_local_symlinks());
 
     sb.vfs
         .mkdir(&sb.thread, sb.ctx, b"/vol/dir", 0o755)
@@ -1924,12 +1921,7 @@ fn volume_fs_flush_all_and_release_idle_and_has_local_symlinks() {
     sb.vfs
         .symlink(&sb.thread, sb.ctx, b"data.txt", b"/vol/dir/link")
         .unwrap();
-    assert!(!handle.has_local_symlinks());
-    assert!(!handle.volume_fs().has_local_symlinks());
-
     sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/dir/link").unwrap();
-    assert!(!handle.has_local_symlinks());
-    assert!(!handle.volume_fs().has_local_symlinks());
 
     handle.flush_all_and_release_idle().unwrap();
     let snap = handle.export_mount_state();

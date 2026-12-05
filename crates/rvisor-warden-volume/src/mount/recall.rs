@@ -1,6 +1,11 @@
+use std::time::{Duration, Instant};
+
 use crate::cache::PAGE_SIZE;
 use crate::error::VolumeClientError;
-use crate::proto::{InodeId, LeaseEpoch, LeaseMode, RecallNotice, VolumeRequest, VolumeResponse};
+use crate::proto::{
+    InodeId, LeaseEpoch, LeaseMode, MAX_WAIT_RECALLS_TIMEOUT_MS, RecallNotice, VolumeRequest,
+    VolumeResponse,
+};
 use crate::recall::{FileRecallOutcome, RecallOutcome, SharedMmapRecallPolicy};
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
@@ -344,6 +349,107 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         if let Some(err) = first_err {
             return Err(err);
+        }
+        Ok(outcomes)
+    }
+
+    /// Long-poll for pending file or directory lease recalls up to `timeout` and handle them
+    /// immediately (`#1465`).
+    ///
+    /// - When this mount holds **no** leases (and has no in-flight acquires, pending releases,
+    ///   or deferred recalls), parks locally on `lease_acquired_cv` up to `timeout` with
+    ///   **ZERO** service/relay RPCs, waking immediately on [`Self::wake_recall_waiter`] or
+    ///   when this mount acquires a lease.
+    /// - When this mount may hold a lease, issues a single bounded `WaitRecalls` RPC
+    ///   (capped at [`MAX_WAIT_RECALLS_TIMEOUT_MS`]) that returns in `< 1 ms` as soon as any
+    ///   recall is enqueued for this mount.
+    pub fn wait_and_handle_recalls(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+        let deadline = Instant::now() + timeout;
+
+        // First flush any pending releases and handle any locally deferred or transport-pushed notices.
+        let mut first_err: Option<VolumeClientError> = None;
+        let pending: Vec<PendingRelease> = {
+            let rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.pending_releases.iter().copied().collect()
+        };
+        for item in pending {
+            if let Err(err) = self.send_pending_release(item)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        let mut outcomes = Vec::new();
+        let pushed_notices = match self.session.drain_transport_recalls() {
+            Ok(pushed) => pushed,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                Vec::new()
+            }
+        };
+        let mut initial_notices = {
+            let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut rs.deferred_recalls)
+        };
+        initial_notices.extend(pushed_notices);
+        if !initial_notices.is_empty()
+            && let Err(err) = self.process_recall_notices(initial_notices, &mut outcomes)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        if !outcomes.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            return Ok(outcomes);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        // If this mount holds no leases at all, wait locally on `lease_acquired_cv` with ZERO
+        // service RPCs until either a lease is acquired, `wake_recall_waiter()` is called, or
+        // `timeout` expires.
+        if !self.may_hold_any_lease() {
+            let observed_gen = *self
+                .lease_wait_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.may_hold_any_lease() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(Vec::new());
+                }
+                let gen_guard = self
+                    .lease_wait_gen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *gen_guard == observed_gen {
+                    let (_guard, _) = self
+                        .lease_acquired_cv
+                        .wait_timeout(gen_guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if !self.may_hold_any_lease() {
+                return Ok(Vec::new());
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = u32::try_from(remaining.as_millis())
+            .unwrap_or(u32::MAX)
+            .min(MAX_WAIT_RECALLS_TIMEOUT_MS);
+        let notices = self.session.wait_recalls(timeout_ms)?;
+        if !notices.is_empty() {
+            self.process_recall_notices(notices, &mut outcomes)?;
         }
         Ok(outcomes)
     }

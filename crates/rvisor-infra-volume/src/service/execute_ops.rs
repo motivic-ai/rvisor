@@ -403,6 +403,7 @@ impl VolumeService {
                     silence_deadline_ms: deadline,
                 },
             )?;
+            self.notify_recalls();
             return Err(VolumeError::QuiescePending { pending_holders });
         }
 

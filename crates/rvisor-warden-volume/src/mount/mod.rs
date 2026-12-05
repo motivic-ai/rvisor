@@ -16,14 +16,14 @@ mod snapshot;
 use std::sync::{Condvar, Mutex};
 
 use rvisor_common::clock::{Clock, SystemClock};
-use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_protocol::{BlobId, JobId, PlacementEpoch};
 
 use crate::cache::{InodeCacheEntry, VolumeCacheState};
 use crate::dir_lease::{DirLeaseConfig, DirLeaseManager};
 use crate::error::VolumeClientError;
 use crate::proto::{
-    ByteRangeLock, DirLeaseEpoch, FileKind, InodeAttr, InodeId, LeaseEpoch, LeaseMode,
-    VolumeFsyncMode, VolumeId,
+    ByteRangeLock, DirLeaseEpoch, FileKind, InodeAttr, InodeId, LeaseEpoch, LeaseMode, SnapshotId,
+    VolumeFsyncMode, VolumeId, VolumeRequest, VolumeResponse,
 };
 use crate::recall::{DEFAULT_RECALL_CHUNK_BYTES, SharedMmapRecallPolicy};
 use crate::session::{
@@ -68,6 +68,15 @@ pub enum ExtentConflictPolicy {
     RebaseSubPage,
 }
 
+/// Result returned by [`SharedVolumeMount::commit`] after flushing all local state and
+/// committing a content-addressed volume snapshot.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VolumeCommitResult {
+    pub snapshot_id: SnapshotId,
+    pub snapshot_root: BlobId,
+    pub tree_version: u64,
+}
+
 /// Configuration for mounting a shared volume via [`SharedVolumeMount`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MountConfig {
@@ -95,6 +104,12 @@ pub struct MountConfig {
     /// At the warden's 25 ms poll interval, the default of 400 attempts is at least ten
     /// seconds, twice the service's default recall deadline.
     pub recall_retry_limit: u32,
+    /// When `true`, mount is strictly read-only (all mutating operations fail with
+    /// `PermissionDenied` / `EROFS`). Automatically set when `snapshot_root` is `Some`.
+    pub read_only: bool,
+    /// When `Some`, pins this mount to an immutable content-addressed volume snapshot root
+    /// via `OpenSnapshotSession`.
+    pub snapshot_root: Option<BlobId>,
 }
 
 impl MountConfig {
@@ -112,6 +127,8 @@ impl MountConfig {
             max_conflict_rebase_retries: DEFAULT_MAX_CONFLICT_REBASE_RETRIES,
             max_reconnect_retries: DEFAULT_MAX_RECONNECT_RETRIES,
             recall_retry_limit: DEFAULT_RECALL_RETRY_LIMIT,
+            read_only: false,
+            snapshot_root: None,
         }
     }
 
@@ -165,6 +182,23 @@ impl MountConfig {
         self.recall_retry_limit = limit;
         self
     }
+
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Pin this mount to an immutable volume snapshot root (implies `read_only = true`).
+    pub const fn with_snapshot_root(mut self, snapshot_root: BlobId) -> Self {
+        self.snapshot_root = Some(snapshot_root);
+        self.read_only = true;
+        self
+    }
+
+    /// Returns `true` if this mount is read-only (either explicitly or via `snapshot_root`).
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only || self.snapshot_root.is_some()
+    }
 }
 
 /// Warden client mount for a shared volume implementing close-to-open caching, local
@@ -181,24 +215,41 @@ pub struct SharedVolumeMount<T: VolumeTransport, U: BlobUploader, R: BlobReader>
     dir_leases: DirLeaseManager,
     recall_state: Mutex<LeaseRecallState>,
     recall_done_cv: Condvar,
+    /// Generation counter + condvar signaled when a lease is acquired or when
+    /// `wake_recall_waiter` is called so `wait_and_handle_recalls` wakes without polling.
+    lease_wait_gen: Mutex<u64>,
+    lease_acquired_cv: Condvar,
 }
 
 impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U, R> {
     /// Mount a shared volume by opening a fresh metadata session with the service.
     pub fn mount(
-        config: MountConfig,
+        mut config: MountConfig,
         transport: T,
         uploader: U,
         reader: R,
     ) -> Result<Self, VolumeClientError> {
-        let (session, _revoked) = VolumeSession::open_with_retries(
-            config.volume_id,
-            config.job_id,
-            config.placement_epoch,
-            Vec::new(),
-            transport,
-            config.max_reconnect_retries,
-        )?;
+        let session = if let Some(snapshot_root) = config.snapshot_root {
+            config.read_only = true;
+            VolumeSession::open_snapshot(
+                config.volume_id,
+                config.job_id,
+                config.placement_epoch,
+                snapshot_root,
+                transport,
+                config.max_reconnect_retries,
+            )?
+        } else {
+            let (session, _revoked) = VolumeSession::open_with_retries(
+                config.volume_id,
+                config.job_id,
+                config.placement_epoch,
+                Vec::new(),
+                transport,
+                config.max_reconnect_retries,
+            )?;
+            session
+        };
         Ok(Self {
             dir_leases: DirLeaseManager::new(config.dir_lease),
             config,
@@ -210,12 +261,91 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
             recall_done_cv: Condvar::new(),
+            lease_wait_gen: Mutex::new(0),
+            lease_acquired_cv: Condvar::new(),
         })
     }
 
     /// Return the mount's immutable configuration.
     pub const fn config(&self) -> MountConfig {
         self.config
+    }
+
+    /// Returns `true` if this mount is read-only (including pinned snapshot mounts).
+    pub const fn is_read_only(&self) -> bool {
+        self.config.is_read_only()
+    }
+
+    /// Return an error if this mount is read-only.
+    #[inline]
+    pub(super) fn ensure_writable(&self) -> Result<(), VolumeClientError> {
+        if self.config.is_read_only() {
+            return Err(VolumeClientError::PermissionDenied(
+                "read-only volume mount".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Signal the local recall waiter condvar (e.g., after acquiring a lease or on teardown).
+    pub(super) fn notify_lease_waiter(&self) {
+        let mut generation = self
+            .lease_wait_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        self.lease_acquired_cv.notify_all();
+    }
+
+    /// Wake any thread currently parked inside [`Self::wait_and_handle_recalls`] so teardown
+    /// or pause returns cleanly without waiting for the long-poll timeout.
+    pub fn wake_recall_waiter(&self) {
+        self.notify_lease_waiter();
+    }
+
+    /// Flush all dirty extents and pending directory batches, release active leases, and
+    /// commit a content-addressed volume snapshot (`#1380`).
+    ///
+    /// Refuses read-only and snapshot mounts with [`VolumeClientError::PermissionDenied`].
+    pub fn commit(&self) -> Result<VolumeCommitResult, VolumeClientError> {
+        self.ensure_writable()?;
+        let _ = self.sync_mount()?;
+        self.release_all_leases_for_stop()?;
+        let resp = self.rpc(VolumeRequest::SnapshotVolume {
+            volume_id: self.config.volume_id,
+            quiesce: true,
+        })?;
+        match resp {
+            VolumeResponse::Snapshot {
+                snapshot_id,
+                root_blob,
+                log_index,
+            } => Ok(VolumeCommitResult {
+                snapshot_id,
+                snapshot_root: root_blob,
+                tree_version: log_index,
+            }),
+            _ => Err(VolumeClientError::UnexpectedResponse("Snapshot")),
+        }
+    }
+
+    /// Refresh local clean metadata caches (`#1380` Modal-compatible `reload()` contract).
+    ///
+    /// Live shared writes are already visible on close-to-open; `reload()` evicts clean,
+    /// unleased, unreferenced cache entries so subsequent lookups and opens observe the
+    /// latest remote state immediately.
+    pub fn reload(&self) -> Result<(), VolumeClientError> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.inodes.retain(|_, entry| {
+            entry.open_read_handles > 0
+                || entry.open_write_handles > 0
+                || entry.writable_shared_mmaps > 0
+                || entry.lease.is_some()
+                || entry.created_under_dir_lease.is_some()
+                || entry.needs_publish()
+                || !entry.local_locks.is_empty()
+        });
+        Ok(())
     }
 
     /// Return a reference to the underlying [`VolumeSession`].

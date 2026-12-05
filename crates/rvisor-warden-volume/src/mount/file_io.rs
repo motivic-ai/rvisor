@@ -20,6 +20,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     ///   holding a valid `Exclusive` lease (or opening an unpublished local dir-lease file).
     /// - Acquires an `Exclusive` or `SharedWrite` lease when opened for write.
     pub fn open(&self, inode: InodeId, flags: OpenFlags) -> Result<OpenHandle, VolumeClientError> {
+        if flags.write || flags.truncate || flags.append {
+            self.ensure_writable()?;
+        }
         // Fast path: unpublished file created under our active directory lease, OR file on
         // which we already hold an active exclusive lease (no revalidation RPC needed!).
         {
@@ -120,6 +123,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 cache.alloc_handle(inode, flags)
             };
 
+            self.notify_lease_waiter();
             if flags.truncate {
                 self.truncate(inode, 0)?;
             }
@@ -302,6 +306,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         force_append: bool,
         data: &[u8],
     ) -> Result<(usize, u64), VolumeClientError> {
+        self.ensure_writable()?;
         let (inode, append, is_recalling, needs_lease, initial_size) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let open = cache
@@ -567,6 +572,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
     /// Truncate `inode` to `new_size`.
     pub fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError> {
+        self.ensure_writable()?;
         if let Some(res) = self
             .dir_leases
             .with_unpublished_file_unflushed(inode, |root| {
@@ -639,6 +645,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// returns `Err(VolumeClientError::SharedMmapRefused)` otherwise so SQLite WAL fails
     /// loudly instead of silently corrupting (`B:F14.3`).
     pub fn mmap_shared_writable(&self, inode: InodeId) -> Result<(), VolumeClientError> {
+        self.ensure_writable()?;
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = cache.inodes.get_mut(&inode) else {
             return Err(VolumeClientError::SharedMmapRefused);

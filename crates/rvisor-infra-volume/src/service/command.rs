@@ -126,6 +126,14 @@ pub(super) enum LogCommand {
     PruneExpiredPauses {
         now_unix_ms: u64,
     },
+    OpenSnapshotSession {
+        volume_id: VolumeId,
+        tenant_id: TenantId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        client_instance: u64,
+        snapshot_root: BlobId,
+    },
 }
 
 impl LogCommand {
@@ -338,6 +346,22 @@ impl LogCommand {
                 w.put_u8(15);
                 w.put_u64(*now_unix_ms);
             }
+            Self::OpenSnapshotSession {
+                volume_id,
+                tenant_id,
+                job_id,
+                placement_epoch,
+                client_instance,
+                snapshot_root,
+            } => {
+                w.put_u8(16);
+                w.put_u64(*volume_id);
+                w.put_u64(*tenant_id);
+                w.put_job_id(*job_id);
+                w.put_u64(placement_epoch.0);
+                w.put_u64(*client_instance);
+                w.put_blob_id(snapshot_root);
+            }
         }
         Ok(w.into_vec())
     }
@@ -507,6 +531,14 @@ impl LogCommand {
             }
             15 => Self::PruneExpiredPauses {
                 now_unix_ms: r.get_u64()?,
+            },
+            16 => Self::OpenSnapshotSession {
+                volume_id: r.get_u64()?,
+                tenant_id: r.get_u64()?,
+                job_id: r.get_job_id()?,
+                placement_epoch: PlacementEpoch(r.get_u64()?),
+                client_instance: r.get_u64()?,
+                snapshot_root: r.get_blob_id()?,
             },
             other => {
                 return Err(VolumeError::Wire(WireError::InvalidDiscriminant {

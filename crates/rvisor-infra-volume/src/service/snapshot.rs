@@ -27,7 +27,7 @@ use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode}
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 7;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 8;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 pub(super) const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -282,6 +282,10 @@ pub(super) fn encode_service_snapshot(
         w.put_u64(sess.tenant_id);
         w.put_u64(sess.placement_epoch.0);
         w.put_u64(sess.client_instance);
+        w.put_bool(sess.snapshot_root.is_some());
+        if let Some(root) = &sess.snapshot_root {
+            w.put_blob_id(root);
+        }
         w.put_len(sess.applied_seqs.len())?;
         for (&seq, resp) in &sess.applied_seqs {
             w.put_u64(seq);
@@ -602,6 +606,11 @@ pub(super) fn decode_service_snapshot(
         let tenant_id = r.get_u64()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
         let client_instance = r.get_u64()?;
+        let snapshot_root = if r.get_bool()? {
+            Some(r.get_blob_id()?)
+        } else {
+            None
+        };
         let seq_count = r.get_len(9)?;
         let mut applied_seqs = BTreeMap::new();
         for _ in 0..seq_count {
@@ -637,6 +646,7 @@ pub(super) fn decode_service_snapshot(
                     tenant_id,
                     placement_epoch,
                     client_instance,
+                    snapshot_root,
                     applied_seqs,
                 },
             )

@@ -25,6 +25,9 @@ pub(crate) use frame::{
 pub use frame::{VolumeFrameHeader, VolumeMessage};
 pub use types::*;
 
+/// Maximum server-honored timeout for [`VolumeRequest::WaitRecalls`] in milliseconds (5 s).
+pub const MAX_WAIT_RECALLS_TIMEOUT_MS: u32 = 5_000;
+
 /// Maximum single string length in wire messages (64 KiB).
 pub(crate) const MAX_WIRE_STRING_LEN: usize = 64 * 1024;
 
@@ -48,6 +51,9 @@ pub type DirLeaseEpoch = u64;
 
 /// Per-extent monotonic version counter.
 pub type ExtentVersion = u64;
+
+/// Monotonic volume snapshot identifier.
+pub type SnapshotId = u64;
 
 /// Client-local open file handle returned by `SharedVolumeMount::open`.
 pub type OpenHandle = u64;

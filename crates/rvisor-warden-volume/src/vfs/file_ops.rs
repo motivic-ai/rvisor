@@ -160,6 +160,14 @@ impl FileOps for VolumeFsRegistry {
             .resolve_backend_id(inode_backend_id)
             .ok_or(Errno::ENOENT)?;
 
+        if state.is_read_only()
+            && (flags.is_writable()
+                || flags.contains(FsOpenFlags::TRUNC)
+                || flags.contains(FsOpenFlags::APPEND))
+        {
+            return Err(Errno::EROFS);
+        }
+
         // Note: `Vfs::open_target_pinned` already invokes `setattr_in_backing(..., size: Some(0))`
         // followed by `FsBacking::truncate_inode(..., 0)` for `O_TRUNC` on regular files before
         // calling `on_open`, so we pass `truncate: false` here to avoid issuing a redundant
@@ -177,7 +185,7 @@ impl FileOps for VolumeFsRegistry {
                 let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.mount.open(vol_ino, vol_flags)
             })
-            .map_err(volume_err_to_errno)?;
+            .map_err(|e| state.map_err(e))?;
 
         let open_token = self.next_open_token.fetch_add(1, Ordering::Relaxed);
         let open_file = Arc::new(OpenVolumeFile {
@@ -241,6 +249,9 @@ impl FileOps for VolumeFsRegistry {
             return Err(Errno::EBADF);
         }
         let open = self.get_open(ctx.backend_id)?;
+        if open.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let (written, new_end) = if ctx.flags.contains(FsOpenFlags::APPEND) {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let (written, new_end) = open
@@ -274,6 +285,9 @@ impl FileOps for VolumeFsRegistry {
             return Err(Errno::EBADF);
         }
         let open = self.get_open(ctx.backend_id)?;
+        if open.state.is_read_only() {
+            return Err(Errno::EROFS);
+        }
         let written = open
             .state
             .retry_on_pending_recall(|| open.state.mount.write(open.handle, offset, data))

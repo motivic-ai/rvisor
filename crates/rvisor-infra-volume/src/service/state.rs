@@ -61,6 +61,7 @@ pub(super) struct SessionState {
     pub(super) tenant_id: TenantId,
     pub(super) placement_epoch: PlacementEpoch,
     pub(super) client_instance: u64,
+    pub(super) snapshot_root: Option<BlobId>,
     pub(super) applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
 

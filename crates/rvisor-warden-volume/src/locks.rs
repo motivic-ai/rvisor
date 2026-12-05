@@ -82,6 +82,34 @@ impl LocalLockTable {
             .is_some_and(|intervals| !intervals.is_empty())
     }
 
+    /// Return the first conflicting lock held by another owner overlapping `[start, start + len)`
+    /// (`len == 0` means to EOF), or `None` if uncontended.
+    pub fn query_conflict(
+        &self,
+        owner: LockOwner,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    ) -> Option<ByteRangeLock> {
+        if kind == LockKind::Unlock {
+            return None;
+        }
+        let target = LockInterval::from_start_len(start, len, kind);
+        for (&other_owner, intervals) in &self.by_owner {
+            if other_owner == owner {
+                continue;
+            }
+            for &iv in intervals {
+                if iv.overlaps(target.lo, target.hi)
+                    && (kind == LockKind::Exclusive || iv.kind == LockKind::Exclusive)
+                {
+                    return Some(iv.to_wire(other_owner));
+                }
+            }
+        }
+        None
+    }
+
     /// Acquire, upgrade, downgrade, or release an advisory byte-range lock for `owner`.
     ///
     /// - `len == 0` denotes "to EOF" (`[start, u64::MAX]`).

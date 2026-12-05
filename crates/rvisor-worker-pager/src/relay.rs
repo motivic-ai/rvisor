@@ -36,9 +36,15 @@ use rvisor_protocol::wire::rvvm::{
     WIRE_CODE_NOT_LEADER,
 };
 
-/// Byte offset of the 8-byte `tenant_id` field inside an `RVVM` `OpenSession` request frame:
+/// Byte offset of the 8-byte `tenant_id` field inside an `RVVM` `OpenSession` /
+/// `OpenSnapshotSession` request frame:
 /// 20-byte header + 18-byte request envelope (`session_id(8) + seq(8) + tag(2)`) + 8-byte `volume_id`.
 const OPEN_SESSION_TENANT_OFFSET: usize = VOLUME_FRAME_HEADER_LEN + 18 + 8;
+
+/// `RVVM` request tags added by Wave 3A D12 (`SnapshotVolume`, `OpenSnapshotSession`, `WaitRecalls`).
+const REQ_SNAPSHOT_VOLUME: u16 = 23;
+const REQ_OPEN_SNAPSHOT_SESSION: u16 = 33;
+const REQ_WAIT_RECALLS: u16 = 34;
 
 /// Maximum full passes across configured volume cluster endpoints during Raft failover / election.
 const MAX_FAILOVER_ROUNDS: usize = 4;
@@ -705,9 +711,15 @@ impl SocketVolumeRelayBackend {
                 })?;
 
                 match req_tag {
-                    REQ_OPEN_SESSION => {
-                        // Layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + client_instance(8) + held_leases(...)
-                        if r.remaining() < 42 {
+                    REQ_OPEN_SESSION | REQ_OPEN_SNAPSHOT_SESSION => {
+                        // OpenSession layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + client_instance(8) + held_leases(...)
+                        // OpenSnapshotSession layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + client_instance(8) + snapshot_root(BlobId::WIRE_LEN = 33)
+                        let min_len = if req_tag == REQ_OPEN_SNAPSHOT_SESSION {
+                            42 + rvisor_protocol::BlobId::WIRE_LEN
+                        } else {
+                            42
+                        };
+                        if r.remaining() < min_len {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM OpenSession payload truncated".into(),
                             ));
@@ -767,9 +779,11 @@ impl SocketVolumeRelayBackend {
                         }
                         Ok(InspectedFrame::AnnouncePause)
                     }
-                    REQ_POLL_RECALLS => {
-                        // Layout: volume_id(8) + job_id(10)
-                        if r.remaining() < 18 {
+                    REQ_POLL_RECALLS | REQ_WAIT_RECALLS => {
+                        // PollRecalls layout: volume_id(8) + job_id(10)
+                        // WaitRecalls layout: volume_id(8) + job_id(10) + timeout_ms(4)
+                        let min_len = if req_tag == REQ_WAIT_RECALLS { 22 } else { 18 };
+                        if r.remaining() < min_len {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM PollRecalls payload truncated".into(),
                             ));
@@ -800,6 +814,35 @@ impl SocketVolumeRelayBackend {
                             )));
                         }
                         Ok(InspectedFrame::PollRecalls)
+                    }
+                    REQ_SNAPSHOT_VOLUME => {
+                        // Layout: volume_id(8) + quiesce(1)
+                        if r.remaining() < 9 {
+                            return Err(PagerError::InvalidRequest(
+                                "RVVM SnapshotVolume payload truncated".into(),
+                            ));
+                        }
+                        let req_vol = r.get_u64().map_err(|_| {
+                            PagerError::InvalidRequest(
+                                "RVVM SnapshotVolume payload truncated".into(),
+                            )
+                        })?;
+                        if req_vol != volume_id {
+                            return Err(PagerError::Unauthorized(format!(
+                                "SnapshotVolume volume mismatch: frame={req_vol} != registered={volume_id}"
+                            )));
+                        }
+                        let owned = self
+                            .sessions
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_owned_by(session_id, job_id, volume_id);
+                        if !owned {
+                            return Err(PagerError::Unauthorized(format!(
+                                "sandbox {job_id:?} does not own volume {volume_id} session {session_id} for SnapshotVolume"
+                            )));
+                        }
+                        Ok(InspectedFrame::SessionOp { seq: env_seq })
                     }
                     REQ_LOOKUP..=REQ_REPORT_RECALL_PROGRESS
                     | REQ_CHECK_WRITABLE_SHARED_MMAP

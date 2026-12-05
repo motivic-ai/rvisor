@@ -1637,6 +1637,11 @@ impl MockVolumeServer {
                     holder_epoch,
                 })
             }
+            VolumeRequest::SnapshotVolume { .. }
+            | VolumeRequest::OpenSnapshotSession { .. }
+            | VolumeRequest::WaitRecalls { .. } => {
+                Err(VolumeClientError::Unsupported("mock server".to_string()))
+            }
         }
     }
 }
