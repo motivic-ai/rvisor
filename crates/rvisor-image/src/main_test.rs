@@ -81,3 +81,42 @@ fn parse_args_validates_blob_id_hex_for_spec_inspect_and_ls() {
     let bad_tag = format!("00{}", &hex[2..]);
     assert!(parse(&["ls", &bad_tag, "--blob-dir=/tmp/blobs"]).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn check_blob_dir_rejects_symlink_to_source_subdir_with_parent_dir() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-image-main-test-")
+        .tempdir()
+        .expect("tempdir");
+    let source = tmp.path().join("source");
+    let sub = source.join("sub");
+    std::fs::create_dir_all(&sub).expect("create source/sub");
+
+    let link = tmp.path().join("link");
+    symlink(&sub, &link).expect("create symlink to source/sub");
+
+    // `/tmp/.../link/..` resolves physically to `<source>`, NOT `<tmp>`.
+    let err = check_blob_dir(&source, &link.join(".."))
+        .expect_err("symlink-to-source/sub + .. must be rejected");
+    assert!(
+        err.contains("--blob-dir must be outside the source directory"),
+        "got: {err}"
+    );
+
+    // Non-existent component created under `<source>/sub` before a later `..` must also fail.
+    let err = check_blob_dir(&source, &link.join("newdir").join("..").join(".."))
+        .expect_err("missing dir under symlink-to-source/sub before .. must be rejected");
+    assert!(
+        err.contains("--blob-dir must be outside the source directory"),
+        "got: {err}"
+    );
+
+    // An outside directory (even with a non-existent child + `..`) must remain allowed.
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create outside");
+    check_blob_dir(&source, &outside.join("newdir").join(".."))
+        .expect("outside blob dir must be accepted");
+}

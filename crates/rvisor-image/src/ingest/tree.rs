@@ -1,8 +1,16 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs::File;
+#[cfg(unix)]
+use std::io;
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::fd::AsFd;
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rvisor_blob::{BlobSlice, BlobStore, split_fixed};
@@ -13,7 +21,13 @@ use crate::format::{ImageXattr, InodeKind};
 use crate::reader::MAX_SYMLINK_DEPTH;
 
 use super::budget::{IngestBudget, LimitedReader, MaybeGzipReader, count_entry};
-use super::dedup::{DirSlot, FileContent, Node, NodeBody, ROOT_NODE_IDX, anonymous_spool};
+#[cfg(not(unix))]
+use super::dedup::anonymous_spool;
+#[cfg(unix)]
+use super::dedup::anonymous_spool_in_fd;
+use super::dedup::{DirSlot, FileContent, Node, NodeBody, ROOT_NODE_IDX};
+#[cfg(unix)]
+use super::host_dir::{dir_fd_is_within, open_host_root_dir, stat_dev_ino};
 use super::profile::{IngestMemoryBreakdown, estimate_btree_bytes};
 use super::tar::{
     check_image_path, check_symlink_target, extract_tar_meta, normalize_path_components,
@@ -25,6 +39,11 @@ pub(crate) struct TreeState {
     pub(super) max_inodes: u32,
     pub(super) dirent_allocs: u64,
     pub(super) retained_bytes: usize,
+    #[cfg(unix)]
+    pub(super) source_root_id: Option<(u64, u64)>,
+    #[cfg(unix)]
+    pub(super) excluded_dir_ids: HashSet<(u64, u64)>,
+    #[cfg(not(unix))]
     pub(super) source_root: Option<PathBuf>,
     pub(super) spool: Option<BufWriter<File>>,
     pub(super) spool_len: u64,
@@ -49,6 +68,11 @@ impl TreeState {
             max_inodes,
             dirent_allocs: 0,
             retained_bytes: 0,
+            #[cfg(unix)]
+            source_root_id: None,
+            #[cfg(unix)]
+            excluded_dir_ids: HashSet::new(),
+            #[cfg(not(unix))]
             source_root: None,
             spool: None,
             spool_len: 0,
@@ -56,10 +80,35 @@ impl TreeState {
     }
 
     pub(crate) fn for_directory(max_inodes: u32, root: &Path) -> Result<Self, ImageError> {
-        Ok(Self {
-            source_root: Some(root.canonicalize()?),
+        #[cfg(unix)]
+        {
+            let (_root_fd, stat) = open_host_root_dir(root)?;
+            Ok(Self::for_directory_id(
+                max_inodes,
+                stat_dev_ino(&stat),
+                std::iter::empty(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                source_root: Some(root.canonicalize()?),
+                ..Self::new(max_inodes)
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn for_directory_id(
+        max_inodes: u32,
+        root_dev_ino: (u64, u64),
+        excluded_dir_ids: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Self {
+        Self {
+            source_root_id: Some(root_dev_ino),
+            excluded_dir_ids: excluded_dir_ids.into_iter().collect(),
             ..Self::new(max_inodes)
-        })
+        }
     }
 
     pub(crate) fn file_from_bytes<S: BlobStore + ?Sized>(
@@ -95,19 +144,53 @@ impl TreeState {
             return Ok(FileContent::InMemory(Arc::new(bytes)));
         }
         if self.spool.is_none() {
-            let resolved;
-            let dir = if let Some(root) = &self.source_root {
-                resolved = opts.spool_dir.canonicalize()?;
-                if resolved.starts_with(root) {
-                    return Err(ImageError::InvalidPath(
-                        "spool directory must be outside the source directory".into(),
-                    ));
+            #[cfg(unix)]
+            let file = {
+                use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+                let spool_fd = openat(
+                    CWD,
+                    &opts.spool_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| {
+                    let io_err = io::Error::from(err);
+                    ImageError::Io(io::Error::new(
+                        io_err.kind(),
+                        format!(
+                            "create ingest spool in {}: {io_err}",
+                            opts.spool_dir.display()
+                        ),
+                    ))
+                })?;
+                if let Some(source_id) = self.source_root_id {
+                    if dir_fd_is_within(spool_fd.as_fd(), source_id)? {
+                        return Err(ImageError::InvalidPath(
+                            "spool directory must be outside the source directory".into(),
+                        ));
+                    }
+                    let spool_id = stat_dev_ino(&fstat(&spool_fd).map_err(io::Error::from)?);
+                    self.excluded_dir_ids.insert(spool_id);
                 }
-                &resolved
-            } else {
-                &opts.spool_dir
+                anonymous_spool_in_fd(spool_fd.as_fd(), &opts.spool_dir)?
             };
-            self.spool = Some(BufWriter::with_capacity(256 * 1024, anonymous_spool(dir)?));
+            #[cfg(not(unix))]
+            let file = {
+                let resolved;
+                let dir = if let Some(root) = &self.source_root {
+                    resolved = opts.spool_dir.canonicalize()?;
+                    if resolved.starts_with(root) {
+                        return Err(ImageError::InvalidPath(
+                            "spool directory must be outside the source directory".into(),
+                        ));
+                    }
+                    &resolved
+                } else {
+                    &opts.spool_dir
+                };
+                anonymous_spool(dir)?
+            };
+            self.spool = Some(BufWriter::with_capacity(256 * 1024, file));
         }
         let offset = self.spool_len;
         self.spool.as_mut().unwrap().write_all(&bytes)?;

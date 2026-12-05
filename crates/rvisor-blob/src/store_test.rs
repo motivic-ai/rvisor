@@ -179,3 +179,81 @@ fn store_leaf_manifest_persists_verified_sidecar_on_memory_store_and_dyn_arc() {
     boxed.store_leaf_manifest(&id2, &manifest2).unwrap();
     assert_eq!(mem.get_leaf_manifest(&id2).unwrap(), manifest2);
 }
+
+#[test]
+#[cfg(unix)]
+fn acquire_stripe_lock_rejects_symlinks_directories_and_fifos() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("stripe-lock-hardening");
+    let store = LocalDirStore::open(dir.path()).unwrap();
+    let id = hash_data(b"stripe lock test payload");
+    let lock_path = store.stripe_lock_path(&id);
+
+    // 1. Dangling symlink: rejected via O_NOFOLLOW (ELOOP) and target must not be created.
+    let dangling_target = dir.path().join("outside-dangling");
+    symlink(&dangling_target, &lock_path).unwrap();
+    let err = acquire_stripe_lock(&lock_path).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BlobError::Io(io_err)
+                if io_err.kind() == ErrorKind::InvalidInput
+                    && io_err.to_string().contains("symbolic link")
+        ),
+        "expected InvalidInput symbolic link error for dangling symlink, got: {err:?}"
+    );
+    assert!(
+        !dangling_target.exists(),
+        "O_NOFOLLOW must not create the target of a dangling symlink"
+    );
+    fs::remove_file(&lock_path).unwrap();
+
+    // 2. Symlink to an existing regular file: rejected via O_NOFOLLOW (ELOOP).
+    let real_target = dir.path().join("outside-real");
+    fs::write(&real_target, b"preserve").unwrap();
+    symlink(&real_target, &lock_path).unwrap();
+    let err = acquire_stripe_lock(&lock_path).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BlobError::Io(io_err)
+                if io_err.kind() == ErrorKind::InvalidInput
+                    && io_err.to_string().contains("symbolic link")
+        ),
+        "expected InvalidInput symbolic link error for live symlink, got: {err:?}"
+    );
+    assert_eq!(fs::read(&real_target).unwrap(), b"preserve");
+    fs::remove_file(&lock_path).unwrap();
+
+    // 3. Directory at stripe lock path: rejected cleanly.
+    fs::create_dir(&lock_path).unwrap();
+    let err = acquire_stripe_lock(&lock_path).unwrap_err();
+    assert!(
+        matches!(err, BlobError::Io(_)),
+        "expected IO error for directory stripe lock, got: {err:?}"
+    );
+    fs::remove_dir(&lock_path).unwrap();
+
+    // 4. FIFO at stripe lock path: rejected via O_NONBLOCK + fstat without blocking.
+    let status = std::process::Command::new("mkfifo")
+        .arg(&lock_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = acquire_stripe_lock(&lock_path).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BlobError::Io(io_err)
+                if io_err.kind() == ErrorKind::InvalidInput
+                    && io_err.to_string().contains("not a regular file")
+        ),
+        "expected InvalidInput non-regular-file error for FIFO stripe lock, got: {err:?}"
+    );
+    fs::remove_file(&lock_path).unwrap();
+
+    // 5. Regular file stripe lock succeeds normally.
+    let guard = acquire_stripe_lock(&lock_path).unwrap();
+    assert!(guard.metadata().unwrap().is_file());
+}
