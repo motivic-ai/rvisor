@@ -367,6 +367,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         prestarted: None,
         console: None,
         job_dir: None,
+        wait_for_guest_ready: false,
     };
     let sup_handle = spawn_fresh_supervisor(Arc::clone(&shared), spec).expect("spawn");
 

@@ -64,6 +64,9 @@ pub struct FreshLaunchSpec {
     pub prestarted: Option<PrestartedWarden>,
     /// The job's console, already bound to the pipes of `prestarted` if there is one.
     pub console: Option<Arc<Console>>,
+    /// When `true`, defer `SpawnReadyEvent::Ready` until both `Ready` and `GuestReady`
+    /// have arrived on the warden control socket (#338). Defaults to `false`.
+    pub wait_for_guest_ready: bool,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.

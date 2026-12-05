@@ -99,6 +99,7 @@ fn make_test_launch_spec(
         prestarted: Some(prestarted),
         console: None,
         job_dir: None,
+        wait_for_guest_ready: false,
     };
     (spec, cp_server)
 }
@@ -571,4 +572,388 @@ fn child_exit_wins_over_expired_terminate_grace_and_live_child_is_killed() {
         assert_eq!(persisted.exit_outbox[0].record.reason, ExitReason::Killed);
         assert_eq!(persisted.exit_outbox[0].record.exit_code, -9);
     }
+}
+
+fn register_spec_live(shared: &WorkerShared, spec: &FreshLaunchSpec) {
+    let active = crate::journal::ActiveSandboxRecord {
+        job_id: spec.item.job_id,
+        request_id: spec.item.request_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        worker_id: spec.worker_id,
+        limits: spec.item.limits,
+        deadline_unix_ms: spec.item.deadline_unix_ms,
+        control_socket_path: spec.socket_path.clone(),
+        exit_journal_path: spec.exit_journal_path.clone(),
+        runtime: spec.runtime,
+        is_image_build: false,
+        process_pid: 0,
+        process_start_ticks: 0,
+    };
+    shared.register_live_sandbox(
+        active,
+        Arc::clone(&spec.control),
+        rvisor_protocol::PreemptionOutcome::Terminate,
+        0,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn guest_ready_recorded_when_wait_for_guest_ready_is_false() {
+    let tmp = TempDir::new("rvisor-338-guest-ready-default");
+    let shared = make_supervisor_test_shared(&tmp.0);
+    let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let control = Arc::new(SandboxControl::new());
+    let (mut spec, mut cp_server) =
+        make_test_launch_spec(&tmp.0, 201, Arc::clone(&control), child, worker_stream);
+    spec.wait_for_guest_ready = false;
+    register_spec_live(&shared, &spec);
+
+    let active = crate::journal::ActiveSandboxRecord {
+        job_id: spec.item.job_id,
+        request_id: spec.item.request_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        worker_id: spec.worker_id,
+        limits: spec.item.limits,
+        deadline_unix_ms: spec.item.deadline_unix_ms,
+        control_socket_path: spec.socket_path.clone(),
+        exit_journal_path: spec.exit_journal_path.clone(),
+        runtime: spec.runtime,
+        is_image_build: false,
+        process_pid: 0,
+        process_start_ticks: 0,
+    };
+    let expected_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: spec.item.job_id,
+        reason: ExitReason::Exited,
+        worker_id: spec.worker_id,
+        epoch: spec.item.epoch,
+        attempt: spec.item.attempt,
+        exit_code: 0,
+        exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+
+    let peer = thread::spawn(move || {
+        let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut r = WardenFrameReader::new();
+        let _ = r.read_next(&mut peer_stream);
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Ready,
+            1,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::GuestReady,
+            2,
+        )
+        .unwrap();
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Exited(expected_exit),
+            3,
+        )
+        .unwrap();
+    });
+
+    let outcome = try_launch_warden_until_ready(
+        &shared,
+        &mut spec,
+        JobRuntime::Rvisor,
+        None,
+        &[],
+        &[],
+        &[],
+        Instant::now() + Duration::from_secs(5),
+        false,
+    );
+    let LaunchAttemptOutcome::Ready {
+        child,
+        stream,
+        reader,
+    } = outcome
+    else {
+        panic!("expected Ready immediately without waiting for GuestReady");
+    };
+    let (_, msg) = crate::wire::read_worker_frame(&mut cp_server)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg,
+        rvisor_protocol::WorkerMessage::SpawnReadyEvent(rvisor_protocol::SpawnReadyEvent {
+            outcome: rvisor_protocol::ReadyOutcome::Ready { .. },
+            ..
+        })
+    ));
+
+    monitor_warden_until_exit(
+        Arc::clone(&shared),
+        active,
+        Some(child),
+        stream,
+        reader,
+        Arc::clone(&control),
+    );
+    peer.join().unwrap();
+    assert!(
+        control.is_guest_ready(),
+        "GuestReady received during monitor loop must be recorded"
+    );
+}
+
+#[test]
+fn wait_for_guest_ready_holds_ready_until_guest_ready_arrives() {
+    use std::sync::mpsc;
+
+    let tmp = TempDir::new("rvisor-338-wait-after-ready");
+    let shared = make_supervisor_test_shared(&tmp.0);
+    let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let control = Arc::new(SandboxControl::new());
+    let (mut spec, mut cp_server) =
+        make_test_launch_spec(&tmp.0, 202, Arc::clone(&control), child, worker_stream);
+    spec.wait_for_guest_ready = true;
+    register_spec_live(&shared, &spec);
+
+    let (send_guest_ready_tx, send_guest_ready_rx) = mpsc::channel::<()>();
+    let (ready_sent_tx, ready_sent_rx) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut r = WardenFrameReader::new();
+        let _ = r.read_next(&mut peer_stream);
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Ready,
+            1,
+        )
+        .unwrap();
+        let _ = ready_sent_tx.send(());
+        let _ = send_guest_ready_rx.recv_timeout(Duration::from_secs(5));
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::GuestReady,
+            2,
+        )
+        .unwrap();
+    });
+
+    let shared_bg = Arc::clone(&shared);
+    let launcher = thread::spawn(move || {
+        try_launch_warden_until_ready(
+            &shared_bg,
+            &mut spec,
+            JobRuntime::Rvisor,
+            None,
+            &[],
+            &[],
+            &[],
+            Instant::now() + Duration::from_secs(5),
+            false,
+        )
+    });
+
+    ready_sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    cp_server
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let early = crate::wire::read_worker_frame(&mut cp_server);
+    assert!(
+        early.is_err(),
+        "SpawnReadyEvent must be held until GuestReady arrives, got {early:?}"
+    );
+    assert!(!control.is_guest_ready());
+
+    send_guest_ready_tx.send(()).unwrap();
+    cp_server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (_, msg) = crate::wire::read_worker_frame(&mut cp_server)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg,
+        rvisor_protocol::WorkerMessage::SpawnReadyEvent(rvisor_protocol::SpawnReadyEvent {
+            outcome: rvisor_protocol::ReadyOutcome::Ready { .. },
+            ..
+        })
+    ));
+
+    let outcome = launcher.join().unwrap();
+    peer.join().unwrap();
+    match outcome {
+        LaunchAttemptOutcome::Ready { child, .. } => {
+            let _guard = ChildGuard(Some(child));
+        }
+        _ => panic!("expected Ready once both Ready and GuestReady arrived"),
+    }
+    assert!(control.is_guest_ready());
+}
+
+#[test]
+fn wait_for_guest_ready_handles_guest_ready_before_ready() {
+    let tmp = TempDir::new("rvisor-338-guest-ready-before-ready");
+    let shared = make_supervisor_test_shared(&tmp.0);
+    let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let control = Arc::new(SandboxControl::new());
+    let (mut spec, mut cp_server) =
+        make_test_launch_spec(&tmp.0, 203, Arc::clone(&control), child, worker_stream);
+    spec.wait_for_guest_ready = true;
+    register_spec_live(&shared, &spec);
+
+    let peer = thread::spawn(move || {
+        let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut r = WardenFrameReader::new();
+        let _ = r.read_next(&mut peer_stream);
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::GuestReady,
+            1,
+        )
+        .unwrap();
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Ready,
+            2,
+        )
+        .unwrap();
+    });
+
+    let outcome = try_launch_warden_until_ready(
+        &shared,
+        &mut spec,
+        JobRuntime::Rvisor,
+        None,
+        &[],
+        &[],
+        &[],
+        Instant::now() + Duration::from_secs(5),
+        false,
+    );
+    peer.join().unwrap();
+    match outcome {
+        LaunchAttemptOutcome::Ready { child, .. } => {
+            let _guard = ChildGuard(Some(child));
+        }
+        _ => panic!("expected Ready when GuestReady arrived before Ready"),
+    }
+    assert!(control.is_guest_ready());
+    let (_, msg) = crate::wire::read_worker_frame(&mut cp_server)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg,
+        rvisor_protocol::WorkerMessage::SpawnReadyEvent(rvisor_protocol::SpawnReadyEvent {
+            outcome: rvisor_protocol::ReadyOutcome::Ready { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn wait_for_guest_ready_fails_cleanly_if_exited_before_guest_ready() {
+    let tmp = TempDir::new("rvisor-338-exited-before-guest-ready");
+    let shared = make_supervisor_test_shared(&tmp.0);
+    let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let control = Arc::new(SandboxControl::new());
+    let (mut spec, _cp_server) =
+        make_test_launch_spec(&tmp.0, 204, Arc::clone(&control), child, worker_stream);
+    spec.wait_for_guest_ready = true;
+    register_spec_live(&shared, &spec);
+
+    let expected_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: spec.item.job_id,
+        reason: ExitReason::Failed,
+        worker_id: spec.worker_id,
+        epoch: spec.item.epoch,
+        attempt: spec.item.attempt,
+        exit_code: 42,
+        exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+
+    let peer = thread::spawn(move || {
+        let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut r = WardenFrameReader::new();
+        let _ = r.read_next(&mut peer_stream);
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Ready,
+            1,
+        )
+        .unwrap();
+        write_warden_frame_with_version(
+            &mut peer_stream,
+            PROTOCOL_VERSION,
+            &WardenControlMessage::Exited(expected_exit),
+            2,
+        )
+        .unwrap();
+    });
+
+    let outcome = try_launch_warden_until_ready(
+        &shared,
+        &mut spec,
+        JobRuntime::Rvisor,
+        None,
+        &[],
+        &[],
+        &[],
+        Instant::now() + Duration::from_secs(5),
+        false,
+    );
+    peer.join().unwrap();
+    match outcome {
+        LaunchAttemptOutcome::ExitedBeforeReady { child, record } => {
+            let _guard = ChildGuard(Some(child));
+            assert_eq!(record.reason, ExitReason::Failed);
+            assert_eq!(record.exit_code, 42);
+        }
+        _ => panic!("expected ExitedBeforeReady when sandbox exited before GuestReady"),
+    }
+    assert!(!control.is_guest_ready());
 }

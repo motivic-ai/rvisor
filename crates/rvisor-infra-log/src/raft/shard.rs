@@ -482,7 +482,7 @@ impl StateMachine for ShardStateMachine {
             let jid = JobId::new(restored.shard_id(), seq);
             if restored.job(jid).is_none() {
                 return Err(format!(
-                    "shard snapshot control_port references unknown job {jid:?}"
+                    "shard snapshot control_port references unknown job {jid}"
                 ));
             }
             restored_ports.insert(seq, port);

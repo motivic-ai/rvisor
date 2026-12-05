@@ -10,6 +10,7 @@
 //! swath.
 
 pub mod catalog;
+pub mod driver_layer;
 pub mod hillclimb;
 pub mod manifest;
 pub mod probe;
@@ -24,6 +25,11 @@ pub use catalog::{
     SignedAmiBundle, validate_profile,
 };
 
+pub use driver_layer::{
+    CHECKPOINT_HELPER_BIN, DriverLayerArch, DriverLayerEntryKind, DriverLayerError,
+    DriverLayerPopulateConfig, DriverLayerReport, PopulatedDriverFile,
+    populate_nvidia_driver_layer,
+};
 pub use hillclimb::{
     HillclimbError, HillclimbPolicy, HillclimbReport, HillclimbVerdict, StageDelta,
     evaluate_ami_candidate,

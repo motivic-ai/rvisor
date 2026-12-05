@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use rvisor_protocol::JobId;
-use rvisor_warden_gpu::inventory::{DeviceNode, NvidiaGpu, parse_gpu_uuid};
+use rvisor_warden_gpu::inventory::{DeviceNode, MigSlot, NvidiaGpu, parse_gpu_uuid};
 use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::sandbox::{GpuFlags, SandboxDevices};
 use rvisor_warden_gpu::scrub::GpuSlotKey;
@@ -92,6 +92,101 @@ fn warden_gpu_flags_format_mig_guest_identity_and_driver_layer() {
     assert_eq!((gp.domain, gp.bus, gp.slot, gp.function), (0, 0, 4, 0));
     let mig = gpus[0].mig_slice.as_ref().expect("mig_slice");
     assert_eq!((mig.gi_id, mig.ci_id), (2, 1));
+}
+
+#[test]
+fn format_nvidia_gpu_spec_emits_mig_caps_when_valid_and_omits_when_invalid() {
+    let host_uuid = parse_gpu_uuid("GPU-11111111-2222-3333-4444-555555555555").unwrap();
+    let mut gpu = sample_gpu(0, host_uuid);
+    gpu.mig_slots = vec![
+        MigSlot {
+            gi_id: 2,
+            ci_id: 1,
+            gi_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap12"),
+                major: 235,
+                minor: 12,
+                present: true,
+            },
+            ci_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap13"),
+                major: 235,
+                minor: 13,
+                present: true,
+            },
+        },
+        // Invalid: zero minor
+        MigSlot {
+            gi_id: 3,
+            ci_id: 0,
+            gi_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap0"),
+                major: 235,
+                minor: 0,
+                present: true,
+            },
+            ci_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap14"),
+                major: 235,
+                minor: 14,
+                present: true,
+            },
+        },
+        // Invalid: equal gi_cap and ci_cap minors
+        MigSlot {
+            gi_id: 4,
+            ci_id: 0,
+            gi_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap15"),
+                major: 235,
+                minor: 15,
+                present: true,
+            },
+            ci_cap: DeviceNode {
+                path: PathBuf::from("/dev/nvidia-caps/nvidia-cap15"),
+                major: 235,
+                minor: 15,
+                present: true,
+            },
+        },
+    ];
+
+    let valid_slot = GpuSlotKey::mig_slice(0, host_uuid, 2, 1);
+    let spec = format_nvidia_gpu_spec(&gpu, &valid_slot, None, None).unwrap();
+    assert!(spec.contains(",mig=2:1,mig-caps=12:13"), "{spec}");
+
+    // Verify `rvisor-warden-gpu`'s `GpuFlags` parser accepts and populates `gi_cap_minor`/`ci_cap_minor`.
+    let mut parsed = GpuFlags::default();
+    parsed
+        .set("--gpu-broker", "/run/rvisor/gpuio.sock".into())
+        .unwrap();
+    parsed.set("--nvidia-driver", "580.196.11".into()).unwrap();
+    parsed.set("--nvidia-gpu", spec).unwrap();
+    let resolved = parsed.resolve().unwrap().unwrap();
+    let SandboxDevices::Nvidia { gpus, .. } = resolved.devices else {
+        panic!("expected NVIDIA devices");
+    };
+    let mig = gpus[0].mig_slice.as_ref().expect("mig_slice");
+    assert_eq!((mig.gi_id, mig.ci_id), (2, 1));
+    assert_eq!((mig.gi_cap_minor, mig.ci_cap_minor), (12, 13));
+
+    // Zero minor -> omit mig-caps
+    let zero_slot = GpuSlotKey::mig_slice(0, host_uuid, 3, 0);
+    let spec_zero = format_nvidia_gpu_spec(&gpu, &zero_slot, None, None).unwrap();
+    assert!(spec_zero.contains(",mig=3:0"), "{spec_zero}");
+    assert!(!spec_zero.contains("mig-caps="), "{spec_zero}");
+
+    // Identical minors -> omit mig-caps
+    let dup_slot = GpuSlotKey::mig_slice(0, host_uuid, 4, 0);
+    let spec_dup = format_nvidia_gpu_spec(&gpu, &dup_slot, None, None).unwrap();
+    assert!(spec_dup.contains(",mig=4:0"), "{spec_dup}");
+    assert!(!spec_dup.contains("mig-caps="), "{spec_dup}");
+
+    // Unmatched MIG slice -> omit mig-caps
+    let missing_slot = GpuSlotKey::mig_slice(0, host_uuid, 9, 9);
+    let spec_missing = format_nvidia_gpu_spec(&gpu, &missing_slot, None, None).unwrap();
+    assert!(spec_missing.contains(",mig=9:9"), "{spec_missing}");
+    assert!(!spec_missing.contains("mig-caps="), "{spec_missing}");
 }
 
 #[test]

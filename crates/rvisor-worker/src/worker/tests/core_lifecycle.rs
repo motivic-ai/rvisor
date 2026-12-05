@@ -333,6 +333,67 @@ fn startup_failure_records_its_exit_in_one_journal_write() {
 }
 
 #[test]
+fn record_startup_failure_scrubs_host_journal_blob_and_cache_paths() {
+    let tmp = TestTempDir::new("rvisor-unit-sanitize-startup-err");
+    let job_id = JobId::new(1, 79);
+    let mut state = test_worker_state(30_000, 5_000);
+    state
+        .sandboxes
+        .insert(job_id, starting_entry(job_id, PlacementEpoch(1)));
+    let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let (mut peer, _) = listener.accept().unwrap();
+
+    let journal_path = shared.journal.dir().join("job-1-79").join("exit.bin");
+    let blob_path = shared.blob_dir.join("i/deadbeef");
+    let cache_path = tmp.0.join("vivid-cache/lower.erofs");
+    let raw = format!(
+        "failed to link {} into {} using {}: Permission denied",
+        cache_path.display(),
+        journal_path.display(),
+        blob_path.display()
+    );
+
+    shared.record_startup_failure(
+        &writer,
+        9,
+        job_id,
+        [0x5B; 16],
+        Attempt(1),
+        PlacementEpoch(1),
+        now_unix_ms() + 60_000,
+        -1,
+        raw,
+    );
+
+    let (_, msg) = crate::wire::read_worker_frame(&mut peer).unwrap().unwrap();
+    let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+        outcome: ReadyOutcome::Failed { message, .. },
+        ..
+    }) = msg
+    else {
+        panic!("expected SpawnReadyEvent::Failed, got {msg:?}");
+    };
+    assert!(
+        message.contains("Permission denied"),
+        "diagnostic reason must be preserved: {message}"
+    );
+    assert!(
+        !message.contains(&shared.journal.dir().display().to_string()),
+        "journal_dir leaked: {message}"
+    );
+    assert!(
+        !message.contains(&shared.blob_dir.display().to_string()),
+        "blob_dir leaked: {message}"
+    );
+    assert!(
+        !message.contains(&tmp.0.display().to_string()),
+        "cache_dir leaked: {message}"
+    );
+}
+
+#[test]
 fn supervisor_spawn_failure_rollback_records_its_exit() {
     let tmp = TestTempDir::new("rvisor-unit-rollback-exit");
     let job_id = JobId::new(1, 78);

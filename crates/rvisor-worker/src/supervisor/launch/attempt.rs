@@ -314,8 +314,11 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
 
     let _ = stream.set_read_timeout(Some(MONITOR_TERMINATING_POLL));
     let mut reader = WardenFrameReader::new();
+    let mut seen_ready = false;
+    let mut seen_guest_ready = false;
 
-    // Wait for `Ready` (or `Error` / premature exit / termination / self-fence).
+    // Wait for `Ready` (and `GuestReady` when `spec.wait_for_guest_ready` is set),
+    // or `Error` / premature exit / termination / self-fence.
     loop {
         if spec.control.was_force_fence_killed() {
             return LaunchAttemptOutcome::TerminalFailure {
@@ -343,60 +346,21 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
         }
         match reader.read_once(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
+                seen_ready = true;
                 stage_trace::emit("warden_ready", spec.item.job_id);
-                let now = Instant::now();
-                if spec.control.terminate_deadline().is_some_and(|d| now >= d) {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: "terminated before warden became ready".into(),
-                    };
+                if !spec.wait_for_guest_ready || seen_guest_ready {
+                    return finalize_ready(shared, spec, child, stream, reader, start_deadline);
                 }
-                if now >= start_deadline {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: CREATE_DEADLINE_PASSED.into(),
-                    };
+                continue;
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => {
+                seen_guest_ready = true;
+                spec.control.mark_guest_ready();
+                stage_trace::emit("guest_ready", spec.item.job_id);
+                if spec.wait_for_guest_ready && seen_ready {
+                    return finalize_ready(shared, spec, child, stream, reader, start_deadline);
                 }
-                // Fence check #3: never emit `Ready` if self-fenced concurrently!
-                if spec.control.was_force_fence_killed() {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: "worker self-fenced before emitting Ready".into(),
-                    };
-                }
-                let endpoint = spec.socket_path.to_string_lossy().into_owned();
-                spec.control.mark_ready();
-                if !shared.mark_sandbox_running_if_unfenced(
-                    spec.item.job_id,
-                    spec.item.request_id,
-                    spec.item.attempt,
-                    spec.item.epoch,
-                    endpoint.clone(),
-                ) {
-                    return LaunchAttemptOutcome::TerminalFailure {
-                        child: Some(child),
-                        code: -1,
-                        message: "worker self-fenced while marking sandbox Running".into(),
-                    };
-                }
-                let ready_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-                    request_id: spec.item.request_id,
-                    job_id: spec.item.job_id,
-                    attempt: spec.item.attempt,
-                    epoch: spec.item.epoch,
-                    outcome: ReadyOutcome::Ready {
-                        control_endpoint: endpoint,
-                    },
-                });
-                let _ = spec.reply_writer.send(&ready_event, spec.correlation_id);
-                return LaunchAttemptOutcome::Ready {
-                    child,
-                    stream,
-                    reader,
-                };
+                continue;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Error { code, message })) => {
                 return classify_warden_start_error(Some(child), code, message);
@@ -461,6 +425,69 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 };
             }
         }
+    }
+}
+
+fn finalize_ready(
+    shared: &WorkerShared,
+    spec: &FreshLaunchSpec,
+    child: Child,
+    stream: UnixStream,
+    reader: WardenFrameReader,
+    start_deadline: Instant,
+) -> LaunchAttemptOutcome {
+    let now = Instant::now();
+    if spec.control.terminate_deadline().is_some_and(|d| now >= d) {
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: "terminated before warden became ready".into(),
+        };
+    }
+    if now >= start_deadline {
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: CREATE_DEADLINE_PASSED.into(),
+        };
+    }
+    // Fence check #3: never emit `Ready` if self-fenced concurrently!
+    if spec.control.was_force_fence_killed() {
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: "worker self-fenced before emitting Ready".into(),
+        };
+    }
+    let endpoint = spec.socket_path.to_string_lossy().into_owned();
+    spec.control.mark_ready();
+    if !shared.mark_sandbox_running_if_unfenced(
+        spec.item.job_id,
+        spec.item.request_id,
+        spec.item.attempt,
+        spec.item.epoch,
+        endpoint.clone(),
+    ) {
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: "worker self-fenced while marking sandbox Running".into(),
+        };
+    }
+    let ready_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+        request_id: spec.item.request_id,
+        job_id: spec.item.job_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        outcome: ReadyOutcome::Ready {
+            control_endpoint: endpoint,
+        },
+    });
+    let _ = spec.reply_writer.send(&ready_event, spec.correlation_id);
+    LaunchAttemptOutcome::Ready {
+        child,
+        stream,
+        reader,
     }
 }
 

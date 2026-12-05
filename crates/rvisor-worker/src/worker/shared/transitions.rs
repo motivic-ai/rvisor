@@ -14,7 +14,7 @@ use rvisor_protocol::{
 use crate::bare;
 use crate::hooks::GpuCleanupReason;
 use crate::journal::{ExitOutboxRecord, now_unix_ms};
-use crate::supervisor::SandboxControl;
+use crate::supervisor::{SandboxControl, sanitize_startup_error};
 use crate::wire::FrameWriter;
 use crate::worker::lifecycle::run_self_fence_cleanup;
 use crate::worker::state::RequestOutcome;
@@ -187,6 +187,16 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
+        eprintln!("rvisor-worker: job {job_id} startup failed: {message}");
+        let mut host_prefixes: Vec<&Path> = vec![
+            self.journal.dir(),
+            self.blob_dir.as_path(),
+            self.warden_bin.as_path(),
+        ];
+        if let Some(cache_dir) = self.vivid.as_ref().and_then(|v| v.cache_dir()) {
+            host_prefixes.push(cache_dir);
+        }
+        let sanitized = sanitize_startup_error(&message, &host_prefixes);
         let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
             request_id,
             job_id,
@@ -194,7 +204,7 @@ impl WorkerShared {
             epoch,
             outcome: ReadyOutcome::Failed {
                 code,
-                message: message.clone(),
+                message: sanitized.clone(),
             },
         });
         let (console, runtime, cleaning) = {
@@ -220,7 +230,7 @@ impl WorkerShared {
                         job_id,
                         epoch,
                         code,
-                        message: truncate_utf8(message, MAX_COMPLETED_ERROR_MESSAGE_BYTES),
+                        message: truncate_utf8(sanitized, MAX_COMPLETED_ERROR_MESSAGE_BYTES),
                         deadline_unix_ms: effective_deadline,
                     },
                 );

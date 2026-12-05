@@ -94,6 +94,7 @@ pub struct SandboxControl {
     maintenance_acks: AtomicU64,
     force_fence_killed: AtomicBool,
     ready: AtomicBool,
+    guest_ready: AtomicBool,
     next_corr_id: AtomicU64,
     /// Latest pending non-zero `(rows, cols)` console resize packed as `(rows << 16) | cols`,
     /// or `0` when none is pending. Written lock-free from the console thread and flushed
@@ -123,6 +124,7 @@ impl SandboxControl {
             maintenance_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            guest_ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
             in_flight_execs: AtomicUsize::new(0),
@@ -146,6 +148,7 @@ impl SandboxControl {
             maintenance_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            guest_ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
             pending_resize: AtomicU32::new(0),
             in_flight_execs: AtomicUsize::new(0),
@@ -508,6 +511,16 @@ impl SandboxControl {
     /// Record that the warden reported (or was re-attached in) `Running`.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
+    }
+
+    /// Record that the guest inside the sandbox signaled readiness (`GuestReady`).
+    pub fn mark_guest_ready(&self) {
+        self.guest_ready.store(true, Ordering::Release);
+    }
+
+    /// Whether the guest has signaled `GuestReady` on this control session.
+    pub fn is_guest_ready(&self) -> bool {
+        self.guest_ready.load(Ordering::Acquire)
     }
 
     /// Ask the running warden for a live snapshot and wait up to `timeout` for the

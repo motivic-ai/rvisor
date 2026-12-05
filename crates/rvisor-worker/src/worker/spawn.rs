@@ -522,5 +522,6 @@ pub(super) fn admit_fresh_item(
         control,
         prestarted,
         console,
+        wait_for_guest_ready: false,
     })))
 }

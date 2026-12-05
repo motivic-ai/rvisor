@@ -802,8 +802,7 @@ impl ShardLog {
                     || assigned_job_id.sequence == u64::MAX
                 {
                     return Err(LogError::Corruption(format!(
-                        "invalid assigned job_id {:?} in WAL at index {idx}",
-                        assigned_job_id
+                        "invalid assigned job_id {assigned_job_id} in WAL at index {idx}"
                     )));
                 }
                 match request.flags.mode() {
@@ -812,8 +811,7 @@ impl ShardLog {
                             || self.jobs.contains_key(&assigned_job_id.sequence)
                         {
                             return Err(LogError::Corruption(format!(
-                                "WAL create has non-monotonic or duplicate job {:?} at index {idx}",
-                                assigned_job_id
+                                "WAL create has non-monotonic or duplicate job {assigned_job_id} at index {idx}"
                             )));
                         }
                     }
@@ -822,28 +820,24 @@ impl ShardLog {
                             || assigned_job_id.sequence >= self.next_sequence
                         {
                             return Err(LogError::Corruption(format!(
-                                "WAL resume job_id {:?} invalid at index {idx}",
-                                assigned_job_id
+                                "WAL resume job_id {assigned_job_id} invalid at index {idx}"
                             )));
                         }
                         let Some(existing) = self.jobs.get(&assigned_job_id.sequence) else {
                             return Err(LogError::Corruption(format!(
-                                "WAL resume targets unknown job {:?} at index {idx}",
-                                assigned_job_id
+                                "WAL resume targets unknown job {assigned_job_id} at index {idx}"
                             )));
                         };
                         if existing.state.is_live() {
                             return Err(LogError::Corruption(format!(
-                                "WAL resume targets already-live job {:?} at index {idx}",
-                                assigned_job_id
+                                "WAL resume targets already-live job {assigned_job_id} at index {idx}"
                             )));
                         }
                         if existing.create_request.kind != request.kind
                             || existing.create_request.runtime != request.runtime
                         {
                             return Err(LogError::Corruption(format!(
-                                "WAL resume kind or runtime mismatch for job {:?} at index {idx}",
-                                assigned_job_id
+                                "WAL resume kind or runtime mismatch for job {assigned_job_id} at index {idx}"
                             )));
                         }
                     }
@@ -853,7 +847,7 @@ impl ShardLog {
             WalPayload::Placement(p) => {
                 if p.job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
-                        "WAL placement for wrong shard {:?} (expected {}) at index {idx}",
+                        "WAL placement for wrong shard {} (expected {}) at index {idx}",
                         p.job_id, self.shard_id
                     )));
                 }
@@ -864,13 +858,13 @@ impl ShardLog {
                 }
                 let Some(entry) = self.jobs.get(&p.job_id.sequence) else {
                     return Err(LogError::Corruption(format!(
-                        "WAL placement for unknown job {:?} at index {idx}",
+                        "WAL placement for unknown job {} at index {idx}",
                         p.job_id
                     )));
                 };
                 if !entry.state.is_live() {
                     return Err(LogError::Corruption(format!(
-                        "WAL placement for exited job {:?} at index {idx}",
+                        "WAL placement for exited job {} at index {idx}",
                         p.job_id
                     )));
                 }
@@ -881,7 +875,7 @@ impl ShardLog {
                             || p.epoch < entry.next_epoch
                         {
                             return Err(LogError::Corruption(format!(
-                                "WAL MoveIntent invalid state for job {:?} at index {idx}",
+                                "WAL MoveIntent invalid state for job {} at index {idx}",
                                 p.job_id
                             )));
                         }
@@ -889,7 +883,7 @@ impl ShardLog {
                     PlacementKind::MoveAborted => {
                         let Some(intent) = entry.open_move_intent else {
                             return Err(LogError::Corruption(format!(
-                                "WAL MoveAborted without open intent for job {:?} at index {idx}",
+                                "WAL MoveAborted without open intent for job {} at index {idx}",
                                 p.job_id
                             )));
                         };
@@ -898,7 +892,7 @@ impl ShardLog {
                             || p.epoch != intent.epoch
                         {
                             return Err(LogError::Corruption(format!(
-                                "WAL MoveAborted mismatches open intent for job {:?} at index {idx}",
+                                "WAL MoveAborted mismatches open intent for job {} at index {idx}",
                                 p.job_id
                             )));
                         }
@@ -910,13 +904,13 @@ impl ShardLog {
                                 || p.epoch != intent.epoch
                             {
                                 return Err(LogError::Corruption(format!(
-                                    "WAL Assigned mismatches open intent for job {:?} at index {idx}",
+                                    "WAL Assigned mismatches open intent for job {} at index {idx}",
                                     p.job_id
                                 )));
                             }
                         } else if p.epoch < entry.next_epoch {
                             return Err(LogError::Corruption(format!(
-                                "WAL Assigned has stale epoch for job {:?} at index {idx}",
+                                "WAL Assigned has stale epoch for job {} at index {idx}",
                                 p.job_id
                             )));
                         }
@@ -927,13 +921,13 @@ impl ShardLog {
             WalPayload::Exit { record: e, result } => {
                 if e.job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit for wrong shard {:?} (expected {}) at index {idx}",
+                        "WAL exit for wrong shard {} (expected {}) at index {idx}",
                         e.job_id, self.shard_id
                     )));
                 }
                 let Some(entry) = self.jobs.get(&e.job_id.sequence) else {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit for unknown job {:?} at index {idx}",
+                        "WAL exit for unknown job {} at index {idx}",
                         e.job_id
                     )));
                 };
@@ -941,7 +935,7 @@ impl ShardLog {
                     validate_exit_result_for(entry.create_request.kind, e.reason, result)
                 {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit has invalid result for job {:?} at index {idx}: {err}",
+                        "WAL exit has invalid result for job {} at index {idx}: {err}",
                         e.job_id
                     )));
                 }
@@ -954,7 +948,7 @@ impl ShardLog {
                     });
                     if !cancels_stop {
                         return Err(LogError::Corruption(format!(
-                            "WAL exit for already-exited job {:?} at index {idx}",
+                            "WAL exit for already-exited job {} at index {idx}",
                             e.job_id
                         )));
                     }
@@ -963,19 +957,19 @@ impl ShardLog {
                 }
                 if e.reason == ExitReason::Moved && entry.open_move_intent.is_some() {
                     return Err(LogError::Corruption(format!(
-                        "WAL contains non-terminal ExitReason::Moved for job {:?} at index {idx}",
+                        "WAL contains non-terminal ExitReason::Moved for job {} at index {idx}",
                         e.job_id
                     )));
                 }
                 let Some(cur) = entry.current_placement else {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit for unplaced job {:?} at index {idx}",
+                        "WAL exit for unplaced job {} at index {idx}",
                         e.job_id
                     )));
                 };
                 if (e.worker_id, e.attempt, e.epoch) != (cur.worker_id, cur.attempt, cur.epoch) {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit mismatches current placement for job {:?} at index {idx}",
+                        "WAL exit mismatches current placement for job {} at index {idx}",
                         e.job_id
                     )));
                 }
@@ -1003,13 +997,13 @@ impl ShardLog {
                 }
                 if job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
-                        "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
-                        job_id, self.shard_id
+                        "WAL manifest owner for wrong shard {job_id} (expected {}) at index {idx}",
+                        self.shard_id
                     )));
                 }
                 if !self.jobs.contains_key(&job_id.sequence) {
                     return Err(LogError::Corruption(format!(
-                        "WAL manifest owner for unknown job {job_id:?} at index {idx}"
+                        "WAL manifest owner for unknown job {job_id} at index {idx}"
                     )));
                 }
                 self.apply_record_manifest_owner_committed(

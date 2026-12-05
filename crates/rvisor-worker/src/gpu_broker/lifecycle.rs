@@ -78,7 +78,7 @@ fn validate_pci_bus_location(bus: &str) -> bool {
 }
 
 /// Format one `--nvidia-gpu` flag value matching `rvisor-warden` / `SandboxGpus` syntax:
-/// `minor=<n>,id=<id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=...][,vram=...][,model=...][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>]`.
+/// `minor=<n>,id=<id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=...][,vram=...][,model=...][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>][,mig-caps=<gi_cap>:<ci_cap>]`.
 pub fn format_nvidia_gpu_spec(
     gpu: &NvidiaGpu,
     slot: &GpuSlotKey,
@@ -131,6 +131,19 @@ pub fn format_nvidia_gpu_spec(
     }
     if let (Some(gi), Some(ci)) = (slot.mig_gi_id, slot.mig_ci_id) {
         spec.push_str(&format!(",mig={gi}:{ci}"));
+        if let Some(mig_slot) = gpu
+            .mig_slots
+            .iter()
+            .find(|m| m.gi_id == gi && m.ci_id == ci)
+            && mig_slot.gi_cap.minor > 0
+            && mig_slot.ci_cap.minor > 0
+            && mig_slot.gi_cap.minor != mig_slot.ci_cap.minor
+        {
+            spec.push_str(&format!(
+                ",mig-caps={}:{}",
+                mig_slot.gi_cap.minor, mig_slot.ci_cap.minor
+            ));
+        }
     }
     Ok(spec)
 }

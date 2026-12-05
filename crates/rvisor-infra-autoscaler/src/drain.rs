@@ -1235,7 +1235,7 @@ fn apply_pass_fallback<B: DrainBackend>(
     // `spot.md`: On-demand jobs NEVER roll back through spot pass fallback (Minor 3).
     if !job.tier.is_reclaimable() {
         return Err(AutoscalerError::Drain(format!(
-            "planned drain could not ship JobTier::OnDemand job {:?} before cutoff; refusing rollback",
+            "planned drain could not ship JobTier::OnDemand job {} before cutoff; refusing rollback",
             job.job_id
         )));
     }

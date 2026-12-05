@@ -221,6 +221,7 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
         control,
         prestarted: None,
         console: None,
+        wait_for_guest_ready: false,
     };
 
     let handle = crate::supervisor::spawn_fresh_supervisor(Arc::clone(&shared), spec).unwrap();

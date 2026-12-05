@@ -147,8 +147,7 @@ impl ShardLog {
                 || next_sequence <= job_id.sequence
             {
                 return Err(LogError::Corruption(format!(
-                    "invalid dedup job_id {:?} in snapshot for shard {shard_id} (next_sequence={next_sequence})",
-                    job_id
+                    "invalid dedup job_id {job_id} in snapshot for shard {shard_id} (next_sequence={next_sequence})"
                 )));
             }
             if dedup
@@ -185,8 +184,7 @@ impl ShardLog {
             let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
             if job_id.shard != shard_id || job_id.sequence == 0 || job_id.sequence == u64::MAX {
                 return Err(LogError::Corruption(format!(
-                    "invalid job_id {:?} in snapshot for shard {shard_id}",
-                    job_id
+                    "invalid job_id {job_id} in snapshot for shard {shard_id}"
                 )));
             }
             if next_sequence <= job_id.sequence {
@@ -211,8 +209,7 @@ impl ShardLog {
             let next_epoch = PlacementEpoch(cur.get_u64()?);
             if next_epoch.0 == 0 {
                 return Err(LogError::Corruption(format!(
-                    "snapshot job {:?} next_epoch must be >= 1",
-                    job_id
+                    "snapshot job {job_id} next_epoch must be >= 1"
                 )));
             }
             let exit_count = cur.get_u64()?;
@@ -220,8 +217,7 @@ impl ShardLog {
             let incarnation = cur.get_u64()?;
             if incarnation == 0 {
                 return Err(LogError::Corruption(format!(
-                    "snapshot job {:?} incarnation must be >= 1",
-                    job_id
+                    "snapshot job {job_id} incarnation must be >= 1"
                 )));
             }
             let created_log_index = cur.get_u64()?;
@@ -236,8 +232,7 @@ impl ShardLog {
                 if p.kind != PlacementKind::Assigned || p.job_id != job_id || p.epoch >= next_epoch
                 {
                     return Err(LogError::Corruption(format!(
-                        "invalid current_placement in snapshot for job {:?}: {:?}",
-                        job_id, p
+                        "invalid current_placement in snapshot for job {job_id}: {p:?}"
                     )));
                 }
                 Some(p)
@@ -252,8 +247,7 @@ impl ShardLog {
                     || m.epoch >= next_epoch
                 {
                     return Err(LogError::Corruption(format!(
-                        "invalid open_move_intent in snapshot for job {:?}: {:?}",
-                        job_id, m
+                        "invalid open_move_intent in snapshot for job {job_id}: {m:?}"
                     )));
                 }
                 Some(m)
@@ -265,8 +259,7 @@ impl ShardLog {
                 let e = ExitRecord::decode(&e_bytes)?;
                 if e.job_id != job_id {
                     return Err(LogError::Corruption(format!(
-                        "invalid last_exit in snapshot for job {:?}: {:?}",
-                        job_id, e
+                        "invalid last_exit in snapshot for job {job_id}: {e:?}"
                     )));
                 }
                 Some(e)
@@ -277,15 +270,13 @@ impl ShardLog {
                 let digest = cur.get_array::<32>()?;
                 if digest == [0u8; 32] {
                     return Err(LogError::Corruption(format!(
-                        "invalid zero last_snapshot in snapshot for job {:?}",
-                        job_id
+                        "invalid zero last_snapshot in snapshot for job {job_id}"
                     )));
                 }
                 let snap_inc = cur.get_u64()?;
                 if snap_inc == 0 || snap_inc > incarnation {
                     return Err(LogError::Corruption(format!(
-                        "invalid last_snapshot_incarnation {snap_inc} in snapshot for job {:?} (incarnation={incarnation})",
-                        job_id
+                        "invalid last_snapshot_incarnation {snap_inc} in snapshot for job {job_id} (incarnation={incarnation})"
                     )));
                 }
                 (Some(digest), snap_inc)
@@ -340,8 +331,7 @@ impl ShardLog {
                         validate_exit_result_for(create_request.kind, exit.reason, result)
                     {
                         return Err(LogError::Corruption(format!(
-                            "invalid result blob in snapshot for job {:?}: {err}",
-                            job_id
+                            "invalid result blob in snapshot for job {job_id}: {err}"
                         )));
                     }
                 }

@@ -6,6 +6,7 @@
 mod control;
 mod launch;
 mod recovery;
+mod sanitize;
 mod spec_io;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use launch::{FreshLaunchSpec, spawn_fresh_supervisor, spawn_reattached_super
 pub use recovery::{
     ReattachedWarden, RecoveryOutcome, probe_and_reattach, probe_and_reattach_with_version,
 };
+pub(crate) use sanitize::sanitize_startup_error;
 
 pub(super) fn exit_record_matches_active(rec: &ExitRecord, active: &ActiveSandboxRecord) -> bool {
     rec.job_id == active.job_id && rec.attempt == active.attempt && rec.epoch == active.epoch
@@ -245,6 +247,11 @@ pub(super) fn monitor_warden_until_exit(
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::NotifyMaintenanceAck)) => {
                 control.note_maintenance_ack();
+                continue;
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => {
+                control.mark_guest_ready();
+                stage_trace::emit("guest_ready", active.job_id);
                 continue;
             }
             Ok(FrameRead::Frame(hdr, WardenControlMessage::SnapshotCommitted(c))) => {

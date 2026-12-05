@@ -242,6 +242,7 @@ pub(super) fn make_spec_options_launch(
         prestarted: None,
         console: None,
         job_dir,
+        wait_for_guest_ready: false,
     };
     (spec, control, cp_server)
 }

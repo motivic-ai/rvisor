@@ -831,3 +831,144 @@ fn telemetry_ingests_monotonic_job_activity_and_notifies_sink() {
     drop(worker);
     drop(sched);
 }
+
+#[test]
+fn image_build_malformed_exit_result_downgrades_to_failed_and_acks() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use rvisor_protocol::{
+        BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm,
+        HostArch, HostProbe, JoinRequest, PROTOCOL_VERSION, RECORD_VERSION, WorkerMessage,
+    };
+
+    let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read payload");
+        full.extend_from_slice(&payload);
+        WorkerMessage::decode_frame(&full)
+            .expect("decode WorkerMessage")
+            .1
+    };
+
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start embedded scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let mut worker = TcpStream::connect(sched.local_addr()).expect("connect worker");
+    worker
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    worker
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set write timeout");
+
+    let join_req = JoinRequest {
+        min_protocol_version: PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "malformed-build-result-worker".to_string(),
+        listen_addr: "127.0.0.1:0".to_string(),
+        probe: HostProbe {
+            arch: HostArch::Arm64,
+            total_cpu_millis: 4000,
+            total_memory_mib: 4096,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count: 0,
+            has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
+            kernel_major: 6,
+            kernel_minor: 10,
+            page_size_bytes: 4096,
+            user_va_bits: 48,
+            cpu_feature_fingerprint: [0x22; 32],
+            warden_build_digest: [0x11; 32],
+            gpu_classes: Vec::new(),
+        },
+        tunnel_addr: String::new(),
+    };
+    worker
+        .write_all(
+            &WorkerMessage::JoinRequest(join_req)
+                .encode_frame(1)
+                .expect("encode join"),
+        )
+        .expect("write join");
+    let join = match read_msg(&mut worker) {
+        WorkerMessage::JoinResponse(r) => r,
+        other => panic!("expected JoinResponse, got {other:?}"),
+    };
+
+    let now = unix_now_ms();
+    let req = JobCreateRequest {
+        request_id: [0xD9; 16],
+        deadline_unix_ms: now + 60_000,
+        manifest_digest: [0u8; 32],
+        spec_digest: [0x43; 32],
+        ..sample_create_request(JobKind::ImageBuild)
+    };
+    let job_id = shared_log
+        .append_create(None, req, now)
+        .expect("create image build")
+        .job_id;
+
+    let item = match read_msg(&mut worker) {
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    assert_eq!(item.job_id, job_id);
+
+    // Malformed result: BlobClass::Data instead of BlobClass::Index (rejected by log).
+    let malformed_result = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0xD9; 32],
+    );
+    worker
+        .write_all(
+            &WorkerMessage::ExitReport(ExitReport {
+                record: ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    worker_id: join.worker_id,
+                    epoch: item.epoch,
+                    attempt: item.attempt,
+                    exit_code: 0,
+                    reason: ExitReason::Exited,
+                    exited_at_unix_ms: now + 100,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+                lease_term: join.lease_term,
+                result: malformed_result,
+            })
+            .encode_frame(2)
+            .expect("encode exit report"),
+        )
+        .expect("write exit report");
+
+    assert_eq!(
+        read_msg(&mut worker),
+        WorkerMessage::ExitAck {
+            job_id,
+            attempt: item.attempt,
+            epoch: item.epoch,
+        },
+        "malformed ImageBuild exit result must still be acked after downgrade"
+    );
+
+    let q = shared_log.query_job(job_id);
+    assert_eq!(q.state, rvisor_infra_log::JobState::Exited);
+    let exit = q.exit.expect("exit record committed");
+    assert_eq!(exit.reason, ExitReason::Failed);
+    assert_eq!(exit.exit_code, -1);
+    assert_eq!(q.result, None);
+
+    drop(worker);
+    drop(sched);
+}

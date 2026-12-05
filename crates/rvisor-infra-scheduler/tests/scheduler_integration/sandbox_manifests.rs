@@ -400,7 +400,7 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
             assert_eq!(shared_log.list_workers()[0].active_jobs, 0);
         }
 
-        // 4. ImageBuild keeps its current rules: a wrong-tag receipt is NOT stripped/acked.
+        // 4. ImageBuild with a wrong-tag receipt downgrades cleanly to Failed and acks (#1366).
         let build_job = shared_log
             .append_create(None, make_image_build_create([0xB5; 16], now + 60_000), now)
             .expect("create image build")
@@ -430,11 +430,20 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
             74,
         );
         assert_eq!(
-            try_read_frame(&mut w, Duration::from_millis(200)),
-            None,
-            "remote={remote}: ImageBuild with invalid result tag must keep current refusal rule"
+            try_read_frame(&mut w, Duration::from_secs(2)),
+            Some(WorkerMessage::ExitAck {
+                job_id: build_job,
+                attempt: build_item.attempt,
+                epoch: build_item.epoch,
+            }),
+            "remote={remote}: malformed ImageBuild result must downgrade to Failed and ack"
         );
-        assert_eq!(shared_log.query_job(build_job).state, JobState::Placed);
+        let q = shared_log.query_job(build_job);
+        assert_eq!(q.state, JobState::Exited);
+        assert_eq!(q.result, None);
+        let exit = q.exit.expect("downgraded build exit");
+        assert_eq!(exit.reason, ExitReason::Failed);
+        assert_eq!(exit.exit_code, -1);
 
         drop(w);
         drop(sched);

@@ -183,6 +183,10 @@ impl Monitor {
         }
     }
 
+    pub(crate) fn cache_dir(&self) -> Option<&Path> {
+        self.images.as_ref().ok().map(|c| c.dir.as_path())
+    }
+
     pub(crate) fn prepare_disks(
         &self,
         source: SpawnSource,

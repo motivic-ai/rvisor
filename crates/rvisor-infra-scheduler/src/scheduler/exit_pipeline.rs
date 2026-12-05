@@ -182,25 +182,32 @@ pub(super) fn exit_to_commit(
     let mut rec = report.record;
     let mut result = (!report.result.is_zero()).then_some(report.result);
 
+    let mut tracked_pair = flight.tracked;
+    let mut lookup_kind_runtime = || -> Option<(JobKind, JobRuntime)> {
+        if let Some(pair) = tracked_pair {
+            return Some(pair);
+        }
+        match shared.log.query_job(rec.job_id) {
+            Ok(status) => {
+                let request = status.create_request?;
+                let pair = (request.kind, request.runtime);
+                tracked_pair = Some(pair);
+                Some(pair)
+            }
+            Err(err) => {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: failed to look up job {} during exit commit: {err}",
+                    rec.job_id
+                ));
+                None
+            }
+        }
+    };
+
     // An image build and a Vivid job are never moved; record a `Moved` report for one as
     // `Failed` with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
-        let (kind, runtime) = match flight.tracked {
-            Some(pair) => pair,
-            None => match shared.log.query_job(rec.job_id) {
-                Ok(status) => {
-                    let request = status.create_request?;
-                    (request.kind, request.runtime)
-                }
-                Err(err) => {
-                    shared.diagnostics.send(format!(
-                        "rvisor-infra-scheduler: failed to look up moved job {}: {err}",
-                        rec.job_id
-                    ));
-                    return None;
-                }
-            },
-        };
+        let (kind, runtime) = lookup_kind_runtime()?;
         if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
             shared.diagnostics.send(format!(
                 "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
@@ -209,6 +216,29 @@ pub(super) fn exit_to_commit(
             ));
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
+            result = None;
+        }
+    }
+
+    // Malformed exit result payload (#1366): for `ImageBuild`, downgrade the terminal exit
+    // to `Failed` without a result so it commits cleanly in the log and sends `ExitAck`
+    // instead of looping forever in the worker's exit outbox.
+    if let Err(reason) = validate_exit_result_for(JobKind::ImageBuild, rec.reason, result) {
+        let (kind, _) = lookup_kind_runtime()?;
+        if kind == JobKind::ImageBuild {
+            shared.diagnostics.send(format!(
+                "rvisor-infra-scheduler: downgrading ImageBuild job {} exit with malformed result ({reason}) from worker {} to Failed",
+                rec.job_id,
+                format_worker_id(rec.worker_id)
+            ));
+            rec.reason = ExitReason::Failed;
+            rec.exit_code = -1;
+            result = None;
+        } else {
+            shared.diagnostics.send(format!(
+                "rvisor-infra-scheduler: dropping unusable exit result for {} ({reason}): appending exit without result",
+                rec.job_id
+            ));
             result = None;
         }
     }
@@ -258,14 +288,22 @@ pub(super) fn submit_exit<'a>(
 }
 
 impl<'a> ExitFlight<'a> {
-    pub(super) fn write(&self, rec: ExitRecord, result: Option<BlobId>) -> ExitWrite<'a> {
+    pub(super) fn write(&self, mut rec: ExitRecord, result: Option<BlobId>) -> ExitWrite<'a> {
         let shared = self.shared;
         let kind = self.tracked.map(|(kind, _)| kind);
-        let result = if let Some(kind) = kind
-            && kind != JobKind::ImageBuild
-        {
+        let result = if let Some(kind) = kind {
             match validate_exit_result_for(kind, rec.reason, result) {
                 Ok(()) => result,
+                Err(reason) if kind == JobKind::ImageBuild => {
+                    shared.diagnostics.send(format!(
+                        "rvisor-infra-scheduler: downgrading ImageBuild job {} exit with malformed result ({reason}) from worker {} to Failed",
+                        rec.job_id,
+                        format_worker_id(rec.worker_id)
+                    ));
+                    rec.reason = ExitReason::Failed;
+                    rec.exit_code = -1;
+                    None
+                }
                 Err(reason) => {
                     shared.diagnostics.send(format!(
                         "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",

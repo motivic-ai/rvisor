@@ -66,8 +66,12 @@ fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
             panic!("{reply:?}")
         };
         assert!(
-            message.contains(&format!("job directory {}: File exists", dir.display())),
+            message.contains("job directory <redacted>: File exists"),
             "{message}"
+        );
+        assert!(
+            !message.contains(&dir.display().to_string()),
+            "host job directory leaked into SpawnReadyEvent: {message}"
         );
         assert_eq!(dir.symlink_metadata().unwrap().is_symlink(), link);
         assert_eq!(fs::read(held.join("upper.ext4")).unwrap(), b"kept");
@@ -309,9 +313,9 @@ fn vivid_image_unusable_cache_fails_at_job_start() {
     fs::write(&cache, b"occupied").unwrap();
     let (image, source) = w.image(b"app");
     let dir = w.start(item(1, source));
-    let msg = w.failed(&dir, cache.to_str().unwrap());
+    let msg = w.failed(&dir, "Not a directory");
     assert!(
-        msg.contains(&hex_encode(&image.digest)) && msg.contains("Not a directory"),
+        !msg.contains(cache.to_str().unwrap()) && msg.contains(&hex_encode(&image.digest)),
         "{msg}"
     );
     fs::remove_file(cache).unwrap();
@@ -382,7 +386,7 @@ fn vivid_image_cache_symlink_is_rebuilt_without_touching_its_target() {
 }
 
 #[test]
-fn vivid_image_hard_link_failure_names_both_directories() {
+fn vivid_image_hard_link_failure_redacts_host_directories() {
     let tmp = TestTempDir::new("vi-link");
     let mut cfg = config(&tmp);
     // The cache on another file system, where this host has one that holds a lower.
@@ -403,7 +407,8 @@ fn vivid_image_hard_link_failure_names_both_directories() {
     }
     let dir = w.start(item(1, source));
     let message = w.failed(&dir, "hard link");
+    assert!(message.contains("<redacted>"), "{message}");
     for path in [&dir, &cache.0] {
-        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(!message.contains(path.to_str().unwrap()), "{message}");
     }
 }
