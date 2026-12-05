@@ -361,6 +361,48 @@ cargo bench -p rvisor-worker --bench live_upgrade_handover
 
 Benchmark source: [`benches/live_upgrade_handover.rs`](benches/live_upgrade_handover.rs) (`harness = false`, `#![forbid(unsafe_code)]`, `warmup = 5`, `iters = 30` per sandbox count).
 
-> **Pending measurement:** Linux `x86_64` raw measurements will be recorded here upon running the command above on the Linux verification host.
+## Run — Linux 6.18.58 (`x86_64`)
+
+- **Commit:** `122e234bf` (branch `control/w3a-d9-handover-2586`, clean working tree)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` optimized)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+
+### Summary
+
+| Live Sandboxes | `standby_prepare` p50 / p99 | `standby_commit` p50 / p99 | `total_handover` p50 / p99 (mean) |
+|---:|---:|---:|---:|
+| 0 | 77.7 µs / 119.8 µs | 191.4 µs / 221.3 µs | **246.7 µs / 297.3 µs** (258.3 µs) |
+| 4 | 117.9 µs / 202.9 µs | 271.1 µs / 321.3 µs | **344.7 µs / 449.0 µs** (357.8 µs) |
+| 16 | 266.4 µs / 315.7 µs | 440.4 µs / 502.2 µs | **620.1 µs / 695.3 µs** (628.7 µs) |
+| 64 | 901.7 µs / 1,367.1 µs | 1,082.2 µs / 1,439.8 µs | **1,781.0 µs / 2,269.0 µs** (1,838.9 µs) |
+
+### Raw Output (Verbatim)
+
+```text
+=== rvisor-worker Two-Phase Live Handover Benchmark (warmup=5, iters=30) ===
+total_handover   jobs= 0 (N=30): min=  221.0 us  p50=  246.7 us  p95=  291.8 us  p99=  297.3 us  max=  496.7 us  mean=  258.3 us
+standby_prepare  jobs= 0 (N=30): min=   60.2 us  p50=   77.7 us  p95=   95.5 us  p99=  119.8 us  max=  226.5 us  mean=   84.1 us
+standby_commit   jobs= 0 (N=30): min=  185.3 us  p50=  191.4 us  p95=  206.8 us  p99=  221.3 us  max=  225.1 us  mean=  194.6 us
+total_handover   jobs= 4 (N=30): min=  337.8 us  p50=  344.7 us  p95=  423.1 us  p99=  449.0 us  max=  460.4 us  mean=  357.8 us
+standby_prepare  jobs= 4 (N=30): min=  111.8 us  p50=  117.9 us  p95=  154.5 us  p99=  202.9 us  max=  205.9 us  mean=  126.6 us
+standby_commit   jobs= 4 (N=30): min=  257.5 us  p50=  271.1 us  p95=  290.0 us  p99=  321.3 us  max=  371.9 us  mean=  277.0 us
+total_handover   jobs=16 (N=30): min=  595.2 us  p50=  620.1 us  p95=  687.0 us  p99=  695.3 us  max=  720.9 us  mean=  628.7 us
+standby_prepare  jobs=16 (N=30): min=  247.0 us  p50=  266.4 us  p95=  313.9 us  p99=  315.7 us  max=  317.9 us  mean=  272.3 us
+standby_commit   jobs=16 (N=30): min=  402.3 us  p50=  440.4 us  p95=  492.3 us  p99=  502.2 us  max=  614.9 us  mean=  442.1 us
+total_handover   jobs=64 (N=30): min= 1663.1 us  p50= 1781.0 us  p95= 2163.7 us  p99= 2269.0 us  max= 2462.1 us  mean= 1838.9 us
+standby_prepare  jobs=64 (N=30): min=  829.9 us  p50=  901.7 us  p95= 1353.6 us  p99= 1367.1 us  max= 1468.3 us  mean=  977.3 us
+standby_commit   jobs=64 (N=30): min=  955.3 us  p50= 1082.2 us  p95= 1250.5 us  p99= 1439.8 us  max= 2776.2 us  mean= 1149.0 us
+```
+
+### Decision Settled
+
+Pre-preparing the standby egress uplink (`DeferredEgressReturn` + `prepare_uplink_if_configured`) and pre-spawning the parked `worker-switch` dataplane thread during Phase 1 (`prepare_from_peer`) BEFORE sending `HandoverAck::Accepted` keeps end-to-end two-phase worker handover under **0.62 ms p50** at 16 sandboxes and **1.78 ms p50** at 64 sandboxes (~24 µs marginal cost per sandbox across `prepare` + `commit`), while guaranteeing zero-write rollback if uplink setup or switch thread startup fails before the point of no return.
+
+### Not Measured on This Host
+
+- Bare-metal Linux arm64 handover latency (covered on the integration train).
+- Active heavy packet forwarding across live KVM/warden guests during cutover (this benchmark exercises real `WorkerNet` / `StandbyWorkerNet` `SharedMemNicPort` rings and two-phase socket handover without external guest traffic load).
 
 
