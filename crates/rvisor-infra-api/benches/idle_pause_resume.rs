@@ -147,7 +147,7 @@ fn bench_router_token_resume_ready_push() {
     const TENANT_KEY: &str = "bench-tenant-key-0123456789";
 
     let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
-    let log_server = LogServer::start("127.0.0.1:0", log.clone()).expect("start log");
+    let mut log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("start log");
     log.register_worker(WorkerSummary {
         worker_id: 1,
         identity: "bench-worker".into(),
@@ -234,6 +234,7 @@ fn bench_router_token_resume_ready_push() {
             [0xAB; 32],
         );
         log.append_exit_with_result(
+            TERM,
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
@@ -246,7 +247,7 @@ fn bench_router_token_resume_ready_push() {
                 cpu_usec_total: 0,
                 mem_byte_ms_total: 0,
             },
-            snap,
+            Some(snap),
         )
         .expect("exit moved");
         // Ensure tunnel is marked inactive before timing resume.
@@ -299,6 +300,7 @@ fn bench_router_token_resume_ready_push() {
     );
 
     api.shutdown();
+    log_server.shutdown();
 }
 
 fn main() {

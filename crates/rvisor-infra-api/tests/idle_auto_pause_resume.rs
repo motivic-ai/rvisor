@@ -524,7 +524,7 @@ fn idle_auto_pause_activity_guard_ingress_lookup_and_resume_lifecycle() {
 
 #[test]
 fn dataplane_activity_endpoint_prevents_idle_pause() {
-    let stack = IdleTestStack::start(100_000);
+    let stack = TestStack::start(100_000);
     let pub_addr = stack.api.local_addr();
     let int_addr = stack.api.internal_addr();
 
@@ -559,7 +559,7 @@ fn dataplane_activity_endpoint_prevents_idle_pause() {
 
 #[test]
 fn internal_sandbox_resume_enforces_router_token_scope_and_pushes_ready_tunnel_immediately() {
-    let stack = IdleTestStack::start(200_000);
+    let stack = TestStack::start(200_000);
     let pub_addr = stack.api.local_addr();
     let int_addr = stack.api.internal_addr();
 
@@ -683,7 +683,7 @@ fn internal_sandbox_resume_enforces_router_token_scope_and_pushes_ready_tunnel_i
 
 #[test]
 fn wake_on_demand_scales_function_pool_from_zero_to_one() {
-    let stack = IdleTestStack::start(300_000);
+    let stack = TestStack::start(300_000);
     let pub_addr = stack.api.local_addr();
     let int_addr = stack.api.internal_addr();
 
@@ -719,7 +719,7 @@ fn wake_on_demand_scales_function_pool_from_zero_to_one() {
                 hold_timeout_ms: None,
                 max_held: None,
                 replicas: Vec::new(),
-                auth_mode: rvisor_infra_api::ServiceAuthMode::None,
+                auth_mode: rvisor_infra_api::ServiceAuthMode::Public,
             },
             None,
         )
