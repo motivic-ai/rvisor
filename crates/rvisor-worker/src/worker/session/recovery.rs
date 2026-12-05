@@ -386,3 +386,16 @@ pub(super) fn init_gpu_broker_and_cleanup(
 
     Ok((gpu_broker, gpu_cleanup, scrub_thread))
 }
+
+/// Reconcile a committed live-upgrade handover during standby takeover: separates surviving
+/// live jobs from jobs whose NIC was left out or that exited mid-handover, detaches dead jobs
+/// from the standby [`crate::net::WorkerNet`], and prunes stale/orphaned job directories under
+/// `run_root`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn reconcile_standby_handover(
+    committed: crate::live_upgrade::CommittedWorkerHandover,
+    run_root: Option<&Path>,
+) -> io::Result<crate::live_upgrade::HandoverReconciliation> {
+    committed.reconcile(run_root)
+}

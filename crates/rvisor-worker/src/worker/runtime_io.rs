@@ -513,16 +513,33 @@ fn handle_upgrade_handover_connection(
 
     let envelope = shared.build_handover_envelope();
     let fds = [listen_tcp.as_fd()];
-    match coordinator.execute_handover(conn, &envelope, &fds, Duration::from_secs(5)) {
-        Ok(HandoverAck::Accepted {
-            standby_pid,
-            standby_version,
-        }) => {
-            eprintln!(
-                "rvisor-worker: live upgrade handover accepted by standby pid={standby_pid} version={standby_version}"
-            );
+    match coordinator.execute_handover_with_net(
+        conn,
+        &envelope,
+        &fds,
+        &[],
+        shared.net.as_ref(),
+        Duration::from_secs(5),
+    ) {
+        Ok(outcome) => {
+            if let HandoverAck::Accepted {
+                standby_pid,
+                standby_version,
+            } = outcome.ack
+            {
+                if let Some(gpu_broker) = shared.gpu_broker.as_deref()
+                    && let Err(err) =
+                        coordinator.release_gpu_brokers_after_handoff(&envelope, gpu_broker)
+                {
+                    eprintln!(
+                        "rvisor-worker: live upgrade GPU broker ownership release failed: {err}"
+                    );
+                }
+                eprintln!(
+                    "rvisor-worker: live upgrade handover accepted by standby pid={standby_pid} version={standby_version}"
+                );
+            }
         }
-        Ok(HandoverAck::Rejected { .. }) => {}
         Err(err) => {
             eprintln!("rvisor-worker: live upgrade handover rolled back: {err}");
         }

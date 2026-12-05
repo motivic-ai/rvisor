@@ -795,3 +795,81 @@ fn warden_nic_args_includes_net_policy_enforced_only_when_enabled() {
     );
     assert!(warden_nic_args(false, ctrl).is_empty());
 }
+
+#[test]
+fn standby_prepare_pre_spawns_host_uplink_and_cleans_up_on_abort_and_commit() {
+    let cfg = NetConfig {
+        egress_uplink: EgressUplinkMode::Host,
+        egress_uplink_allow: vec!["127.0.0.1/32".parse().unwrap()],
+        ..NetConfig::default()
+    };
+    let key = [0x42; 32];
+    let active = WorkerNet::start(&cfg, 10, 1, key).unwrap();
+
+    // Abort path: pre-spawned switch thread + host uplink are stopped and joined on abort.
+    {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        active.prepare_live_upgrade(&tx).unwrap();
+        let standby = StandbyWorkerNet::prepare_from_peer(&cfg, 10, 1, key, &rx).unwrap();
+        assert!(standby.prepared_switch_thread.is_some());
+        let (uplink, _) = standby
+            .prepared_uplink
+            .as_ref()
+            .expect("host uplink pre-spawned in Phase 1");
+        assert!(uplink.is_running());
+        let uplink_clone = Arc::clone(uplink);
+        standby.abort();
+        assert!(!uplink_clone.is_running());
+    }
+
+    // Commit path: pre-spawned uplink binds to committed switch and stays running.
+    {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        active.prepare_live_upgrade(&tx).unwrap();
+        let standby = StandbyWorkerNet::prepare_from_peer(&cfg, 10, 1, key, &rx).unwrap();
+        let anchor = standby.import_anchor();
+        let commit_thread = thread::spawn(move || standby.commit_from_peer(&rx, anchor));
+        active.commit_live_upgrade(&tx).unwrap();
+        let (new_net, left_out) = commit_thread.join().unwrap().unwrap();
+        assert!(left_out.is_empty());
+        let uplink = new_net
+            .uplink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("host uplink transferred to committed WorkerNet")
+            .clone();
+        assert!(uplink.is_running());
+        new_net.stop();
+        assert!(!uplink.is_running());
+    }
+}
+
+#[test]
+fn standby_prepare_fault_injection_fails_phase1_leaving_active_intact() {
+    let cfg = NetConfig {
+        egress_uplink: EgressUplinkMode::Host,
+        ..NetConfig::default()
+    };
+    let key = [0x43; 32];
+    let active = WorkerNet::start(&cfg, 11, 1, key).unwrap();
+
+    for fault in [
+        StandbyNetPrepareFault::FailUplinkPrepare,
+        StandbyNetPrepareFault::FailSwitchThreadSpawn,
+    ] {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        active.prepare_live_upgrade(&tx).unwrap();
+        let err = match StandbyWorkerNet::prepare_from_peer_with_fault(&cfg, 11, 1, key, &rx, fault)
+        {
+            Ok(_) => panic!("expected injected Phase 1 fault {fault:?} to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SwitchUpgradeError::Switch(SwitchError::Io(_))),
+            "unexpected error for {fault:?}: {err:?}"
+        );
+    }
+
+    active.stop();
+}

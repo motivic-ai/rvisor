@@ -13,6 +13,7 @@
 
 mod coordinator;
 mod layout;
+mod reconcile;
 mod transport;
 mod wire;
 
@@ -32,6 +33,9 @@ pub use coordinator::{
 pub use layout::{
     JobRunLayout, WardenBinaryResolver, format_job_dir_name, parse_job_dir_name, scan_job_run_dirs,
 };
+#[cfg(unix)]
+pub use reconcile::{AdoptedHandoverJob, HandoverReconciliation, reconcile_committed_handover};
+pub use reconcile::{DeadHandoverJob, DeadHandoverJobReason};
 #[cfg(unix)]
 pub use transport::{
     recv_handover, recv_handover_ack, send_handover, send_handover_ack, send_handover_request,

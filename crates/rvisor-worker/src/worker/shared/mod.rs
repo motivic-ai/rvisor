@@ -325,7 +325,7 @@ impl WorkerShared {
                 attempt: entry.record.attempt.0,
                 epoch: entry.record.epoch.0,
                 runtime_is_bare: entry.record.runtime == JobRuntime::Bare,
-                warden_pid: 0,
+                warden_pid: entry.record.process_pid,
                 fd_count: 0,
             })
             .collect();
