@@ -4,6 +4,7 @@
 //! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v2 wire protocol.
 
 pub mod auth;
+pub mod backup;
 pub mod catalog;
 pub mod client;
 pub mod counter;
