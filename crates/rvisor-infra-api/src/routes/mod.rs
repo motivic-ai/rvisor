@@ -192,6 +192,8 @@ pub(crate) struct ApiState {
     pub(crate) snapshots: SnapshotIdMap,
     /// Per-sandbox idle auto-pause policy & RAII in-flight activity coordinator.
     pub(crate) idle_tracker: std::sync::Arc<crate::idle_pause::IdleActivityTracker>,
+    /// Validated per-sandbox cloud bucket mount descriptors surfaced on `GET /v1/sandboxes/<id>`.
+    pub(crate) bucket_mounts: crate::bucket_mounts::BucketMountRegistry,
 }
 
 impl ApiState {

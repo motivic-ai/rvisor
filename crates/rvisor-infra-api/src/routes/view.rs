@@ -6,6 +6,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::BackendError;
+use crate::bucket_mounts::ApiCloudBucketMount;
 use crate::http::HttpResponse;
 use crate::idle_pause::IdlePausePolicy;
 use crate::json::{JsonObject, JsonValue};
@@ -50,6 +51,7 @@ pub(crate) struct SandboxView {
     exit_count: u64,
     batch_start_deadline_unix_ms: u64,
     idle_policy: Option<IdlePausePolicy>,
+    bucket_mounts: Vec<ApiCloudBucketMount>,
 }
 
 impl SandboxView {
@@ -60,6 +62,11 @@ impl SandboxView {
 
     pub(super) fn with_idle_policy(mut self, idle_policy: Option<IdlePausePolicy>) -> Self {
         self.idle_policy = idle_policy;
+        self
+    }
+
+    pub(super) fn with_bucket_mounts(mut self, mounts: Vec<ApiCloudBucketMount>) -> Self {
+        self.bucket_mounts = mounts;
         self
     }
 
@@ -80,6 +87,7 @@ impl SandboxView {
             exit_count: 0,
             batch_start_deadline_unix_ms: 0,
             idle_policy: None,
+            bucket_mounts: Vec::new(),
         }
     }
 
@@ -100,6 +108,7 @@ impl SandboxView {
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: 0,
             idle_policy: None,
+            bucket_mounts: Vec::new(),
         }
     }
 
@@ -122,6 +131,7 @@ impl SandboxView {
                 .create_request
                 .map_or(0, |r| r.batch_start_deadline_unix_ms),
             idle_policy: None,
+            bucket_mounts: Vec::new(),
         }
     }
 
@@ -179,6 +189,17 @@ impl SandboxView {
             );
             exit_obj.insert("exit_count".into(), JsonValue::from(self.exit_count));
             obj.insert("exit".into(), JsonValue::Object(exit_obj));
+        }
+        if !self.bucket_mounts.is_empty() {
+            obj.insert(
+                "bucket_mounts".into(),
+                JsonValue::Array(
+                    self.bucket_mounts
+                        .iter()
+                        .map(ApiCloudBucketMount::to_json_value)
+                        .collect(),
+                ),
+            );
         }
         JsonValue::Object(obj)
     }

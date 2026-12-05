@@ -4,6 +4,9 @@ use rvisor_infra_log::{MAX_BATCH_WITHIN_MS, MIN_BATCH_WITHIN_MS};
 use rvisor_protocol::constraints::{JobSchedulingConstraints, fields as constraint_fields};
 use rvisor_protocol::{CreateMode, Digest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome};
 
+use crate::bucket_mounts::{
+    ApiCloudBucketMount, parse::parse_bucket_mounts_from_create, validate_bucket_mounts,
+};
 use crate::constraints::parse_scheduling_constraints_json;
 use crate::http::{HttpRequest, parse_bool_str};
 use crate::idle_pause::IdlePausePolicy;
@@ -47,6 +50,7 @@ pub(super) struct ParsedCreate {
     pub(super) explicit_vcpus: bool,
     pub(super) explicit_ram_mib: bool,
     pub(super) idle_policy: Option<IdlePausePolicy>,
+    pub(super) bucket_mounts: Vec<ApiCloudBucketMount>,
 }
 
 impl Default for ParsedCreate {
@@ -76,6 +80,7 @@ impl Default for ParsedCreate {
             explicit_vcpus: false,
             explicit_ram_mib: false,
             idle_policy: None,
+            bucket_mounts: Vec::new(),
         }
     }
 }
@@ -221,6 +226,7 @@ pub(super) fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), S
     if !parsed.explicit_preemption_outcome {
         parsed.preemption_outcome = default_preemption(parsed.runtime);
     }
+    validate_bucket_mounts(&parsed.bucket_mounts, parsed.runtime)?;
     Ok(())
 }
 
@@ -316,6 +322,9 @@ pub(crate) fn validate_sandbox_create<'a>(
                 }
                 "gpu" | "gpus" => "runtime `vivid` does not support gpu requests",
                 "volumes" | "volume_mounts" => "runtime `vivid` does not support volumes",
+                "mounts" | "bucket_mounts" => {
+                    "runtime `vivid` does not support cloud bucket mounts"
+                }
                 "spec" | "spec_digest" | "image_digest" | "command" | "argv" | "env" | "tty"
                 | "stream_shell" => {
                     return Err(format!(
@@ -371,6 +380,8 @@ fn is_allowed_create_field(key: &str, runtime: JobRuntime) -> bool {
             | "idle_timeout_ms"
             | "auto_pause"
             | "auto_resume"
+            | "mounts"
+            | "bucket_mounts"
             | "scheduling_constraints"
             | constraint_fields::ARCH
             | constraint_fields::OS
@@ -555,6 +566,8 @@ pub(super) fn parse_create_json(
     } else {
         out.parse_constraints(obj)?;
     }
+    out.bucket_mounts = parse_bucket_mounts_from_create(obj)?;
+    validate_bucket_mounts(&out.bucket_mounts, out.runtime)?;
     Ok(())
 }
 

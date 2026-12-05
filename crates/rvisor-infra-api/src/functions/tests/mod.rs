@@ -602,6 +602,7 @@ pub(super) fn make_test_api_state_with_backend(
         snapshots: crate::routes::SnapshotIdMap::new(),
         idle_tracker: Arc::new(crate::idle_pause::IdleActivityTracker::new()),
         named_registry: crate::named_registry::NamedRegistryHandle::in_memory(),
+        bucket_mounts: crate::bucket_mounts::BucketMountRegistry::new(),
     })
 }
 
