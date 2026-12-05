@@ -10,8 +10,10 @@ use rvisor_protocol::{
     RequestId, WorkerId, format_worker_id,
 };
 
+use crate::buckets::CloudBucketMount;
 use crate::error::{Error, Result};
 use crate::json::{JsonNumber, JsonObject, JsonValue};
+use crate::secrets::{SecretMount, validate_secret_name};
 use crate::types::ids::{
     encode_hex, exit_reason_str, job_runtime_str, job_tier_str, parse_digest, parse_exit_reason,
     parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
@@ -83,6 +85,18 @@ pub struct CreateSandboxRequest {
     pub regions: Vec<String>,
     /// When `true`, allow automatic placement fallback across `regions` (`#2902`).
     pub region_fallback: Option<bool>,
+    /// Per-sandbox idle timeout in milliseconds before auto-pause triggers (`#2891`).
+    pub idle_timeout_ms: Option<u64>,
+    /// Whether the sandbox automatically pauses when idle (`#2891`).
+    pub auto_pause: Option<bool>,
+    /// Whether the sandbox automatically resumes on demand when stopped/paused (`#2891`).
+    pub auto_resume: Option<bool>,
+    /// Secrets mounted via the egress proxy (`#2896`).
+    pub egress_secrets: Option<Vec<SecretMount>>,
+    /// Names of tenant secrets injected as environment variables (`#2896`).
+    pub env_secrets: Option<Vec<String>>,
+    /// Cloud object-storage bucket mounts (`#2898`).
+    pub bucket_mounts: Option<Vec<CloudBucketMount>>,
 }
 
 impl CreateSandboxRequest {
@@ -303,6 +317,59 @@ impl CreateSandboxRequest {
         self
     }
 
+    pub fn with_idle_timeout_ms(mut self, idle_timeout_ms: u64) -> Self {
+        self.idle_timeout_ms = Some(idle_timeout_ms);
+        self
+    }
+
+    pub fn with_auto_pause(mut self, auto_pause: bool) -> Self {
+        self.auto_pause = Some(auto_pause);
+        self
+    }
+
+    pub fn with_auto_resume(mut self, auto_resume: bool) -> Self {
+        self.auto_resume = Some(auto_resume);
+        self
+    }
+
+    pub fn with_egress_secrets(mut self, secrets: Vec<SecretMount>) -> Self {
+        self.egress_secrets = Some(secrets);
+        self
+    }
+
+    pub fn with_egress_secret(mut self, secret: SecretMount) -> Self {
+        self.egress_secrets
+            .get_or_insert_with(Vec::new)
+            .push(secret);
+        self
+    }
+
+    pub fn with_env_secrets<I, S>(mut self, secret_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.env_secrets = Some(secret_names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_env_secret(mut self, secret_name: impl Into<String>) -> Self {
+        self.env_secrets
+            .get_or_insert_with(Vec::new)
+            .push(secret_name.into());
+        self
+    }
+
+    pub fn with_bucket_mounts(mut self, mounts: Vec<CloudBucketMount>) -> Self {
+        self.bucket_mounts = Some(mounts);
+        self
+    }
+
+    pub fn with_bucket_mount(mut self, mount: CloudBucketMount) -> Self {
+        self.bucket_mounts.get_or_insert_with(Vec::new).push(mount);
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.within_ms.is_some() && self.tier != JobTier::Batch {
             return Err(Error::InvalidInput(
@@ -328,6 +395,21 @@ impl CreateSandboxRequest {
         }
         if !self.regions.is_empty() {
             validate_regions(&self.regions)?;
+        }
+        if let Some(ref secrets) = self.egress_secrets {
+            for mount in secrets {
+                mount.validate()?;
+            }
+        }
+        if let Some(ref env_secrets) = self.env_secrets {
+            for name in env_secrets {
+                validate_secret_name(name)?;
+            }
+        }
+        if let Some(ref mounts) = self.bucket_mounts {
+            for mount in mounts {
+                mount.validate()?;
+            }
         }
         Ok(())
     }
@@ -485,6 +567,40 @@ impl CreateSandboxRequest {
         }
         if let Some(fallback) = self.region_fallback {
             obj.insert("region_fallback".into(), JsonValue::from(fallback));
+        }
+        if let Some(ms) = self.idle_timeout_ms {
+            obj.insert("idle_timeout_ms".into(), JsonValue::from(ms));
+        }
+        if let Some(v) = self.auto_pause {
+            obj.insert("auto_pause".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.auto_resume {
+            obj.insert("auto_resume".into(), JsonValue::from(v));
+        }
+        if let Some(ref secrets) = self.egress_secrets {
+            let mut arr = Vec::with_capacity(secrets.len());
+            for mount in secrets {
+                arr.push(mount.to_json_value()?);
+            }
+            obj.insert("egress_secrets".into(), JsonValue::Array(arr));
+        }
+        if let Some(ref env_secrets) = self.env_secrets {
+            obj.insert(
+                "env_secrets".into(),
+                JsonValue::Array(
+                    env_secrets
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ref mounts) = self.bucket_mounts {
+            let mut arr = Vec::with_capacity(mounts.len());
+            for mount in mounts {
+                arr.push(mount.to_json_value()?);
+            }
+            obj.insert("bucket_mounts".into(), JsonValue::Array(arr));
         }
         Ok(JsonValue::Object(obj))
     }
@@ -831,6 +947,9 @@ pub struct SandboxInfo {
     /// Latest opaque `snap-*` snapshot ID recorded for this sandbox, if any.
     pub last_snapshot_id: Option<String>,
     pub exit: Option<SandboxExit>,
+    pub idle_timeout_ms: Option<u64>,
+    pub auto_pause: Option<bool>,
+    pub auto_resume: Option<bool>,
 }
 
 impl SandboxInfo {
@@ -930,6 +1049,15 @@ impl SandboxInfo {
         }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
+        }
+        if let Some(ms) = self.idle_timeout_ms {
+            obj.insert("idle_timeout_ms".into(), JsonValue::from(ms));
+        }
+        if let Some(v) = self.auto_pause {
+            obj.insert("auto_pause".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.auto_resume {
+            obj.insert("auto_resume".into(), JsonValue::from(v));
         }
         JsonValue::Object(obj)
     }
@@ -1031,6 +1159,9 @@ impl SandboxInfo {
             Some(v) if !v.is_null() => Some(SandboxExit::from_json_value(v)?),
             _ => None,
         };
+        let idle_timeout_ms = obj.get("idle_timeout_ms").and_then(JsonValue::as_u64);
+        let auto_pause = obj.get("auto_pause").and_then(JsonValue::as_bool);
+        let auto_resume = obj.get("auto_resume").and_then(JsonValue::as_bool);
         Ok(Self {
             job_id,
             state,
@@ -1048,6 +1179,9 @@ impl SandboxInfo {
             spec_digest,
             last_snapshot_id,
             exit,
+            idle_timeout_ms,
+            auto_pause,
+            auto_resume,
         })
     }
 }

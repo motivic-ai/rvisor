@@ -3,11 +3,12 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    CreateSandboxRequest, ExecRequest, ForkRequest, GpuRequirement, GuestArch, GuestOs,
-    ResourceRange, ResumeSandboxRequest, SandboxInfo, SchedulingConstraints, WaitOptions,
-    exit_reason_str, format_worker_id, job_runtime_str, job_tier_str, parse_digest, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str, validate_snapshot_id,
+    BucketMountMode, BucketProvider, CloudBucketMount, CreateSandboxRequest, ExecRequest,
+    ForkRequest, GpuRequirement, GuestArch, GuestOs, ResourceRange, ResumeSandboxRequest,
+    SandboxInfo, SchedulingConstraints, SecretMount, WaitOptions, exit_reason_str,
+    format_worker_id, job_runtime_str, job_tier_str, parse_digest, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_preemption_outcome, parse_request_id, preemption_outcome_str,
+    validate_secret_name, validate_snapshot_id,
 };
 
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -124,6 +125,53 @@ pub(crate) fn parse_regions_csv(raw: &str) -> Result<Vec<String>, CliExit> {
         out.push(region.to_owned());
     }
     Ok(out)
+}
+
+fn parse_egress_secret_spec(raw: &str) -> Result<SecretMount, CliExit> {
+    let (name, hosts_raw) = raw.split_once(':').ok_or_else(|| {
+        CliExit::usage(format!(
+            "invalid `--egress-secret {raw}`: expected `<name>:<host1[,host2,...]>`"
+        ))
+    })?;
+    let hosts: Vec<String> = hosts_raw.split(',').map(str::to_owned).collect();
+    let mount = SecretMount::egress_proxy(name, hosts);
+    mount.validate().map_err(CliExit::from_sdk)?;
+    Ok(mount)
+}
+
+fn parse_env_secret_spec(raw: &str) -> Result<String, CliExit> {
+    if raw.contains(':') {
+        return Err(CliExit::usage(format!(
+            "invalid `--env-secret {raw}`: pass secret `<name>` only (custom env var renaming is not supported by the API)"
+        )));
+    }
+    validate_secret_name(raw).map_err(CliExit::from_sdk)?;
+    Ok(raw.to_owned())
+}
+
+fn parse_bucket_mount_spec(raw: &str) -> Result<CloudBucketMount, CliExit> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return Err(CliExit::usage(format!(
+            "invalid `--bucket-mount {raw}`: expected `<provider>:<bucket[/prefix]>:<mount_path>[:ro|rw]`"
+        )));
+    }
+    let provider = BucketProvider::parse(parts[0]).map_err(CliExit::from_sdk)?;
+    let (bucket, prefix) = match parts[1].split_once('/') {
+        Some((b, p)) if !p.is_empty() => (b, Some(p)),
+        Some((b, _)) => (b, None),
+        None => (parts[1], None),
+    };
+    let mut mount = CloudBucketMount::new(provider, bucket, parts[2]);
+    if let Some(p) = prefix {
+        mount = mount.with_prefix(p);
+    }
+    if let Some(mode_raw) = parts.get(3) {
+        let mode = BucketMountMode::parse(mode_raw).map_err(CliExit::from_sdk)?;
+        mount = mount.with_mode(mode);
+    }
+    mount.validate().map_err(CliExit::from_sdk)?;
+    Ok(mount)
 }
 
 pub(crate) fn parse_create_args(
@@ -327,6 +375,29 @@ pub(crate) fn parse_create_args(
             "--dedicated" => {
                 cf.sensitive = true;
                 cf.any_set = true;
+            }
+            "--idle-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--idle-timeout-ms")?;
+                req.idle_timeout_ms = Some(parse_u64(&raw, "--idle-timeout-ms")?);
+            }
+            "--auto-pause" => req.auto_pause = Some(true),
+            "--no-auto-pause" => req.auto_pause = Some(false),
+            "--auto-resume" => req.auto_resume = Some(true),
+            "--no-auto-resume" => req.auto_resume = Some(false),
+            "--egress-secret" => {
+                let raw = next_value(args, &mut i, "--egress-secret")?;
+                let mount = parse_egress_secret_spec(&raw)?;
+                req.egress_secrets.get_or_insert_with(Vec::new).push(mount);
+            }
+            "--env-secret" => {
+                let raw = next_value(args, &mut i, "--env-secret")?;
+                let name = parse_env_secret_spec(&raw)?;
+                req.env_secrets.get_or_insert_with(Vec::new).push(name);
+            }
+            "--bucket-mount" => {
+                let raw = next_value(args, &mut i, "--bucket-mount")?;
+                let mount = parse_bucket_mount_spec(&raw)?;
+                req.bucket_mounts.get_or_insert_with(Vec::new).push(mount);
             }
             "--" => {
                 let cmd: Vec<String> = args[i + 1..].to_vec();
@@ -995,6 +1066,15 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     }
     if let Some(ref snap) = info.last_snapshot_id {
         println!("last_snapshot_id: {snap}");
+    }
+    if let Some(ms) = info.idle_timeout_ms {
+        println!("idle_timeout_ms: {ms}");
+    }
+    if let Some(ap) = info.auto_pause {
+        println!("auto_pause: {ap}");
+    }
+    if let Some(ar) = info.auto_resume {
+        println!("auto_resume: {ar}");
     }
     if let Some(ref exit) = info.exit {
         println!(

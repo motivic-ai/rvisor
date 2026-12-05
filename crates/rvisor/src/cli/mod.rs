@@ -1,5 +1,6 @@
 mod admin;
 mod args;
+mod billing;
 mod console;
 mod cron;
 mod duration;
@@ -11,6 +12,7 @@ mod group;
 mod help;
 mod local_cmd;
 mod sandbox;
+mod secret;
 mod snapshot;
 mod system;
 mod tunnels;
@@ -128,7 +130,8 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
             "image build submission endpoints are pending",
         ),
         "volume" => system::cmd_unimplemented("volume", rest, "volume endpoints are pending"),
-        "secret" => system::cmd_unimplemented("secret", rest, "secret endpoints are pending"),
+        "secret" => secret::cmd_secret(&mut global, rest),
+        "billing" => billing::cmd_billing(&mut global, rest),
 
         // Owner-locked top-level shortcuts
         "run" => sandbox::cmd_create(&mut global, rest),

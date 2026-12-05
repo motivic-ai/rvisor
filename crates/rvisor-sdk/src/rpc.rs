@@ -385,6 +385,9 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
         spec_digest: None,
         last_snapshot_id: None,
         exit: None,
+        idle_timeout_ms: None,
+        auto_pause: None,
+        auto_resume: None,
     }
 }
 

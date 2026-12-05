@@ -12,12 +12,14 @@ import threading
 import time
 from typing import Any, Callable, Concatenate, Generic, Iterator, Literal, Mapping, ParamSpec, Protocol, Sequence, TypeVar, overload
 
+from .buckets import CloudBucketMount
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
 from .console import ConsoleSession, SandboxOutput
 from .console import interact as console_interact
 from .exec_handle import ExecHandle
 from .fs import SandboxFs
 from .rpc import is_rpc_url, resolve_rpc_url
+from .secrets import SecretMount
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -78,6 +80,7 @@ from .data import (
 )
 from .data_client import DataClient, DataSession
 from .errors import (
+    ApiError,
     NotFoundError,
     RvisorError,
     TunnelGoneError,
@@ -781,6 +784,13 @@ class Sandbox:
         ram_mib_limit: int | None = None,
         disk_mib: int | None = None,
         sensitive: bool | None = None,
+        idle_timeout: float | None = None,
+        idle_timeout_ms: int | None = None,
+        auto_pause: bool | None = None,
+        auto_resume: bool | None = None,
+        egress_secrets: Sequence[SecretMount] | None = None,
+        env_secrets: Sequence[str | SecretMount] | None = None,
+        bucket_mounts: Sequence[CloudBucketMount] | None = None,
         app: App | None = None,
         client: Client | None = None,
         _info: SandboxInfo | None = None,
@@ -796,6 +806,7 @@ class Sandbox:
             else None
         )
         self._terminated_locally = False
+        self._auto_resume: bool | None = auto_resume
 
         if _info is not None:
             self._info = _info
@@ -805,6 +816,21 @@ class Sandbox:
             eff_within_ms = (
                 max(1, round(float(within) * 1000.0)) if within is not None else within_ms
             )
+            if idle_timeout is not None and idle_timeout_ms is not None:
+                raise ValueError("pass either `idle_timeout` (seconds) or `idle_timeout_ms`, not both")
+            if idle_timeout is not None:
+                if (
+                    isinstance(idle_timeout, bool)
+                    or not isinstance(idle_timeout, (int, float))
+                    or not math.isfinite(float(idle_timeout))
+                    or float(idle_timeout) <= 0.0
+                ):
+                    raise ValueError(
+                        f"idle_timeout must be a finite positive number of seconds, got {idle_timeout!r}"
+                    )
+                eff_idle_timeout_ms: int | None = max(1, round(float(idle_timeout) * 1000.0))
+            else:
+                eff_idle_timeout_ms = idle_timeout_ms
             img_name, snap_id, s_dig = _resolve_image_args(
                 image,
                 spec_digest=spec_digest,
@@ -854,6 +880,12 @@ class Sandbox:
                     ram_mib_limit=ram_mib_limit,
                     disk_mib=disk_mib,
                     sensitive=sensitive,
+                    idle_timeout_ms=eff_idle_timeout_ms,
+                    auto_pause=auto_pause,
+                    auto_resume=auto_resume,
+                    egress_secrets=egress_secrets,
+                    env_secrets=env_secrets,
+                    bucket_mounts=bucket_mounts,
                 )
 
         if _track and self._frame is not None:
@@ -893,6 +925,13 @@ class Sandbox:
         ram_mib_limit: int | None = None,
         disk_mib: int | None = None,
         sensitive: bool | None = None,
+        idle_timeout: float | None = None,
+        idle_timeout_ms: int | None = None,
+        auto_pause: bool | None = None,
+        auto_resume: bool | None = None,
+        egress_secrets: Sequence[SecretMount] | None = None,
+        env_secrets: Sequence[str | SecretMount] | None = None,
+        bucket_mounts: Sequence[CloudBucketMount] | None = None,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
@@ -928,19 +967,38 @@ class Sandbox:
             ram_mib_limit=ram_mib_limit,
             disk_mib=disk_mib,
             sensitive=sensitive,
+            idle_timeout=idle_timeout,
+            idle_timeout_ms=idle_timeout_ms,
+            auto_pause=auto_pause,
+            auto_resume=auto_resume,
+            egress_secrets=egress_secrets,
+            env_secrets=env_secrets,
+            bucket_mounts=bucket_mounts,
             app=app,
             client=client,
         )
 
     @classmethod
-    def from_id(cls, job_id: str, *, client: Client | None = None) -> Sandbox:
+    def from_id(
+        cls,
+        job_id: str,
+        *,
+        auto_resume: bool | None = None,
+        client: Client | None = None,
+    ) -> Sandbox:
         """Attach to an existing sandbox by its job ID (`job-...`).
 
         Does NOT register the attached sandbox for `App.run()` auto-termination.
+        When `auto_resume=True` (or the server reports `auto_resume=True`) and the
+        sandbox is stopped/paused, performs a single-shot `resume(wait=True)`.
         """
         c = _get_default_client(client=client)
         info = c.get_sandbox(validate_job_id(job_id))
-        return cls(client=c, _info=info, _track=False)
+        sb = cls(client=c, auto_resume=auto_resume, _info=info, _track=False)
+        effective = auto_resume if auto_resume is not None else bool(info.auto_resume)
+        if effective and info.state.lower() in ("stopped", "paused"):
+            sb.resume(wait=True)
+        return sb
 
     @classmethod
     def clone(
@@ -1070,6 +1128,37 @@ class Sandbox:
     def placed_region(self) -> str | None:
         """Region where the sandbox was actually placed after multi-region fallback (`#2902`)."""
         return self._info.placed_region
+
+    @property
+    def idle_timeout_ms(self) -> int | None:
+        return self._info.idle_timeout_ms
+
+    @property
+    def auto_pause(self) -> bool | None:
+        return self._info.auto_pause
+
+    @property
+    def auto_resume(self) -> bool | None:
+        if self._auto_resume is not None:
+            return self._auto_resume
+        return self._info.auto_resume
+
+    def _effective_auto_resume(self, override: bool | None = None) -> bool:
+        if override is not None:
+            return override
+        if self._auto_resume is not None:
+            return self._auto_resume
+        return bool(self._info.auto_resume)
+
+    def ensure_running(self, *, auto_resume: bool | None = None) -> SandboxInfo:
+        """Refresh state and, if stopped/paused with `auto_resume` enabled, resume once."""
+        info = self.status()
+        if self._effective_auto_resume(auto_resume) and info.state.lower() in (
+            "stopped",
+            "paused",
+        ):
+            self.resume(wait=True)
+        return self._info
 
     def status(self) -> SandboxInfo:
         """Refresh and return the latest `SandboxInfo` from the server."""
@@ -1210,6 +1299,7 @@ class Sandbox:
         stream: Literal[False] = False,
         stdin: str | None = None,
         max_output_buffer_bytes: int | None = None,
+        auto_resume: bool | None = None,
     ) -> ExecResult: ...
 
     @overload
@@ -1225,6 +1315,7 @@ class Sandbox:
         stream: bool = False,
         stdin: str | None = None,
         max_output_buffer_bytes: int | None = None,
+        auto_resume: bool | None = None,
     ) -> ExecResult | ExecHandle: ...
 
     def exec(
@@ -1239,8 +1330,9 @@ class Sandbox:
         stream: bool = False,
         stdin: str | None = None,
         max_output_buffer_bytes: int | None = None,
+        auto_resume: bool | None = None,
     ) -> ExecResult | ExecHandle:
-        """Execute a command inside this sandbox (M2+, never retried).
+        """Execute a command inside this sandbox (M2+, never retried except single-shot auto-resume).
 
         Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
         When `background=True` or `stream=True`, starts a managed exec session and returns
@@ -1249,29 +1341,56 @@ class Sandbox:
         argv, resolved_timeout_ms = self._parse_exec_cmd_and_timeout(
             cmd, timeout=timeout, timeout_ms=timeout_ms
         )
-        if background or stream:
-            if snapshot:
-                raise ValueError("snapshot=True cannot be combined with background=True or stream=True")
-            return self._client.exec_start(
+        if (background or stream) and snapshot:
+            raise ValueError("snapshot=True cannot be combined with background=True or stream=True")
+
+        def _invoke() -> ExecResult | ExecHandle:
+            if background or stream:
+                return self._client.exec_start(
+                    self._info.job_id,
+                    argv,
+                    env=env,
+                    workdir=workdir,
+                    timeout_ms=resolved_timeout_ms,
+                    stdin=stdin,
+                    detached=background,
+                    stream=stream,
+                    max_output_buffer_bytes=max_output_buffer_bytes,
+                )
+            return self._client.exec_sandbox(
                 self._info.job_id,
                 argv,
                 env=env,
                 workdir=workdir,
                 timeout_ms=resolved_timeout_ms,
-                stdin=stdin,
-                detached=background,
-                stream=stream,
-                max_output_buffer_bytes=max_output_buffer_bytes,
+                snapshot=snapshot,
             )
 
-        return self._client.exec_sandbox(
-            self._info.job_id,
-            argv,
-            env=env,
-            workdir=workdir,
-            timeout_ms=resolved_timeout_ms,
-            snapshot=snapshot,
-        )
+        should_resume = self._effective_auto_resume(auto_resume)
+        resumed = False
+        if should_resume and self._info.state.lower() in ("stopped", "paused"):
+            self.resume(wait=True)
+            resumed = True
+
+        try:
+            return _invoke()
+        except ApiError as exc:
+            if (
+                should_resume
+                and not resumed
+                and exc.status == 409
+                and exc.code
+                in (
+                    "sandbox_stopped",
+                    "sandbox_paused",
+                    "invalid_state",
+                    "not_running",
+                    "sandbox_not_ready",
+                )
+            ):
+                self.resume(wait=True)
+                return _invoke()
+            raise
 
     def attach(
         self,

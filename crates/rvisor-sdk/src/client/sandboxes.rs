@@ -51,12 +51,63 @@ fn exec_read_timeout(
 pub struct Sandbox<'a> {
     client: &'a Client,
     id: JobId,
+    auto_resume: bool,
+}
+
+fn is_auto_resumable_error(err: &Error) -> bool {
+    if err.status_code() != Some(409) {
+        return false;
+    }
+    matches!(
+        err.error_code(),
+        Some(
+            "sandbox_stopped"
+                | "sandbox_paused"
+                | "invalid_state"
+                | "not_running"
+                | "sandbox_not_ready"
+        )
+    )
+}
+
+fn is_paused_or_stopped(info: &SandboxInfo) -> bool {
+    info.is_stopped() || info.state.eq_ignore_ascii_case("paused")
 }
 
 impl<'a> Sandbox<'a> {
     /// Construct a handle for `id` using `client`.
     pub fn new(client: &'a Client, id: JobId) -> Self {
-        Self { client, id }
+        Self {
+            client,
+            id,
+            auto_resume: false,
+        }
+    }
+
+    /// Attach to an existing sandbox by `id`, honoring `auto_resume` (or server `info.auto_resume`)
+    /// with a single-shot `POST /v1/sandboxes/<id>/resume` when the sandbox is stopped/paused.
+    pub fn from_id(client: &'a Client, id: JobId, auto_resume: bool) -> Result<Self> {
+        let info = client.get_sandbox(id)?;
+        let effective = auto_resume || info.auto_resume.unwrap_or(false);
+        if effective && is_paused_or_stopped(&info) {
+            client.resume_sandbox(id, &ResumeSandboxRequest::new().with_wait(true))?;
+        }
+        Ok(Self {
+            client,
+            id,
+            auto_resume: effective,
+        })
+    }
+
+    /// Enable or disable transparent single-shot `auto_resume` on this handle.
+    pub fn with_auto_resume(mut self, enabled: bool) -> Self {
+        self.auto_resume = enabled;
+        self
+    }
+
+    /// Returns whether transparent single-shot `auto_resume` is enabled on this handle.
+    pub fn auto_resume(&self) -> bool {
+        self.auto_resume
     }
 
     /// Return this sandbox's [`JobId`].
@@ -69,9 +120,34 @@ impl<'a> Sandbox<'a> {
         self.client.get_sandbox(self.id)
     }
 
+    /// Ensure this sandbox is running: if stopped/paused and `auto_resume` is enabled
+    /// (locally or on the server record), resumes it once via `POST /v1/sandboxes/<id>/resume`.
+    pub fn ensure_running(&self) -> Result<SandboxInfo> {
+        let info = self.client.get_sandbox(self.id)?;
+        let should_resume = self.auto_resume || info.auto_resume.unwrap_or(false);
+        if should_resume && is_paused_or_stopped(&info) {
+            return self
+                .client
+                .resume_sandbox(self.id, &ResumeSandboxRequest::new().with_wait(true));
+        }
+        Ok(info)
+    }
+
     /// Execute a command inside this sandbox (`POST /v1/sandboxes/<id>/exec`).
+    ///
+    /// When `auto_resume` is enabled on this handle and the server rejects the call with HTTP 409
+    /// (`sandbox_stopped`, `sandbox_paused`, `invalid_state`, `not_running`, `sandbox_not_ready`),
+    /// resumes the sandbox **once** (single-shot) and retries `exec` once.
     pub fn exec(&self, req: &ExecRequest) -> Result<ExecResult> {
-        self.client.exec_sandbox(self.id, req)
+        match self.client.exec_sandbox(self.id, req) {
+            Ok(res) => Ok(res),
+            Err(err) if self.auto_resume && is_auto_resumable_error(&err) => {
+                self.client
+                    .resume_sandbox(self.id, &ResumeSandboxRequest::new().with_wait(true))?;
+                self.client.exec_sandbox(self.id, req)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Read sandbox logs starting at byte `offset` (`GET /v1/sandboxes/<id>/logs`).
@@ -507,7 +583,8 @@ impl Client {
 }
 
 /// `RVRP` `CreateSandbox` carries no non-`rvisor` runtime, deadline, batch `within_ms`,
-/// `egress_kbps`, `wait_timeout_ms`, constraints, or inline spec (`command`/`env`/`tty`).
+/// `egress_kbps`, `wait_timeout_ms`, constraints, inline spec (`command`/`env`/`tty`),
+/// auto-pause/resume settings, secrets, or bucket mounts.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     req.runtime
         .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
@@ -522,6 +599,12 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.constraints.is_none()
         && req.regions.is_empty()
         && req.region_fallback.is_none()
+        && req.idle_timeout_ms.is_none()
+        && req.auto_pause.is_none()
+        && req.auto_resume.is_none()
+        && req.egress_secrets.is_none()
+        && req.env_secrets.is_none()
+        && req.bucket_mounts.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {

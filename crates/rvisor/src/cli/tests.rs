@@ -147,13 +147,14 @@ fn top_level_dispatch_enforces_strict_noun_verb_and_shortcuts() {
     // Help works for nouns and shortcuts.
     assert_eq!(run(&args(&["--help"])), EXIT_OK);
     assert_eq!(run(&args(&["sandbox", "--help"])), EXIT_OK);
+    assert_eq!(run(&args(&["secret", "--help"])), EXIT_OK);
+    assert_eq!(run(&args(&["billing", "--help"])), EXIT_OK);
     assert_eq!(run(&args(&["local", "--help"])), EXIT_OK);
     assert_eq!(run(&args(&["admin", "--help"])), EXIT_OK);
     assert_eq!(run(&args(&["ps", "--help"])), EXIT_OK);
 
     // Unimplemented nouns return EXIT_NOT_IMPLEMENTED when given a verb.
     assert_eq!(run(&args(&["volume", "ls"])), EXIT_NOT_IMPLEMENTED);
-    assert_eq!(run(&args(&["secret", "ls"])), EXIT_NOT_IMPLEMENTED);
 }
 
 #[test]

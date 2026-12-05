@@ -747,6 +747,9 @@ class SandboxInfo:
     region: str | None = None
     placed_region: str | None = None
     last_snapshot: str | None = None
+    idle_timeout_ms: int | None = None
+    auto_pause: bool | None = None
+    auto_resume: bool | None = None
 
     @property
     def id(self) -> str:
@@ -850,6 +853,9 @@ class SandboxInfo:
             region=_opt_str(data, "region"),
             placed_region=_opt_str(data, "placed_region"),
             last_snapshot=last_snapshot,
+            idle_timeout_ms=_opt_int(data, "idle_timeout_ms"),
+            auto_pause=_opt_bool(data, "auto_pause"),
+            auto_resume=_opt_bool(data, "auto_resume"),
         )
 
     @classmethod
@@ -895,6 +901,12 @@ class SandboxInfo:
             out["last_snapshot_id"] = self.last_snapshot
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
+        if self.idle_timeout_ms is not None:
+            out["idle_timeout_ms"] = self.idle_timeout_ms
+        if self.auto_pause is not None:
+            out["auto_pause"] = self.auto_pause
+        if self.auto_resume is not None:
+            out["auto_resume"] = self.auto_resume
         return out
 
 

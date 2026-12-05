@@ -12,6 +12,8 @@
 //!   `RVISOR_RPC_CA_CERT` (PEM file) and `RVISOR_RPC_SERVER_NAME` for `rvrps://`
 
 pub mod admin;
+pub mod billing;
+pub mod buckets;
 pub mod client;
 pub mod console;
 pub mod cron;
@@ -26,11 +28,17 @@ pub mod ingress_certs;
 pub(crate) mod json;
 pub mod registry;
 mod rpc;
+pub mod secrets;
 pub mod tunnels;
 pub mod types;
 pub mod workflows;
 
 pub use admin::AdminClient;
+pub use billing::{
+    BillingDebitEntry, BillingLedgerQuery, BillingLedgerResponse, BillingUsageQuery,
+    BillingUsageSummary,
+};
+pub use buckets::{BucketMountMode, BucketProvider, CloudBucketMount};
 pub use client::{
     Client, ClientConfig, Sandbox, read_api_key_file, resolve_api_key_from_env,
     resolve_api_key_with, resolve_api_url_from_env, resolve_api_url_with,
@@ -84,6 +92,11 @@ pub use rvisor_protocol::{
     ShapeClassId, WorkerId, WorkerIdText, format_worker_id, parse_worker_id,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
+pub use secrets::{
+    ListSecretsQuery, MAX_SECRET_NAME_LEN, PutSecretRequest, SecretListResponse, SecretMetadata,
+    SecretMount, SecretMountMode, SecretSubstitutionScope, validate_secret_host,
+    validate_secret_name,
+};
 pub use tunnels::{
     DeleteTunnelResponse, MAX_TUNNELS_PER_SANDBOX, Tunnel, TunnelAuth, TunnelCurrent,
     TunnelGenerationCurrent, TunnelInfo, TunnelList, TunnelToken, validate_tunnel_id,
