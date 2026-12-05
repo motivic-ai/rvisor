@@ -54,5 +54,9 @@ harness = false
 name = "peer_live_move_bench"
 harness = false
 
+[[bench]]
+name = "p2p_seeding_bench"
+harness = false
+
 [lints]
 workspace = true

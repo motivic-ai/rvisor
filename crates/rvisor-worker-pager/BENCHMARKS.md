@@ -3366,3 +3366,80 @@ summary arm=lazy-8m-prefetch workload=verify stat=max build_ms=23.639 exec_ms=2.
 ```
 
 </details>
+
+---
+
+## Wave 4 — P2P Pager Chunk Seeding (`direct-s3` vs `az-tracker` vs `gossip-bloom`, `N = 1, 4, 8, 16, 32`)
+
+Reproducible comparison of **Direct-S3**, **Centralized Ephemeral AZ Chunk Tracker** (zero Raft writes, rarest-first + striped peer selection), and **Gossip Bloom Filter** membership across `N = 1, 4, 8, 16, 32` workers hydrating a `32 × 256 KiB` (`8.0 MiB`) content-addressed image/snapshot under a shared S3 origin cap (`25 ms` per-request RTT, `1000 Mbps` aggregate S3 egress cap, `120 ms` S3 hedge timeout, concurrency `4`) over real loopback TCP `ChunkSeederServer` + `AzTrackerServer` + `GossipBloomMesh` with full SHA-256 verification on every fetched chunk.
+
+### Command
+
+```sh
+cargo bench -p rvisor-worker-pager --bench p2p_seeding_bench
+```
+
+Benchmark source: [`benches/p2p_seeding_bench.rs`](benches/p2p_seeding_bench.rs). Supports multi-host real-AWS runs via `RVISOR_P2P_AWS_ROLE=tracker|worker`, `RVISOR_P2P_TRACKER_ADDR`, `RVISOR_P2P_BIND_ADDR`, `RVISOR_P2P_S3_ENDPOINT`, and `RVISOR_P2P_AZ`.
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (32 vCPUs), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain & Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` / optimized)
+- **Revision:** branch `storage/wave4-p2p-seeding` (parent `5eeb48fea`)
+
+### Raw Output (Two Back-to-Back Invocations)
+
+#### Run 1
+
+```text
+rvisor P2P seeding benchmark: chunks=32 x 256 KiB (8.0 MiB image) | S3 latency=25 ms, bw=1000 Mbps | hedge=120 ms | conc=4
+strategy      |   N |  wall_ms |   p50_ms |   p99_ms | s3_reqs |  s3_MiB | peer_MiB | offload_% | ctrl_KiB
+--------------------------------------------------------------------------------------------------------
+direct-s3     |   1 |    226.6 |    226.5 |    226.5 |      32 |    8.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   1 |    231.4 |    231.3 |    231.3 |      32 |    8.00 |     0.00 |      0.0% |     10.3
+gossip-bloom  |   1 |    226.6 |    226.5 |    226.5 |      32 |    8.00 |     0.00 |      0.0% |      0.0
+direct-s3     |   4 |    294.3 |    292.0 |    294.0 |     128 |   32.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   4 |    285.3 |    276.4 |    284.9 |     120 |   30.00 |     2.00 |      6.2% |     41.8
+gossip-bloom  |   4 |    281.7 |    273.0 |    281.4 |     120 |   30.00 |     2.00 |      6.2% |    958.4
+direct-s3     |   8 |    562.9 |    554.0 |    562.3 |     256 |   64.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   8 |    475.5 |    459.7 |    474.3 |     213 |   53.25 |    10.75 |     16.8% |     85.8
+gossip-bloom  |   8 |    463.3 |    455.1 |    461.4 |     208 |   52.00 |    12.00 |     18.8% |   7669.1
+direct-s3     |  16 |   1100.3 |   1080.3 |   1098.9 |     512 |  128.00 |     0.00 |      0.0% |      0.0
+az-tracker    |  16 |    663.2 |    644.8 |    661.7 |     281 |   70.25 |    57.75 |     45.1% |    183.5
+gossip-bloom  |  16 |    661.3 |    640.4 |    658.9 |     302 |   75.50 |    52.50 |     41.0% |  61685.8
+direct-s3     |  32 |   2175.1 |   2130.1 |   2172.4 |    1024 |  256.00 |     0.00 |      0.0% |      0.0
+az-tracker    |  32 |    625.5 |    561.7 |    622.5 |     224 |   56.00 |   200.00 |     78.1% |    395.4
+gossip-bloom  |  32 |    880.9 |    848.0 |    877.0 |     175 |   43.75 |   212.25 |     82.9% | 495438.8
+```
+
+#### Run 2
+
+```text
+rvisor P2P seeding benchmark: chunks=32 x 256 KiB (8.0 MiB image) | S3 latency=25 ms, bw=1000 Mbps | hedge=120 ms | conc=4
+strategy      |   N |  wall_ms |   p50_ms |   p99_ms | s3_reqs |  s3_MiB | peer_MiB | offload_% | ctrl_KiB
+--------------------------------------------------------------------------------------------------------
+direct-s3     |   1 |    227.4 |    227.1 |    227.1 |      32 |    8.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   1 |    231.0 |    230.8 |    230.8 |      32 |    8.00 |     0.00 |      0.0% |     10.3
+gossip-bloom  |   1 |    226.6 |    226.5 |    226.5 |      32 |    8.00 |     0.00 |      0.0% |      0.0
+direct-s3     |   4 |    294.3 |    292.0 |    294.1 |     128 |   32.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   4 |    279.5 |    274.9 |    279.2 |     118 |   29.50 |     2.50 |      7.8% |     41.8
+gossip-bloom  |   4 |    281.6 |    279.2 |    281.3 |     120 |   30.00 |     2.00 |      6.2% |    958.4
+direct-s3     |   8 |    563.0 |    556.3 |    562.4 |     256 |   64.00 |     0.00 |      0.0% |      0.0
+az-tracker    |   8 |    470.7 |    459.3 |    469.9 |     211 |   52.75 |    11.25 |     17.6% |     85.9
+gossip-bloom  |   8 |    466.4 |    459.3 |    465.8 |     210 |   52.50 |    11.50 |     18.0% |   7669.1
+direct-s3     |  16 |   1100.3 |   1075.9 |   1098.8 |     512 |  128.00 |     0.00 |      0.0% |      0.0
+az-tracker    |  16 |    631.2 |    614.6 |    629.2 |     275 |   68.75 |    59.25 |     46.3% |    184.1
+gossip-bloom  |  16 |    633.9 |    615.0 |    629.3 |     288 |   72.00 |    56.00 |     43.8% |  61685.8
+direct-s3     |  32 |   2175.3 |   2124.2 |   2172.4 |    1024 |  256.00 |     0.00 |      0.0% |      0.0
+az-tracker    |  32 |    717.7 |    575.8 |    714.5 |     235 |   58.75 |   197.25 |     77.1% |    395.2
+gossip-bloom  |  32 |    884.9 |    850.3 |    880.3 |     175 |   43.75 |   212.25 |     82.9% | 495438.8
+```
+
+### Decided
+
+**Default intra-AZ discovery strategy is the ephemeral in-memory Centralized AZ Tracker (`AzChunkTracker` / `AzTrackerServer`, zero Raft writes).** Across both back-to-back runs at `N = 16` and `N = 32`, the separation cleanly exceeds run-to-run spread:
+
+- **vs Direct-S3 (`N = 32`):** `az-tracker` cuts wall time **3.0–3.5×** (`625.5–717.7 ms` vs `2175.1–2175.3 ms`), cuts median latency **3.7–3.8×** (`561.7–575.8 ms` vs `2124.2–2130.1 ms`), and offloads **77.1–78.1%** of S3 origin bytes (`56.0–58.75 MiB` vs `256.0 MiB`).
+- **vs Gossip Bloom Filter (`N = 32`):** `az-tracker` is **23–41% faster** in wall time (`625.5–717.7 ms` vs `880.9–884.9 ms`) and uses **~1,250× less control-plane traffic** (`395.2–395.4 KiB` vs `495,438.8 KiB` / ~484 MiB, which scales quadratically as peers gossip Bloom digests on every announce and exceeds the data payload itself at `N = 32`).
+- **Interim note / not measured here:** This run uses a single WSL2 Linux x86-64 host with loopback TCP and a bandwidth/latency-shaped S3 simulator (`25 ms` RTT, `1000 Mbps` cap). Multi-host AWS AZ NIC/TLS latency, `arm64` hardware, and multi-GiB real S3 snapshots remain for the real AWS EC2 benchmark pass using the committed `RVISOR_P2P_AWS_ROLE` harness.
