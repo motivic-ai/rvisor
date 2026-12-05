@@ -80,17 +80,15 @@ fn recv_msg(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
     WardenControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
+type WardenThreadHandle = thread::JoinHandle<
+    Result<rvisor_warden::control::ControlRunOutcome, rvisor_warden::error::WardenError>,
+>;
+
 fn start_busybox_warden(
     tmp: &tempfile::TempDir,
     applets: &[&str],
     init_script: &str,
-) -> Option<(
-    thread::JoinHandle<
-        Result<rvisor_warden::control::ControlRunOutcome, rvisor_warden::error::WardenError>,
-    >,
-    UnixStream,
-    std::path::PathBuf,
-)> {
+) -> Option<(WardenThreadHandle, UnixStream, std::path::PathBuf)> {
     let elf = common::busybox()?;
     let root = common::RootDir::with_busybox(&elf, applets);
     let tmp_dir = root.0.join("tmp");
