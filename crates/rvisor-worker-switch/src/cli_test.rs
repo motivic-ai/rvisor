@@ -277,6 +277,10 @@ fn parses_and_validates_egress_proxy_cli_flags() {
         parse_cli_args(&to_args(&["--egress-proxy-gateway-ip", "100.64.0.1"])),
         Err("--egress-proxy-gateway-ip requires --egress-proxy-listen".to_owned())
     );
+    assert_eq!(
+        parse_cli_args(&to_args(&["--egress-proxy-allow-private-upstreams"])),
+        Err("--egress-proxy-allow-private-upstreams requires --egress-proxy-listen".to_owned())
+    );
 
     // Invalid values and unexpected inline boolean value.
     assert!(

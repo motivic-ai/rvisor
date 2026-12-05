@@ -40,11 +40,19 @@ const DEFAULT_ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Compute the `(dialled, connected)` redirect pair for [`crate::HostUplinkConfig::redirects`]
 /// mapping the sandbox-visible `gateway_ip` to the host-side `proxy_listen_addr.ip()`.
+///
+/// Unspecified bind addresses (`0.0.0.0` / `::`) are normalized to the matching loopback
+/// address (`127.0.0.1` / `::1`) so host-side `connect(2)` reaches the local proxy.
 pub fn egress_proxy_uplink_redirect(
     gateway_ip: IpAddr,
     proxy_listen_addr: SocketAddr,
 ) -> (IpAddr, IpAddr) {
-    (gateway_ip, proxy_listen_addr.ip())
+    let connect_ip = match proxy_listen_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    (gateway_ip, connect_ip)
 }
 
 /// Compute the sandbox-visible `gateway_ip:proxy_port` address for `HTTP_PROXY` / `HTTPS_PROXY`.
@@ -222,11 +230,17 @@ impl EgressProxyAdminServer {
         let gateway_addr = sandbox_proxy_gateway_addr(gateway_ip, proxy.local_addr());
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
-        let accept_thread = thread::Builder::new()
+        let accept_thread = match thread::Builder::new()
             .name("rvisor-egress-proxy-admin".to_owned())
             .spawn(move || {
                 run_admin_accept_loop(listener, proxy, gateway_addr, shutdown_bg);
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err.into());
+            }
+        };
 
         Ok(Self {
             socket_path: path,

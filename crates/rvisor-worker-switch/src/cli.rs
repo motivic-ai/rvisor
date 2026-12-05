@@ -17,11 +17,13 @@ use crate::crypto::{derive_subkey, intra_region_mac_key};
 use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
 use crate::egress_proxy::{
     DEFAULT_EGRESS_PROXY_GATEWAY_IP, EgressProxyAdminServer, EgressProxyConfig, EgressProxyServer,
+    egress_proxy_uplink_redirect,
 };
 use crate::location::InMemoryLocationDirectory;
 use crate::policy::IpCidr;
 use crate::switch::{Switch, SwitchConfig, SystemMonotonicClock};
 use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
+use crate::uplink::{HostSocketUplink, HostUplinkConfig};
 
 const USAGE: &str = "\
 Usage: rvisor-worker-switch [OPTIONS]
@@ -190,6 +192,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
     if egress_proxy_gateway_ip.is_some() && egress_proxy_listen.is_none() {
         return Err("--egress-proxy-gateway-ip requires --egress-proxy-listen".to_owned());
     }
+    if egress_proxy_allow_private_upstreams && egress_proxy_listen.is_none() {
+        return Err(
+            "--egress-proxy-allow-private-upstreams requires --egress-proxy-listen".to_owned(),
+        );
+    }
 
     Ok(CliAction::Run(CliOptions {
         worker_id,
@@ -311,16 +318,18 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     );
     let bound = transport.local_addr();
 
-    let switch = Switch::new(
-        cfg,
-        transport,
-        Arc::new(InMemoryLocationDirectory::new()),
-        Arc::new(InMemoryAliasDirectory::new()),
-        Arc::new(MockUpstreamResolver::new()),
-        Arc::new(SystemMonotonicClock::new()),
-        None,
-    )
-    .map_err(|e| format!("failed to initialize switch: {e}"))?;
+    let switch = Arc::new(
+        Switch::new(
+            cfg,
+            transport,
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            Arc::new(SystemMonotonicClock::new()),
+            None,
+        )
+        .map_err(|e| format!("failed to initialize switch: {e}"))?,
+    );
 
     let egress_proxy = match opts.egress_proxy_listen {
         Some(listen_addr) => {
@@ -333,6 +342,20 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             Some(Arc::new(proxy))
         }
         None => None,
+    };
+
+    let uplink = match (gateway_ip, egress_proxy.as_ref()) {
+        (Some(gw), Some(proxy)) => {
+            let uplink_cfg = HostUplinkConfig {
+                redirects: vec![egress_proxy_uplink_redirect(gw, proxy.local_addr())],
+                ..HostUplinkConfig::default()
+            };
+            let attached = HostSocketUplink::attach(&switch, uplink_cfg).map_err(|e| {
+                format!("failed to attach egress uplink for proxy gateway {gw}: {e}")
+            })?;
+            Some(attached)
+        }
+        _ => None,
     };
 
     let mut egress_proxy_admin = match (opts.egress_proxy_admin_socket, egress_proxy.as_ref()) {
@@ -370,6 +393,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         if let Some(mut admin) = egress_proxy_admin.take() {
             admin.shutdown();
         }
+        drop(uplink);
         drop(egress_proxy);
         return Ok(());
     }
@@ -378,6 +402,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     if let Some(mut admin) = egress_proxy_admin.take() {
         admin.shutdown();
     }
+    drop(uplink);
     drop(egress_proxy);
     Ok(())
 }

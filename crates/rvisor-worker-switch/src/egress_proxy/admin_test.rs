@@ -250,3 +250,16 @@ fn raw_protocol_rejects_malformed_json_without_echoing_secret() {
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
     assert!(!resp.contains(secret), "response leaked secret: {resp}");
 }
+
+#[test]
+fn redirect_maps_unspecified_bind_ips_to_loopback() {
+    let gw = DEFAULT_EGRESS_PROXY_GATEWAY_IP;
+    assert_eq!(
+        egress_proxy_uplink_redirect(gw, "0.0.0.0:31280".parse().unwrap()),
+        (gw, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(
+        egress_proxy_uplink_redirect(gw, "[::]:31280".parse().unwrap()),
+        (gw, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+    );
+}
