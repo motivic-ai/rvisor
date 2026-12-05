@@ -402,3 +402,179 @@ fn exec_handle_rejects_malformed_frames() {
         Err(WireError::TrailingBytes(1))
     );
 }
+
+#[test]
+fn worker_fs_messages_roundtrip_and_peer_auth() {
+    use crate::warden_fs::{
+        WardenFsDirEntry, WardenFsFileKind, WardenFsStat, WardenFsWatchEventKind,
+    };
+
+    let req = WorkerMessage::FsRequest(WorkerFsRequest {
+        leader_term: LeaderTerm(7),
+        lease_term: LeaseTerm(12),
+        job_id: JobId::new(2, 99),
+        epoch: PlacementEpoch(4),
+        request: WardenFsRequest::Stat {
+            path: "/workspace/hello.txt".into(),
+            follow_symlinks: true,
+            as_root: false,
+        },
+        auth: [0xAB; PEER_AUTH_LEN],
+    });
+    let frame = req.encode_frame(101).expect("encode fs req");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs req");
+    assert_eq!(hdr.correlation_id, 101);
+    assert_eq!(hdr.msg_type, 29);
+    assert_eq!(decoded, req);
+
+    // peer_auth_input zeroes the trailing MAC so signing is invariant to previous auth value.
+    let mut other = req.clone();
+    assert!(other.set_peer_auth([0x11; PEER_AUTH_LEN]));
+    assert_eq!(req.peer_auth_input(), other.peer_auth_input());
+
+    let resp_ok = WorkerMessage::FsResponse(WorkerFsResponse {
+        job_id: JobId::new(2, 99),
+        outcome: WorkerFsOutcome::Response(WardenFsResponse::Stat(WardenFsStat {
+            kind: WardenFsFileKind::Regular,
+            size: 1234,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            nlink: 1,
+            ino: 42,
+            atime_ns: 10,
+            mtime_ns: 20,
+            ctime_ns: 30,
+            symlink_target: None,
+        })),
+    });
+    let frame = resp_ok.encode_frame(102).expect("encode fs resp ok");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs resp ok");
+    assert_eq!(hdr.msg_type, 30);
+    assert_eq!(decoded, resp_ok);
+
+    let resp_entries = WorkerMessage::FsResponse(WorkerFsResponse {
+        job_id: JobId::new(2, 99),
+        outcome: WorkerFsOutcome::Response(WardenFsResponse::Entries(vec![WardenFsDirEntry {
+            name: "a.txt".into(),
+            kind: WardenFsFileKind::Regular,
+            ino: 7,
+            size: 5,
+            mode: 0o600,
+            mtime_ns: 100,
+        }])),
+    });
+    let frame = resp_entries
+        .encode_frame(103)
+        .expect("encode fs resp entries");
+    let (_, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs resp entries");
+    assert_eq!(decoded, resp_entries);
+
+    let resp_err = WorkerMessage::FsResponse(WorkerFsResponse {
+        job_id: JobId::new(2, 99),
+        outcome: WorkerFsOutcome::Error {
+            code: -2,
+            message: "no such file or directory".into(),
+        },
+    });
+    let frame = resp_err.encode_frame(104).expect("encode fs resp err");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs resp err");
+    assert_eq!(hdr.msg_type, 30);
+    assert_eq!(decoded, resp_err);
+
+    let data_chunk = WorkerMessage::FsDataChunk {
+        stream_id: 55,
+        data: b"binary\x00payload".to_vec(),
+        eof: true,
+    };
+    let frame = data_chunk.encode_frame(105).expect("encode fs data chunk");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs data chunk");
+    assert_eq!(hdr.msg_type, 31);
+    assert_eq!(decoded, data_chunk);
+
+    let write_chunk = WorkerMessage::FsWriteChunk {
+        stream_id: 56,
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        finish: false,
+    };
+    let frame = write_chunk
+        .encode_frame(106)
+        .expect("encode fs write chunk");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs write chunk");
+    assert_eq!(hdr.msg_type, 32);
+    assert_eq!(decoded, write_chunk);
+
+    let watch_event = WorkerMessage::FsWatchEvent(WardenFsWatchEvent {
+        watch_id: 9,
+        seq: 1,
+        kind: WardenFsWatchEventKind::Renamed,
+        path: "/workspace/new.txt".into(),
+        old_path: Some("/workspace/old.txt".into()),
+        is_dir: false,
+    });
+    let frame = watch_event
+        .encode_frame(107)
+        .expect("encode fs watch event");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs watch event");
+    assert_eq!(hdr.msg_type, 33);
+    assert_eq!(decoded, watch_event);
+
+    let watch_close = WorkerMessage::FsWatchClose { watch_id: 9 };
+    let frame = watch_close
+        .encode_frame(108)
+        .expect("encode fs watch close");
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode fs watch close");
+    assert_eq!(hdr.msg_type, 34);
+    assert_eq!(decoded, watch_close);
+}
+
+#[test]
+fn worker_fs_rejects_malformed_frames() {
+    let oversized_data = WorkerMessage::FsDataChunk {
+        stream_id: 1,
+        data: vec![0u8; MAX_FS_CHUNK_BYTES + 1],
+        eof: false,
+    };
+    assert_eq!(
+        oversized_data.encode_frame(1),
+        Err(WireError::InvalidField("fs_data_chunk.data"))
+    );
+
+    let oversized_write = WorkerMessage::FsWriteChunk {
+        stream_id: 1,
+        data: vec![0u8; MAX_FS_CHUNK_BYTES + 1],
+        finish: true,
+    };
+    assert_eq!(
+        oversized_write.encode_frame(1),
+        Err(WireError::InvalidField("fs_write_chunk.data"))
+    );
+
+    let resp = WorkerMessage::FsResponse(WorkerFsResponse {
+        job_id: JobId::new(1, 1),
+        outcome: WorkerFsOutcome::Response(WardenFsResponse::Ok),
+    });
+    let mut bad_outcome = resp.encode_frame(1).unwrap();
+    // Outcome discriminant sits right after 20-byte header + 10-byte job_id.
+    bad_outcome[FrameHeader::WIRE_LEN + 10] = 7;
+    assert_eq!(
+        WorkerMessage::decode_frame(&bad_outcome),
+        Err(WireError::InvalidDiscriminant {
+            field: "worker_fs_response.outcome",
+            value: 7,
+        })
+    );
+
+    let close = WorkerMessage::FsWatchClose { watch_id: 42 };
+    let frame = close.encode_frame(1).unwrap();
+    let mut payload = frame[FrameHeader::WIRE_LEN..].to_vec();
+    payload.push(0x00);
+    assert_eq!(
+        WorkerMessage::decode_payload(
+            PROTOCOL_VERSION,
+            WorkerMessage::MSG_FS_WATCH_CLOSE,
+            &payload
+        ),
+        Err(WireError::TrailingBytes(1))
+    );
+}

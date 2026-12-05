@@ -44,6 +44,7 @@ pub mod router;
 pub mod router_tokens;
 mod routes;
 mod rpc_edge;
+mod sandbox_fs;
 pub mod secrets;
 pub mod service_auth;
 pub mod spec;
@@ -1268,13 +1269,24 @@ impl ApiServer {
                                             request_read_timeout,
                                             context_upload_deadline,
                                             |req| dispatch_request(req, &client_state),
-                                            image_build_contexts::is_context_upload_route,
+                                            |req| {
+                                                image_build_contexts::is_context_upload_route(req)
+                                                    || sandbox_fs::is_fs_write_route(req)
+                                            },
                                             |req, body| {
-                                                image_build_contexts::handle_upload_context(
-                                                    req,
-                                                    body,
-                                                    &client_state,
-                                                )
+                                                if sandbox_fs::is_fs_write_route(req) {
+                                                    sandbox_fs::handle_write_file(
+                                                        req,
+                                                        body,
+                                                        &client_state,
+                                                    )
+                                                } else {
+                                                    image_build_contexts::handle_upload_context(
+                                                        req,
+                                                        body,
+                                                        &client_state,
+                                                    )
+                                                }
                                             },
                                         )
                                     {
@@ -1292,6 +1304,20 @@ impl ApiServer {
                                                     *relay,
                                                     stream,
                                                     &client_stop,
+                                                );
+                                            }
+                                            http::ConnectionHandoff::FsRead(fs_read) => {
+                                                sandbox_fs::relay_read(
+                                                    *fs_read,
+                                                    stream,
+                                                    &client_state.stop,
+                                                );
+                                            }
+                                            http::ConnectionHandoff::FsWatch(fs_watch) => {
+                                                sandbox_fs::relay_watch(
+                                                    *fs_watch,
+                                                    stream,
+                                                    &client_state.stop,
                                                 );
                                             }
                                         }

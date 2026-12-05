@@ -19,6 +19,7 @@ use crate::wire::{FrameWriter, SharedMtlsReader, SharedMtlsStream, read_worker_f
 use super::exec;
 use super::exec_handle;
 use super::exit_outbox::handle_exit_ack;
+use super::fs_proxy;
 use super::lifecycle::{
     handle_cancel_request, handle_console_attach, handle_console_read, handle_drain_request,
     handle_lease_renew_response, handle_maintenance_notice_request, handle_terminate_request,
@@ -188,6 +189,14 @@ impl ConnectionReader {
             Self::MtlsServer(s) => s.shared().raw_tcp().peer_addr(),
         }
     }
+
+    pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(timeout),
+            Self::MtlsClient(s) => s.shared().raw_tcp().set_read_timeout(timeout),
+            Self::MtlsServer(s) => s.shared().raw_tcp().set_read_timeout(timeout),
+        }
+    }
 }
 
 impl Read for ConnectionReader {
@@ -268,6 +277,7 @@ pub(super) fn run_connection_loop(
                     | WorkerMessage::ConsoleReadRequest(_)
                     | WorkerMessage::ExecRequest(_)
                     | WorkerMessage::ExecHandleRequest(_)
+                    | WorkerMessage::FsRequest(_)
                     | WorkerMessage::MaintenanceNoticeRequest(_)
             )
         {
@@ -278,6 +288,9 @@ pub(super) fn run_connection_loop(
                 msg,
                 WorkerMessage::ExecRequest(_) | WorkerMessage::ExecHandleRequest(_)
             )
+            && shared.inbound_peer_authorized(peer, peer_addr, &msg);
+        let fs_authorized = is_inbound_peer
+            && matches!(msg, WorkerMessage::FsRequest(_))
             && shared.inbound_peer_authorized(peer, peer_addr, &msg);
         match msg {
             WorkerMessage::ExecRequest(req) if is_inbound_peer => {
@@ -300,6 +313,17 @@ pub(super) fn run_connection_loop(
                     req,
                     exec_authorized,
                 );
+            }
+            WorkerMessage::FsRequest(req) if is_inbound_peer => {
+                fs_proxy::handle_fs_request(
+                    &shared,
+                    req,
+                    fs_authorized,
+                    hdr.correlation_id,
+                    &writer,
+                    stream,
+                );
+                return Ok(());
             }
             WorkerMessage::SpawnBatch(batch) => {
                 if let Err(err) = handle_spawn_batch(&shared, &writer, hdr.correlation_id, batch) {

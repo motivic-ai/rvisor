@@ -89,11 +89,13 @@ fn contains_application_json(header_val: &str) -> bool {
 }
 
 /// Handed back from [`serve_connection`] when a route takes over the TCP stream
-/// (either a `101` console upgrade or a `200` chunked NDJSON exec event stream).
+/// (either a `101` console upgrade or a `200` chunked streaming response).
 #[derive(Debug)]
 pub(crate) enum ConnectionHandoff {
     Console(Box<ConsoleUpgrade>),
     ExecStream(Box<crate::exec_handle::ExecStreamRelay>),
+    FsRead(Box<crate::sandbox_fs::FsReadStream>),
+    FsWatch(Box<crate::sandbox_fs::FsWatchStream>),
 }
 
 /// Outbound HTTP/1.1 response.
@@ -104,7 +106,7 @@ pub(crate) struct HttpResponse {
     pub(crate) content_type: &'static str,
     pub(crate) extra_headers: Vec<(&'static str, Cow<'static, str>)>,
     pub(crate) body: Vec<u8>,
-    /// Set on a `101` console upgrade or a `200` chunked NDJSON stream: after the
+    /// Set on a `101` console upgrade or a `200` chunked streaming response: after the
     /// response head is written, the connection is handed back to the caller of
     /// [`serve_connection`] with this.
     pub(crate) handoff: Option<ConnectionHandoff>,
@@ -165,6 +167,16 @@ impl HttpResponse {
         }
         .with_header("Content-Type", "application/x-ndjson")
         .with_header("Cache-Control", "no-cache")
+        .with_header("Transfer-Encoding", "chunked")
+        .with_header("Connection", "close")
+    }
+
+    pub(crate) fn chunked_stream(content_type: &'static str, handoff: ConnectionHandoff) -> Self {
+        Self {
+            handoff: Some(handoff),
+            ..Self::bytes(200, "OK", "", Vec::new())
+        }
+        .with_header("Content-Type", content_type)
         .with_header("Transfer-Encoding", "chunked")
         .with_header("Connection", "close")
     }
@@ -700,9 +712,13 @@ where
                 let mut resp = handler(&req);
                 if let Some(handoff) = resp.handoff.take() {
                     if write_upgrade_head(reader.get_mut(), &resp).is_err() {
-                        // The relay owns cleanup (such as kill_on_close and slots) even
-                        // if the client disconnected while preparing the response head.
-                        let _ = reader.get_mut().shutdown(Shutdown::Both);
+                        if matches!(handoff, ConnectionHandoff::Console(_)) {
+                            // The relay owns kill_on_close and the slot even if the client
+                            // disconnected while we were preparing the 101 response.
+                            let _ = reader.get_mut().shutdown(Shutdown::Both);
+                        } else {
+                            return None;
+                        }
                     }
                     let buffered = reader.buffer().to_vec();
                     return Some((handoff, reader.into_inner(), buffered));

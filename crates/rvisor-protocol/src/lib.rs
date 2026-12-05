@@ -92,7 +92,8 @@ pub use worker::{
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
     TerminateResponse, TerminateStatus, WorkerExecHandleOp, WorkerExecHandleRequest,
-    WorkerExecHandleResponse, WorkerExecHandleResult, WorkerMessage,
+    WorkerExecHandleResponse, WorkerExecHandleResult, WorkerFsOutcome, WorkerFsRequest,
+    WorkerFsResponse, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 

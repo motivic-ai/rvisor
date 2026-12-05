@@ -282,6 +282,7 @@ impl WorkerShared {
                         | WorkerMessage::AuthenticatedSnapshotRequest(_)
                         | WorkerMessage::ExecRequest(_)
                         | WorkerMessage::ExecHandleRequest(_)
+                        | WorkerMessage::FsRequest(_)
                         | WorkerMessage::ConsoleAttachRequest(_)
                         | WorkerMessage::ConsoleReadRequest(_)
                 ),
