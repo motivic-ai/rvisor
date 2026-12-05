@@ -20,6 +20,7 @@ class _MockServer:
         self.captured: Optional[Dict[str, Any]] = None
         self.mock_status = 200
         self.mock_response: Any = {}
+        self.mock_response_format = "json"
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -38,9 +39,14 @@ class _MockServer:
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                     "raw_body": raw_body,
                 }
-                payload = json.dumps(outer.mock_response).encode("utf-8")
+                if outer.mock_response_format == "bytes":
+                    payload = str(outer.mock_response).encode("utf-8")
+                    content_type = "application/octet-stream"
+                else:
+                    payload = json.dumps(outer.mock_response).encode("utf-8")
+                    content_type = "application/json"
                 self.send_response(outer.mock_status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -98,7 +104,7 @@ class GeneratedConformanceTest(unittest.TestCase):
         cls.server.close()
 
     def test_schema_surface(self) -> None:
-        self.assertEqual(len(gen.ENDPOINTS), 73)
+        self.assertEqual(len(gen.ENDPOINTS), 94)
         self.assertEqual(gen.IDEMPOTENCY_KEY_HEADER, "Idempotency-Key")
         for ep in gen.ENDPOINTS.values():
             self.assertFalse(ep["path"].startswith("/v1/frontend"))
@@ -110,6 +116,7 @@ class GeneratedConformanceTest(unittest.TestCase):
                 self.server.captured = None
                 self.server.mock_status = case["mock_status"]
                 self.server.mock_response = case["mock_response"]
+                self.server.mock_response_format = case.get("response_format", "json")
 
                 if case.get("expect_error"):
                     with self.assertRaises(gen.GeneratedApiError) as ctx:
@@ -118,7 +125,10 @@ class GeneratedConformanceTest(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, case["expect_error"]["code"])
                 else:
                     result = _invoke(client, case)
-                    self.assertEqual(result.to_dict(), case["mock_response"])
+                    if case.get("response_format") == "bytes":
+                        self.assertEqual(result, str(case["mock_response"]).encode("utf-8"))
+                    else:
+                        self.assertEqual(result.to_dict(), case["mock_response"])
 
                 cap = self.server.captured
                 self.assertIsNotNone(cap)
@@ -133,6 +143,16 @@ class GeneratedConformanceTest(unittest.TestCase):
                     self.assertEqual(cap["raw_body"], "")
                 elif case.get("request_body") is not None:
                     self.assertEqual(json.loads(cap["raw_body"]), case["request_body"])
+
+    def test_build_url_uses_rfc3986_percent_encoding_for_spaces(self) -> None:
+        client = gen.GeneratedHttpClient(self.server.base_url, api_key="test-api-key")
+        url = client._build_url(
+            "/v1/sandboxes/sbx-1/fs/file",
+            {"path": "/workspace/my file.txt", "as_root": True},
+        )
+        self.assertIn("path=%2Fworkspace%2Fmy%20file.txt", url)
+        self.assertIn("as_root=true", url)
+        self.assertNotIn("+", url)
 
 
 if __name__ == "__main__":

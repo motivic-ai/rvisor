@@ -31,6 +31,7 @@
 
 pub mod codegen;
 pub mod edge;
+pub mod http_wire;
 pub mod server;
 pub mod wire;
 

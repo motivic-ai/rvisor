@@ -14,7 +14,7 @@ pub mod typescript;
 mod tests;
 
 pub use http_schema::{
-    HttpEndpointDef, HttpEnumDef, HttpFieldDef, HttpModelDef, HttpParamDef, HttpSchema,
+    BodyFormat, HttpEndpointDef, HttpEnumDef, HttpFieldDef, HttpModelDef, HttpParamDef, HttpSchema,
     parse_http_schema,
 };
 pub use openapi::emit_openapi;

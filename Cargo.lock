@@ -1489,6 +1489,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
+ "rvisor-common",
 ]
 
 [[package]]

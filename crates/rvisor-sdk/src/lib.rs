@@ -21,7 +21,7 @@ pub mod error;
 pub mod exec_handle;
 pub mod fs;
 pub mod functions;
-pub mod generated;
+pub use rvisor_rpc::http_wire as generated;
 pub mod groups;
 mod http;
 pub mod ingress_certs;
