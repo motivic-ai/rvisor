@@ -60,6 +60,9 @@ pub enum WardenError {
     Gpu(String),
     /// The GPUs given to a start from a manifest do not match the snapshot's.
     GpuHardwareMismatch(String),
+    /// Snapshot refused because an active CUDA context is open while GPU capture
+    /// was not requested (`gpu=False`; maps to HTTP `409 Conflict`).
+    ActiveCudaContext(String),
     /// Host nested cgroup v2 discovery or snapshot error.
     Cgroup(CgroupError),
     /// Shared volume mount, relay, or final publish error.
@@ -91,6 +94,7 @@ impl WardenError {
             | Self::ThreadSpawn(_)
             | Self::Internal(_) => error_codes::INTERNAL_ERROR,
             Self::GpuHardwareMismatch(_) => error_codes::GPU_HARDWARE_MISMATCH,
+            Self::ActiveCudaContext(_) => error_codes::ACTIVE_CUDA_CONTEXT,
         }
     }
 }
@@ -122,6 +126,7 @@ impl fmt::Display for WardenError {
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
             Self::Gpu(msg) => write!(f, "GPU setup failed: {msg}"),
             Self::GpuHardwareMismatch(msg) => write!(f, "GPU hardware mismatch: {msg}"),
+            Self::ActiveCudaContext(msg) => write!(f, "active CUDA context: {msg}"),
             Self::Cgroup(err) => write!(f, "host cgroup setup failed: {err}"),
             Self::Volume(msg) => write!(f, "shared volume error: {msg}"),
         }
@@ -151,6 +156,7 @@ impl std::error::Error for WardenError {
             | Self::Internal(_)
             | Self::Gpu(_)
             | Self::GpuHardwareMismatch(_)
+            | Self::ActiveCudaContext(_)
             | Self::Volume(_) => None,
         }
     }

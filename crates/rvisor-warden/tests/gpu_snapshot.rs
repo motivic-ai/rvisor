@@ -1083,34 +1083,84 @@ fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
 #[test]
 fn validate_control_snapshot_request_enforces_step13_invariants() {
     use rvisor_protocol::SnapshotParts as ProtoParts;
+    use rvisor_warden::gpu_snapshot::{
+        GpuActiveContextProbe, SnapshotValidationError,
+        validate_control_snapshot_request_with_probe,
+    };
+    use rvisor_warden_control::error_codes;
+
+    struct StaticProbe(bool);
+    impl GpuActiveContextProbe for StaticProbe {
+        fn has_active_cuda_context(&self) -> bool {
+            self.0
+        }
+    }
 
     let proto_all = ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0);
 
-    // Non-GPU sandbox: refuses GPU part, accepts non-GPU parts.
+    // Non-GPU sandbox: refuses GPU part, accepts non-GPU parts and image-only exports.
     assert!(
         validate_control_snapshot_request(false, None, ProtoParts::GPU)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requested on a sandbox without GPUs")
     );
     assert!(
         validate_control_snapshot_request(false, None, proto_all)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requested on a sandbox without GPUs")
     );
     assert_eq!(
         validate_control_snapshot_request(false, None, ProtoParts::FS_AND_MEMORY),
         Ok(())
     );
+    assert_eq!(
+        validate_control_snapshot_request(false, None, ProtoParts::FILESYSTEM),
+        Ok(())
+    );
 
-    // GPU sandbox: requires GPU, MEMORY, and FILESYSTEM parts.
+    // GPU sandbox (Wave 4 opt-in GPU policy):
+    // - Image-only (FILESYSTEM) is always allowed.
+    assert_eq!(
+        validate_control_snapshot_request(true, None, ProtoParts::FILESYSTEM),
+        Ok(())
+    );
+    // - gpu=False with torn-down GPU state fails closed.
     assert!(
         validate_control_snapshot_request(true, None, ProtoParts::FS_AND_MEMORY)
             .unwrap_err()
-            .contains("snapshots of sandboxes with GPUs require SnapshotParts::GPU")
+            .message()
+            .contains("GPU sandbox state is no longer live")
     );
+    // - gpu=False pre-CUDA (active_cuda == false) succeeds!
+    assert_eq!(
+        validate_control_snapshot_request_with_probe(
+            true,
+            Some(&StaticProbe(false)),
+            Some(Ok(())),
+            ProtoParts::FS_AND_MEMORY,
+        ),
+        Ok(())
+    );
+    // - gpu=False with active CUDA context fails closed with ACTIVE_CUDA_CONTEXT (-18).
+    let active_err = validate_control_snapshot_request_with_probe(
+        true,
+        Some(&StaticProbe(true)),
+        Some(Ok(())),
+        ProtoParts::FS_AND_MEMORY,
+    )
+    .unwrap_err();
+    assert_eq!(active_err.error_code(), error_codes::ACTIVE_CUDA_CONTEXT);
+    assert!(matches!(
+        active_err,
+        SnapshotValidationError::ActiveCudaContext(_)
+    ));
+    // - gpu=True requires MEMORY and FILESYSTEM and live checkpointable GPU state.
     assert!(
         validate_control_snapshot_request(true, None, ProtoParts::GPU)
             .unwrap_err()
+            .message()
             .contains("GPU snapshot requires SnapshotParts::MEMORY")
     );
     assert!(
@@ -1120,11 +1170,13 @@ fn validate_control_snapshot_request_enforces_step13_invariants() {
             ProtoParts(ProtoParts::MEMORY.0 | ProtoParts::GPU.0),
         )
         .unwrap_err()
+        .message()
         .contains("GPU snapshot requires SnapshotParts::FILESYSTEM")
     );
     assert!(
         validate_control_snapshot_request(true, None, proto_all)
             .unwrap_err()
+            .message()
             .contains("GPU sandbox state is no longer live")
     );
 }

@@ -56,7 +56,7 @@ use crate::guestfs_bridge::{
 };
 use crate::image::{ResolvedColdBoot, resolve_guest_user};
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
-use crate::services::{NetServices, NicSource};
+use crate::services::{NetServices, NicSource, PreservedNic};
 use crate::snapshot::{
     LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState, LiveSnapshotWithHookOutcome,
 };
@@ -186,6 +186,15 @@ impl ResolvedPlatformBackend {
             explicit => Ok(Self::from_platform_backend(explicit)),
         }
     }
+}
+
+/// Outcome of tearing down a live sandbox prior to loading a rollback target snapshot.
+pub(crate) struct RollbackTeardown {
+    /// Preserved live shared-memory NIC (when the sandbox had `--nic-socket`),
+    /// ready to be re-attached to the restored sandbox without switch port teardown.
+    pub(crate) preserved_nic: Option<PreservedNic>,
+    /// Residual live `ExtentPool` frames reported after tearing down the prior guest (`0` when clean).
+    pub(crate) live_frames_after_teardown: usize,
 }
 
 /// Outcome produced once the guest task loop finishes AND full kernel/stub
@@ -516,6 +525,9 @@ pub struct RunningSandbox {
     lease_watchdog: Option<LeaseWatchdogHandle>,
     lease_breaches: Arc<Mutex<Vec<DeadlineBreachEvent>>>,
     pending_restore_event: Option<RestoreGuestfsEvent>,
+    detach_nic_for_rollback: Arc<AtomicBool>,
+    preserved_nic: Arc<Mutex<Option<PreservedNic>>>,
+    teardown_live_frames: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RunningSandbox {
@@ -2095,6 +2107,12 @@ impl RunningSandbox {
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
         let pool_weak = Arc::downgrade(&pool);
+        let detach_nic_for_rollback = Arc::new(AtomicBool::new(false));
+        let runner_detach_nic = Arc::clone(&detach_nic_for_rollback);
+        let preserved_nic: Arc<Mutex<Option<PreservedNic>>> = Arc::new(Mutex::new(None));
+        let runner_preserved_nic = Arc::clone(&preserved_nic);
+        let teardown_live_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner_teardown_live_frames = Arc::clone(&teardown_live_frames);
         let init_creds = tasks.task_credentials(&owner);
         let default_direct_fs_cred = if init_creds.fsuid == 0 {
             rvisor_kernel_fs::DacCred::from_caps_and_ids(
@@ -2175,7 +2193,17 @@ impl RunningSandbox {
                             kernel.release_task_files(owner.handle(), &thread);
                             drop(kernel);
                             drop(runner_vdso);
-                            thread.while_offline(|| net.shutdown());
+                            thread.while_offline(|| {
+                                if runner_detach_nic.load(Ordering::Acquire) {
+                                    if let Some(preserved) = net.detach_for_rollback() {
+                                        *runner_preserved_nic
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(preserved);
+                                    }
+                                } else {
+                                    net.shutdown();
+                                }
+                            });
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -2230,7 +2258,17 @@ impl RunningSandbox {
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
                     let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
-                    thread.while_offline(|| net.shutdown());
+                    thread.while_offline(|| {
+                        if runner_detach_nic.load(Ordering::Acquire) {
+                            if let Some(preserved) = net.detach_for_rollback() {
+                                *runner_preserved_nic
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(preserved);
+                            }
+                        } else {
+                            net.shutdown();
+                        }
+                    });
 
                     let result = run_res.and_then(|exit| match kernel.fatal_error() {
                         Some(err) => Err(err),
@@ -2289,6 +2327,8 @@ impl RunningSandbox {
                             .unwrap_or_else(|e| e.into_inner());
                         pool.live_frames()
                     });
+                    runner_teardown_live_frames
+                        .store(live_frames_after_teardown, Ordering::Release);
                     drop(runner_tasks);
                     drop(thread);
                     drop(pool);
@@ -2389,6 +2429,9 @@ impl RunningSandbox {
             lease_watchdog: None,
             lease_breaches: Arc::new(Mutex::new(Vec::new())),
             pending_restore_event,
+            detach_nic_for_rollback,
+            preserved_nic,
+            teardown_live_frames,
         };
         if let Some(guardian) = initial_guardian {
             sandbox.attach_lease_guardian(guardian)?;
@@ -2913,6 +2956,37 @@ impl RunningSandbox {
         self.completed = true;
         self.join_runner();
         self.stop_background_workers();
+    }
+
+    /// Pause/kill the running guest, tear down all dirty upper RAM, overlay FS,
+    /// tasks, and kernel state cleanly, while detaching any attached switch NIC
+    /// so it can be re-attached to the rolled-back sandbox without tearing down
+    /// the switch port, L7 tunnel URL, or mesh IP/alias.
+    pub(crate) fn teardown_for_rollback(mut self) -> RollbackTeardown {
+        if let Some(driver) = &self.pass_driver {
+            driver.signal_stop();
+        }
+        if let Some(tx) = &self.guest_tx {
+            tx.signal_stop();
+        }
+        self.guestfs.set_signal_sink(None);
+        self.guestfs.set_ready_sink(None);
+        self.detach_nic_for_rollback.store(true, Ordering::Release);
+        self.console_output.discard();
+        let _ = self.send_sigkill();
+        self.completed = true;
+        self.join_runner();
+        self.stop_background_workers();
+        let preserved_nic = self
+            .preserved_nic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let live_frames_after_teardown = self.teardown_live_frames.load(Ordering::Acquire);
+        RollbackTeardown {
+            preserved_nic,
+            live_frames_after_teardown,
+        }
     }
 
     fn join_runner(&mut self) {

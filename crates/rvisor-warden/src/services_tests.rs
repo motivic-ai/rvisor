@@ -24,7 +24,7 @@ fn net_nic_driver_retains_tx_frames_in_fifo_order_across_backpressure() {
     let _ = (IPPROTO_TCP, TcpConfig::default());
 
     let driver = NetNicDriver {
-        net: Arc::clone(&net),
+        net: RwLock::new(Some(Arc::clone(&net))),
         closed: AtomicBool::new(false),
         pending_tx: Mutex::new(VecDeque::new()),
     };

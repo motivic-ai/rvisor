@@ -3,10 +3,11 @@
 //! `rvisor-worker-switch` shared-memory NIC received over a Unix socket.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -26,6 +27,51 @@ use crate::fs_mount::SandboxFs;
 const TIMER_TICK: Duration = Duration::from_millis(5);
 const NIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Live shared-memory switch NIC kept open across an in-place rollback so the
+/// worker switch port, L7 tunnel URL, and mesh IP/alias never tear down.
+#[derive(Clone)]
+pub struct PreservedNic {
+    inner: Arc<PreservedNicInner>,
+}
+
+struct PreservedNicInner {
+    slot: Mutex<Option<(WardenShmNicPump, Arc<NetNicDriver>)>>,
+}
+
+impl Drop for PreservedNicInner {
+    fn drop(&mut self) {
+        if let Some((mut pump, driver)) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            driver.detach_net();
+            pump.shutdown();
+        }
+    }
+}
+
+impl PreservedNic {
+    fn new(pump: WardenShmNicPump, driver: Arc<NetNicDriver>) -> Self {
+        Self {
+            inner: Arc::new(PreservedNicInner {
+                slot: Mutex::new(Some((pump, driver))),
+            }),
+        }
+    }
+
+    fn take(&self) -> Option<(WardenShmNicPump, Arc<NetNicDriver>)> {
+        self.inner
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+impl fmt::Debug for PreservedNic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreservedNic").finish_non_exhaustive()
+    }
+}
+
 /// Where `eth0`'s shared-memory NIC comes from.
 #[derive(Clone, Debug)]
 pub enum NicSource {
@@ -35,6 +81,9 @@ pub enum NicSource {
     /// and sends the NIC before its start message. Only a connection from the warden's
     /// parent (the worker that started it) is taken; any other is dropped unread.
     Accept(Arc<UnixListener>),
+    /// In-place rollback: reuse the already-connected shared-memory NIC pump without
+    /// tearing down the switch port or expecting a second `--nic-socket` handover.
+    Preserved(PreservedNic),
 }
 
 impl NicSource {
@@ -68,6 +117,11 @@ impl NicSource {
                     .map_err(io("failed to configure --nic-socket"))?;
                 sock
             }
+            Self::Preserved(_) => {
+                return Err(WardenError::Internal(
+                    "preserved NIC cannot open a new --nic-socket stream".into(),
+                ));
+            }
         };
         sock.set_read_timeout(Some(NIC_HANDSHAKE_TIMEOUT))
             .and_then(|()| sock.set_write_timeout(Some(NIC_HANDSHAKE_TIMEOUT)))
@@ -80,7 +134,7 @@ pub(crate) struct NetServices {
     net: Arc<NetSubsystem>,
     _proc_net: (AttrTree, AttrTree),
     timers: TimerThread,
-    pump: Option<WardenShmNicPump>,
+    pump: Option<(WardenShmNicPump, Arc<NetNicDriver>)>,
 }
 
 impl NetServices {
@@ -118,17 +172,29 @@ impl NetServices {
                 net.stack().remove_eth0_routes();
                 None
             }
+            Some(NicSource::Preserved(preserved)) => {
+                let (pump, driver) = preserved.take().ok_or_else(|| {
+                    WardenError::Internal("preserved NIC was already consumed".into())
+                })?;
+                driver.attach_net(Arc::clone(&net));
+                net.set_tx_waker(Some(pump.tx_waker()));
+                Some((pump, driver))
+            }
             Some(nic) => {
                 let handle = thread.while_offline(|| receive_nic(nic))?;
                 let driver = Arc::new(NetNicDriver {
-                    net: Arc::clone(&net),
+                    net: RwLock::new(Some(Arc::clone(&net))),
                     closed: AtomicBool::new(false),
                     pending_tx: Mutex::new(VecDeque::new()),
                 });
-                let pump = WardenShmNicPump::spawn(handle, driver, WardenNicPumpConfig::default())
-                    .map_err(shm)?;
+                let pump = WardenShmNicPump::spawn(
+                    handle,
+                    Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+                    WardenNicPumpConfig::default(),
+                )
+                .map_err(shm)?;
                 net.set_tx_waker(Some(pump.tx_waker()));
-                Some(pump)
+                Some((pump, driver))
             }
         };
         let timers = TimerThread::spawn(Arc::clone(&net))?;
@@ -150,9 +216,23 @@ impl NetServices {
         self.net.set_tx_waker(None);
         self.net.set_timer_waker(None);
         self.timers.stop();
-        if let Some(mut pump) = self.pump.take() {
+        if let Some((mut pump, driver)) = self.pump.take() {
+            driver.detach_net();
             pump.shutdown();
         }
+    }
+
+    /// Detach the live shared-memory NIC pump for an in-place rollback so the
+    /// switch port, L7 tunnel URL, and mesh IP/alias survive intact, while stopping
+    /// this guest's timers and discarding stale TX frames.
+    pub(crate) fn detach_for_rollback(mut self) -> Option<PreservedNic> {
+        self.net.set_tx_waker(None);
+        self.net.set_timer_waker(None);
+        self.timers.stop();
+        self.pump.take().map(|(pump, driver)| {
+            driver.detach_net();
+            PreservedNic::new(pump, driver)
+        })
     }
 }
 
@@ -172,12 +252,28 @@ fn shm(e: ShmNicError) -> WardenError {
 /// bounded by `TX_QUEUE_MAX_FRAMES`. Timers run on [`TimerThread`], so the pump's TX thread only
 /// wakes for TX backpressure.
 struct NetNicDriver {
-    net: Arc<NetSubsystem>,
+    net: RwLock<Option<Arc<NetSubsystem>>>,
     closed: AtomicBool,
     pending_tx: Mutex<VecDeque<CapturedFrame>>,
 }
 
 impl NetNicDriver {
+    fn detach_net(&self) {
+        *self.net.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pending_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn attach_net(&self, net: Arc<NetSubsystem>) {
+        self.pending_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.net.write().unwrap_or_else(|e| e.into_inner()) = Some(net);
+    }
+
     #[allow(clippy::type_complexity)]
     fn emit_pending(
         &self,
@@ -208,7 +304,15 @@ impl WardenNicDriver for NetNicDriver {
         if frames.is_empty() {
             return;
         }
-        self.net.process_nic_rx(frames);
+        let target = self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(net) = target {
+            net.process_nic_rx(frames);
+        }
     }
 
     fn drain_tx_batch(
@@ -223,9 +327,17 @@ impl WardenNicDriver for NetNicDriver {
             return emitted;
         }
 
-        let _ = self.net.drain_nic_tx_frames(&mut pending);
-        let (more, _) = self.emit_pending(&mut pending, emit);
-        emitted += more;
+        let target = self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(net) = target {
+            let _ = net.drain_nic_tx_frames(&mut pending);
+            let (more, _) = self.emit_pending(&mut pending, emit);
+            emitted += more;
+        }
         emitted
     }
 

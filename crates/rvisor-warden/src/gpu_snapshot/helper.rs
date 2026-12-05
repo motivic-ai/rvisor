@@ -16,53 +16,32 @@ use rvisor_warden_snapshot::{SnapshotManifest, SnapshotParts};
 use crate::error::WardenError;
 use crate::exec::{ECANCELED, ExecWatch, GuestExecutor};
 
+use super::active_cuda::{
+    GpuActiveContextProbe, SnapshotValidationError, validate_control_snapshot_request_with_probe,
+};
 use super::bridge::unpack_gpu_snapshot_meta;
 
-/// Validate a control-socket live snapshot request against GPU attachment and
-/// pre-lock checkpointability invariants.
+/// Validate a control-socket live snapshot request under Wave 4 opt-in GPU
+/// snapshotting rules (`#3163`):
 ///
-/// Enforces:
-/// 1. Non-GPU sandboxes refuse `SnapshotParts::GPU`.
-/// 2. GPU sandboxes require `SnapshotParts::GPU`.
+/// 1. Image-only exports (`SnapshotParts::FILESYSTEM`) are allowed on all sandboxes.
+/// 2. Non-GPU sandboxes refuse `SnapshotParts::GPU`.
 /// 3. `SnapshotParts::GPU` requires `SnapshotParts::MEMORY` and
 ///    `SnapshotParts::FILESYSTEM`.
-/// 4. GPU sandboxes check `InstalledSandboxGpus::is_checkpointable()` BEFORE any
-///    lock or thread spawn and refuse non-checkpointable state (MIG, UVM,
-///    graphics/video, DXG, etc.) with `"NotCheckpointable: ..."`.
+/// 4. GPU sandboxes with `gpu=False` (`!SnapshotParts::GPU`) fail closed with
+///    [`SnapshotValidationError::ActiveCudaContext`] (`error_codes::ACTIVE_CUDA_CONTEXT`)
+///    when an active CUDA context is open, and succeed cleanly pre-CUDA.
+/// 5. GPU sandboxes with `gpu=True` (`SnapshotParts::GPU`) check
+///    `InstalledSandboxGpus::is_checkpointable()` BEFORE any lock or thread spawn.
 pub fn validate_control_snapshot_request(
     has_gpus: bool,
     installed_gpus: Option<&InstalledSandboxGpus>,
     parts: rvisor_protocol::SnapshotParts,
-) -> Result<(), String> {
-    if parts.is_image_only() {
-        // Exporting a portable rootfs `RVIM` image never captures RAM or GPU state
-        // and is valid on both GPU and non-GPU sandboxes.
-        return Ok(());
-    }
-    let wants_gpu = parts.contains(rvisor_protocol::SnapshotParts::GPU);
-    let wants_mem = parts.contains(rvisor_protocol::SnapshotParts::MEMORY);
-    let wants_fs = parts.contains(rvisor_protocol::SnapshotParts::FILESYSTEM);
-    if !has_gpus && wants_gpu {
-        return Err("GPU snapshot requested on a sandbox without GPUs".into());
-    }
-    if has_gpus && !wants_gpu {
-        return Err("snapshots of sandboxes with GPUs require SnapshotParts::GPU".into());
-    }
-    if wants_gpu && !wants_mem {
-        return Err("GPU snapshot requires SnapshotParts::MEMORY".into());
-    }
-    if wants_gpu && !wants_fs {
-        return Err("GPU snapshot requires SnapshotParts::FILESYSTEM".into());
-    }
-    if has_gpus {
-        let Some(gpus) = installed_gpus else {
-            return Err("GPU sandbox state is no longer live (torn down)".into());
-        };
-        if let Err(reason) = gpus.is_checkpointable() {
-            return Err(format!("NotCheckpointable: {reason}"));
-        }
-    }
-    Ok(())
+) -> Result<(), SnapshotValidationError> {
+    let probe: Option<&dyn GpuActiveContextProbe> =
+        installed_gpus.map(|gpus| gpus as &dyn GpuActiveContextProbe);
+    let checkpointable = installed_gpus.map(InstalledSandboxGpus::is_checkpointable);
+    validate_control_snapshot_request_with_probe(has_gpus, probe, checkpointable, parts)
 }
 
 /// Lock timeout passed to `rvisor-gpu-checkpoint quiesce --timeout-ms <N>`.

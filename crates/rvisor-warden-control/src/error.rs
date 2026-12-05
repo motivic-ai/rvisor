@@ -37,6 +37,9 @@ pub mod error_codes {
     pub const SNAPSHOT_FAILED: i32 = -16;
     /// The GPUs given to a start from a manifest do not match the snapshot's.
     pub const GPU_HARDWARE_MISMATCH: i32 = -17;
+    /// Snapshot refused because an active CUDA context is open while GPU capture
+    /// was not requested (`gpu=False`); API maps this code to HTTP `409 Conflict`.
+    pub const ACTIVE_CUDA_CONTEXT: i32 = -18;
     /// Operation not supported (`-EOPNOTSUPP`).
     pub const EOPNOTSUPP: i32 = -95;
 }
