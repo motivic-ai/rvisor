@@ -1676,6 +1676,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-worker-pager",
  "tempfile",
 ]
 
