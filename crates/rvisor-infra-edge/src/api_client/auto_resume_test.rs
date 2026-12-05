@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use rvisor_protocol::JobId;
 
 use crate::blackout::{DEFAULT_DATA_PREFIX_48, derive_sandbox_ipv6};
-use crate::proxy_tier::{BalancingPolicy, IngressDirectory, ReplicaHealth, ServicePool};
+use crate::proxy_tier::{BalancingPolicy, IngressDirectory, ServicePool};
 
 use super::auto_resume::{
     ReadyMemberActivation, ReadyMemberEndpoint, build_sandbox_resume_body,
@@ -520,10 +520,7 @@ fn activate_ready_member_enforces_invariants_and_notifies_listeners() {
     assert!(ok);
     let expected_addr =
         SocketAddr::from((derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id), 8080));
-    assert_eq!(
-        pool.replica_snapshot(),
-        vec![(job_id, expected_addr, ReplicaHealth::Healthy)]
-    );
+    assert_eq!(pool.eligible_replicas(), vec![(job_id, expected_addr)]);
     assert_eq!(fired.lock().unwrap().as_slice(), &["tunnel-direct"]);
 
     // Stale version (< 10) is ignored without mutating pool or firing listener.
@@ -538,10 +535,7 @@ fn activate_ready_member_enforces_invariants_and_notifies_listeners() {
         })
         .unwrap();
     assert!(!stale);
-    assert_eq!(
-        pool.replica_snapshot(),
-        vec![(job_id, expected_addr, ReplicaHealth::Healthy)]
-    );
+    assert_eq!(pool.eligible_replicas(), vec![(job_id, expected_addr)]);
     assert_eq!(fired.lock().unwrap().len(), 1);
     assert_eq!(
         dir.get_service_pool("tunnel-direct")

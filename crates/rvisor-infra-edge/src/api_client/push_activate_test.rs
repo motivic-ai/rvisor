@@ -189,12 +189,8 @@ fn push_receiver_enforces_auth_routes_and_activates_endpoint_or_port() {
     assert!(body_str.contains(r#""activated":true"#), "body={body_str}");
     assert_eq!(pool.eligible_replica_count(), 1);
     assert_eq!(
-        pool.replica_snapshot(),
-        vec![(
-            job_id,
-            "127.0.0.1:8080".parse().unwrap(),
-            crate::proxy_tier::ReplicaHealth::Healthy
-        )]
+        pool.eligible_replicas(),
+        vec![(job_id, "127.0.0.1:8080".parse().unwrap())]
     );
     assert_eq!(
         activated_services.lock().unwrap().as_slice(),
@@ -214,14 +210,7 @@ fn push_receiver_enforces_auth_routes_and_activates_endpoint_or_port() {
     );
     assert_eq!(port_resp.status, 200);
     let expected_v6 = SocketAddr::from((derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id), 9090));
-    assert_eq!(
-        pool.replica_snapshot(),
-        vec![(
-            job_id,
-            expected_v6,
-            crate::proxy_tier::ReplicaHealth::Healthy
-        )]
-    );
+    assert_eq!(pool.eligible_replicas(), vec![(job_id, expected_v6)]);
 
     receiver.shutdown();
 }
@@ -325,12 +314,8 @@ fn push_receiver_enforces_fail_closed_tenant_job_unknown_service_and_stale_versi
     assert!(body9.contains(r#""activated":false"#), "body={body9}");
     assert_eq!(listener_hits.load(Ordering::Acquire), 1);
     assert_eq!(
-        pool.replica_snapshot(),
-        vec![(
-            job_id,
-            "127.0.0.1:8010".parse().unwrap(),
-            crate::proxy_tier::ReplicaHealth::Healthy
-        )]
+        pool.eligible_replicas(),
+        vec![(job_id, "127.0.0.1:8010".parse().unwrap())]
     );
 
     receiver.shutdown();
