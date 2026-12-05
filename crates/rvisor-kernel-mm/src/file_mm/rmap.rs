@@ -344,8 +344,7 @@ impl<P: Platform> MmManager<P> {
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let mut unpin_page_start = 0;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -366,9 +365,9 @@ impl<P: Platform> MmManager<P> {
                 is_shared,
                 effective_prot,
             );
-            unpin_page_start = unpin_entry.file_page_start;
+            let unpin_page_start = unpin_entry.file_page_start;
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
@@ -395,8 +394,7 @@ impl<P: Platform> MmManager<P> {
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let mut unpin_page_start = 0;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -417,7 +415,7 @@ impl<P: Platform> MmManager<P> {
                 updated_vma.flags.is_shared(),
                 effective_prot,
             );
-            unpin_page_start = unpin_entry.file_page_start;
+            let unpin_page_start = unpin_entry.file_page_start;
             st.rmap.insert(RmapEntry::new(
                 as_handle,
                 updated_vma.handle,
@@ -428,7 +426,7 @@ impl<P: Platform> MmManager<P> {
                 effective_prot,
             ));
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
@@ -456,8 +454,7 @@ impl<P: Platform> MmManager<P> {
         };
         let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
         let token_handle = self.alloc_unmap_token_handle();
-        let mut unpin_page_start = 0;
-        let rmap_len = {
+        let (rmap_len, unpin_page_start) = {
             let mut st = fc_slot
                 .state
                 .try_write()
@@ -478,7 +475,7 @@ impl<P: Platform> MmManager<P> {
                 left_vma.flags.is_shared(),
                 effective_prot,
             );
-            unpin_page_start = unpin_entry.file_page_start;
+            let unpin_page_start = unpin_entry.file_page_start;
             st.rmap.insert(RmapEntry::new(
                 as_handle,
                 left_vma.handle,
@@ -498,7 +495,7 @@ impl<P: Platform> MmManager<P> {
                 effective_prot,
             ));
             st.rmap.insert(unpin_entry);
-            st.rmap.len()
+            (st.rmap.len(), unpin_page_start)
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
         Some(PendingRmapUnpin {
