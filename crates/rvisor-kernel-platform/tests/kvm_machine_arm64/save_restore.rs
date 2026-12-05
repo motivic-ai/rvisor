@@ -1,5 +1,7 @@
 use rvisor_kernel_core::{Host, PlatformError};
-use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64BootState, Arm64VcpuConfig, Arm64VmConfig};
+use rvisor_kernel_platform::kvm::arm64::{
+    Arm64, Arm64BootState, Arm64CpuTag, Arm64VcpuConfig, Arm64VmConfig,
+};
 use rvisor_kernel_platform::{GuestRam, MachineArch, SystemEvent, VmExit};
 use std::fs::File;
 use std::io::Write;
@@ -132,20 +134,27 @@ fn machine_arm64_prepare_restore_checks_machine_view() {
 
 #[test]
 fn machine_arm64_config_encoding_round_trips() {
-    for (ipa_bits, dist, redist, count) in [
-        (32u8, 0x0800_0000u64, 0x080a_0000u64, 1usize),
-        (40, 0x0800_0000, 0x080a_0000, 2),
-        (48, 0x1000_0000, 0x2000_0000, 8),
+    for (ipa_bits, dist, redist, count, cpu_tag) in [
+        (32u8, 0x0800_0000u64, 0x080a_0000u64, 1usize, None),
+        (40, 0x0800_0000, 0x080a_0000, 2, Some(Arm64CpuTag::Arm64V82)),
+        (
+            48,
+            0x1000_0000,
+            0x2000_0000,
+            8,
+            Some(Arm64CpuTag::Arm64NeoverseV2),
+        ),
     ] {
         let vm_cfg = Arm64VmConfig {
             ipa_bits,
             gic_dist_addr: dist,
             gic_redist_addr: redist,
+            cpu_tag,
         };
         let vcpus = vec![Arm64VcpuConfig; count];
         let mut buf = Vec::new();
         Arm64::encode_config(&vm_cfg, &vcpus, &mut buf);
-        assert_eq!(buf.len(), 29);
+        assert_eq!(buf.len(), 30);
         let decoded = Arm64::decode_config(&buf).expect("decode_config");
         assert_eq!(decoded, (vm_cfg, vcpus));
     }
@@ -190,7 +199,7 @@ fn machine_arm64_config_encoding_round_trips() {
     );
 
     let mut wrong_magic = valid.clone();
-    wrong_magic[..8].copy_from_slice(b"RVAC0002");
+    wrong_magic[..8].copy_from_slice(b"RVAC0001");
     assert_eq!(
         Arm64::decode_config(&wrong_magic),
         Err(PlatformError::InvalidArgument)
@@ -200,6 +209,15 @@ fn machine_arm64_config_encoding_round_trips() {
         Arm64::decode_config(&wrong_magic),
         Err(PlatformError::InvalidArgument)
     );
+
+    for bad_tag in [3u8, 42, u8::MAX] {
+        let mut bad = valid.clone();
+        bad[29] = bad_tag;
+        assert_eq!(
+            Arm64::decode_config(&bad),
+            Err(PlatformError::InvalidArgument)
+        );
+    }
 
     for bad_ipa in [0u8, 16, 31] {
         let mut bad = valid.clone();

@@ -595,6 +595,7 @@ fn machine_arm64_build_rejects_invalid_config_and_excess_ipa() {
                 ipa_bits: IPA_BITS,
                 gic_dist_addr: 1u64 << IPA_BITS,
                 gic_redist_addr: GIC_REDIST_GPA,
+                cpu_tag: None,
             },
             &one_vcpu,
         )
@@ -610,6 +611,7 @@ fn machine_arm64_build_rejects_invalid_config_and_excess_ipa() {
                 ipa_bits: IPA_BITS,
                 gic_dist_addr: GIC_DIST_GPA,
                 gic_redist_addr: (1u64 << IPA_BITS) - 0x1_0000,
+                cpu_tag: None,
             },
             &one_vcpu,
         )
@@ -742,4 +744,32 @@ fn machine_arm64_vm_set_ram_rejects_unaligned_ranges() {
     drop(machine);
     drop(ram);
     host.release_region(region.id).expect("release_region");
+}
+
+#[test]
+fn machine_arm64_probe_and_build_with_cpu_tags() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let tags = match Arm64::probe_cpu_tags(&kvm) {
+        Ok(tags) => tags,
+        Err(PlatformError::Unsupported) => {
+            eprintln!("skipping arm64 KVM cpu_tag test: host KVM lacks PSCI/IPA support");
+            return;
+        }
+        Err(e) => panic!("unexpected Arm64::probe_cpu_tags() error: {e:?}"),
+    };
+    for &tag in &tags {
+        let cfg = Arm64VmConfig {
+            cpu_tag: Some(tag),
+            ..DEFAULT_VM_CFG
+        };
+        let machine = Arm64::build(&kvm, &cfg, &[Arm64VcpuConfig])
+            .unwrap_or_else(|e| panic!("advertised cpu_tag {tag:?} must build cleanly: {e:?}"));
+        assert_eq!(machine.config.0.cpu_tag, Some(tag));
+        let mut encoded = Vec::new();
+        Arm64::encode_config(&machine.config.0, &machine.config.1, &mut encoded);
+        let (decoded_vm, _) = Arm64::decode_config(&encoded).expect("decode_config");
+        assert_eq!(decoded_vm.cpu_tag, Some(tag));
+    }
 }

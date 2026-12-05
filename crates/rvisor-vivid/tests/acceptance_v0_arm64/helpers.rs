@@ -65,6 +65,7 @@ pub(crate) fn kvm_available() -> bool {
             ipa_bits: IPA_LIMIT.trailing_zeros() as u8,
             gic_dist_addr: GIC_DIST_ADDR.raw(),
             gic_redist_addr: GIC_REDIST_ADDR.raw(),
+            cpu_tag: None,
         };
         match Arm64::build(&kvm, &vm_cfg, &[Arm64VcpuConfig]) {
             Ok(_) => None,

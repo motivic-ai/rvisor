@@ -10,6 +10,7 @@ use super::super::machine::{Machine, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{
     E2BIG, KVM_GET_MP_STATE, KVM_SET_MP_STATE, KvmMpState, errno_to_platform_error, kvm_ioctl,
 };
+use super::cpu_profile::Arm64CpuTag;
 use super::machine::{Arm64, Arm64VcpuConfig, Arm64VmConfig};
 use super::uapi::{
     KVM_GET_ONE_REG, KVM_GET_REG_LIST, KVM_GET_VCPU_EVENTS, KVM_REG_ARCH_MASK,
@@ -28,9 +29,9 @@ use super::vgic_state::{
     write_gic_dist, write_gic_line_levels, write_gic_redist,
 };
 
-const CONFIG_MAGIC: &[u8; 8] = b"RVAC0001";
+const CONFIG_MAGIC: &[u8; 8] = b"RVAC0002";
 const STATE_MAGIC: &[u8; 8] = b"RVVA0001";
-const CONFIG_LEN: usize = 8 + 1 + 8 + 8 + 4;
+const CONFIG_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
 const MAX_VCPUS: usize = 512;
 
 // Written last per vCPU: counters first, then compare values, then control registers.
@@ -209,6 +210,7 @@ pub(super) fn encode_config(vm: &Arm64VmConfig, vcpus: &[Arm64VcpuConfig], out: 
     out.extend_from_slice(&vm.gic_redist_addr.to_le_bytes());
     let count = u32::try_from(vcpus.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
+    out.push(vm.cpu_tag.map_or(0, Arm64CpuTag::to_u8));
 }
 
 pub(super) fn decode_config(
@@ -234,11 +236,16 @@ pub(super) fn decode_config(
     if count == 0 || count > MAX_VCPUS {
         return Err(PlatformError::InvalidArgument);
     }
+    let cpu_tag = match bytes[29] {
+        0 => None,
+        raw => Some(Arm64CpuTag::from_u8(raw).ok_or(PlatformError::InvalidArgument)?),
+    };
     Ok((
         Arm64VmConfig {
             ipa_bits,
             gic_dist_addr,
             gic_redist_addr,
+            cpu_tag,
         },
         vec![Arm64VcpuConfig; count],
     ))

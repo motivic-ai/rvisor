@@ -13,6 +13,7 @@ use super::super::sys::{
     EINVAL, ENODEV, KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl,
 };
 use super::super::vm::{Kvm, RamSlots, RunPage};
+use super::cpu_profile::Arm64CpuTag;
 use super::machine_state::{get_one_reg_u64, set_one_reg_u64};
 use super::uapi::{
     KVM_ARM_PREFERRED_TARGET, KVM_ARM_VCPU_INIT, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
@@ -47,6 +48,9 @@ pub struct Arm64VmConfig {
     pub gic_dist_addr: u64,
     /// Guest-physical base address of the GICv3 redistributors (64 KiB aligned).
     pub gic_redist_addr: u64,
+    /// Optional vendor-scoped CPU generation tag (`#2156`, D11) whose `ID_AA64*`
+    /// allowlist is verified and clamped on KVM vCPUs before `machine_view::read`.
+    pub cpu_tag: Option<Arm64CpuTag>,
 }
 
 /// Per-vCPU configuration for an arm64 KVM machine.
@@ -118,6 +122,12 @@ fn ensure_kick_signal_handler() -> Result<(), PlatformError> {
 }
 
 impl Arm64 {
+    /// Probe host KVM for all strictly satisfied [`Arm64CpuTag`] generation profiles
+    /// in deterministic ascending order.
+    pub fn probe_cpu_tags(kvm: &Kvm) -> Result<Vec<Arm64CpuTag>, PlatformError> {
+        super::cpu_profile::probe_supported_cpu_tags(kvm)
+    }
+
     /// Reads `MPIDR_EL1` from `vcpu` and returns its affinity fields (`Aff3..Aff0`).
     pub fn mpidr(vcpu: &VcpuFd) -> Result<u64, PlatformError> {
         let guard = vcpu.lock()?;
@@ -169,16 +179,18 @@ impl MachineArch for Arm64 {
         if vcpus.is_empty() || vm_cfg.ipa_bits < 32 {
             return Err(PlatformError::InvalidArgument);
         }
+        let host_ipa_raw = kvm.check_extension(KVM_CAP_ARM_VM_IPA_SIZE);
         if kvm.check_extension(KVM_CAP_IMMEDIATE_EXIT) <= 0
             || kvm.check_extension(KVM_CAP_ARM_PSCI_0_2) <= 0
             || kvm.check_extension(KVM_CAP_IRQFD) <= 0
             || kvm.check_extension(KVM_CAP_IOEVENTFD) <= 0
             || kvm.check_extension(KVM_CAP_ARM_NISV_TO_USER) <= 0
             || kvm.check_extension(KVM_CAP_ARM_INJECT_EXT_DABT) <= 0
-            || kvm.check_extension(KVM_CAP_ARM_VM_IPA_SIZE) < c_long::from(vm_cfg.ipa_bits)
+            || host_ipa_raw < c_long::from(vm_cfg.ipa_bits)
         {
             return Err(PlatformError::Unsupported);
         }
+        let host_ipa_bits = u8::try_from(host_ipa_raw).unwrap_or(vm_cfg.ipa_bits);
 
         let nr_vcpus = u32::try_from(vcpus.len()).map_err(|_| PlatformError::InvalidArgument)?;
         if c_long::from(nr_vcpus) > kvm.check_extension(KVM_CAP_MAX_VCPUS) {
@@ -251,6 +263,14 @@ impl MachineArch for Arm64 {
                 dirty_ring,
                 vm.ram_slots_handle(),
             ));
+        }
+
+        if let Some(cpu_tag) = vm_cfg.cpu_tag {
+            super::cpu_profile::apply_to_vcpu(
+                vcpu_fds[0].lock()?.as_raw_fd(),
+                host_ipa_bits.min(vm_cfg.ipa_bits),
+                cpu_tag,
+            )?;
         }
 
         let mut create_dev = KvmCreateDevice {
