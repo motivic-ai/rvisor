@@ -171,6 +171,7 @@ mod linux {
             },
             cpu_tag: None,
             blob_dir: Some(blob_dir),
+            base_image_id: None,
             pager_socket: None,
         }
     }

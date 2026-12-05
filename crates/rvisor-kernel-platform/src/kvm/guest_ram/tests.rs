@@ -1838,3 +1838,70 @@ fn hugepage_advice_rejects_piece_mapped_and_watched_ranges() {
     );
     watch.stop().expect("watch stop");
 }
+
+#[test]
+fn reset_to_zero_discards_dirty_pages_and_mapped_pieces_in_place() {
+    use std::os::fd::AsFd;
+
+    let ps = crate::sys::host_page_size() as u64;
+    let tmp = temp_dir("reset-to-zero");
+    let (path, expected) = write_pattern_file(&tmp, "piece.bin", 2);
+    let file = std::fs::File::open(&path).expect("open piece");
+
+    let ram = GuestRam::reserve(4 * ps).expect("reserve 4 pages");
+    let base_before = ram.host_base();
+    assert!(ram.is_reserved());
+
+    // Map a file piece into pages 1..3 and dirty page 0 + page 1.
+    ram.map_piece(ps, file.as_fd(), 0, 2 * ps)
+        .expect("map_piece");
+    ram.write(0, &[0x5a; 64]).expect("write page 0");
+    ram.write(ps, &[0xa5; 64]).expect("write page 1");
+
+    let mut check = vec![0u8; ps as usize];
+    ram.read(2 * ps, &mut check).expect("read page 2");
+    assert_eq!(check, expected[ps as usize..]);
+
+    // Reset in place: host virtual base stays identical, all 4 pages read as zero,
+    // and previously pieced ranges can be remapped cleanly afterwards.
+    ram.reset_to_zero().expect("reset_to_zero");
+    assert_eq!(ram.host_base(), base_before);
+
+    let mut all = vec![0xffu8; (4 * ps) as usize];
+    ram.read(0, &mut all).expect("read all after reset");
+    assert!(
+        all.iter().all(|&b| b == 0),
+        "all bytes must be zero after reset"
+    );
+
+    // Mapping a fresh piece over the reset region must succeed.
+    ram.map_piece(0, file.as_fd(), 0, 2 * ps)
+        .expect("map_piece after reset");
+    let mut page0 = vec![0u8; ps as usize];
+    ram.read(0, &mut page0).expect("read remapped page 0");
+    assert_eq!(page0, expected[..ps as usize]);
+}
+
+#[test]
+fn reset_to_zero_rejects_shared_and_actively_watched_regions() {
+    use rvisor_kernel_core::Host;
+
+    let ps = crate::sys::host_page_size();
+    let registry = Arc::new(BackingRegistry::new());
+    let host = crate::LinuxHost::with_registry(Arc::clone(&registry));
+    let backing = host.alloc_backing(2 * ps).expect("alloc backing");
+    let shared = GuestRam::map(&registry, backing.id).expect("map shared");
+    let _ = host.release_region(backing.id);
+    assert!(!shared.is_reserved());
+    assert_eq!(shared.reset_to_zero(), Err(PlatformError::InvalidArgument));
+
+    let ram = Arc::new(GuestRam::reserve(2 * ps as u64).expect("reserve"));
+    let supplier = Arc::clone(&ram);
+    let Some(watch) = try_watch_missing(&ram, &[(0, ps as u64)], move |off, len| {
+        supplier.fill(off, &vec![0u8; len as usize])
+    }) else {
+        return;
+    };
+    assert_eq!(ram.reset_to_zero(), Err(PlatformError::InvalidArgument));
+    watch.stop().expect("watch stop");
+}

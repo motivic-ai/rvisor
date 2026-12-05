@@ -558,6 +558,30 @@ impl MmioTransport {
         self.host_error.take()
     }
 
+    /// Validates a saved [`MmioTransportState`] against this transport's device configuration
+    /// and the guest's accessible memory regions without mutating any live state.
+    pub(crate) fn validate_state_against_regions(
+        &self,
+        state: &MmioTransportState,
+        regions: &[(crate::mem::GuestAddress, u64)],
+    ) -> Result<(), Error> {
+        validate_transport_state_against_regions(
+            self.device.device_type(),
+            self.device.features(),
+            self.device.config_generation(),
+            self.device.queue_max_sizes(),
+            state,
+            regions,
+        )
+    }
+
+    /// Clears device-internal in-flight state and prior host errors before an in-place
+    /// rollback restores a snapshot's transport state.
+    pub(crate) fn clear_for_rollback(&mut self) {
+        self.host_error = None;
+        self.device.reset();
+    }
+
     fn reset(&mut self) {
         self.status = 0;
         self.device_features_sel = 0;

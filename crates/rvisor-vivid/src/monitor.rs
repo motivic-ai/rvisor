@@ -11,6 +11,12 @@ mod mux;
 mod outbound;
 mod snapshot_io;
 mod snapshot_manifest;
+mod wave4;
+
+pub use wave4::{
+    MonitorHandle, VividFsDiffRequest, VividImageExportRequest, VividRollbackOutcome,
+    VividRollbackRequest,
+};
 
 use agent::{Agent, PollOutcome};
 use answers::{Answers, Destination};
@@ -22,13 +28,14 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::Kvm;
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, JobId, LifecycleEvent, PlacementEpoch, RECORD_VERSION,
+    Attempt, BlobId, ExitReason, ExitRecord, JobId, LifecycleEvent, PlacementEpoch, RECORD_VERSION,
     WardenExecResult, WardenStartColdBoot, WorkerId,
 };
 use rvisor_warden_control::{
@@ -128,6 +135,8 @@ pub struct MonitorConfig {
     pub cpu_tag: Option<String>,
     /// Optional local blob store directory for live snapshots and manifest restores.
     pub blob_dir: Option<PathBuf>,
+    /// Optional base `RVIM` image [`BlobId`] backing `overlay.lower` for `FsDiff` and `sb.image()`.
+    pub base_image_id: Option<BlobId>,
     /// Optional worker pager Unix socket for partial RAM restores.
     pub pager_socket: Option<PathBuf>,
 }
@@ -263,6 +272,19 @@ fn map_exit_outcome(exit: &MachineExit, lease_expired: bool) -> (ExitReason, i32
 /// Run the Vivid monitor lifecycle until the machine ends, startup fails, or the
 /// server is terminated while idle.
 pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorError> {
+    run_monitor_with_handle(config, |_| {})
+}
+
+/// Run the Vivid monitor lifecycle, passing a [`MonitorHandle`] to `on_handle` as soon as the
+/// control socket is bound so callers can issue live Wave 4 `Rollback`, `FsDiff`, and
+/// `ExportImage` requests against the running supervisor.
+pub fn run_monitor_with_handle<F>(
+    config: &MonitorConfig,
+    on_handle: F,
+) -> Result<MonitorOutcome, MonitorError>
+where
+    F: FnOnce(MonitorHandle),
+{
     create_parent_dir(&config.control_socket, "create control socket directory")?;
     create_parent_dir(&config.exit_journal, "create exit journal directory")?;
 
@@ -275,7 +297,15 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     )
     .map_err(MonitorError::Control)?;
 
+    let (handle, wave4_rx) = MonitorHandle::channel();
+    on_handle(handle);
+
     let (start_id, machine, agent_socket, restore_event) = loop {
+        wave4::fail_wave4_commands(
+            &wave4_rx,
+            rvisor_warden_control::error_codes::INVALID_STATE,
+            "sandbox is not running",
+        );
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
             Ok(None) => {}
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
@@ -432,6 +462,7 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
             scope,
             config,
             &server,
+            &wave4_rx,
             start_id,
             machine,
             agent_socket,
@@ -440,10 +471,12 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     config: &MonitorConfig,
     server: &WardenControlServer,
+    wave4_rx: &mpsc::Receiver<wave4::MonitorWave4Command>,
     start_id: StartIdentity,
     mut machine: HostMachine,
     agent_socket: Option<UnixStream>,
@@ -722,6 +755,29 @@ fn supervise<'scope>(
                 }
             }
         }
+        if !stop_now {
+            for _ in 0..COMMAND_BATCH {
+                match wave4_rx.try_recv() {
+                    Ok(cmd) => {
+                        let outcome = wave4::dispatch_wave4_command(
+                            scope,
+                            config,
+                            &start_id,
+                            &mut machine,
+                            &mut agent,
+                            &answers,
+                            startup.is_some(),
+                            cmd,
+                        );
+                        if outcome.should_stop {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         if stop_now {
             break machine.stop();
         }
@@ -780,6 +836,7 @@ fn supervise<'scope>(
     };
     // Every vCPU and device thread is already joined by `wait_exit` or `stop`.
     server.close_admission();
+    wave4::fail_wave4_commands(wave4_rx, -3, "sandbox has already exited");
     drop(machine);
     if let Some(agent) = agent {
         agent.fail_pending(&answers, "machine ended");

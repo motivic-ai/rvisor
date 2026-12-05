@@ -210,9 +210,10 @@ fn run_agent_channel_loop(
         let notify_ready = if staged_ready {
             false
         } else if sock_events != 0 {
+            let stream = agent_sock.stream();
             let mut fds = [
                 PollFd::new(dev.notify.as_fd(), POLLIN),
-                PollFd::new(agent_sock.as_fd(), sock_events),
+                PollFd::new(stream.as_fd(), sock_events),
             ];
             if let Err(err) = poll_fds(&mut fds) {
                 return (control.lifecycle() != Lifecycle::Ended).then_some(err);

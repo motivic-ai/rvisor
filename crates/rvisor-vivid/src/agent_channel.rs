@@ -7,9 +7,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::output::lock_unpoison;
 
 use crate::console::{
     DEFAULT_INPUT_QUEUE_SIZE, MAX_CHAIN_BYTES, QUEUE_MAX_SIZE, RX_QUEUE, SCRATCH_SIZE, TX_QUEUE,
@@ -50,7 +51,7 @@ impl AgentChannelConfig {
 }
 
 pub(crate) struct AgentSocket {
-    stream: UnixStream,
+    stream: Mutex<Arc<UnixStream>>,
     peer_read_eof: AtomicBool,
     peer_write_closed: AtomicBool,
     tx_pending: AtomicBool,
@@ -63,7 +64,7 @@ impl AgentSocket {
             .set_nonblocking(true)
             .map_err(|e| Error::Io(e.kind()))?;
         Ok(Self {
-            stream,
+            stream: Mutex::new(Arc::new(stream)),
             peer_read_eof: AtomicBool::new(false),
             peer_write_closed: AtomicBool::new(false),
             tx_pending: AtomicBool::new(false),
@@ -72,13 +73,32 @@ impl AgentSocket {
     }
 
     #[inline]
-    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
-        self.stream.as_fd()
+    pub(crate) fn stream(&self) -> Arc<UnixStream> {
+        Arc::clone(&lock_unpoison(&self.stream))
     }
 
     #[inline]
     pub(crate) fn shutdown(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.stream().shutdown(Shutdown::Both);
+    }
+
+    /// Replaces the device-side socket with a fresh connected Unix stream pair, shutting down the
+    /// previous socket and resetting all EOF/staging flags. Call only while the machine is paused.
+    pub(crate) fn replace_socket_pair(&self) -> Result<UnixStream, Error> {
+        let (dev_sock, peer_sock) = UnixStream::pair().map_err(|e| Error::Io(e.kind()))?;
+        dev_sock
+            .set_nonblocking(true)
+            .map_err(|e| Error::Io(e.kind()))?;
+        let old = {
+            let mut guard = lock_unpoison(&self.stream);
+            std::mem::replace(&mut *guard, Arc::new(dev_sock))
+        };
+        let _ = old.shutdown(Shutdown::Both);
+        self.peer_read_eof.store(false, Ordering::Release);
+        self.peer_write_closed.store(false, Ordering::Release);
+        self.tx_pending.store(false, Ordering::Release);
+        self.rx_staged.store(false, Ordering::Release);
+        Ok(peer_sock)
     }
 
     #[inline]
@@ -223,7 +243,8 @@ impl AgentChannel {
                 if self.socket.peer_read_eof() {
                     break;
                 }
-                match read_nonblocking(&self.socket.stream, &mut self.rx_scratch) {
+                let stream = self.socket.stream();
+                match read_nonblocking(&stream, &mut self.rx_scratch) {
                     ReadOutcome::Data(n) => {
                         self.rx_staged_pos = 0;
                         self.rx_staged_end = n;
@@ -398,9 +419,10 @@ fn drain_pending_tx(
             return Err(Error::Device("agent channel scratch slice out of bounds"));
         };
         mem.read(src_addr, dst_slice)?;
+        let stream = socket.stream();
         let mut slice_off = 0usize;
         while slice_off < dst_slice.len() {
-            match (&socket.stream).write(&dst_slice[slice_off..]) {
+            match (&*stream).write(&dst_slice[slice_off..]) {
                 Ok(0) => {
                     socket.mark_write_closed();
                     return Ok(true);

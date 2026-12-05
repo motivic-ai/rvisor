@@ -403,6 +403,19 @@ impl MachineArch for X86_64 {
     fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         restore(m, state)
     }
+
+    fn prepare_rollback(
+        m: &Machine<Self>,
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        super::machine_view::compare(view, Self::machine_view(m))?;
+        super::machine_state::prepare_rollback(m, state)
+    }
+
+    fn restore_state_in_place(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        super::machine_state::restore_in_place(m, state)
+    }
 }
 
 #[cfg(test)]
