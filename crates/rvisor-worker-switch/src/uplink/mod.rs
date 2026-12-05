@@ -115,6 +115,8 @@ pub struct HostUplinkStats {
     pub unsupported_frames: u64,
     /// Sandboxes the gateway holds a stack for.
     pub sandboxes: u64,
+    /// In-place per-sandbox flow resets processed (e.g., on sandbox rollback).
+    pub sandbox_flow_resets: u64,
     /// Flushes that found a sandbox's NIC full and left frames in its gateway stack.
     pub nic_full: u64,
     /// Turns given to open TCP flows.
@@ -156,6 +158,7 @@ struct Counters {
     inbox_drops: AtomicU64,
     unsupported_frames: AtomicU64,
     sandboxes: AtomicU64,
+    sandbox_flow_resets: AtomicU64,
     nic_full: AtomicU64,
     relay_turns: AtomicU64,
     sandbox_send_full: AtomicU64,
@@ -170,6 +173,7 @@ struct Counters {
 enum Msg {
     Frame(JobId, TenantId, NicFrame),
     Removed(JobId),
+    ResetFlows(JobId),
 }
 
 #[derive(Default)]
@@ -243,6 +247,7 @@ impl HostSocketUplink {
             inbox_drops: get(&c.inbox_drops),
             unsupported_frames: get(&c.unsupported_frames),
             sandboxes: get(&c.sandboxes),
+            sandbox_flow_resets: get(&c.sandbox_flow_resets),
             nic_full: get(&c.nic_full),
             relay_turns: get(&c.relay_turns),
             sandbox_send_full: get(&c.sandbox_send_full),
@@ -302,6 +307,21 @@ impl HostSocketUplink {
             let _ = self.shared.waker.wake();
         }
     }
+
+    fn post_reset_flows(&self, job_id: JobId) {
+        if self.shared.stop.load(Ordering::Acquire) || !self.is_running() {
+            return;
+        }
+        {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox
+                .msgs
+                .retain(|m| !matches!(m, Msg::Frame(id, _, _) if *id == job_id));
+            inbox.queued_bytes.remove(&job_id);
+            inbox.msgs.push_back(Msg::ResetFlows(job_id));
+        }
+        let _ = self.shared.waker.wake();
+    }
 }
 
 impl EgressUplink for HostSocketUplink {
@@ -311,6 +331,10 @@ impl EgressUplink for HostSocketUplink {
 
     fn sandbox_removed(&self, job_id: JobId) {
         self.post(Msg::Removed(job_id));
+    }
+
+    fn sandbox_reset_flows(&self, job_id: JobId) {
+        self.post_reset_flows(job_id);
     }
 
     fn is_running(&self) -> bool {

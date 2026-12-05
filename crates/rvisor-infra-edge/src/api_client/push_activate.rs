@@ -21,6 +21,8 @@ use super::types::ApiClientError;
 
 /// Internal HTTP path on [`MemberPushReceiver`] for immediate ready-member activation.
 pub const INGRESS_ACTIVATE_PATH: &str = "/internal/v1/ingress/activate";
+/// Internal HTTP path on [`MemberPushReceiver`] for in-place member rollback connection reset.
+pub const INGRESS_ROLLBACK_PATH: &str = "/internal/v1/ingress/rollback";
 
 const DEFAULT_PUSH_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
@@ -367,6 +369,42 @@ fn dispatch_request(
                 Err(_) => json_error_response(500, "Internal Server Error", "internal_error", None),
             }
         }
+        INGRESS_ROLLBACK_PATH => {
+            if req.method != "POST" {
+                return json_error_response(405, "Method Not Allowed", "method_not_allowed", None);
+            }
+            if let Some(expected) = bearer_token
+                && !verify_bearer_token(req, expected)
+            {
+                return json_error_response(401, "Unauthorized", "unauthorized", None);
+            }
+            let (service_id, job_id, tenant_id) = match parse_push_rollback(&req.body) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    return json_error_response(400, "Bad Request", "invalid_request", Some(&msg));
+                }
+            };
+            match directory.notify_member_rollback(&service_id, job_id, tenant_id) {
+                Ok(reset_gen) => {
+                    let mut obj = json::Map::new();
+                    obj.insert("reset".to_owned(), json::Value::Bool(true));
+                    obj.insert("service_id".to_owned(), json::Value::String(service_id));
+                    obj.insert("job_id".to_owned(), json::Value::String(job_id.to_string()));
+                    obj.insert("reset_gen".to_owned(), json::Value::from(reset_gen));
+                    json_response(200, "OK", json::to_string(&json::Value::Object(obj)))
+                }
+                Err(ApiClientError::ApiError {
+                    status: 403, code, ..
+                }) => json_error_response(403, "Forbidden", &code, None),
+                Err(ApiClientError::ApiError {
+                    status: 404, code, ..
+                }) => json_error_response(404, "Not Found", &code, None),
+                Err(ApiClientError::InvalidInput(msg)) => {
+                    json_error_response(400, "Bad Request", "invalid_request", Some(&msg))
+                }
+                Err(_) => json_error_response(500, "Internal Server Error", "internal_error", None),
+            }
+        }
         _ => json_error_response(404, "Not Found", "not_found", None),
     }
 }
@@ -411,6 +449,27 @@ fn parse_push_activation(body: &[u8]) -> Result<ReadyMemberActivation, String> {
         directory_epoch: stamp.map(|(e, _)| e),
         directory_version: stamp.map(|(_, v)| v),
     })
+}
+
+fn parse_push_rollback(
+    body: &[u8],
+) -> Result<(String, rvisor_protocol::JobId, Option<u64>), String> {
+    let val = json::parse_bytes(body).map_err(|e| e.to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+
+    let service_id = required_str(obj, "service_id")
+        .map_err(|e| e.to_string())?
+        .trim();
+    if service_id.is_empty() {
+        return Err("service_id must be non-empty".to_owned());
+    }
+    let job_id = parse_job_id(required_str(obj, "job_id").map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let tenant_id = optional_u64(obj, "tenant_id").map_err(|e| e.to_string())?;
+
+    Ok((service_id.to_owned(), job_id, tenant_id))
 }
 
 fn json_response(status: u16, reason: &str, body: String) -> HttpResponse {

@@ -135,6 +135,7 @@ pub struct ReplicaRuntime {
     state_tag: AtomicU8,
     healthy: AtomicBool,
     in_flight: AtomicU64,
+    reset_gen: AtomicU64,
     reported_load_score: AtomicU64,
     reported_load_updated_ms: AtomicU64,
     reported_load_mono_ns: AtomicU64,
@@ -151,6 +152,7 @@ impl ReplicaRuntime {
             state_tag: AtomicU8::new(STATE_ACTIVE),
             healthy: AtomicBool::new(true),
             in_flight: AtomicU64::new(0),
+            reset_gen: AtomicU64::new(0),
             reported_load_score: AtomicU64::new(0),
             reported_load_updated_ms: AtomicU64::new(0),
             reported_load_mono_ns: AtomicU64::new(0),
@@ -184,6 +186,10 @@ impl ReplicaRuntime {
 
     pub fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Acquire)
+    }
+
+    pub fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::Acquire)
     }
 
     pub fn reported_load(&self) -> Option<(u32, u64)> {
@@ -227,6 +233,10 @@ impl InFlightLease {
 
     pub fn current_in_flight(&self) -> u64 {
         self.replica.in_flight()
+    }
+
+    pub fn reset_gen(&self) -> u64 {
+        self.replica.reset_gen()
     }
 }
 
@@ -541,6 +551,19 @@ impl ServicePool {
         }
     }
 
+    /// Mark a replica as having rolled back in-place under the exact same `replica_id`:
+    /// increments its per-replica `reset_gen` and the pool's `topology_gen` without removing
+    /// the replica, changing its health, or dropping `eligible_replica_count()` to 0.
+    ///
+    /// Returns the new `reset_gen`, or `None` if `replica_id` is not in the pool.
+    pub fn mark_replica_reset(&self, replica_id: JobId) -> Option<u64> {
+        let list = self.replicas.read().unwrap();
+        let replica = list.iter().find(|r| r.replica_id == replica_id)?;
+        let next = replica.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.topology_gen.fetch_add(1, Ordering::Release);
+        Some(next)
+    }
+
     /// Mark a replica `Removed` and remove it from the pool table.
     pub fn remove_replica(&self, replica_id: JobId) -> bool {
         let mut list = self.replicas.write().unwrap();
@@ -613,6 +636,16 @@ impl ServicePool {
             .unwrap()
             .iter()
             .map(|r| (r.replica_id, r.addr))
+            .collect()
+    }
+
+    /// Snapshot `(replica_id, addr, reset_gen)` for every replica currently tracked by the pool.
+    pub fn replica_reset_generations(&self) -> Vec<(JobId, SocketAddr, u64)> {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .map(|r| (r.replica_id, r.addr, r.reset_gen()))
             .collect()
     }
 

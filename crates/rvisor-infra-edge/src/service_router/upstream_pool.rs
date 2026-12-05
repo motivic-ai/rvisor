@@ -20,6 +20,7 @@ const MAX_IDLE_H1_PER_REPLICA: usize = 32;
 pub(super) struct ReplicaKey {
     pub(super) replica_id: JobId,
     pub(super) addr: SocketAddr,
+    pub(super) reset_gen: u64,
 }
 
 pub(super) struct ReplicaConnSlot {
@@ -80,9 +81,13 @@ impl UpstreamPool {
             return;
         }
         let live: HashSet<ReplicaKey> = pool
-            .replica_addrs()
+            .replica_reset_generations()
             .into_iter()
-            .map(|(replica_id, addr)| ReplicaKey { replica_id, addr })
+            .map(|(replica_id, addr, reset_gen)| ReplicaKey {
+                replica_id,
+                addr,
+                reset_gen,
+            })
             .collect();
         {
             let mut map = self.slots.write().unwrap();
@@ -110,8 +115,12 @@ impl UpstreamPool {
         let mut live: HashSet<ReplicaKey> = HashSet::new();
         for pool in pools {
             new_gens.push((Arc::as_ptr(pool) as usize, pool.topology_generation()));
-            for (replica_id, addr) in pool.replica_addrs() {
-                live.insert(ReplicaKey { replica_id, addr });
+            for (replica_id, addr, reset_gen) in pool.replica_reset_generations() {
+                live.insert(ReplicaKey {
+                    replica_id,
+                    addr,
+                    reset_gen,
+                });
             }
         }
         {

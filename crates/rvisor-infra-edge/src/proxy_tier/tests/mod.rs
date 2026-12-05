@@ -500,3 +500,39 @@ fn scale_from_zero_doubling_rule_async() {
         }
     });
 }
+
+#[test]
+fn mark_replica_reset_preserves_eligibility_and_in_flight_while_bumping_generations() {
+    let pool = ServicePool::new("svc-rollback".into(), 7, BalancingPolicy::RoundRobin, true);
+    let r1 = JobId::new(1, 501);
+    let missing = JobId::new(1, 999);
+    let addr1: SocketAddr = "127.0.0.1:4501".parse().unwrap();
+
+    pool.add_replica(r1, addr1);
+    let topo_before = pool.topology_generation();
+    let ctx = RequestContext::from_client_addr("127.0.0.1:50000".parse().unwrap());
+    let lease_before = pool.acquire_replica(&ctx).expect("lease before rollback");
+    assert_eq!(lease_before.reset_gen(), 0);
+    assert_eq!(pool.eligible_replica_count(), 1);
+    assert_eq!(pool.total_in_flight(), 1);
+
+    // Unknown replica returns None without bumping topology generation.
+    assert_eq!(pool.mark_replica_reset(missing), None);
+    assert_eq!(pool.topology_generation(), topo_before);
+
+    // Known replica bumps reset_gen and topology_gen while preserving eligibility and in_flight.
+    assert_eq!(pool.mark_replica_reset(r1), Some(1));
+    assert_eq!(pool.eligible_replica_count(), 1);
+    assert_eq!(pool.total_in_flight(), 1);
+    assert!(pool.topology_generation() > topo_before);
+    assert_eq!(pool.replica_reset_generations(), vec![(r1, addr1, 1)]);
+
+    let lease_after = pool.acquire_replica(&ctx).expect("lease after rollback");
+    assert_eq!(lease_after.reset_gen(), 1);
+    assert_eq!(pool.total_in_flight(), 2);
+
+    drop(lease_before);
+    drop(lease_after);
+    assert_eq!(pool.total_in_flight(), 0);
+    assert_eq!(pool.eligible_replica_count(), 1);
+}

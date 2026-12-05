@@ -746,6 +746,15 @@ impl SandboxPolicyEngine {
         }
     }
 
+    /// Clear all remembered per-flow verdicts and partial first-flight reassembly
+    /// buffers (for example, on in-place sandbox rollback) while preserving the
+    /// compiled policy and learned DNS allowances. Returns the count cleared.
+    pub fn reset_flows(&mut self) -> usize {
+        let cleared = self.flows.len();
+        self.flows.clear();
+        cleared
+    }
+
     #[cfg(test)]
     pub(super) fn with_max_flows(mut self, max_flows: usize) -> Self {
         self.max_flows = max_flows;

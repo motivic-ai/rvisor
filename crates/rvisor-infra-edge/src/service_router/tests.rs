@@ -598,15 +598,31 @@ fn upstream_pool_sync_evicts_removed_and_replaced_replicas() {
     let _ = upstream.slot_for(ReplicaKey {
         replica_id: r1,
         addr: addr1,
+        reset_gen: 0,
     });
     let _ = upstream.slot_for(ReplicaKey {
         replica_id: r2,
         addr: addr2,
+        reset_gen: 0,
     });
     assert_eq!(upstream.slot_count(), 2);
 
     // First sync retains both live replicas.
     upstream.sync_with_pool(&pool);
+    assert_eq!(upstream.slot_count(), 2);
+
+    // In-place rollback bumps reset_gen for r1 and evicts its pre-rollback slot while keeping r1 live.
+    assert_eq!(pool.mark_replica_reset(r1), Some(1));
+    assert_eq!(pool.eligible_replica_count(), 2);
+    upstream.sync_with_pool(&pool);
+    assert_eq!(upstream.slot_count(), 1);
+
+    // Re-insert r1 at reset_gen=1, then remove r1 -> evicted.
+    let _ = upstream.slot_for(ReplicaKey {
+        replica_id: r1,
+        addr: addr1,
+        reset_gen: 1,
+    });
     assert_eq!(upstream.slot_count(), 2);
 
     // Removing r1 from ServicePool (as `reconcile_replica_pool` does) evicts r1's slot on sync.

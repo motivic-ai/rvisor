@@ -42,7 +42,9 @@ mod push_activate_test;
 mod tests;
 
 pub use auto_resume::{ReadyMemberActivation, ReadyMemberEndpoint, sandbox_resume_path};
-pub use push_activate::{INGRESS_ACTIVATE_PATH, MemberPushReceiver, MemberPushReceiverConfig};
+pub use push_activate::{
+    INGRESS_ACTIVATE_PATH, INGRESS_ROLLBACK_PATH, MemberPushReceiver, MemberPushReceiverConfig,
+};
 
 pub use cert_fetch::{FetchedCertMaterial, HttpCertFetchClient};
 pub(crate) use codec::json;
