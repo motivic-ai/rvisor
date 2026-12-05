@@ -15,7 +15,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -46,6 +46,43 @@ pub(crate) use self::snapshot::{
 pub use self::snapshot::{VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION};
 
 pub(super) const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
+
+/// Maximum number of immutable snapshot inode tables retained in [`VolumeService::snapshot_tree_cache`].
+const MAX_SNAPSHOT_TREE_CACHE: usize = 64;
+
+/// Bounded FIFO cache of immutable snapshot inode tables loaded from `BlobStore`.
+struct SnapshotTreeCache {
+    entries: HashMap<BlobId, Arc<BTreeMap<InodeId, TreeInode>>>,
+    order: VecDeque<BlobId>,
+}
+
+impl SnapshotTreeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &BlobId) -> Option<Arc<BTreeMap<InodeId, TreeInode>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: BlobId, val: Arc<BTreeMap<InodeId, TreeInode>>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_SNAPSHOT_TREE_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, val);
+    }
+}
 
 /// Tunable policy parameters for [`VolumeService`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,8 +138,8 @@ pub struct VolumeService {
     /// waking long-poll `WaitRecalls` callers without holding `state` across `wait_timeout`.
     recall_notify: (Mutex<u64>, Condvar),
     /// Cache of immutable snapshot inode tables loaded from `BlobStore` for read-only snapshot
-    /// sessions (`OpenSnapshotSession`).
-    snapshot_tree_cache: Mutex<HashMap<BlobId, Arc<BTreeMap<InodeId, TreeInode>>>>,
+    /// sessions (`OpenSnapshotSession`), capped at [`MAX_SNAPSHOT_TREE_CACHE`].
+    snapshot_tree_cache: Mutex<SnapshotTreeCache>,
     last_synced_log_index: AtomicU64,
     last_synced_term: AtomicU64,
 }
@@ -133,7 +170,7 @@ impl VolumeService {
             state: Mutex::new(state),
             condvar: Condvar::new(),
             recall_notify: (Mutex::new(0), Condvar::new()),
-            snapshot_tree_cache: Mutex::new(HashMap::new()),
+            snapshot_tree_cache: Mutex::new(SnapshotTreeCache::new()),
             last_synced_log_index: AtomicU64::new(initial_applied),
             last_synced_term: AtomicU64::new(0),
         })
@@ -172,7 +209,6 @@ impl VolumeService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&snapshot_root)
-            .cloned()
         {
             return Ok(cached);
         }

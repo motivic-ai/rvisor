@@ -486,6 +486,21 @@ impl VolumeService {
                     let inodes = self.load_snapshot_inodes(volume_id, snapshot_root)?;
                     apply_read_only_on_inodes(&inodes, &req)
                 }
+                VolumeRequest::QueryLock { inode, .. } => {
+                    let inodes = self.load_snapshot_inodes(volume_id, snapshot_root)?;
+                    let node = inodes
+                        .get(inode)
+                        .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                    if node.attr.kind != FileKind::Regular {
+                        return Err(VolumeError::IsDir(*inode));
+                    }
+                    Ok(VolumeResponse::Lock {
+                        result: LockResult::Acquired,
+                        revalidated_size: node.attr.size,
+                        extent_versions: Vec::new(),
+                        extent_versions_truncated: false,
+                    })
+                }
                 _ => Err(VolumeError::PermissionDenied(
                     "read-only snapshot session".into(),
                 )),
@@ -573,7 +588,9 @@ impl VolumeService {
                 }
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
-            VolumeRequest::CheckWritableSharedMmap { .. } | VolumeRequest::GetExtents { .. } => {
+            VolumeRequest::CheckWritableSharedMmap { .. }
+            | VolumeRequest::GetExtents { .. }
+            | VolumeRequest::QueryLock { .. } => {
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
             _ => {}
@@ -1062,6 +1079,35 @@ fn apply_read_only_request(
             Ok(VolumeResponse::WritableSharedMmapAllowed {
                 allowed: holder_epoch.is_some(),
                 holder_epoch,
+            })
+        }
+        VolumeRequest::QueryLock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let (lo, hi) = lock_range_inclusive(*start, *len);
+            let contended = vol.locks.get(inode).is_some_and(|inode_locks| {
+                has_lock_conflict(inode_locks, (job_id, *owner), *kind, lo, hi)
+            });
+            Ok(VolumeResponse::Lock {
+                result: if contended {
+                    LockResult::Contended
+                } else {
+                    LockResult::Acquired
+                },
+                revalidated_size: node.attr.size,
+                extent_versions: Vec::new(),
+                extent_versions_truncated: false,
             })
         }
         _ => apply_read_only_on_inodes(&vol.inodes, req),

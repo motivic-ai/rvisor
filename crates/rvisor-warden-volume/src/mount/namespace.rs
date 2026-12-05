@@ -115,6 +115,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             LocalLookupResult::Miss => {}
         }
 
+        let sampled_flush_gen = self.dir_leases.current_flush_gen();
         let resp = self.rpc(VolumeRequest::Lookup {
             parent,
             name: name.to_owned(),
@@ -122,7 +123,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         match resp {
             VolumeResponse::Attr { attr } => {
                 self.update_cached_attr_only(&attr);
-                self.dir_leases.refresh_local_dir_attr(parent, name, &attr);
+                self.dir_leases
+                    .refresh_local_dir_attr(parent, name, &attr, sampled_flush_gen);
                 Ok(attr)
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Attr")),
@@ -209,6 +211,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         if let Some(root) = self.dir_leases.unpublished_file_root(inode) {
             self.flush_dir_batch(root)?;
         }
+        let sampled_flush_gen = self.dir_leases.current_flush_gen();
         let resp = self.rpc(VolumeRequest::Setattr {
             inode,
             mode,
@@ -232,7 +235,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     entry.attr = attr.clone();
                 }
                 drop(cache);
-                self.dir_leases.refresh_local_attr_by_inode(&attr);
+                self.dir_leases
+                    .refresh_local_attr_by_inode(&attr, sampled_flush_gen);
                 Ok(attr)
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Attr")),

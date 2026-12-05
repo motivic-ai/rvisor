@@ -174,6 +174,17 @@ fn d12_new_wire_opcodes_roundtrip() {
                 timeout_ms: 5_000,
             },
         }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 7,
+            seq: 2,
+            request: VolumeRequest::QueryLock {
+                inode: 42,
+                owner: 1001,
+                kind: LockKind::Exclusive,
+                start: 16,
+                len: 64,
+            },
+        }),
         VolumeMessage::Response(Ok(VolumeResponse::Snapshot {
             snapshot_id: 9,
             root_blob: root,

@@ -499,6 +499,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     ///
     /// If an inode was deleted by another sandbox while stopped, its entry returns
     /// `Err(VolumeClientError::NotFound(_))` cleanly while all other open inodes still succeed.
+    /// Fatal session or transport errors propagate immediately as the outer `Err(...)`.
     pub fn reopen_stateless_inodes(
         &self,
         descs: &[OpenVolumeInodeDesc],
@@ -506,8 +507,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         let mut results = Vec::with_capacity(descs.len());
         for desc in descs {
             let res = match self.getattr(desc.inode) {
-                Ok(_) => self.open(desc.inode, desc.to_open_flags()),
-                Err(err) => Err(err),
+                Ok(_) => match self.open(desc.inode, desc.to_open_flags()) {
+                    Ok(handle) => Ok(handle),
+                    Err(err @ VolumeClientError::NotFound(_)) => Err(err),
+                    Err(err) => return Err(err),
+                },
+                Err(err @ VolumeClientError::NotFound(_)) => Err(err),
+                Err(err) => return Err(err),
             };
             results.push(res);
         }

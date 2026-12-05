@@ -598,7 +598,7 @@ pub(super) fn decode_service_snapshot(
         }
     }
 
-    let sess_count = r.get_len(JobId::WIRE_LEN + 44)?;
+    let sess_count = r.get_len(JobId::WIRE_LEN + 45)?;
     for _ in 0..sess_count {
         let vol_id = r.get_u64()?;
         let job_id = r.get_job_id()?;

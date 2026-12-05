@@ -150,6 +150,17 @@ fn wire_roundtrip_requests_responses_and_recalls() {
                 timeout_ms: 5_000,
             },
         }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 42,
+            seq: 9,
+            request: VolumeRequest::QueryLock {
+                inode: 100,
+                owner: 77,
+                kind: LockKind::Exclusive,
+                start: 16,
+                len: 64,
+            },
+        }),
         VolumeMessage::Response(Ok(VolumeResponse::Extents {
             size: 16_384,
             extents: vec![Extent {

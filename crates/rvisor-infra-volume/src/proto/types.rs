@@ -689,6 +689,14 @@ pub enum VolumeRequest {
         job_id: JobId,
         timeout_ms: u32,
     },
+    /// Non-destructive read-only advisory byte-range lock conflict check (tag `35`).
+    QueryLock {
+        inode: InodeId,
+        owner: u64,
+        kind: LockKind,
+        start: u64,
+        len: u64,
+    },
 }
 
 /// RPC response payloads returned by `rvisor-infra-volume`.

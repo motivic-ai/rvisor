@@ -142,6 +142,7 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
             | VolumeRequest::ReleaseLease { .. }
             | VolumeRequest::Publish { .. }
             | VolumeRequest::Lock { .. }
+            | VolumeRequest::QueryLock { .. }
             | VolumeRequest::HandoverLocks { .. }
             | VolumeRequest::AcquireDirLease { .. }
             | VolumeRequest::ReleaseDirLease { .. }

@@ -200,7 +200,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// another owner's advisory byte-range lock.
     ///
     /// - Under an active `Exclusive` lease: checks the local lock table with zero RPCs.
-    /// - Otherwise: probes the volume service and releases the probe lock if uncontended.
+    /// - Otherwise: issues a non-destructive read-only `QueryLock` RPC to the volume service.
     pub fn query_lock(
         &self,
         inode: InodeId,
@@ -223,8 +223,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
         }
 
-        // Service-mediated conflict probe.
-        let resp = self.rpc(VolumeRequest::Lock {
+        // Service-mediated non-destructive read-only conflict query.
+        let resp = self.rpc(VolumeRequest::QueryLock {
             inode,
             owner,
             kind,
@@ -244,16 +244,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             VolumeResponse::Lock {
                 result: LockResult::Acquired,
                 ..
-            } => {
-                let _ = self.rpc(VolumeRequest::Lock {
-                    inode,
-                    owner,
-                    kind: LockKind::Unlock,
-                    start,
-                    len,
-                });
-                Ok(None)
-            }
+            } => Ok(None),
             _ => Err(VolumeClientError::UnexpectedResponse("Lock")),
         }
     }

@@ -655,6 +655,36 @@ fn d12b_cross_mount_advisory_locks_on_volume_fs() {
             .is_some()
     );
 
+    // Non-destructive regression check: after Mount A's lock was handed over to the service
+    // (non-exclusive path), calling `query_lock` by the SAME owner (1001) on its own held range
+    // or a sub-range MUST return `Ok(None)` without dropping or splitting owner 1001's lock!
+    assert!(
+        h_a.query_lock(st_a.ino, 1001, LockKind::Exclusive, 0, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h_a.query_lock(st_a.ino, 1001, LockKind::Exclusive, 25, 50)
+            .unwrap()
+            .is_none()
+    );
+    // Mount B (different owner 2002) MUST still see conflict across both the full range and the
+    // sub-range, and a non-blocking lock attempt MUST still fail with EAGAIN.
+    assert!(
+        h_b.query_lock(st_b.ino, 2002, LockKind::Exclusive, 0, 100)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        h_b.query_lock(st_b.ino, 2002, LockKind::Exclusive, 25, 50)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        h_b.lock_inode(st_b.ino, 2002, LockKind::Exclusive, 25, 50, false),
+        Err(Errno::EAGAIN)
+    );
+
     // Mount B blocking lock waits until Mount A releases its owner locks.
     let vfs_b = Arc::clone(h_b.volume_fs());
     let ino_b = st_b.ino;

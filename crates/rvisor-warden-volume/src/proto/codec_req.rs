@@ -315,6 +315,20 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
             w.put_job_id(*job_id);
             w.put_u32(*timeout_ms);
         }
+        VolumeRequest::QueryLock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        } => {
+            w.put_u16(35);
+            w.put_u64(*inode);
+            w.put_u64(*owner);
+            w.put_u8(*kind as u8);
+            w.put_u64(*start);
+            w.put_u64(*len);
+        }
     }
     Ok(())
 }
@@ -516,6 +530,13 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             volume_id: r.get_u64()?,
             job_id: r.get_job_id()?,
             timeout_ms: r.get_u32()?,
+        }),
+        35 => Ok(VolumeRequest::QueryLock {
+            inode: r.get_u64()?,
+            owner: r.get_u64()?,
+            kind: LockKind::from_u8(r.get_u8()?)?,
+            start: r.get_u64()?,
+            len: r.get_u64()?,
         }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",

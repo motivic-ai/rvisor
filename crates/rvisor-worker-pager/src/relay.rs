@@ -41,10 +41,11 @@ use rvisor_protocol::wire::rvvm::{
 /// 20-byte header + 18-byte request envelope (`session_id(8) + seq(8) + tag(2)`) + 8-byte `volume_id`.
 const OPEN_SESSION_TENANT_OFFSET: usize = VOLUME_FRAME_HEADER_LEN + 18 + 8;
 
-/// `RVVM` request tags added by Wave 3A D12 (`SnapshotVolume`, `OpenSnapshotSession`, `WaitRecalls`).
+/// `RVVM` request tags added by Wave 3A D12 (`SnapshotVolume`, `OpenSnapshotSession`, `WaitRecalls`, `QueryLock`).
 const REQ_SNAPSHOT_VOLUME: u16 = 23;
 const REQ_OPEN_SNAPSHOT_SESSION: u16 = 33;
 const REQ_WAIT_RECALLS: u16 = 34;
+const REQ_QUERY_LOCK: u16 = 35;
 
 /// Maximum full passes across configured volume cluster endpoints during Raft failover / election.
 const MAX_FAILOVER_ROUNDS: usize = 4;
@@ -847,7 +848,8 @@ impl SocketVolumeRelayBackend {
                     REQ_LOOKUP..=REQ_REPORT_RECALL_PROGRESS
                     | REQ_CHECK_WRITABLE_SHARED_MMAP
                     | REQ_SYMLINK
-                    | REQ_GET_EXTENTS => {
+                    | REQ_GET_EXTENTS
+                    | REQ_QUERY_LOCK => {
                         let owned = self
                             .sessions
                             .read()
