@@ -438,9 +438,11 @@ pub enum StandbyNetPrepareFault {
 /// [`Self::commit_from_peer`] joins all parked threads, stops any pre-spawned uplink, and
 /// releases all cloned descriptors with **zero shared-memory writes**, leaving the active
 /// worker's switch and every running warden completely untouched.
+type PreparedSwitchThread = (mpsc::SyncSender<Option<Arc<Switch>>>, JoinHandle<()>);
+
 pub struct StandbyWorkerNet {
     standby: Option<StandbySwitch>,
-    prepared_switch_thread: Option<(mpsc::SyncSender<Option<Arc<Switch>>>, JoinHandle<()>)>,
+    prepared_switch_thread: Option<PreparedSwitchThread>,
     prepared_uplink: Option<(Arc<HostSocketUplink>, Arc<DeferredEgressReturn>)>,
     api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
