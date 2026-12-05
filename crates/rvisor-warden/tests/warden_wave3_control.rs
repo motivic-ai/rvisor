@@ -136,6 +136,7 @@ fn start_busybox_warden(
         export_root_from_job_dir: false,
         export_blob_dir: None,
         volumes: vec![],
+        buckets: vec![],
     };
     let server_thread = thread::spawn(move || run_control_socket(&args));
 
