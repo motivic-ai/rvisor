@@ -235,12 +235,18 @@ fn egress_secrets_sealed_item_registers_stages_ca_and_cleans_up_on_exit() {
         .as_ref()
         .expect("staged CA PEM host path");
     assert!(ca_path.exists(), "staged CA PEM must exist on disk");
+    let dir_mode = fs::metadata(&live.ca_stage_root)
+        .expect("stat ca stage root")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "CA stage root must have mode 0o700");
     let mode = fs::metadata(ca_path)
         .expect("stat staged CA")
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(mode, 0o600, "staged CA PEM must have mode 0o600");
+    assert_eq!(mode, 0o644, "staged public CA PEM must have mode 0o644");
     let ca_pem = fs::read_to_string(ca_path).expect("read staged CA PEM");
     assert!(ca_pem.contains("-----BEGIN CERTIFICATE-----"));
     assert!(ca_pem.contains("-----END CERTIFICATE-----"));
