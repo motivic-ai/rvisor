@@ -8,6 +8,10 @@ use crate::routes::{generate_request_id, now_unix_ms};
 use rvisor_protocol::{JobId, RequestId, TenantId};
 
 use crate::function_store::{FunctionBackingError, MAX_FUNCTION_CAS_RETRIES};
+use crate::variant_pools::{
+    MAX_VARIANT_POOLS_PER_TEMPLATE, ResolvedVariantRouting, ServerTemplateSpec, VariantPoolError,
+    VariantPoolSpec,
+};
 
 use super::model::{
     CachedEntryLookup, FunctionPoolEntry, FunctionPoolError, FunctionPoolRecord,
@@ -691,5 +695,354 @@ impl FunctionPoolStore {
                 }
             },
         );
+    }
+
+    // ========================================================================
+    // ServerTemplate & Multi-Variant Pool Operations (stored in FunctionPoolRecord.variants[])
+    // ========================================================================
+
+    fn check_service_id_conflict(
+        &self,
+        tenant_id: TenantId,
+        template_name: &str,
+        service_id: &str,
+    ) -> Result<(), VariantPoolError> {
+        for other in self.list_for_tenant(tenant_id) {
+            if other.name != template_name
+                && other.is_server_template()
+                && other.effective_service_id() == service_id
+            {
+                return Err(VariantPoolError::ServiceIdConflict {
+                    service_id: service_id.to_owned(),
+                    existing_template: other.name,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn build_record_from_template(spec: &ServerTemplateSpec) -> FunctionPoolRecord {
+        let mut rec = FunctionPoolRecord::new(spec.tenant_id, spec.name.clone(), 1);
+        rec.image = spec.base_image.clone();
+        rec.base_snapshot_id = spec.base_snapshot_id.clone();
+        rec.init_snapshot = spec.init_snapshot;
+        rec.service_id = Some(spec.effective_service_id().to_owned());
+        rec.default_variant = spec.default_variant.clone();
+        rec.variant_rules = spec.variant_rules.clone();
+        rec.created_at_unix_ms = spec.created_at_unix_ms;
+        rec.updated_at_unix_ms = spec.updated_at_unix_ms;
+        rec
+    }
+
+    /// Create a new `ServerTemplate` backed by a [`FunctionPoolRecord`] in this store, failing
+    /// with [`VariantPoolError::AlreadyExists`] if `(spec.tenant_id, spec.name)` already exists.
+    pub fn create_template(
+        &self,
+        mut spec: ServerTemplateSpec,
+    ) -> Result<ServerTemplateSpec, VariantPoolError> {
+        spec.normalize_and_validate()?;
+        let new_service_id = spec.effective_service_id().to_owned();
+        self.check_service_id_conflict(spec.tenant_id, &spec.name, &new_service_id)?;
+
+        let record = Self::build_record_from_template(&spec);
+        let entry = self.create_entry(record).map_err(|err| match err {
+            FunctionPoolError::AlreadyExists { name, .. } => VariantPoolError::AlreadyExists(name),
+            FunctionPoolError::InvalidInput(msg) => VariantPoolError::InvalidInput(msg),
+            other => VariantPoolError::InvalidInput(other.to_string()),
+        })?;
+        Ok(ServerTemplateSpec::from_record(&entry.current))
+    }
+
+    /// Create or update a `ServerTemplate` backed by a [`FunctionPoolRecord`] in this store.
+    ///
+    /// Returns `(saved_spec, created)` where `created` is `true` on initial creation.
+    /// Existing attached variant pools (`FunctionPoolRecord.variants`) are preserved across updates.
+    pub fn upsert_template(
+        &self,
+        mut spec: ServerTemplateSpec,
+    ) -> Result<(ServerTemplateSpec, bool), VariantPoolError> {
+        spec.normalize_and_validate()?;
+        let tenant_id = spec.tenant_id;
+        let name = spec.name.clone();
+        let new_service_id = spec.effective_service_id().to_owned();
+        self.check_service_id_conflict(tenant_id, &name, &new_service_id)?;
+
+        for _ in 0..2 {
+            let updated = self.cas_modify(
+                tenant_id,
+                &name,
+                MAX_FUNCTION_CAS_RETRIES,
+                "exhausted compare-and-set retries updating server template",
+                |err| VariantPoolError::InvalidInput(err.to_string()),
+                |existing| {
+                    let Some(entry) = existing else {
+                        return CasModifyAction::NoWrite(None);
+                    };
+                    let mut candidate = entry.clone();
+                    let now = now_unix_ms();
+                    candidate.current.image = spec.base_image.clone();
+                    candidate.current.base_snapshot_id = spec.base_snapshot_id.clone();
+                    candidate.current.init_snapshot = spec.init_snapshot;
+                    candidate.current.service_id = Some(new_service_id.clone());
+                    candidate.current.default_variant = spec.default_variant.clone();
+                    candidate.current.variant_rules = spec.variant_rules.clone();
+                    candidate.current.updated_at_unix_ms =
+                        now.max(candidate.current.updated_at_unix_ms);
+                    if let Some(cur_rev) = candidate.revisions.get_mut(&candidate.current.revision)
+                    {
+                        cur_rev.meta.image = candidate.current.image.clone();
+                    }
+                    if let Err(err) = candidate.current.validate() {
+                        return CasModifyAction::Abort(VariantPoolError::InvalidInput(
+                            err.to_string(),
+                        ));
+                    }
+                    let projected = ServerTemplateSpec::from_record(&candidate.current);
+                    CasModifyAction::Write {
+                        next: Some(Box::new(candidate)),
+                        value: Some(projected),
+                    }
+                },
+            )?;
+            if let Some(saved) = updated {
+                return Ok((saved, false));
+            }
+            let record = Self::build_record_from_template(&spec);
+            match self.create_entry(record) {
+                Ok(entry) => return Ok((ServerTemplateSpec::from_record(&entry.current), true)),
+                Err(FunctionPoolError::AlreadyExists { .. }) => continue,
+                Err(FunctionPoolError::InvalidInput(msg)) => {
+                    return Err(VariantPoolError::InvalidInput(msg));
+                }
+                Err(other) => return Err(VariantPoolError::InvalidInput(other.to_string())),
+            }
+        }
+        Err(VariantPoolError::InvalidInput(
+            "concurrent conflict upserting server template".to_owned(),
+        ))
+    }
+
+    /// Look up one `ServerTemplate` and its attached variant pools (`FunctionPoolRecord.variants`)
+    /// for `tenant_id`.
+    pub fn get_template(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Option<(ServerTemplateSpec, Vec<VariantPoolSpec>)> {
+        let rec = self.get(tenant_id, name)?;
+        let spec = ServerTemplateSpec::from_record(&rec);
+        Some((spec, rec.variants))
+    }
+
+    /// List all `ServerTemplate`s owned by `tenant_id`, sorted deterministically by name.
+    pub fn list_templates(
+        &self,
+        tenant_id: TenantId,
+    ) -> Vec<(ServerTemplateSpec, Vec<VariantPoolSpec>)> {
+        self.list_for_tenant(tenant_id)
+            .into_iter()
+            .filter(FunctionPoolRecord::is_server_template)
+            .map(|rec| {
+                let spec = ServerTemplateSpec::from_record(&rec);
+                (spec, rec.variants)
+            })
+            .collect()
+    }
+
+    /// Delete `(tenant_id, name)` and all of its attached variant pools.
+    ///
+    /// Returns `true` if a pool existed and was removed.
+    pub fn delete_template(&self, tenant_id: TenantId, name: &str) -> bool {
+        self.delete(tenant_id, name)
+    }
+
+    /// Create or update a named variant pool inside `FunctionPoolRecord.variants` for
+    /// `(spec.tenant_id, spec.template_name)`.
+    ///
+    /// Returns `(saved_pool, created)` where `created` is `true` on initial creation.
+    pub fn upsert_variant_pool(
+        &self,
+        mut spec: VariantPoolSpec,
+    ) -> Result<(VariantPoolSpec, bool), VariantPoolError> {
+        spec.normalize_and_validate()?;
+        let tenant_id = spec.tenant_id;
+        let template_name = spec.template_name.clone();
+        let variant = spec.variant.clone();
+
+        self.cas_modify(
+            tenant_id,
+            &template_name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries updating variant pool",
+            |err| VariantPoolError::InvalidInput(err.to_string()),
+            |existing| {
+                let Some(entry) = existing else {
+                    return CasModifyAction::Abort(VariantPoolError::TemplateNotFound(
+                        template_name.clone(),
+                    ));
+                };
+                let mut candidate = entry.clone();
+                let now = now_unix_ms();
+                let mut next_spec = spec.clone();
+                let created = if let Some(slot) = candidate
+                    .current
+                    .variants
+                    .iter_mut()
+                    .find(|vp| vp.variant == variant)
+                {
+                    next_spec.created_at_unix_ms = slot.created_at_unix_ms;
+                    next_spec.updated_at_unix_ms = now.max(slot.updated_at_unix_ms);
+                    *slot = next_spec.clone();
+                    false
+                } else {
+                    if candidate.current.variants.len() >= MAX_VARIANT_POOLS_PER_TEMPLATE {
+                        return CasModifyAction::Abort(VariantPoolError::LimitExceeded(format!(
+                            "server template `{template_name}` already has {MAX_VARIANT_POOLS_PER_TEMPLATE} variant pools"
+                        )));
+                    }
+                    if next_spec.created_at_unix_ms == 0 {
+                        next_spec.created_at_unix_ms = now;
+                    }
+                    if next_spec.updated_at_unix_ms == 0 {
+                        next_spec.updated_at_unix_ms = next_spec.created_at_unix_ms;
+                    }
+                    candidate.current.variants.push(next_spec.clone());
+                    candidate
+                        .current
+                        .variants
+                        .sort_by(|a, b| a.variant.cmp(&b.variant));
+                    true
+                };
+                candidate.current.updated_at_unix_ms =
+                    now.max(candidate.current.updated_at_unix_ms);
+                if let Err(err) = candidate.current.validate() {
+                    return CasModifyAction::Abort(VariantPoolError::InvalidInput(err.to_string()));
+                }
+                CasModifyAction::Write {
+                    next: Some(Box::new(candidate)),
+                    value: (next_spec, created),
+                }
+            },
+        )
+    }
+
+    /// Look up one variant pool on `(tenant_id, template_name)`.
+    pub fn get_variant_pool(
+        &self,
+        tenant_id: TenantId,
+        template_name: &str,
+        variant: &str,
+    ) -> Option<VariantPoolSpec> {
+        self.get(tenant_id, template_name)?
+            .variants
+            .into_iter()
+            .find(|vp| vp.variant == variant)
+    }
+
+    /// List all variant pools attached to `(tenant_id, template_name)`, sorted by variant name.
+    ///
+    /// Returns `None` if the pool/template does not exist for `tenant_id`.
+    pub fn list_variant_pools(
+        &self,
+        tenant_id: TenantId,
+        template_name: &str,
+    ) -> Option<Vec<VariantPoolSpec>> {
+        self.get(tenant_id, template_name).map(|rec| rec.variants)
+    }
+
+    /// Remove a variant pool from `(tenant_id, template_name)`.
+    pub fn delete_variant_pool(
+        &self,
+        tenant_id: TenantId,
+        template_name: &str,
+        variant: &str,
+    ) -> Result<(), VariantPoolError> {
+        self.cas_modify(
+            tenant_id,
+            template_name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries deleting variant pool",
+            |err| VariantPoolError::InvalidInput(err.to_string()),
+            |existing| {
+                let Some(entry) = existing else {
+                    return CasModifyAction::Abort(VariantPoolError::TemplateNotFound(
+                        template_name.to_owned(),
+                    ));
+                };
+                let mut candidate = entry.clone();
+                let before = candidate.current.variants.len();
+                candidate
+                    .current
+                    .variants
+                    .retain(|vp| vp.variant != variant);
+                if candidate.current.variants.len() == before {
+                    return CasModifyAction::Abort(VariantPoolError::VariantNotFound {
+                        template_name: template_name.to_owned(),
+                        variant: variant.to_owned(),
+                    });
+                }
+                candidate.current.updated_at_unix_ms =
+                    now_unix_ms().max(candidate.current.updated_at_unix_ms);
+                CasModifyAction::Write {
+                    next: Some(Box::new(candidate)),
+                    value: (),
+                }
+            },
+        )
+    }
+
+    /// Resolve multi-variant routing configuration bound to `(tenant_id, service_id)` from
+    /// `FunctionPoolRecord.variants[]` for `GET /internal/v1/ingress/lookup`.
+    ///
+    /// Returns `None` when no pool binds `service_id` for `tenant_id`, or when the bound pool
+    /// has no variant pools, no rules, and no `default_variant` configured.
+    pub fn lookup_variant_routing_for_service(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+    ) -> Option<ResolvedVariantRouting> {
+        let trimmed = service_id.trim();
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entries.values().find(|e| {
+            e.current.tenant_id == tenant_id
+                && e.current.is_server_template()
+                && e.current.effective_service_id() == trimmed
+        })?;
+        let rec = &entry.current;
+        if rec.variants.is_empty() && rec.variant_rules.is_empty() && rec.default_variant.is_none()
+        {
+            return None;
+        }
+        Some(ResolvedVariantRouting {
+            template_name: rec.name.clone(),
+            default_variant: rec.default_variant.clone(),
+            variant_rules: rec.variant_rules.clone(),
+            variants: rec.variants.clone(),
+        })
+    }
+
+    /// Look up a per-variant `init_snapshot_id` for a backing function pool whose `service_id`
+    /// matches a [`VariantPoolSpec`] attached to any template owned by `tenant_id`.
+    pub(crate) fn lookup_variant_init_snapshot_id(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+    ) -> Option<String> {
+        let trimmed = service_id.trim();
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.entries.values() {
+            if entry.current.tenant_id != tenant_id {
+                continue;
+            }
+            if let Some(vp) = entry
+                .current
+                .variants
+                .iter()
+                .find(|vp| vp.service_id == trimmed && vp.init_snapshot_id.is_some())
+            {
+                return vp.init_snapshot_id.clone();
+            }
+        }
+        None
     }
 }

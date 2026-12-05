@@ -1427,8 +1427,8 @@ fn ingress_lookup_to_json(
             ..
         } = &rec.target
             && let Some(resolved) = state
-                .variant_pools
-                .lookup_routing_for_service(*tenant_id, service_id)
+                .functions
+                .lookup_variant_routing_for_service(*tenant_id, service_id)
         {
             t.insert(
                 "variant_rules".into(),

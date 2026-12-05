@@ -14,7 +14,7 @@ use crate::tenancy::AuthIdentity;
 use super::admission::handle_admit_function;
 use super::cas_loop::{
     HandlerStep, StepCas, compose_inline_spec, count_replica_states, query_live_replicas,
-    reserve_and_spawn_slots, resolve_intents, resolve_revision_spec_digest, run_handler_cas_loop,
+    reserve_and_spawn_slots, resolve_intents, resolve_revision_spawn_digests, run_handler_cas_loop,
     terminate_stopping_replicas_in_rev, try_cas_step,
 };
 use super::json_codec::{
@@ -966,7 +966,8 @@ fn handle_rollback_function(
 
             let mut pruned_replicas: Option<Vec<TrackedReplica>> = None;
             if entry.current.min_replicas > 0 {
-                let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+                let (spec_digest, manifest_digest) =
+                    resolve_revision_spawn_digests(state, &entry.current, &stored_rev.meta)?;
                 let (live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
                 let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
                 if entry.current.min_replicas > active_count {
@@ -984,6 +985,7 @@ fn handle_rollback_function(
                         true,
                         needed,
                         spec_digest,
+                        manifest_digest,
                         &mut skipped_slots,
                         |done_entry, active_after| {
                             if active_after >= min_replicas {

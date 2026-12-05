@@ -33,6 +33,7 @@ pub(super) enum PendingSlotOutcome {
     SkipSlot,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_one_replica_slot(
     state: &ApiState,
     pool: &FunctionPoolRecord,
@@ -41,6 +42,7 @@ pub(super) fn spawn_one_replica_slot(
     revision: u64,
     slot: u64,
     spec_digest: Digest,
+    manifest_digest: Digest,
 ) -> Result<PendingSlotOutcome, HttpResponse> {
     let auth = if pool.tenant_id == OPERATOR_TENANT_ID {
         AuthIdentity::Admin
@@ -56,7 +58,8 @@ pub(super) fn spawn_one_replica_slot(
         revision,
         slot,
     );
-    let job_req = build_function_replica_create(pool, spec_digest, request_id, now_ms);
+    let job_req =
+        build_function_replica_create(pool, spec_digest, manifest_digest, request_id, now_ms);
     let res = match submit_routed_create(
         state,
         auth,
@@ -388,13 +391,14 @@ pub(super) fn resolve_intents(
             if stored_rev.pending_slots.is_empty() {
                 continue;
             }
-            let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
-                Ok(d) => d,
-                Err(resp) => {
-                    step_err = Some(resp);
-                    break;
-                }
-            };
+            let (spec_digest, manifest_digest) =
+                match resolve_revision_spawn_digests(state, &entry.current, &stored_rev.meta) {
+                    Ok(digests) => digests,
+                    Err(resp) => {
+                        step_err = Some(resp);
+                        break;
+                    }
+                };
             let (live, _exited) = match query_live_replicas(state, &stored_rev.replicas) {
                 Ok(res) => res,
                 Err(resp) => {
@@ -414,6 +418,7 @@ pub(super) fn resolve_intents(
                     rev_num,
                     slot,
                     spec_digest,
+                    manifest_digest,
                 ) {
                     Ok(PendingSlotOutcome::SkipSlot) => {}
                     Ok(PendingSlotOutcome::Created { job_id, .. }) => {
@@ -513,6 +518,7 @@ pub(super) fn spawn_slots_step_b(
     revision: u64,
     slots: &[u64],
     spec_digest: Digest,
+    manifest_digest: Digest,
     prior_skipped: u32,
 ) -> SpawnBatchResult {
     let mut drop_from_pending = Vec::with_capacity(slots.len());
@@ -529,6 +535,7 @@ pub(super) fn spawn_slots_step_b(
             revision,
             slot,
             spec_digest,
+            manifest_digest,
         ) {
             Ok(PendingSlotOutcome::Created { job_id, is_ready }) => {
                 drop_from_pending.push(slot);
@@ -605,6 +612,7 @@ pub(super) fn reserve_and_spawn_slots<F>(
     restore_desired_on_error: bool,
     needed: usize,
     spec_digest: Digest,
+    manifest_digest: Digest,
     skipped_slots: &mut u32,
     finalize: F,
 ) -> Result<Option<SpawnCommitOutcome>, HttpResponse>
@@ -645,6 +653,7 @@ where
         revision,
         &slots,
         spec_digest,
+        manifest_digest,
         *skipped_slots,
     );
     *skipped_slots = skipped_slots.saturating_add(batch.skipped);
@@ -841,9 +850,97 @@ pub(super) fn compose_inline_spec(
     Ok(Some((spec, digest)))
 }
 
+/// Resolve the optional `init_snapshot_id` for a function revision (checking the revision's own
+/// `init_snapshot_id` first, then any attached variant pool in `FunctionPoolStore` whose
+/// `service_id` matches `pool.effective_service_id()`) into a 32-byte manifest digest owned by
+/// `pool.tenant_id`.
+///
+/// - When no `init_snapshot_id` is configured, returns `Ok([0u8; 32])` (cold boot).
+/// - When an `init_snapshot_id` is configured, resolves it via `state.snapshots` and verifies
+///   tenant ownership via `state.backend.manifest_owned`, failing closed with a clear error if
+///   the snapshot cannot be resolved or is not owned by `pool.tenant_id`.
+pub(super) fn resolve_revision_init_snapshot_digest(
+    state: &ApiState,
+    pool: &FunctionPoolRecord,
+    rev: &FunctionRevision,
+) -> Result<Digest, HttpResponse> {
+    let effective_snap_id = rev
+        .init_snapshot_id
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .functions
+                .lookup_variant_init_snapshot_id(pool.tenant_id, pool.effective_service_id())
+        });
+    let Some(snap_id) = effective_snap_id else {
+        return Ok([0u8; 32]);
+    };
+    if pool.runtime == rvisor_protocol::JobRuntime::Bare {
+        return Err(bad_request(
+            "`init_snapshot_id` is not supported on runtime `bare`",
+        ));
+    }
+    let Some(digest) = state.snapshots.resolve(pool.tenant_id, &snap_id) else {
+        return Err(HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "init_snapshot_not_found",
+            &format!(
+                "init_snapshot_id `{snap_id}` could not be resolved for tenant {}",
+                pool.tenant_id
+            ),
+        ));
+    };
+    if digest == [0u8; 32] {
+        return Err(HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "invalid_init_snapshot",
+            &format!("init_snapshot_id `{snap_id}` resolved to an empty manifest digest"),
+        ));
+    }
+    match state.backend.manifest_owned(pool.tenant_id, digest) {
+        Ok(true) => Ok(digest),
+        Ok(false) => Err(HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "init_snapshot_not_found",
+            &format!(
+                "init_snapshot_id `{snap_id}` manifest is not owned by tenant {}",
+                pool.tenant_id
+            ),
+        )),
+        Err(err) => Err(backend_unavailable_response(&err, true)),
+    }
+}
+
+/// Resolve `(spec_digest, manifest_digest)` for spawning replicas of `rev`.
+///
+/// When an `init_snapshot_id` resolves to a non-zero `manifest_digest`, `spec_digest` is optional
+/// (defaults to `[0u8; 32]`) because the replica boots from the snapshot manifest. When cold
+/// booting (`manifest_digest == [0u8; 32]`), a non-zero `spec_digest` is required.
+pub(super) fn resolve_revision_spawn_digests(
+    state: &ApiState,
+    pool: &FunctionPoolRecord,
+    rev: &FunctionRevision,
+) -> Result<(Digest, Digest), HttpResponse> {
+    let manifest_digest = resolve_revision_init_snapshot_digest(state, pool, rev)?;
+    let spec_digest = if manifest_digest != [0u8; 32] && rev.spec_digest.is_none() {
+        [0u8; 32]
+    } else {
+        resolve_revision_spec_digest(rev)?
+    };
+    Ok((spec_digest, manifest_digest))
+}
+
 pub(super) fn build_function_replica_create(
     pool: &FunctionPoolRecord,
     spec_digest: Digest,
+    manifest_digest: Digest,
     request_id: RequestId,
     now_ms: u64,
 ) -> JobCreateRequest {
@@ -863,7 +960,7 @@ pub(super) fn build_function_replica_create(
         shape_class: pool.shape_class,
         tenant_id: pool.tenant_id,
         request_id,
-        manifest_digest: [0u8; 32],
+        manifest_digest,
         spec_digest,
         cpu_millis: pool.cpu_millis,
         memory_mib: pool.memory_mib,

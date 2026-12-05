@@ -104,6 +104,54 @@ fn sample_entry() -> FunctionPoolEntry {
         rvisor_common::id::ID_PREFIX_SNAP,
         0x0000_0042,
     ));
+    current.service_id = Some("svc-infer-gpu".to_owned());
+    current.default_variant = Some("llama-8b".to_owned());
+    current.variant_rules = vec![
+        VariantRuleSpec::HeaderExact {
+            header_name: "X-Model".to_owned(),
+            value: "llama-70b".to_owned(),
+            variant: "llama-70b".to_owned(),
+        },
+        VariantRuleSpec::HeaderDispatch {
+            header_name: "X-Rvisor-Variant".to_owned(),
+        },
+        VariantRuleSpec::PathPrefix {
+            prefix: "/llama-70b".to_owned(),
+            strip_prefix: true,
+            variant: "llama-70b".to_owned(),
+        },
+    ];
+    current.variants = vec![
+        VariantPoolSpec {
+            variant: "llama-70b".to_owned(),
+            template_name: "infer-gpu".to_owned(),
+            tenant_id: 42,
+            service_id: "svc-infer-gpu--llama-70b".to_owned(),
+            init_snapshot: true,
+            init_snapshot_id: Some(rvisor_common::id::format_opaque_id_u64(
+                rvisor_common::id::ID_PREFIX_SNAP,
+                0x0000_0070,
+            )),
+            env: BTreeMap::from([("MODEL_ID".to_owned(), "llama-70b".to_owned())]),
+            gpu_kind: Some("h100".to_owned()),
+            gpu_count: 4,
+            created_at_unix_ms: 1_700_000_000_100,
+            updated_at_unix_ms: 1_700_000_000_200,
+        },
+        VariantPoolSpec {
+            variant: "llama-8b".to_owned(),
+            template_name: "infer-gpu".to_owned(),
+            tenant_id: 42,
+            service_id: "svc-infer-gpu--llama-8b".to_owned(),
+            init_snapshot: true,
+            init_snapshot_id: None,
+            env: BTreeMap::from([("MODEL_ID".to_owned(), "llama-8b".to_owned())]),
+            gpu_kind: Some("a100".to_owned()),
+            gpu_count: 1,
+            created_at_unix_ms: 1_700_000_000_100,
+            updated_at_unix_ms: 1_700_000_000_100,
+        },
+    ];
     current.created_at_unix_ms = 1_700_000_000_000;
     current.updated_at_unix_ms = 1_700_000_010_000;
 
@@ -224,8 +272,8 @@ fn codec_rejects_bad_magic_unknown_version_and_invalid_tags() {
     bad_magic[0] = b'X';
     assert!(decode_entry(&bad_magic).is_err());
 
-    // Unsupported versions (0, 1, 2, and 4).
-    for bad_ver in [0u16, 1u16, 2u16, 4u16, u16::MAX] {
+    // Unsupported versions (0, 1, 2, 3, and 5).
+    for bad_ver in [0u16, 1u16, 2u16, 3u16, 5u16, u16::MAX] {
         let mut v = bytes.clone();
         v[4..6].copy_from_slice(&bad_ver.to_le_bytes());
         assert!(decode_entry(&v).is_err(), "version {bad_ver} must fail");

@@ -7,6 +7,10 @@ use crate::routes::{DEFAULT_CPU_MILLIS, DEFAULT_MEMORY_MIB};
 use rvisor_protocol::{JobId, JobRuntime, JobTier, RequestId, TenantId};
 
 use crate::function_store::{MAX_ENCODED_REPLICAS_PER_REVISION, MAX_ENCODED_STRING_LEN};
+use crate::variant_pools::{
+    MAX_VARIANT_POOLS_PER_TEMPLATE, MAX_VARIANT_RULES_PER_TEMPLATE, VariantPoolSpec,
+    VariantRuleSpec, validate_service_id, validate_variant_name, validate_variant_rule,
+};
 
 /// Maximum length of a function pool name (DNS-label style: `1..=63` ASCII chars).
 pub const MAX_FUNCTION_NAME_LEN: usize = 63;
@@ -97,6 +101,14 @@ pub struct FunctionPoolRecord {
     pub init_snapshot: bool,
     pub init_snapshot_id: Option<String>,
     pub base_snapshot_id: Option<String>,
+    /// Optional ingress `service_id` bound to this pool/template (defaults to `name` when omitted).
+    pub service_id: Option<String>,
+    /// Optional default variant used by `rvisor-infra-edge` when no rule matches.
+    pub default_variant: Option<String>,
+    /// Ordered declarative variant routing rules evaluated by `rvisor-infra-edge`.
+    pub variant_rules: Vec<VariantRuleSpec>,
+    /// Attached named variant pools (single source of truth, sorted by `variant` name).
+    pub variants: Vec<VariantPoolSpec>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -130,9 +142,26 @@ impl FunctionPoolRecord {
             init_snapshot: false,
             init_snapshot_id: None,
             base_snapshot_id: None,
+            service_id: None,
+            default_variant: None,
+            variant_rules: Vec::new(),
+            variants: Vec::new(),
             created_at_unix_ms: 0,
             updated_at_unix_ms: 0,
         }
+    }
+
+    /// Effective ingress `service_id` bound to this pool (`service_id` if set, else `name`).
+    pub fn effective_service_id(&self) -> &str {
+        self.service_id.as_deref().unwrap_or(self.name.as_str())
+    }
+
+    /// Returns `true` when this pool carries server-template / multi-variant routing metadata.
+    pub fn is_server_template(&self) -> bool {
+        self.service_id.is_some()
+            || self.default_variant.is_some()
+            || !self.variant_rules.is_empty()
+            || !self.variants.is_empty()
     }
 
     /// Validate all record invariants.
@@ -150,7 +179,11 @@ impl FunctionPoolRecord {
         }
         validate_optional_non_empty(&self.image, "image")?;
         validate_optional_non_empty(&self.spec_digest, "spec_digest")?;
-        if self.image.is_none() && self.spec_digest.is_none() {
+        if self.image.is_none()
+            && self.spec_digest.is_none()
+            && self.base_snapshot_id.is_none()
+            && !self.is_server_template()
+        {
             return Err(FunctionPoolError::InvalidInput(
                 "at least one of `image` or `spec_digest` is required".to_owned(),
             ));
@@ -243,6 +276,63 @@ impl FunctionPoolRecord {
         }
         validate_optional_snapshot_id(&self.init_snapshot_id, "init_snapshot_id")?;
         validate_optional_snapshot_id(&self.base_snapshot_id, "base_snapshot_id")?;
+        if let Some(ref sid) = self.service_id {
+            validate_service_id(sid, "service_id")
+                .map_err(|err| FunctionPoolError::InvalidInput(err.to_string()))?;
+        }
+        if let Some(ref def) = self.default_variant {
+            validate_variant_name(def)
+                .map_err(|err| FunctionPoolError::InvalidInput(err.to_string()))?;
+        }
+        if self.variant_rules.len() > MAX_VARIANT_RULES_PER_TEMPLATE {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`variant_rules` cannot exceed {MAX_VARIANT_RULES_PER_TEMPLATE} entries"
+            )));
+        }
+        for rule in &self.variant_rules {
+            validate_variant_rule(rule)
+                .map_err(|err| FunctionPoolError::InvalidInput(err.to_string()))?;
+        }
+        if self.variants.len() > MAX_VARIANT_POOLS_PER_TEMPLATE {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`variants` cannot exceed {MAX_VARIANT_POOLS_PER_TEMPLATE} entries"
+            )));
+        }
+        let mut prev_variant: Option<&str> = None;
+        for vp in &self.variants {
+            let mut copy = vp.clone();
+            copy.normalize_and_validate()
+                .map_err(|err| FunctionPoolError::InvalidInput(err.to_string()))?;
+            if vp.tenant_id != self.tenant_id {
+                return Err(FunctionPoolError::InvalidInput(format!(
+                    "variant `{}` tenant_id {} does not match pool tenant_id {}",
+                    vp.variant, vp.tenant_id, self.tenant_id
+                )));
+            }
+            if vp.template_name != self.name {
+                return Err(FunctionPoolError::InvalidInput(format!(
+                    "variant `{}` template_name `{}` does not match pool name `{}`",
+                    vp.variant, vp.template_name, self.name
+                )));
+            }
+            if self.runtime == JobRuntime::Bare
+                && (vp.init_snapshot || vp.init_snapshot_id.is_some())
+            {
+                return Err(FunctionPoolError::InvalidInput(
+                    "`init_snapshot` and `init_snapshot_id` on variants are not supported on runtime `bare`"
+                        .to_owned(),
+                ));
+            }
+            if let Some(prev) = prev_variant
+                && vp.variant.as_str() <= prev
+            {
+                return Err(FunctionPoolError::InvalidInput(format!(
+                    "`variants` must be sorted strictly ascending with unique names: `{}` after `{prev}`",
+                    vp.variant
+                )));
+            }
+            prev_variant = Some(vp.variant.as_str());
+        }
         Ok(())
     }
 }

@@ -14,7 +14,7 @@ use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{JobKind, LeaderTerm};
 
 const ADMIN_KEY: &str = "admin-variant-pools-test-key";
 
@@ -73,7 +73,7 @@ fn http_send(
     }
 }
 
-fn start_test_api() -> (tempfile::TempDir, ApiServer, String, String) {
+fn start_test_api_with_log() -> (tempfile::TempDir, ApiServer, SharedShardLog, String, String) {
     let dir = temp_dir("rvisor-api-variant-pools-");
     let log = SharedShardLog::new(
         ShardLog::open(dir.path(), 0, LeaderTerm(1)).expect("open WAL ShardLog"),
@@ -102,11 +102,28 @@ fn start_test_api() -> (tempfile::TempDir, ApiServer, String, String) {
         .expect("issue key b")
         .plaintext_key;
 
-    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
-        .with_api_key(Some(ADMIN_KEY.to_owned()))
-        .with_tenants(tenants);
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(log.clone()),
+    )
+    .with_api_key(Some(ADMIN_KEY.to_owned()))
+    .with_tenants(tenants);
     let api = ApiServer::start(cfg).expect("start ApiServer");
+    (dir, api, log, key_a, key_b)
+}
+
+fn start_test_api() -> (tempfile::TempDir, ApiServer, String, String) {
+    let (dir, api, _log, key_a, key_b) = start_test_api_with_log();
     (dir, api, key_a, key_b)
+}
+
+fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!(r#""{key}":"#);
+    let start = body.find(&needle)? + needle.len();
+    let rest = body.get(start..)?;
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
 #[test]
@@ -290,6 +307,19 @@ fn server_template_variant_pools_isolation_and_ingress_lookup_wire_contract() {
     );
     assert_eq!(put_70b.status, 201, "body={}", put_70b.body);
 
+    // 2b. Single source of truth: both variant pools live directly in FunctionPoolRecord.variants[]
+    //     in FunctionPoolStore (no shadow VariantPoolRegistry).
+    let stored_rec = api
+        .functions()
+        .get(10, "llm-shell")
+        .expect("ServerTemplate must be stored as a FunctionPoolRecord");
+    assert_eq!(stored_rec.service_id.as_deref(), Some("svc-llm"));
+    assert_eq!(stored_rec.default_variant.as_deref(), Some("llama-8b"));
+    assert_eq!(stored_rec.variant_rules.len(), 2);
+    assert_eq!(stored_rec.variants.len(), 2);
+    assert_eq!(stored_rec.variants[0].variant, "llama-70b");
+    assert_eq!(stored_rec.variants[1].variant, "llama-8b");
+
     // 3. Cross-tenant isolation: tenant B gets 404 on tenant A's template and pools.
     let cross_get = http_send(
         addr,
@@ -441,5 +471,239 @@ fn server_template_variant_pools_isolation_and_ingress_lookup_wire_contract() {
             && !plain_lookup.body.contains("\"variants\""),
         "plain service must omit variant routing fields: body={}",
         plain_lookup.body
+    );
+
+    // 7. Deleting the function pool via DELETE /v1/functions/<name> immediately removes its
+    //    ServerTemplate and ingress variant routing (zero dual-store drift).
+    let del_fn = http_send(addr, Some(&key_a), "DELETE", "/v1/functions/llm-shell", "");
+    assert_eq!(del_fn.status, 200, "body={}", del_fn.body);
+    let gone_tpl = http_send(
+        addr,
+        Some(&key_a),
+        "GET",
+        "/v1/server-templates/llm-shell",
+        "",
+    );
+    assert_eq!(gone_tpl.status, 404, "body={}", gone_tpl.body);
+    let after_del_lookup = http_send(
+        int_addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/internal/v1/ingress/lookup?host=llm.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(
+        after_del_lookup.status, 200,
+        "body={}",
+        after_del_lookup.body
+    );
+    assert!(
+        !after_del_lookup.body.contains("variant_rules")
+            && !after_del_lookup.body.contains("\"variants\""),
+        "deleting function pool must clear variant routing: body={}",
+        after_del_lookup.body
+    );
+}
+
+#[test]
+fn scale_up_function_pool_wires_init_snapshot_id_and_cold_boot_fallback() {
+    let (_dir, api, log, key_a, _key_b) = start_test_api_with_log();
+    let addr = api.local_addr();
+    let int_addr = api.internal_addr();
+
+    let spec_hex = "ab".repeat(32);
+
+    // Helper: create a seed sandbox for tenant 10, record a snapshot manifest owner in the log,
+    // and query GET /v1/sandboxes/<id> so the API registers the opaque `snap-*` ID.
+    let capture_snap = |manifest: [u8; 32]| -> String {
+        let create_sb = http_send(
+            addr,
+            Some(&key_a),
+            "POST",
+            "/v1/sandboxes",
+            r#"{"wait":false}"#,
+        );
+        assert_eq!(create_sb.status, 201, "body={}", create_sb.body);
+        let job_id_str = extract_json_str(&create_sb.body, "job_id")
+            .expect("job_id in sandbox create response")
+            .to_owned();
+        let job_id: rvisor_protocol::JobId = job_id_str.parse().expect("parse job_id");
+        let term = rvisor_protocol::LeaderTerm(1);
+        log.append_placement(
+            term,
+            rvisor_protocol::PlacementRecord::assigned(
+                job_id,
+                1,
+                rvisor_protocol::Attempt(1),
+                rvisor_protocol::PlacementEpoch(1),
+                0,
+                0,
+                1_000,
+            ),
+        )
+        .expect("append seed placement");
+        let snap_blob = rvisor_protocol::BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            manifest,
+        );
+        log.append_exit_with_result(
+            term,
+            rvisor_protocol::ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: rvisor_protocol::ExitReason::Moved,
+                worker_id: 1,
+                epoch: rvisor_protocol::PlacementEpoch(1),
+                attempt: rvisor_protocol::Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+            Some(snap_blob),
+        )
+        .expect("append seed moved exit");
+        log.record_manifest_owner(job_id, manifest, 0)
+            .expect("record manifest owner");
+        let get_sb = http_send(
+            addr,
+            Some(&key_a),
+            "GET",
+            &format!("/v1/sandboxes/{job_id_str}"),
+            "",
+        );
+        assert_eq!(get_sb.status, 200, "body={}", get_sb.body);
+        extract_json_str(&get_sb.body, "last_snapshot_id")
+            .expect("last_snapshot_id in sandbox GET response")
+            .to_owned()
+    };
+
+    let pool_manifest = [0xD1u8; 32];
+    let variant_manifest = [0xD2u8; 32];
+    let pool_snap_id = capture_snap(pool_manifest);
+    let variant_snap_id = capture_snap(variant_manifest);
+
+    let scale_fn = |name: &str, desired: u32| -> RawResponse {
+        let body = format!(
+            r#"{{"tenant_id":10,"name":"{name}","revision":1,"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000000}}}}"#
+        );
+        http_send(
+            int_addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/internal/v1/functions/scale",
+            &body,
+        )
+    };
+
+    let fn_job_manifests = || -> Vec<[u8; 32]> {
+        log.list_jobs()
+            .into_iter()
+            .filter_map(|j| {
+                let cr = log.query_job(j.job_id).create_request?;
+                (cr.kind == JobKind::Function).then_some(cr.manifest_digest)
+            })
+            .collect()
+    };
+
+    // 1. Pool with pool-level init_snapshot_id set boots replicas with resolved manifest_digest.
+    let create_warm = http_send(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/functions",
+        &format!(
+            r#"{{"name":"warm-fn","spec_digest":"{spec_hex}","init_snapshot":true,"init_snapshot_id":"{pool_snap_id}"}}"#
+        ),
+    );
+    assert_eq!(create_warm.status, 201, "body={}", create_warm.body);
+    let scale_warm = scale_fn("warm-fn", 1);
+    assert_eq!(scale_warm.status, 200, "body={}", scale_warm.body);
+    assert!(
+        fn_job_manifests().contains(&pool_manifest),
+        "expected replica create record to carry pool_manifest; got {:?}",
+        fn_job_manifests()
+    );
+
+    // 2. Variant backing pool inherits per-variant init_snapshot_id from parent template's
+    //    FunctionPoolRecord.variants[] when scaling up.
+    let create_tpl = http_send(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/server-templates",
+        r#"{"name":"chat-tpl","service_id":"svc-chat","base_image":"registry.local/chat:v1","init_snapshot":true,"default_variant":"small"}"#,
+    );
+    assert_eq!(create_tpl.status, 201, "body={}", create_tpl.body);
+    let attach_var = http_send(
+        addr,
+        Some(&key_a),
+        "PUT",
+        "/v1/server-templates/chat-tpl/pools/small",
+        &format!(
+            r#"{{"service_id":"svc-chat--small","init_snapshot":true,"init_snapshot_id":"{variant_snap_id}"}}"#
+        ),
+    );
+    assert_eq!(attach_var.status, 201, "body={}", attach_var.body);
+    let create_var_fn = http_send(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"svc-chat--small","image":"registry.local/chat:v1"}"#,
+    );
+    assert_eq!(create_var_fn.status, 201, "body={}", create_var_fn.body);
+    let scale_var = scale_fn("svc-chat--small", 1);
+    assert_eq!(scale_var.status, 200, "body={}", scale_var.body);
+    assert!(
+        fn_job_manifests().contains(&variant_manifest),
+        "expected variant replica create record to carry variant_manifest; got {:?}",
+        fn_job_manifests()
+    );
+
+    // 3. Pool without init_snapshot_id cold-boots normally (manifest_digest == [0u8; 32]).
+    let create_cold = http_send(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/functions",
+        &format!(r#"{{"name":"cold-fn","spec_digest":"{spec_hex}"}}"#),
+    );
+    assert_eq!(create_cold.status, 201, "body={}", create_cold.body);
+    let scale_cold = scale_fn("cold-fn", 1);
+    assert_eq!(scale_cold.status, 200, "body={}", scale_cold.body);
+    assert!(
+        fn_job_manifests().contains(&[0u8; 32]),
+        "expected cold-boot replica create record to carry zero manifest_digest; got {:?}",
+        fn_job_manifests()
+    );
+
+    // 4. Pool with an unresolvable init_snapshot_id fails closed with 404 init_snapshot_not_found.
+    let missing_snap = format_opaque_id_u64(ID_PREFIX_SNAP, 0xDEAD_BEEF);
+    let create_broken = http_send(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/functions",
+        &format!(
+            r#"{{"name":"broken-fn","spec_digest":"{spec_hex}","init_snapshot":true,"init_snapshot_id":"{missing_snap}"}}"#
+        ),
+    );
+    assert_eq!(create_broken.status, 201, "body={}", create_broken.body);
+    let count_before = fn_job_manifests().len();
+    let scale_broken = scale_fn("broken-fn", 1);
+    assert_eq!(scale_broken.status, 404, "body={}", scale_broken.body);
+    assert!(
+        scale_broken.body.contains("init_snapshot_not_found"),
+        "body={}",
+        scale_broken.body
+    );
+    assert_eq!(
+        fn_job_manifests().len(),
+        count_before,
+        "failed init_snapshot_id resolution must not spawn any replica"
     );
 }

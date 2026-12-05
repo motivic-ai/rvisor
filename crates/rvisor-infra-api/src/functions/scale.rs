@@ -11,7 +11,7 @@ use crate::routes::{ApiState, parse_json_body_object, parse_json_u32};
 use super::admission::parse_queue_sample;
 use super::cas_loop::{
     HandlerStep, LiveReplica, StepCas, count_replica_states, query_live_replicas,
-    reserve_and_spawn_slots, resolve_revision_spec_digest, run_handler_cas_loop,
+    reserve_and_spawn_slots, resolve_revision_spawn_digests, run_handler_cas_loop,
     terminate_stopping_replicas_in_rev, try_cas_step,
 };
 use super::json_codec::{bad_request, not_found};
@@ -146,7 +146,8 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             }
 
             if clamped_desired > active_count {
-                let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+                let (spec_digest, manifest_digest) =
+                    resolve_revision_spawn_digests(state, pool, &stored_rev.meta)?;
                 let needed = (clamped_desired - active_count) as usize;
                 let Some(outcome) = reserve_and_spawn_slots(
                     state,
@@ -159,6 +160,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     false,
                     needed,
                     spec_digest,
+                    manifest_digest,
                     &mut skipped_slots,
                     |done_entry, _| {
                         if needs_hold_clamp {
@@ -373,7 +375,8 @@ pub(crate) fn scale_function_pool_for_wakeup(
                 )));
             }
 
-            let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+            let (spec_digest, manifest_digest) =
+                resolve_revision_spawn_digests(state, &loaded.entry.current, &stored_rev.meta)?;
             let needed = (target_desired - active_count) as usize;
             let Some(outcome) = reserve_and_spawn_slots(
                 state,
@@ -386,6 +389,7 @@ pub(crate) fn scale_function_pool_for_wakeup(
                 false,
                 needed,
                 spec_digest,
+                manifest_digest,
                 &mut skipped_slots,
                 |done_entry, _| {
                     let mut held = done_entry.clone();

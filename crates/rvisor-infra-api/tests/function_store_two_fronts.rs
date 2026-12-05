@@ -794,7 +794,7 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     };
 
     assert_eq!(take(&mut pos, 4), b"RVFN");
-    assert_eq!(read_u16(&mut pos), 3);
+    assert_eq!(read_u16(&mut pos), 4);
     let _gen = read_u64(&mut pos);
     let _seed = take(&mut pos, 16);
     let _highest_rev = read_u64(&mut pos);
@@ -829,6 +829,12 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
     let _init_snapshot = read_u8(&mut pos);
     skip_opt_str(&mut pos); // init_snapshot_id
     skip_opt_str(&mut pos); // base_snapshot_id
+    skip_opt_str(&mut pos); // service_id
+    skip_opt_str(&mut pos); // default_variant
+    let rule_count = read_u16(&mut pos);
+    assert_eq!(rule_count, 0);
+    let variant_count = read_u16(&mut pos);
+    assert_eq!(variant_count, 0);
     let _created = read_u64(&mut pos);
     let _updated = read_u64(&mut pos);
 

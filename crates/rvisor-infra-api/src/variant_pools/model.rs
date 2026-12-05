@@ -4,16 +4,24 @@ use std::fmt;
 use rvisor_common::id::{ID_PREFIX_SNAP, validate_opaque_id};
 use rvisor_protocol::TenantId;
 
-/// Maximum length of a server template name or variant name (`1..=64` ASCII `[A-Za-z0-9._-]`).
+/// Maximum length of a variant name (`1..=64` ASCII `[A-Za-z0-9._-]`).
 pub const MAX_VARIANT_NAME_LEN: usize = 64;
 /// Maximum length of an HTTP header name in a variant routing rule.
 pub const MAX_HEADER_NAME_LEN: usize = 128;
+/// Maximum byte length of a header value or path prefix in a variant routing rule.
+pub const MAX_VARIANT_RULE_VALUE_LEN: usize = 256;
+/// Maximum byte length of a `service_id` bound to a template or variant pool.
+pub const MAX_VARIANT_SERVICE_ID_LEN: usize = 128;
+/// Maximum byte length of a variant pool `gpu_kind` string.
+pub const MAX_VARIANT_GPU_KIND_LEN: usize = 64;
 /// Maximum number of declarative routing rules per server template.
 pub const MAX_VARIANT_RULES_PER_TEMPLATE: usize = 64;
 /// Maximum number of attached variant pools per server template.
 pub const MAX_VARIANT_POOLS_PER_TEMPLATE: usize = 64;
 /// Maximum number of environment variables on a variant pool override.
 pub const MAX_VARIANT_ENV_ENTRIES: usize = 128;
+/// Maximum combined key+value byte length across all `env` entries on one variant pool.
+pub const MAX_VARIANT_ENV_TOTAL_BYTES: usize = 1024;
 
 /// Declarative, ordered variant routing rule matching `rvisor-infra-edge`'s `ApiVariantRule`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,6 +67,11 @@ impl VariantRuleSpec {
                         "variant header_exact `value` must not be empty".to_owned(),
                     ));
                 }
+                if trimmed_val.len() > MAX_VARIANT_RULE_VALUE_LEN {
+                    return Err(VariantPoolError::InvalidInput(format!(
+                        "variant header_exact `value` must be <= {MAX_VARIANT_RULE_VALUE_LEN} bytes"
+                    )));
+                }
                 if trimmed_val.len() != value.len() {
                     *value = trimmed_val.to_owned();
                 }
@@ -75,6 +88,11 @@ impl VariantRuleSpec {
                 variant,
             } => {
                 *prefix = normalize_and_validate_prefix(prefix)?;
+                if prefix.len() > MAX_VARIANT_RULE_VALUE_LEN {
+                    return Err(VariantPoolError::InvalidInput(format!(
+                        "variant path_prefix `prefix` must be <= {MAX_VARIANT_RULE_VALUE_LEN} bytes"
+                    )));
+                }
                 *variant = variant.trim().to_owned();
                 validate_variant_name(variant)?;
                 Ok(())
@@ -105,6 +123,22 @@ pub struct ServerTemplateSpec {
 }
 
 impl ServerTemplateSpec {
+    /// Project a [`crate::FunctionPoolRecord`] into its `ServerTemplateSpec` view.
+    pub fn from_record(rec: &crate::functions::FunctionPoolRecord) -> Self {
+        Self {
+            name: rec.name.clone(),
+            tenant_id: rec.tenant_id,
+            service_id: rec.service_id.clone(),
+            base_image: rec.image.clone(),
+            base_snapshot_id: rec.base_snapshot_id.clone(),
+            init_snapshot: rec.init_snapshot,
+            default_variant: rec.default_variant.clone(),
+            variant_rules: rec.variant_rules.clone(),
+            created_at_unix_ms: rec.created_at_unix_ms,
+            updated_at_unix_ms: rec.updated_at_unix_ms,
+        }
+    }
+
     /// Effective ingress `service_id` bound to this template (`service_id` if set, else `name`).
     pub fn effective_service_id(&self) -> &str {
         self.service_id.as_deref().unwrap_or(self.name.as_str())
@@ -113,7 +147,8 @@ impl ServerTemplateSpec {
     /// Normalize and validate all template fields fail-closed.
     pub fn normalize_and_validate(&mut self) -> Result<(), VariantPoolError> {
         self.name = self.name.trim().to_owned();
-        validate_variant_name(&self.name)?;
+        crate::functions::validate_function_name(&self.name)
+            .map_err(|err| VariantPoolError::InvalidInput(err.to_string()))?;
 
         if let Some(ref mut sid) = self.service_id {
             let trimmed = sid.trim().to_owned();
@@ -185,7 +220,8 @@ impl VariantPoolSpec {
         self.variant = self.variant.trim().to_owned();
         validate_variant_name(&self.variant)?;
         self.template_name = self.template_name.trim().to_owned();
-        validate_variant_name(&self.template_name)?;
+        crate::functions::validate_function_name(&self.template_name)
+            .map_err(|err| VariantPoolError::InvalidInput(err.to_string()))?;
         self.service_id = self.service_id.trim().to_owned();
         validate_service_id(&self.service_id, "service_id")?;
 
@@ -201,6 +237,7 @@ impl VariantPoolSpec {
                 "`env` cannot exceed {MAX_VARIANT_ENV_ENTRIES} entries"
             )));
         }
+        let mut total_env_bytes: usize = 0;
         for (k, v) in &self.env {
             if k.is_empty() || k.contains('=') || k.bytes().any(|b| b.is_ascii_control() || b == 0)
             {
@@ -213,13 +250,24 @@ impl VariantPoolSpec {
                     "invalid `env` value for `{k}`: must not contain NUL bytes"
                 )));
             }
+            total_env_bytes = total_env_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+        }
+        if total_env_bytes > MAX_VARIANT_ENV_TOTAL_BYTES {
+            return Err(VariantPoolError::InvalidInput(format!(
+                "`env` total key+value size ({total_env_bytes} bytes) cannot exceed {MAX_VARIANT_ENV_TOTAL_BYTES} bytes"
+            )));
         }
         if let Some(ref mut kind) = self.gpu_kind {
             let trimmed = kind.trim();
-            if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-                return Err(VariantPoolError::InvalidInput(
-                    "`gpu_kind` must be a non-empty string without control characters".to_owned(),
-                ));
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_VARIANT_GPU_KIND_LEN
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(VariantPoolError::InvalidInput(format!(
+                    "`gpu_kind` must be a non-empty string (<= {MAX_VARIANT_GPU_KIND_LEN} bytes) without control characters"
+                )));
             }
             if trimmed.len() != kind.len() {
                 *kind = trimmed.to_owned();
@@ -234,8 +282,9 @@ impl VariantPoolSpec {
     }
 }
 
-/// Resolved variant routing payload returned by [`super::VariantPoolRegistry::lookup_routing_for_service`]
-/// for `GET /internal/v1/ingress/lookup`.
+/// Resolved variant routing payload returned by
+/// [`crate::FunctionPoolStore::lookup_variant_routing_for_service`] for
+/// `GET /internal/v1/ingress/lookup`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedVariantRouting {
     pub template_name: String,
@@ -244,7 +293,7 @@ pub struct ResolvedVariantRouting {
     pub variants: Vec<VariantPoolSpec>,
 }
 
-/// Errors returned by [`super::VariantPoolRegistry`].
+/// Errors returned by server-template / variant-pool operations on [`crate::FunctionPoolStore`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VariantPoolError {
     InvalidInput(String),
@@ -388,10 +437,10 @@ pub fn validate_variant_rule(rule: &VariantRuleSpec) -> Result<(), VariantPoolEr
     copy.normalize_and_validate()
 }
 
-pub(super) fn validate_service_id(raw: &str, field: &str) -> Result<(), VariantPoolError> {
-    if raw.is_empty() || raw.len() > 128 {
+pub(crate) fn validate_service_id(raw: &str, field: &str) -> Result<(), VariantPoolError> {
+    if raw.is_empty() || raw.len() > MAX_VARIANT_SERVICE_ID_LEN {
         return Err(VariantPoolError::InvalidInput(format!(
-            "`{field}` must be 1..=128 characters"
+            "`{field}` must be 1..={MAX_VARIANT_SERVICE_ID_LEN} characters"
         )));
     }
     if !raw.bytes().all(|b| b.is_ascii_graphic()) {

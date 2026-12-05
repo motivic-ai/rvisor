@@ -92,7 +92,7 @@ fn handle_create_template(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         Ok(s) => s,
         Err(msg) => return bad_request(&msg),
     };
-    match state.variant_pools.create_template(spec) {
+    match state.functions.create_template(spec) {
         Ok(saved) => {
             state.ingress.bump_directory_version();
             HttpResponse::json(201, "Created", &template_to_json(&saved, &[]))
@@ -123,11 +123,11 @@ fn handle_upsert_template(
         Ok(s) => s,
         Err(msg) => return bad_request(&msg),
     };
-    match state.variant_pools.upsert_template(spec) {
+    match state.functions.upsert_template(spec) {
         Ok((saved, created)) => {
             state.ingress.bump_directory_version();
             let pools = state
-                .variant_pools
+                .functions
                 .list_variant_pools(tenant_id, &saved.name)
                 .unwrap_or_default();
             let (status, reason) = if created {
@@ -147,7 +147,7 @@ fn handle_list_templates(req: &HttpRequest, auth: AuthIdentity, state: &ApiState
         Err(resp) => return resp,
     };
     let items: Vec<JsonValue> = state
-        .variant_pools
+        .functions
         .list_templates(tenant_id)
         .iter()
         .map(|(spec, pools)| template_to_json(spec, pools))
@@ -167,7 +167,7 @@ fn handle_get_template(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some((spec, pools)) = state.variant_pools.get_template(tenant_id, name) else {
+    let Some((spec, pools)) = state.functions.get_template(tenant_id, name) else {
         return not_found(&format!("server template `{name}` not found"));
     };
     HttpResponse::json(200, "OK", &template_to_json(&spec, &pools))
@@ -183,7 +183,7 @@ fn handle_delete_template(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    if !state.variant_pools.delete_template(tenant_id, name) {
+    if !state.functions.delete_template(tenant_id, name) {
         return not_found(&format!("server template `{name}` not found"));
     }
     state.ingress.bump_directory_version();
@@ -200,7 +200,7 @@ fn handle_list_variant_pools(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some(pools) = state.variant_pools.list_variant_pools(tenant_id, name) else {
+    let Some(pools) = state.functions.list_variant_pools(tenant_id, name) else {
         return not_found(&format!("server template `{name}` not found"));
     };
     let mut obj = JsonObject::new();
@@ -223,10 +223,7 @@ fn handle_get_variant_pool(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some(pool) = state
-        .variant_pools
-        .get_variant_pool(tenant_id, name, variant)
-    else {
+    let Some(pool) = state.functions.get_variant_pool(tenant_id, name, variant) else {
         return not_found(&format!(
             "variant pool `{variant}` not found on server template `{name}`"
         ));
@@ -253,14 +250,14 @@ fn handle_upsert_variant_pool(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some((template, _)) = state.variant_pools.get_template(tenant_id, name) else {
+    let Some((template, _)) = state.functions.get_template(tenant_id, name) else {
         return not_found(&format!("server template `{name}` not found"));
     };
     let pool = match parse_variant_pool_json(&obj, tenant_id, &template, variant) {
         Ok(p) => p,
         Err(msg) => return bad_request(&msg),
     };
-    match state.variant_pools.upsert_variant_pool(pool) {
+    match state.functions.upsert_variant_pool(pool) {
         Ok((saved, created)) => {
             state.ingress.bump_directory_version();
             let (status, reason) = if created {
@@ -286,7 +283,7 @@ fn handle_delete_variant_pool(
         Err(resp) => return resp,
     };
     match state
-        .variant_pools
+        .functions
         .delete_variant_pool(tenant_id, name, variant)
     {
         Ok(()) => {

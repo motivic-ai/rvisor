@@ -166,8 +166,8 @@ pub use tunnels::{
 pub use variant_pools::{
     MAX_VARIANT_ENV_ENTRIES, MAX_VARIANT_NAME_LEN, MAX_VARIANT_POOLS_PER_TEMPLATE,
     MAX_VARIANT_RULES_PER_TEMPLATE, ResolvedVariantRouting, ServerTemplateSpec, VariantPoolError,
-    VariantPoolRegistry, VariantPoolSpec, VariantRuleSpec, normalize_and_validate_prefix,
-    validate_header_name, validate_variant_name, validate_variant_rule,
+    VariantPoolSpec, VariantRuleSpec, normalize_and_validate_prefix, validate_header_name,
+    validate_variant_name, validate_variant_rule,
 };
 pub use workflows::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
@@ -314,8 +314,6 @@ pub struct ApiConfig {
     pub secrets: SecretStoreHandle,
     /// Tenant billing usage/ledger store and live credit-balance admission gate.
     pub billing: BillingStoreHandle,
-    /// Tenant-scoped `ServerTemplate` and multi-variant pool routing registry.
-    pub variant_pools: VariantPoolRegistry,
     /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
     pub image_builds: ImageBuildStore,
     /// Tenant-scoped named images and named snapshots registry (Wave 2B #2897).
@@ -437,7 +435,6 @@ impl fmt::Debug for ApiConfig {
             .field("workflows", &self.workflows)
             .field("secrets", &self.secrets)
             .field("billing", &self.billing)
-            .field("variant_pools", &self.variant_pools)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -515,7 +512,6 @@ impl ApiConfig {
             workflows: WorkflowStore::new(),
             secrets: SecretStoreHandle::in_memory(),
             billing: BillingStoreHandle::in_memory(),
-            variant_pools: VariantPoolRegistry::new(),
             image_builds: ImageBuildStore::new(),
             named_registry: NamedRegistryHandle::in_memory(),
             context_upload_limits: ContextUploadLimits::default(),
@@ -717,12 +713,6 @@ impl ApiConfig {
     /// Supply a [`BillingStoreHandle`] preserving its existing [`BillingStoreConfig`].
     pub fn with_billing_handle(mut self, billing: BillingStoreHandle) -> Self {
         self.billing = billing;
-        self
-    }
-
-    /// Supply a pre-populated [`VariantPoolRegistry`] for `/v1/server-templates`.
-    pub fn with_variant_pools(mut self, variant_pools: VariantPoolRegistry) -> Self {
-        self.variant_pools = variant_pools;
         self
     }
 
@@ -1042,7 +1032,6 @@ impl ApiServer {
             workflows: config.workflows,
             secrets: config.secrets,
             billing: config.billing,
-            variant_pools: config.variant_pools,
             image_builds: config.image_builds,
             named_registry: config.named_registry,
             context_upload_limits: config.context_upload_limits,
@@ -1619,11 +1608,6 @@ impl ApiServer {
     /// eligible idle sandbox and returning the number of sandboxes paused.
     pub fn sweep_idle_pauses_once(&self, now_ms: u64) -> usize {
         idle_pause::sweep_idle_pauses_once(&self.state, now_ms)
-    }
-
-    /// Access the server's live [`VariantPoolRegistry`].
-    pub fn variant_pools(&self) -> &VariantPoolRegistry {
-        &self.state.variant_pools
     }
 
     /// Return the currently active (non-expired) wake demand recorded for `service_id`, if any.

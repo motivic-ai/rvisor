@@ -4,7 +4,7 @@
 //! compare-and-set one over raw bytes) with an in-memory default ([`MemoryFunctionBacking`])
 //! and typed errors for store unavailability and lost compare-and-set races.
 //!
-//! ## Binary Entry Layout (version 3)
+//! ## Binary Entry Layout (version 4)
 //!
 //! Every stored value in the `functions` dict encodes one `FunctionPoolEntry` in canonical
 //! little-endian binary format with explicit lengths, bounded counts, and no trailing bytes.
@@ -38,7 +38,7 @@
 //! Offset / Field                  Type / Format
 //! ------------------------------------------------------------------------
 //! magic                           [u8; 4] = b"RVFN"
-//! version                         u16 LE  = 3
+//! version                         u16 LE  = 4
 //! generation                      u64 LE  (>= 1)
 //! slot_seed                       [u8; 16]
 //! highest_revision                u64 LE  (>= 1)
@@ -68,6 +68,26 @@
 //! init_snapshot                   u8      (0=false, 1=true)
 //! init_snapshot_id                opt_str (opaque `snap-*` ID)
 //! base_snapshot_id                opt_str (opaque `snap-*` ID)
+//! service_id                      opt_str (<= MAX_VARIANT_SERVICE_ID_LEN)
+//! default_variant                 opt_str (<= MAX_VARIANT_NAME_LEN)
+//! variant_rule_count              u16 LE  (<= MAX_VARIANT_RULES_PER_TEMPLATE)
+//! for each variant rule:
+//!   kind                          u8      (0=HeaderExact, 1=HeaderDispatch, 2=PathPrefix)
+//!   ...                           fields per kind
+//! variant_count                   u16 LE  (<= MAX_VARIANT_POOLS_PER_TEMPLATE, strictly ascending by variant)
+//! for each variant pool:
+//!   variant                       u16 LE len + UTF-8
+//!   service_id                    u16 LE len + UTF-8
+//!   init_snapshot                 u8      (0=false, 1=true)
+//!   init_snapshot_id              opt_str (opaque `snap-*` ID)
+//!   env_count                     u16 LE  (<= MAX_VARIANT_ENV_ENTRIES, strictly ascending by key)
+//!   for each env entry:
+//!     key                         u16 LE len + UTF-8
+//!     value                       u16 LE len + UTF-8
+//!   gpu_kind                      opt_str (<= MAX_VARIANT_GPU_KIND_LEN)
+//!   gpu_count                     u16 LE
+//!   created_at_unix_ms            u64 LE
+//!   updated_at_unix_ms            u64 LE
 //! created_at_unix_ms              u64 LE
 //! updated_at_unix_ms              u64 LE
 //!
@@ -107,6 +127,12 @@ use crate::functions::{
     FunctionPoolEntry, FunctionPoolRecord, FunctionRevision, MAX_FUNCTION_NAME_LEN,
     MAX_FUNCTION_REVISIONS, StoredRevision, TrackedReplica, validate_function_name,
 };
+use crate::variant_pools::{
+    MAX_HEADER_NAME_LEN, MAX_VARIANT_ENV_ENTRIES, MAX_VARIANT_ENV_TOTAL_BYTES,
+    MAX_VARIANT_GPU_KIND_LEN, MAX_VARIANT_NAME_LEN, MAX_VARIANT_POOLS_PER_TEMPLATE,
+    MAX_VARIANT_RULE_VALUE_LEN, MAX_VARIANT_RULES_PER_TEMPLATE, MAX_VARIANT_SERVICE_ID_LEN,
+    VariantPoolSpec, VariantRuleSpec,
+};
 
 /// Namespace used in `rvisor-infra-data` for control-plane function pool state.
 pub const FUNCTION_STORE_NAMESPACE: &str = "rvisor.control";
@@ -140,7 +166,7 @@ const DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD: usize = 1 + 8 + 4;
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
 /// Current (and only accepted) binary encoding version.
-pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 3;
+pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 4;
 /// Maximum byte length of an encoded optional string (`image` or `spec_digest`).
 pub(crate) const MAX_ENCODED_STRING_LEN: usize = 4096;
 /// Maximum number of tracked replicas (and pending slots) encoded per retained revision.
@@ -158,6 +184,16 @@ const ENCODED_PENDING_SLOT_BYTES: usize = 8;
 const ENCODED_OPT_STR_MAX_BYTES: usize = 1 + 4 + MAX_ENCODED_STRING_LEN;
 const ENCODED_OPT_SNAP_ID_MAX_BYTES: usize =
     1 + 4 + rvisor_common::id::ID_PREFIX_SNAP.len() + rvisor_common::id::OPAQUE_ID_BODY_LEN;
+const ENCODED_VARIANT_RULE_MAX_BYTES: usize =
+    1 + (2 + MAX_HEADER_NAME_LEN) + (2 + MAX_VARIANT_RULE_VALUE_LEN) + (2 + MAX_VARIANT_NAME_LEN);
+const ENCODED_VARIANT_POOL_MAX_BYTES: usize = (2 + MAX_VARIANT_NAME_LEN)
+    + (2 + MAX_VARIANT_SERVICE_ID_LEN)
+    + 1
+    + ENCODED_OPT_SNAP_ID_MAX_BYTES
+    + (2 + MAX_VARIANT_ENV_ENTRIES * 4 + MAX_VARIANT_ENV_TOTAL_BYTES)
+    + (1 + 4 + MAX_VARIANT_GPU_KIND_LEN)
+    + 2
+    + 8 * 2;
 const ENCODED_RECORD_MAX_BYTES: usize = 8
     + (2 + MAX_FUNCTION_NAME_LEN)
     + 8
@@ -170,6 +206,10 @@ const ENCODED_RECORD_MAX_BYTES: usize = 8
     + (1 + 8) * 2
     + 1
     + ENCODED_OPT_SNAP_ID_MAX_BYTES * 2
+    + (1 + 4 + MAX_VARIANT_SERVICE_ID_LEN)
+    + (1 + 4 + MAX_VARIANT_NAME_LEN)
+    + (2 + MAX_VARIANT_RULES_PER_TEMPLATE * ENCODED_VARIANT_RULE_MAX_BYTES)
+    + (2 + MAX_VARIANT_POOLS_PER_TEMPLATE * ENCODED_VARIANT_POOL_MAX_BYTES)
     + 8 * 2;
 const ENCODED_REVISION_MAX_BYTES: usize = 8
     + ENCODED_OPT_STR_MAX_BYTES * 2
@@ -286,7 +326,26 @@ fn write_opt_str(
     }
 }
 
-/// Encode a [`FunctionPoolEntry`] into its canonical version-2 binary representation.
+fn write_u16_str(
+    out: &mut Vec<u8>,
+    s: &str,
+    max_len: usize,
+    field: &str,
+) -> Result<(), EntryCodecError> {
+    if s.len() > max_len {
+        return Err(EntryCodecError(format!(
+            "`{field}` length {} exceeds max {max_len}",
+            s.len()
+        )));
+    }
+    let len = u16::try_from(s.len())
+        .map_err(|_| EntryCodecError(format!("`{field}` length {} exceeds u16::MAX", s.len())))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+/// Encode a [`FunctionPoolEntry`] into its canonical version-4 binary representation.
 pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCodecError> {
     if entry.generation == 0 {
         return Err(EntryCodecError("`generation` must be >= 1".to_owned()));
@@ -354,6 +413,132 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
     out.push(u8::from(cur.init_snapshot));
     write_opt_str(&mut out, &cur.init_snapshot_id, "current.init_snapshot_id")?;
     write_opt_str(&mut out, &cur.base_snapshot_id, "current.base_snapshot_id")?;
+    write_opt_str(&mut out, &cur.service_id, "current.service_id")?;
+    write_opt_str(&mut out, &cur.default_variant, "current.default_variant")?;
+    if cur.variant_rules.len() > MAX_VARIANT_RULES_PER_TEMPLATE {
+        return Err(EntryCodecError(format!(
+            "`variant_rules` count {} exceeds max {MAX_VARIANT_RULES_PER_TEMPLATE}",
+            cur.variant_rules.len()
+        )));
+    }
+    out.extend_from_slice(&(cur.variant_rules.len() as u16).to_le_bytes());
+    for rule in &cur.variant_rules {
+        match rule {
+            VariantRuleSpec::HeaderExact {
+                header_name,
+                value,
+                variant,
+            } => {
+                out.push(0);
+                write_u16_str(
+                    &mut out,
+                    header_name,
+                    MAX_HEADER_NAME_LEN,
+                    "variant_rule.header_name",
+                )?;
+                write_u16_str(
+                    &mut out,
+                    value,
+                    MAX_VARIANT_RULE_VALUE_LEN,
+                    "variant_rule.value",
+                )?;
+                write_u16_str(
+                    &mut out,
+                    variant,
+                    MAX_VARIANT_NAME_LEN,
+                    "variant_rule.variant",
+                )?;
+            }
+            VariantRuleSpec::HeaderDispatch { header_name } => {
+                out.push(1);
+                write_u16_str(
+                    &mut out,
+                    header_name,
+                    MAX_HEADER_NAME_LEN,
+                    "variant_rule.header_name",
+                )?;
+            }
+            VariantRuleSpec::PathPrefix {
+                prefix,
+                strip_prefix,
+                variant,
+            } => {
+                out.push(2);
+                write_u16_str(
+                    &mut out,
+                    prefix,
+                    MAX_VARIANT_RULE_VALUE_LEN,
+                    "variant_rule.prefix",
+                )?;
+                out.push(u8::from(*strip_prefix));
+                write_u16_str(
+                    &mut out,
+                    variant,
+                    MAX_VARIANT_NAME_LEN,
+                    "variant_rule.variant",
+                )?;
+            }
+        }
+    }
+    if cur.variants.len() > MAX_VARIANT_POOLS_PER_TEMPLATE {
+        return Err(EntryCodecError(format!(
+            "`variants` count {} exceeds max {MAX_VARIANT_POOLS_PER_TEMPLATE}",
+            cur.variants.len()
+        )));
+    }
+    out.extend_from_slice(&(cur.variants.len() as u16).to_le_bytes());
+    let mut prev_variant: Option<&str> = None;
+    for vp in &cur.variants {
+        if let Some(prev) = prev_variant
+            && vp.variant.as_str() <= prev
+        {
+            return Err(EntryCodecError(format!(
+                "`variants` must be strictly ascending: `{}` after `{prev}`",
+                vp.variant
+            )));
+        }
+        prev_variant = Some(vp.variant.as_str());
+        write_u16_str(&mut out, &vp.variant, MAX_VARIANT_NAME_LEN, "variant.name")?;
+        write_u16_str(
+            &mut out,
+            &vp.service_id,
+            MAX_VARIANT_SERVICE_ID_LEN,
+            "variant.service_id",
+        )?;
+        out.push(u8::from(vp.init_snapshot));
+        write_opt_str(&mut out, &vp.init_snapshot_id, "variant.init_snapshot_id")?;
+        if vp.env.len() > MAX_VARIANT_ENV_ENTRIES {
+            return Err(EntryCodecError(format!(
+                "variant `{}` env count {} exceeds max {MAX_VARIANT_ENV_ENTRIES}",
+                vp.variant,
+                vp.env.len()
+            )));
+        }
+        out.extend_from_slice(&(vp.env.len() as u16).to_le_bytes());
+        let mut total_env_bytes: usize = 0;
+        for (k, v) in &vp.env {
+            total_env_bytes = total_env_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+            if total_env_bytes > MAX_VARIANT_ENV_TOTAL_BYTES {
+                return Err(EntryCodecError(format!(
+                    "variant `{}` env total bytes exceed max {MAX_VARIANT_ENV_TOTAL_BYTES}",
+                    vp.variant
+                )));
+            }
+            write_u16_str(&mut out, k, MAX_VARIANT_ENV_TOTAL_BYTES, "variant.env.key")?;
+            write_u16_str(
+                &mut out,
+                v,
+                MAX_VARIANT_ENV_TOTAL_BYTES,
+                "variant.env.value",
+            )?;
+        }
+        write_opt_str(&mut out, &vp.gpu_kind, "variant.gpu_kind")?;
+        out.extend_from_slice(&vp.gpu_count.to_le_bytes());
+        out.extend_from_slice(&vp.created_at_unix_ms.to_le_bytes());
+        out.extend_from_slice(&vp.updated_at_unix_ms.to_le_bytes());
+    }
     out.extend_from_slice(&cur.created_at_unix_ms.to_le_bytes());
     out.extend_from_slice(&cur.updated_at_unix_ms.to_le_bytes());
 
@@ -513,9 +698,21 @@ impl<'a> Reader<'a> {
             ))),
         }
     }
+    fn read_u16_str(&mut self, max_len: usize, field: &str) -> Result<String, EntryCodecError> {
+        let len = self.read_u16()? as usize;
+        if len > max_len {
+            return Err(EntryCodecError(format!(
+                "`{field}` length {len} exceeds max {max_len}"
+            )));
+        }
+        let raw = self.take(len)?;
+        let s = std::str::from_utf8(raw)
+            .map_err(|_| EntryCodecError(format!("`{field}` is not valid UTF-8")))?;
+        Ok(s.to_owned())
+    }
 }
 
-/// Strictly decode one version-2 binary [`FunctionPoolEntry`], rejecting unknown versions,
+/// Strictly decode one version-4 binary [`FunctionPoolEntry`], rejecting unknown versions,
 /// truncation, out-of-bounds counts, invalid invariants, and trailing bytes.
 pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodecError> {
     if bytes.len() > MAX_ENCODED_ENTRY_BYTES {
@@ -605,6 +802,120 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
     };
     let init_snapshot_id = r.read_opt_str("current.init_snapshot_id")?;
     let base_snapshot_id = r.read_opt_str("current.base_snapshot_id")?;
+    let service_id = r.read_opt_str("current.service_id")?;
+    let default_variant = r.read_opt_str("current.default_variant")?;
+    let rule_count = r.read_u16()? as usize;
+    if rule_count > MAX_VARIANT_RULES_PER_TEMPLATE {
+        return Err(EntryCodecError(format!(
+            "`variant_rules` count {rule_count} exceeds max {MAX_VARIANT_RULES_PER_TEMPLATE}"
+        )));
+    }
+    let mut variant_rules = Vec::with_capacity(rule_count);
+    for _ in 0..rule_count {
+        let kind = r.read_u8()?;
+        let rule = match kind {
+            0 => VariantRuleSpec::HeaderExact {
+                header_name: r.read_u16_str(MAX_HEADER_NAME_LEN, "variant_rule.header_name")?,
+                value: r.read_u16_str(MAX_VARIANT_RULE_VALUE_LEN, "variant_rule.value")?,
+                variant: r.read_u16_str(MAX_VARIANT_NAME_LEN, "variant_rule.variant")?,
+            },
+            1 => VariantRuleSpec::HeaderDispatch {
+                header_name: r.read_u16_str(MAX_HEADER_NAME_LEN, "variant_rule.header_name")?,
+            },
+            2 => {
+                let prefix = r.read_u16_str(MAX_VARIANT_RULE_VALUE_LEN, "variant_rule.prefix")?;
+                let strip_prefix = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(EntryCodecError(format!(
+                            "invalid bool tag {other} for `variant_rule.strip_prefix`"
+                        )));
+                    }
+                };
+                let variant = r.read_u16_str(MAX_VARIANT_NAME_LEN, "variant_rule.variant")?;
+                VariantRuleSpec::PathPrefix {
+                    prefix,
+                    strip_prefix,
+                    variant,
+                }
+            }
+            other => {
+                return Err(EntryCodecError(format!(
+                    "unknown variant rule kind byte {other}"
+                )));
+            }
+        };
+        variant_rules.push(rule);
+    }
+    let variant_count = r.read_u16()? as usize;
+    if variant_count > MAX_VARIANT_POOLS_PER_TEMPLATE {
+        return Err(EntryCodecError(format!(
+            "`variants` count {variant_count} exceeds max {MAX_VARIANT_POOLS_PER_TEMPLATE}"
+        )));
+    }
+    let mut variants = Vec::with_capacity(variant_count);
+    for _ in 0..variant_count {
+        let v_name = r.read_u16_str(MAX_VARIANT_NAME_LEN, "variant.name")?;
+        let v_service_id = r.read_u16_str(MAX_VARIANT_SERVICE_ID_LEN, "variant.service_id")?;
+        let v_init_snapshot = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(EntryCodecError(format!(
+                    "invalid bool tag {other} for `variant.init_snapshot`"
+                )));
+            }
+        };
+        let v_init_snapshot_id = r.read_opt_str("variant.init_snapshot_id")?;
+        let env_count = r.read_u16()? as usize;
+        if env_count > MAX_VARIANT_ENV_ENTRIES {
+            return Err(EntryCodecError(format!(
+                "variant `{v_name}` env count {env_count} exceeds max {MAX_VARIANT_ENV_ENTRIES}"
+            )));
+        }
+        let mut env = BTreeMap::new();
+        let mut prev_env_key: Option<String> = None;
+        let mut total_env_bytes: usize = 0;
+        for _ in 0..env_count {
+            let k = r.read_u16_str(MAX_VARIANT_ENV_TOTAL_BYTES, "variant.env.key")?;
+            let v = r.read_u16_str(MAX_VARIANT_ENV_TOTAL_BYTES, "variant.env.value")?;
+            if let Some(ref prev) = prev_env_key
+                && k.as_str() <= prev.as_str()
+            {
+                return Err(EntryCodecError(format!(
+                    "variant `{v_name}` env keys must be strictly ascending: `{k}` after `{prev}`"
+                )));
+            }
+            total_env_bytes = total_env_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+            if total_env_bytes > MAX_VARIANT_ENV_TOTAL_BYTES {
+                return Err(EntryCodecError(format!(
+                    "variant `{v_name}` env total bytes exceed max {MAX_VARIANT_ENV_TOTAL_BYTES}"
+                )));
+            }
+            prev_env_key = Some(k.clone());
+            env.insert(k, v);
+        }
+        let v_gpu_kind = r.read_opt_str("variant.gpu_kind")?;
+        let v_gpu_count = r.read_u16()?;
+        let v_created_at = r.read_u64()?;
+        let v_updated_at = r.read_u64()?;
+        variants.push(VariantPoolSpec {
+            variant: v_name,
+            template_name: name.clone(),
+            tenant_id,
+            service_id: v_service_id,
+            init_snapshot: v_init_snapshot,
+            init_snapshot_id: v_init_snapshot_id,
+            env,
+            gpu_kind: v_gpu_kind,
+            gpu_count: v_gpu_count,
+            created_at_unix_ms: v_created_at,
+            updated_at_unix_ms: v_updated_at,
+        });
+    }
     let created_at_unix_ms = r.read_u64()?;
     let updated_at_unix_ms = r.read_u64()?;
 
@@ -633,6 +944,10 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         init_snapshot,
         init_snapshot_id,
         base_snapshot_id,
+        service_id,
+        default_variant,
+        variant_rules,
+        variants,
         created_at_unix_ms,
         updated_at_unix_ms,
     };
@@ -672,7 +987,11 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
 
         let rev_image = r.read_opt_str("revision.image")?;
         let rev_spec_digest = r.read_opt_str("revision.spec_digest")?;
-        if rev_image.is_none() && rev_spec_digest.is_none() {
+        if rev_image.is_none()
+            && rev_spec_digest.is_none()
+            && current.base_snapshot_id.is_none()
+            && !current.is_server_template()
+        {
             return Err(EntryCodecError(format!(
                 "revision {rev_num} has neither `image` nor `spec_digest`"
             )));

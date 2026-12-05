@@ -7,7 +7,7 @@ use crate::tenancy::AuthIdentity;
 
 use super::cas_loop::{
     HandlerStep, StepCas, count_replica_states, query_live_replicas, reserve_and_spawn_slots,
-    resolve_revision_spec_digest, run_handler_cas_loop, try_cas_step,
+    resolve_revision_spawn_digests, run_handler_cas_loop, try_cas_step,
 };
 use super::handlers::map_store_error;
 use super::json_codec::{bad_request, not_found};
@@ -263,7 +263,8 @@ pub(super) fn handle_admit_function(
                 ));
             }
 
-            let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+            let (spec_digest, manifest_digest) =
+                resolve_revision_spawn_digests(state, pool, &stored_rev.meta)?;
             let target_desired = stored_rev.desired_replicas.max(1).min(pool.max_replicas);
             let Some(outcome) = reserve_and_spawn_slots(
                 state,
@@ -276,6 +277,7 @@ pub(super) fn handle_admit_function(
                 true,
                 1,
                 spec_digest,
+                manifest_digest,
                 &mut skipped_slots,
                 |done_entry, active_after| {
                     if active_after >= 1 {

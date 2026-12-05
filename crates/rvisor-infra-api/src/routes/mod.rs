@@ -147,7 +147,6 @@ pub(crate) struct ApiState {
     pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) secrets: crate::secrets::SecretStoreHandle,
     pub(crate) billing: crate::billing::BillingStoreHandle,
-    pub(crate) variant_pools: crate::variant_pools::VariantPoolRegistry,
     pub(crate) image_builds: crate::image_builds::ImageBuildStore,
     pub(crate) named_registry: crate::named_registry::NamedRegistryHandle,
     pub(crate) context_upload_limits: crate::image_build_contexts::ContextUploadLimits,

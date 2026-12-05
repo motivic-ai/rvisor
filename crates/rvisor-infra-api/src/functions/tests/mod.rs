@@ -24,8 +24,8 @@ use crate::tenancy::AuthIdentity;
 
 use super::admission::{FAST_ADMISSION_HOOK, FastAdmissionHook, FastAdmissionHookPoint};
 use super::cas_loop::{
-    PendingSlotOutcome, resolve_intents, resolve_revision_spec_digest, spawn_one_replica_slot,
-    try_cas_step,
+    PendingSlotOutcome, resolve_intents, resolve_revision_spawn_digests,
+    resolve_revision_spec_digest, spawn_one_replica_slot, try_cas_step,
 };
 use super::model::{MAX_REPLICA_SLOT_SKIPS, job_runtime_as_str, parse_job_runtime};
 use super::store::CasEntryError;
@@ -569,7 +569,6 @@ pub(super) fn make_test_api_state_with_backend(
         workflows: crate::workflows::WorkflowStore::new(),
         secrets: crate::secrets::SecretStoreHandle::in_memory(),
         billing: crate::billing::BillingStoreHandle::in_memory(),
-        variant_pools: crate::variant_pools::VariantPoolRegistry::new(),
         image_builds: crate::image_builds::ImageBuildStore::new(),
         context_upload_limits: crate::image_build_contexts::ContextUploadLimits::default(),
         context_upload_slots: crate::image_build_contexts::ContextUploadSlots::new(1),
@@ -703,6 +702,7 @@ pub(super) fn precreate_slot_job(
         revision,
         slot,
         digest,
+        [0u8; 32],
     )
     .expect("precreate slot job")
     {
@@ -940,4 +940,246 @@ fn oversized_strings_and_max_replicas_return_400_and_encode_failure_is_500() {
     assert_eq!(step_resp.content_type, "application/json");
     let body = String::from_utf8(step_resp.body).unwrap();
     assert!(body.contains("\"error\":\"internal_error\""), "body={body}");
+}
+
+#[test]
+fn init_snapshot_id_wires_manifest_digest_for_pool_variant_cold_boot_and_fail_closed() {
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-fn-init-snap-")
+        .tempdir()
+        .expect("tempdir");
+    let log = rvisor_infra_log::SharedShardLog::new(
+        rvisor_infra_log::ShardLog::open(dir.path(), 0, rvisor_protocol::LeaderTerm(1))
+            .expect("open ShardLog"),
+    );
+    let backing = Arc::new(MemoryFunctionBacking::new());
+    let state = make_test_api_state(log.clone(), backing);
+
+    let make_seed_job = |tenant_id: TenantId, req_byte: u8| -> JobId {
+        let now_ms = now_unix_ms();
+        let req = rvisor_protocol::JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
+            record_version: RECORD_VERSION,
+            blob_tag: rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id,
+            request_id: [req_byte; 16],
+            manifest_digest: [0u8; 32],
+            spec_digest: [0x11u8; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            deadline_unix_ms: now_ms.saturating_add(60_000),
+            flags: rvisor_protocol::CreateFlags::new(
+                rvisor_protocol::CreateMode::Create,
+                JobTier::Spot,
+                rvisor_protocol::PreemptionOutcome::Terminate,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: rvisor_protocol::AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        };
+        log.append_create(Some(rvisor_protocol::LeaderTerm(1)), req, now_ms)
+            .expect("append seed create")
+            .job_id
+    };
+
+    let seed_10 = make_seed_job(10, 0x01);
+    let seed_20 = make_seed_job(20, 0x02);
+    let pool_manifest = [0xAAu8; 32];
+    let variant_manifest = [0xBBu8; 32];
+    let other_manifest = [0xCCu8; 32];
+
+    log.record_manifest_owner(seed_10, pool_manifest, 0)
+        .expect("record pool manifest owner");
+    log.record_manifest_owner(seed_10, variant_manifest, 0)
+        .expect("record variant manifest owner");
+    log.record_manifest_owner(seed_20, other_manifest, 0)
+        .expect("record tenant 20 manifest owner");
+
+    let pool_snap_id = state.snapshots.register(10, pool_manifest);
+    let variant_snap_id = state.snapshots.register(10, variant_manifest);
+    let other_snap_id = state.snapshots.register(20, other_manifest);
+
+    // 1. Pool-level init_snapshot_id resolves to pool_manifest and is written to JobCreateRequest.
+    let mut warm_rec = FunctionPoolRecord::new(10, "warm-pool", 1);
+    warm_rec.spec_digest = Some(TEST_SPEC_HEX.to_owned());
+    warm_rec.init_snapshot = true;
+    warm_rec.init_snapshot_id = Some(pool_snap_id.clone());
+    let warm_entry = state
+        .functions
+        .create_entry(warm_rec)
+        .expect("create warm-pool");
+    let (spec_digest, manifest_digest) =
+        resolve_revision_spawn_digests(&state, &warm_entry.current, &warm_entry.revisions[&1].meta)
+            .expect("resolve pool init_snapshot_id");
+    assert_eq!(manifest_digest, pool_manifest);
+    let PendingSlotOutcome::Created {
+        job_id: warm_job_id,
+        ..
+    } = spawn_one_replica_slot(
+        &state,
+        &warm_entry.current,
+        warm_entry.slot_seed,
+        warm_entry.generation,
+        1,
+        0,
+        spec_digest,
+        manifest_digest,
+    )
+    .expect("spawn warm replica")
+    else {
+        panic!("expected Created for warm replica");
+    };
+    let warm_create = log
+        .query_job(warm_job_id)
+        .create_request
+        .expect("warm create request");
+    assert_eq!(warm_create.manifest_digest, pool_manifest);
+    assert_eq!(warm_create.spec_digest, spec_digest);
+
+    // 2. Per-variant init_snapshot_id stored in parent FunctionPoolRecord.variants[] is resolved
+    //    when scaling the backing variant pool even if the backing pool omits spec_digest.
+    state
+        .functions
+        .create_template(crate::variant_pools::ServerTemplateSpec {
+            name: "llm-shell".to_owned(),
+            tenant_id: 10,
+            service_id: Some("svc-llm".to_owned()),
+            base_image: Some("registry.local/vllm:v1".to_owned()),
+            base_snapshot_id: None,
+            init_snapshot: true,
+            default_variant: Some("llama-8b".to_owned()),
+            variant_rules: Vec::new(),
+            created_at_unix_ms: 0,
+            updated_at_unix_ms: 0,
+        })
+        .expect("create parent template");
+    state
+        .functions
+        .upsert_variant_pool(crate::variant_pools::VariantPoolSpec {
+            variant: "llama-8b".to_owned(),
+            template_name: "llm-shell".to_owned(),
+            tenant_id: 10,
+            service_id: "svc-llm--llama-8b".to_owned(),
+            init_snapshot: true,
+            init_snapshot_id: Some(variant_snap_id.clone()),
+            env: BTreeMap::new(),
+            gpu_kind: None,
+            gpu_count: 0,
+            created_at_unix_ms: 0,
+            updated_at_unix_ms: 0,
+        })
+        .expect("attach llama-8b variant");
+
+    let mut variant_backing = FunctionPoolRecord::new(10, "svc-llm--llama-8b", 1);
+    variant_backing.image = Some("registry.local/vllm:v1".to_owned());
+    let variant_entry = state
+        .functions
+        .create_entry(variant_backing)
+        .expect("create variant backing pool");
+    let (v_spec, v_manifest) = resolve_revision_spawn_digests(
+        &state,
+        &variant_entry.current,
+        &variant_entry.revisions[&1].meta,
+    )
+    .expect("resolve per-variant init_snapshot_id");
+    assert_eq!(v_spec, [0u8; 32]);
+    assert_eq!(v_manifest, variant_manifest);
+    let PendingSlotOutcome::Created {
+        job_id: variant_job_id,
+        ..
+    } = spawn_one_replica_slot(
+        &state,
+        &variant_entry.current,
+        variant_entry.slot_seed,
+        variant_entry.generation,
+        1,
+        0,
+        v_spec,
+        v_manifest,
+    )
+    .expect("spawn variant replica")
+    else {
+        panic!("expected Created for variant replica");
+    };
+    assert_eq!(
+        log.query_job(variant_job_id)
+            .create_request
+            .unwrap()
+            .manifest_digest,
+        variant_manifest
+    );
+
+    // 3. Cold boot when init_snapshot_id is None leaves manifest_digest zeroed.
+    let mut cold_rec = FunctionPoolRecord::new(10, "cold-pool", 1);
+    cold_rec.spec_digest = Some(TEST_SPEC_HEX.to_owned());
+    let cold_entry = state
+        .functions
+        .create_entry(cold_rec)
+        .expect("create cold-pool");
+    let (c_spec, c_manifest) =
+        resolve_revision_spawn_digests(&state, &cold_entry.current, &cold_entry.revisions[&1].meta)
+            .expect("resolve cold boot");
+    assert_eq!(c_manifest, [0u8; 32]);
+    let PendingSlotOutcome::Created {
+        job_id: cold_job_id,
+        ..
+    } = spawn_one_replica_slot(
+        &state,
+        &cold_entry.current,
+        cold_entry.slot_seed,
+        cold_entry.generation,
+        1,
+        0,
+        c_spec,
+        c_manifest,
+    )
+    .expect("spawn cold replica")
+    else {
+        panic!("expected Created for cold replica");
+    };
+    assert_eq!(
+        log.query_job(cold_job_id)
+            .create_request
+            .unwrap()
+            .manifest_digest,
+        [0u8; 32]
+    );
+
+    // 4. Fail-closed on unresolvable snapshot ID or another tenant's snapshot ID.
+    let missing_snap =
+        rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_SNAP, 0x9999);
+    let mut bad_rev = warm_entry.revisions[&1].meta.clone();
+    bad_rev.init_snapshot_id = Some(missing_snap);
+    let err_missing = resolve_revision_spawn_digests(&state, &warm_entry.current, &bad_rev)
+        .expect_err("unresolvable init_snapshot_id must fail closed");
+    assert_eq!(err_missing.status, 404);
+    assert!(
+        String::from_utf8_lossy(&err_missing.body).contains("init_snapshot_not_found"),
+        "body={}",
+        String::from_utf8_lossy(&err_missing.body)
+    );
+
+    bad_rev.init_snapshot_id = Some(other_snap_id);
+    let err_foreign = resolve_revision_spawn_digests(&state, &warm_entry.current, &bad_rev)
+        .expect_err("foreign tenant init_snapshot_id must fail closed");
+    assert_eq!(err_foreign.status, 404);
+    assert!(
+        String::from_utf8_lossy(&err_foreign.body).contains("init_snapshot_not_found"),
+        "body={}",
+        String::from_utf8_lossy(&err_foreign.body)
+    );
 }
