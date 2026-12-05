@@ -455,6 +455,14 @@ impl PinnedExtentTracker {
         self.pins.len()
     }
 
+    /// Clears all tracked pinned extents (used during in-place rollback teardown),
+    /// returning the number of pins removed.
+    pub fn clear(&mut self) -> usize {
+        let cleared = self.pins.len();
+        self.pins.clear();
+        cleared
+    }
+
     /// Total number of pinned bytes across all address spaces.
     pub fn total_pinned_bytes(&self) -> u64 {
         self.pins

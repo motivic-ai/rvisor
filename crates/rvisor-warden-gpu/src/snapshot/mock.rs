@@ -218,12 +218,15 @@ pub struct MockCudaCheckpointDriver {
     processes: BTreeMap<u32, MockCudaProcess>,
     job_file_ipc_mode: bool,
     pub fail_lock_timeout_tgid: Option<u32>,
+    pub fail_teardown_tgid: Option<u32>,
     pub inject_fault_during_checkpoint: Option<DeviceMappingFault>,
     pub inject_fault_during_restore: Option<DeviceMappingFault>,
     pub lock_call_count: usize,
     pub unlock_call_count: usize,
     pub checkpoint_call_count: usize,
     pub restore_call_count: usize,
+    pub teardown_call_count: usize,
+    pub torn_down_tgids: Vec<u32>,
     pub checkpoint_sequence: Vec<u32>,
     pub applied_remappings: Vec<(u32, GpuUuid, GpuUuid)>,
 }
@@ -240,12 +243,15 @@ impl MockCudaCheckpointDriver {
             processes: BTreeMap::new(),
             job_file_ipc_mode,
             fail_lock_timeout_tgid: None,
+            fail_teardown_tgid: None,
             inject_fault_during_checkpoint: None,
             inject_fault_during_restore: None,
             lock_call_count: 0,
             unlock_call_count: 0,
             checkpoint_call_count: 0,
             restore_call_count: 0,
+            teardown_call_count: 0,
+            torn_down_tgids: Vec::new(),
             checkpoint_sequence: Vec::new(),
             applied_remappings: Vec::new(),
         }
@@ -486,6 +492,19 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
             },
         );
         self.applied_remappings.push((tgid, old_uuid, new_uuid));
+        Ok(())
+    }
+
+    fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+        self.teardown_call_count += 1;
+        if self.fail_teardown_tgid == Some(tgid) {
+            return Err(CudaDriverError::OperationFailed {
+                tgid,
+                reason: "injected teardown failure".into(),
+            });
+        }
+        self.processes.remove(&tgid);
+        self.torn_down_tgids.push(tgid);
         Ok(())
     }
 }

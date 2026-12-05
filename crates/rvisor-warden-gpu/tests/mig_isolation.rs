@@ -701,3 +701,464 @@ fn native_mig_isolation_script_self_test() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 4: Automated MIG HBM Scrub-on-Release & Host-Share Isolation Coverage
+// ---------------------------------------------------------------------------
+
+struct SimulatedMigHbmPool {
+    slice_hbm: std::collections::BTreeMap<GpuSlotKey, Vec<u8>>,
+    fail_scrub: std::collections::BTreeMap<GpuSlotKey, rvisor_warden_gpu::scrub::ScrubError>,
+    fail_ecc: std::collections::BTreeMap<GpuSlotKey, u64>,
+    scrubbed_history: Vec<GpuSlotKey>,
+}
+
+impl SimulatedMigHbmPool {
+    fn new(slots: &[GpuSlotKey], bytes_per_slice: usize) -> Self {
+        let mut slice_hbm = std::collections::BTreeMap::new();
+        for &slot in slots {
+            // Simulate dirty cold-start HBM containing residual non-zero data.
+            slice_hbm.insert(slot, vec![0xDE; bytes_per_slice]);
+        }
+        Self {
+            slice_hbm,
+            fail_scrub: std::collections::BTreeMap::new(),
+            fail_ecc: std::collections::BTreeMap::new(),
+            scrubbed_history: Vec::new(),
+        }
+    }
+
+    fn write_tenant_secret(&mut self, slot: GpuSlotKey, secret: u8) {
+        self.slice_hbm
+            .get_mut(&slot)
+            .expect("known MIG slice")
+            .fill(secret);
+    }
+
+    fn hbm(&self, slot: GpuSlotKey) -> &[u8] {
+        self.slice_hbm.get(&slot).expect("known MIG slice")
+    }
+}
+
+impl rvisor_warden_gpu::scrub::GpuScrubber for SimulatedMigHbmPool {
+    fn scrub(
+        &mut self,
+        slot: &GpuSlotKey,
+    ) -> Result<rvisor_warden_gpu::scrub::ScrubReport, rvisor_warden_gpu::scrub::ScrubError> {
+        self.scrubbed_history.push(*slot);
+        if let Some(err) = self.fail_scrub.get(slot) {
+            return Err(err.clone());
+        }
+        let buf = self.slice_hbm.get_mut(slot).ok_or_else(|| {
+            rvisor_warden_gpu::scrub::ScrubError::HardwareFault(format!("unknown slice {slot:?}"))
+        })?;
+        // Zero 100% of this MIG slice's HBM without touching sibling slices on the same card.
+        buf.fill(0u8);
+        Ok(rvisor_warden_gpu::scrub::ScrubReport {
+            vram_cleared_bytes: buf.len() as u64,
+            reset_performed: true,
+        })
+    }
+}
+
+struct ZeroVerifiedMigHealthChecker<'a> {
+    pool: &'a SimulatedMigHbmPool,
+}
+
+impl rvisor_warden_gpu::scrub::GpuHealthChecker for ZeroVerifiedMigHealthChecker<'_> {
+    fn check_health(
+        &mut self,
+        slot: &GpuSlotKey,
+    ) -> Result<rvisor_warden_gpu::scrub::HealthReport, rvisor_warden_gpu::scrub::HealthError> {
+        let buf = self.pool.hbm(*slot);
+        let canary_passed = buf.iter().all(|&b| b == 0);
+        let uncorrectable_ecc_errors = self.pool.fail_ecc.get(slot).copied().unwrap_or(0);
+        Ok(rvisor_warden_gpu::scrub::HealthReport {
+            canary_passed,
+            uncorrectable_ecc_errors,
+        })
+    }
+}
+
+#[test]
+fn mig_hbm_scrub_on_release_zeroes_released_slice_without_disturbing_sibling_tenant() {
+    use rvisor_protocol::JobId;
+    use rvisor_warden_gpu::scrub::{
+        FileCleanMarkStore, GpuLeaseState, GpuScrubManager, ScrubManagerError,
+    };
+
+    let mark_dir = TempDir::new("mig-hbm-scrub");
+    let gpu_uuid = GpuUuid::from_bytes([0x91; 16]);
+    let slice_a = GpuSlotKey::mig_slice(0, gpu_uuid, 1, 0);
+    let slice_b = GpuSlotKey::mig_slice(0, gpu_uuid, 2, 0);
+
+    let mut pool = SimulatedMigHbmPool::new(&[slice_a, slice_b], 64 * 1024);
+    let store = FileCleanMarkStore::new(mark_dir.path()).unwrap();
+    let mut mgr = GpuScrubManager::new([slice_a, slice_b], "boot-mig-1", store);
+
+    // Cold start: both slices start Dirty and refuse assignment until HBM is scrubbed.
+    assert!(matches!(
+        mgr.assign(&slice_a, JobId::new(1, 1)),
+        Err(ScrubManagerError::NotAssignable { .. })
+    ));
+    assert!(matches!(
+        mgr.assign(&slice_b, JobId::new(1, 2)),
+        Err(ScrubManagerError::NotAssignable { .. })
+    ));
+
+    // Initial scrub + zero-verified health check transitions both slices to Clean.
+    for slot in [slice_a, slice_b] {
+        mgr.begin_scrub(&slot).unwrap();
+        let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slot);
+        assert!(matches!(
+            mgr.finish_scrub(&slot, scrub_res).unwrap(),
+            GpuLeaseState::HealthChecking
+        ));
+        let health_res = {
+            let mut checker = ZeroVerifiedMigHealthChecker { pool: &pool };
+            rvisor_warden_gpu::scrub::GpuHealthChecker::check_health(&mut checker, &slot)
+        };
+        assert!(
+            mgr.finish_health_check(&slot, health_res)
+                .unwrap()
+                .is_clean()
+        );
+    }
+    assert!(pool.hbm(slice_a).iter().all(|&b| b == 0));
+    assert!(pool.hbm(slice_b).iter().all(|&b| b == 0));
+
+    // Tenant A leases slice A and writes secret 0xA5; Tenant B leases slice B and writes 0x5A.
+    let job_a = JobId::new(1, 10);
+    let job_b = JobId::new(1, 20);
+    let job_c = JobId::new(1, 30);
+    let gen_a1 = mgr.assign(&slice_a, job_a).unwrap();
+    let _gen_b1 = mgr.assign(&slice_b, job_b).unwrap();
+    pool.write_tenant_secret(slice_a, 0xA5);
+    pool.write_tenant_secret(slice_b, 0x5A);
+
+    // Tenant A is killed mid-computation: slice A transitions to Dirty and refuses Tenant C!
+    mgr.release_on_kill(&slice_a, job_a).unwrap();
+    assert!(mgr.state(&slice_a).unwrap().is_dirty());
+    assert!(matches!(
+        mgr.assign(&slice_a, job_c),
+        Err(ScrubManagerError::NotAssignable { .. })
+    ));
+
+    // Scrub & zero-verify ONLY slice A: slice A is 100% zeroed and clean-marked,
+    // while co-resident Tenant B's slice B remains Assigned with 0x5A untouched!
+    mgr.begin_scrub(&slice_a).unwrap();
+    let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slice_a);
+    mgr.finish_scrub(&slice_a, scrub_res).unwrap();
+    let health_res = {
+        let mut checker = ZeroVerifiedMigHealthChecker { pool: &pool };
+        rvisor_warden_gpu::scrub::GpuHealthChecker::check_health(&mut checker, &slice_a)
+    };
+    let clean_state = mgr.finish_health_check(&slice_a, health_res).unwrap();
+    assert!(clean_state.is_clean());
+    assert!(pool.hbm(slice_a).iter().all(|&b| b == 0));
+    assert!(pool.hbm(slice_b).iter().all(|&b| b == 0x5A));
+    assert!(matches!(
+        mgr.state(&slice_b),
+        Some(GpuLeaseState::Assigned { job_id, .. }) if *job_id == job_b
+    ));
+
+    // Tenant C leases slice A with a strictly higher clean generation and observes zeroed HBM.
+    let gen_a2 = mgr.assign(&slice_a, job_c).unwrap();
+    assert!(gen_a2 > gen_a1);
+    assert!(pool.hbm(slice_a).iter().all(|&b| b == 0));
+
+    // Worker restart durability on the SAME boot: release & scrub slice A, leave slice B Assigned.
+    mgr.release_on_exit(&slice_a, job_c).unwrap();
+    mgr.begin_scrub(&slice_a).unwrap();
+    let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slice_a);
+    mgr.finish_scrub(&slice_a, scrub_res).unwrap();
+    let health_res = {
+        let mut checker = ZeroVerifiedMigHealthChecker { pool: &pool };
+        rvisor_warden_gpu::scrub::GpuHealthChecker::check_health(&mut checker, &slice_a)
+    };
+    mgr.finish_health_check(&slice_a, health_res).unwrap();
+
+    // Restart with same boot_id: slice A stays Clean (verified mark), slice B recovers Dirty!
+    let store_same_boot = mgr.into_store();
+    let mgr_restarted = GpuScrubManager::new([slice_a, slice_b], "boot-mig-1", store_same_boot);
+    assert!(mgr_restarted.state(&slice_a).unwrap().is_clean());
+    assert!(mgr_restarted.state(&slice_b).unwrap().is_dirty());
+
+    // Restart after host reboot (new boot_id): ALL slices start Dirty regardless of old marks!
+    let store_new_boot = mgr_restarted.into_store();
+    let mgr_rebooted = GpuScrubManager::new([slice_a, slice_b], "boot-mig-2", store_new_boot);
+    assert!(mgr_rebooted.state(&slice_a).unwrap().is_dirty());
+    assert!(mgr_rebooted.state(&slice_b).unwrap().is_dirty());
+}
+
+#[test]
+fn mig_scrub_ecc_fault_quarantines_only_faulted_slice_and_preserves_sibling() {
+    use rvisor_protocol::JobId;
+    use rvisor_warden_gpu::scrub::{
+        GpuScrubManager, MemoryCleanMarkStore, ScrubError, ScrubManagerError,
+    };
+
+    let gpu_uuid = GpuUuid::from_bytes([0x92; 16]);
+    let slice_a = GpuSlotKey::mig_slice(0, gpu_uuid, 1, 0);
+    let slice_b = GpuSlotKey::mig_slice(0, gpu_uuid, 2, 0);
+
+    let mut pool = SimulatedMigHbmPool::new(&[slice_a, slice_b], 16 * 1024);
+    let mut mgr = GpuScrubManager::new([slice_a, slice_b], "boot-ecc", MemoryCleanMarkStore::new());
+
+    // Inject an uncorrectable ECC error on slice A only; slice B is healthy.
+    pool.fail_ecc.insert(slice_a, 2);
+    for slot in [slice_a, slice_b] {
+        mgr.begin_scrub(&slot).unwrap();
+        let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slot);
+        mgr.finish_scrub(&slot, scrub_res).unwrap();
+        let health_res = {
+            let mut checker = ZeroVerifiedMigHealthChecker { pool: &pool };
+            rvisor_warden_gpu::scrub::GpuHealthChecker::check_health(&mut checker, &slot)
+        };
+        mgr.finish_health_check(&slot, health_res).unwrap();
+    }
+
+    assert!(mgr.state(&slice_a).unwrap().is_faulted());
+    assert!(mgr.state(&slice_b).unwrap().is_clean());
+    assert_eq!(mgr.faulted_slots(), vec![slice_a]);
+    assert_eq!(mgr.assignable_slots(), vec![slice_b]);
+
+    // Faulted slice A cannot be assigned; sibling slice B is cleanly assignable.
+    assert!(matches!(
+        mgr.assign(&slice_a, JobId::new(1, 1)),
+        Err(ScrubManagerError::NotAssignable { .. })
+    ));
+    mgr.assign(&slice_b, JobId::new(1, 2)).unwrap();
+
+    // Hardware fault during scrub also quarantines slice A cleanly after admin reclaim.
+    mgr.reclaim_faulted_for_rescrub(&slice_a).unwrap();
+    pool.fail_ecc.remove(&slice_a);
+    pool.fail_scrub.insert(
+        slice_a,
+        ScrubError::HardwareFault("HBM scrub DMA error".into()),
+    );
+    mgr.begin_scrub(&slice_a).unwrap();
+    let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slice_a);
+    assert!(mgr.finish_scrub(&slice_a, scrub_res).unwrap().is_faulted());
+
+    // Clearing the fault + reclaiming + full scrub + zero-verified health check restores Clean.
+    pool.fail_scrub.remove(&slice_a);
+    mgr.reclaim_faulted_for_rescrub(&slice_a).unwrap();
+    mgr.begin_scrub(&slice_a).unwrap();
+    let scrub_res = rvisor_warden_gpu::scrub::GpuScrubber::scrub(&mut pool, &slice_a);
+    mgr.finish_scrub(&slice_a, scrub_res).unwrap();
+    let health_res = {
+        let mut checker = ZeroVerifiedMigHealthChecker { pool: &pool };
+        rvisor_warden_gpu::scrub::GpuHealthChecker::check_health(&mut checker, &slice_a)
+    };
+    assert!(
+        mgr.finish_health_check(&slice_a, health_res)
+            .unwrap()
+            .is_clean()
+    );
+}
+
+#[test]
+fn mig_inventory_integrates_with_scrub_occupancy_packing_and_proportional_budget() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rvisor_protocol::JobId;
+    use rvisor_warden_gpu::inventory::GpuSlotDetail;
+    use rvisor_warden_gpu::mig::{
+        HostResources, JobGroupMigBudget, MigCardMode, MigInventoryQuery, MigPlacementRequest,
+        ProportionalHostShare,
+    };
+    use rvisor_warden_gpu::scrub::{
+        GpuScrubManager, MemoryCleanMarkStore, MockGpuHealthChecker, MockGpuScrubber,
+    };
+
+    let root = TempDir::new("mig-inv-e2e");
+    write_file(
+        &root.path().join("proc/devices"),
+        "Character devices:\n195 nvidia-frontend\n234 nvidia-caps\n509 nvidia-uvm\n",
+    );
+    write_file(
+        &root.path().join("proc/driver/nvidia/version"),
+        "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.196.11  Release Build\n",
+    );
+    // GPU 0: H100 sliced (2x 1g.10gb + 1x 2g.20gb = 4 configured units out of 7)
+    write_file(
+        &root
+            .path()
+            .join("proc/driver/nvidia/gpus/0000:13:00.0/information"),
+        "Model: \t\t NVIDIA H100 80GB HBM3\n\
+         GPU UUID: \t GPU-11111111-1111-1111-1111-111111111111\n\
+         Bus Location: \t 0000:13:00.0\n\
+         Device Minor: \t 0\n",
+    );
+    write_file(
+        &root.path().join("sys/bus/pci/devices/0000:13:00.0/vendor"),
+        "0x10de\n",
+    );
+    write_file(
+        &root.path().join("sys/bus/pci/devices/0000:13:00.0/device"),
+        "0x2330\n",
+    );
+    for (gi, gi_cap, ci_cap) in [(1, 10, 11), (2, 12, 13), (3, 14, 15)] {
+        write_file(
+            &root.path().join(format!(
+                "proc/driver/nvidia/capabilities/gpu0/mig/gi{gi}/access"
+            )),
+            &format!("DeviceFileMinor: {gi_cap}\n"),
+        );
+        write_file(
+            &root.path().join(format!(
+                "proc/driver/nvidia/capabilities/gpu0/mig/gi{gi}/ci0/access"
+            )),
+            &format!("DeviceFileMinor: {ci_cap}\n"),
+        );
+    }
+
+    // GPU 1: H100 whole card (unpartitioned)
+    write_file(
+        &root
+            .path()
+            .join("proc/driver/nvidia/gpus/0000:14:00.0/information"),
+        "Model: \t\t NVIDIA H100 80GB HBM3\n\
+         GPU UUID: \t GPU-22222222-2222-2222-2222-222222222222\n\
+         Bus Location: \t 0000:14:00.0\n\
+         Device Minor: \t 1\n",
+    );
+    write_file(
+        &root.path().join("sys/bus/pci/devices/0000:14:00.0/vendor"),
+        "0x10de\n",
+    );
+    write_file(
+        &root.path().join("sys/bus/pci/devices/0000:14:00.0/device"),
+        "0x2330\n",
+    );
+
+    let inv = host_gpu_inventory(root.path()).unwrap();
+    let nv = inv.nvidia.expect("nvidia host");
+    let assignable = nv.assignable_slots();
+    assert_eq!(assignable.len(), 4); // 3 MIG slices on gpu0 + 1 whole card on gpu1
+
+    // Scrub all slots clean and assign gi1/ci0 (1g.10gb) to a running tenant.
+    let mut mgr = GpuScrubManager::new(
+        assignable.iter().copied(),
+        "boot-e2e",
+        MemoryCleanMarkStore::new(),
+    );
+    let mut scrubber = MockGpuScrubber::new();
+    let mut checker = MockGpuHealthChecker::new();
+    for slot in &assignable {
+        assert!(
+            mgr.scrub_and_health_check(slot, &mut scrubber, &mut checker)
+                .unwrap()
+                .is_clean()
+        );
+    }
+    mgr.assign(&assignable[0], JobId::new(1, 100)).unwrap();
+
+    // Derive occupied set directly from scrub manager (non-clean slots are occupied/unavailable).
+    let occupied: BTreeSet<GpuSlotKey> = assignable
+        .iter()
+        .copied()
+        .filter(|s| !mgr.state(s).is_some_and(|st| st.is_clean()))
+        .collect();
+
+    let details = vec![
+        GpuSlotDetail {
+            host_minor: 0,
+            mig_gi_id: Some(1),
+            memory_mib: 10_240,
+            mig_profile: "1g.10gb".into(),
+        },
+        GpuSlotDetail {
+            host_minor: 0,
+            mig_gi_id: Some(2),
+            memory_mib: 10_240,
+            mig_profile: "1g.10gb".into(),
+        },
+        GpuSlotDetail {
+            host_minor: 0,
+            mig_gi_id: Some(3),
+            memory_mib: 20_480,
+            mig_profile: "2g.20gb".into(),
+        },
+    ];
+    let overrides = BTreeMap::new();
+    let mig_inv = nv.mig_inventory(&MigInventoryQuery {
+        slot_details: &details,
+        occupied_slots: &occupied,
+        max_mig_units_overrides: &overrides,
+    });
+
+    let card0 = mig_inv.card(0).unwrap();
+    assert_eq!(card0.mode, MigCardMode::Sliced);
+    assert_eq!(card0.max_mig_units, Some(7));
+    assert_eq!(card0.configured_units, 4);
+    assert_eq!(card0.occupied_units, 1);
+    assert_eq!(card0.free_configured_units, 3);
+    assert_eq!(card0.unallocated_capacity_units, 3);
+    assert_eq!(card0.total_remaining_units, 6);
+
+    let card1 = mig_inv.card(1).unwrap();
+    assert_eq!(card1.mode, MigCardMode::WholeCard);
+    assert_eq!(card1.max_mig_units, Some(7));
+    assert!(!card1.whole_card_occupied);
+
+    // Packing 2 units lands on already-sliced GPU 0, preserving whole GPU 1 for exclusive/sensitive!
+    let decision = mig_inv
+        .select_mig_card(MigPlacementRequest {
+            requested_units: 2,
+            exclusive_gpu: false,
+            sensitive: false,
+            allow_dynamic_slice_creation: false,
+            allow_slicing_whole_card: true,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.host_minor, 0);
+    assert!(decision.packed_on_existing_sliced_card);
+    assert_eq!(mig_inv.select_whole_card(), Some(1));
+
+    // Proportional caps on a 2-GPU H100 host (max_mig_units = 7).
+    let host_res = HostResources {
+        cpu_millicores: 28_000,
+        memory_bytes: 140 * 1024 * 1024 * 1024,
+        nvme_bytes: 1_400_000_000_000,
+        net_egress_bps: 14_000_000_000,
+    };
+    let single_2g = ProportionalHostShare::for_single_sandbox(
+        host_res,
+        mig_inv.schedulable_card_count(),
+        card0.max_mig_units.unwrap(),
+        2,
+    )
+    .unwrap();
+    assert_eq!(single_2g.cap.cpu_millicores, 4_000);
+    assert_eq!(single_2g.cap.memory_bytes, 20 * 1024 * 1024 * 1024);
+
+    let group_3g = JobGroupMigBudget::new(
+        host_res,
+        mig_inv.schedulable_card_count(),
+        card0.max_mig_units.unwrap(),
+        3,
+    )
+    .unwrap();
+    assert_eq!(group_3g.total_budget.cpu_millicores, 6_000);
+    assert!(
+        group_3g
+            .validate_members(&[
+                HostResources {
+                    cpu_millicores: 5_000,
+                    memory_bytes: 5 * 1024 * 1024 * 1024,
+                    nvme_bytes: 0,
+                    net_egress_bps: 0,
+                },
+                HostResources {
+                    cpu_millicores: 1_000,
+                    memory_bytes: 25 * 1024 * 1024 * 1024,
+                    nvme_bytes: 0,
+                    net_egress_bps: 0,
+                },
+            ])
+            .is_ok()
+    );
+}

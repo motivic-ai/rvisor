@@ -443,6 +443,49 @@ impl RmObjectTree {
         self.live_count
     }
 
+    /// Returns `true` if any live RM client, context, or memory object exists in the tree.
+    pub const fn has_active_cuda_context(&self) -> bool {
+        self.live_count > 0
+    }
+
+    /// Counts `(rm_clients, rm_contexts, rm_non_root_objects)` currently live in the tree.
+    pub fn active_rm_counts(&self) -> (usize, usize, usize) {
+        let mut clients = 0usize;
+        let mut contexts = 0usize;
+        let mut non_root = 0usize;
+        for slot in &self.slots {
+            let Some(node) = slot.node.as_ref() else {
+                continue;
+            };
+            match &node.kind {
+                RmObjectKind::RootClient => clients += 1,
+                RmObjectKind::ComputeContext
+                | RmObjectKind::GraphicsContext
+                | RmObjectKind::VideoContext => {
+                    contexts += 1;
+                    non_root += 1;
+                }
+                _ => non_root += 1,
+            }
+        }
+        (clients, contexts, non_root)
+    }
+
+    /// Clears all tracked RM clients, objects, and accounting totals, returning
+    /// the number of live objects that were removed.
+    pub fn clear(&mut self) -> usize {
+        let cleared = self.live_count;
+        self.slots.clear();
+        self.free_list.clear();
+        self.by_rm_id.clear();
+        self.client_vram.clear();
+        self.client_uvm.clear();
+        self.total_device_vram_bytes = 0;
+        self.total_uvm_bytes = 0;
+        self.live_count = 0;
+        cleared
+    }
+
     /// Exact sandbox-wide tracked GPU device VRAM bytes (drives snapshot headroom).
     pub const fn total_device_vram_bytes(&self) -> u64 {
         self.total_device_vram_bytes

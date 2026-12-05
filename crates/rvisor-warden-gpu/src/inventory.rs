@@ -428,6 +428,24 @@ impl NvidiaHost {
         HostGpuTopology::from_nvidia_host(self)
     }
 
+    /// Returns `(mig_mode_enabled_or_changing, driver_mismatch)` for `minor` from the
+    /// last driver query (always `(false, false)` on non-Linux or before enrichment).
+    pub(crate) fn mig_driver_flags(&self, minor: u32) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(details) = self.driver_details.get(&minor) {
+                let mig_active = matches!(
+                    details.mig_mode,
+                    Some(MigMode::Enabled | MigMode::EnablePending | MigMode::DisablePending)
+                );
+                return (mig_active, details.mismatch);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = minor;
+        (false, false)
+    }
+
     /// Enriches discovered GPUs with the RM id, VRAM, UUID check, MIG mode, active NVLink
     /// count, fabric probe identity, and pairwise P2P capabilities by querying
     /// `/dev/nvidiactl` and `/dev/nvidia<minor>` on Linux.

@@ -149,7 +149,10 @@ mod install {
         install_nvidia_devices_mappable,
     };
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
-    use crate::nvidia::{GpuUuid, HostGpuConfig, MigSliceAssignment, NV_MAX_DEVICES, NvidiaProxy};
+    use crate::nvidia::{
+        ActiveCudaContextSummary, GpuUuid, HostGpuConfig, MigSliceAssignment, NV_MAX_DEVICES,
+        NvidiaProxy, RollbackResetReport,
+    };
     use crate::passthrough::{
         BrokerFdId, BrokerTransport, CapabilityMask, FdPatch, PassthroughFd, StagedBlock,
         StagedIoctl, staged_nested_offset,
@@ -218,6 +221,80 @@ mod install {
             match &self.kind {
                 InstalledKind::Nvidia { proxy, .. } => proxy.tracked_gpu_bytes(),
                 InstalledKind::Dxg { .. } => 0,
+            }
+        }
+
+        /// Returns `true` if the sandbox currently has an active CUDA context or live
+        /// GPU driver state (RM clients/contexts/objects, open `/dev/nvidia-uvm`
+        /// descriptor, UVM mappings, driver-pinned extents, GPU mmap contexts, or open
+        /// `/dev/dxg` device contexts).
+        ///
+        /// Used by `rvisor-warden` to fail closed (`409 Conflict`) when a non-GPU
+        /// snapshot (`gpu=False`) is requested while CUDA/GPU contexts are active.
+        #[must_use]
+        pub fn has_active_cuda_context(&self) -> bool {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => proxy.has_active_cuda_context(),
+                InstalledKind::Dxg { proxy } => proxy.has_active_device_context(),
+            }
+        }
+
+        /// Returns a structured breakdown of active CUDA / NVIDIA driver state for
+        /// NVIDIA sandboxes, or `None` for `/dev/dxg`.
+        #[must_use]
+        pub fn active_cuda_context_summary(&self) -> Option<ActiveCudaContextSummary> {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => Some(proxy.active_cuda_context_summary()),
+                InstalledKind::Dxg { .. } => None,
+            }
+        }
+
+        /// Checks whether a CPU-only (`gpu=False`) snapshot is permitted on this GPU
+        /// sandbox, failing closed with a human-readable reason if an active CUDA / GPU
+        /// context is present.
+        pub fn check_non_gpu_snapshot_allowed(&self) -> Result<(), String> {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => {
+                    let summary = proxy.active_cuda_context_summary();
+                    if summary.has_active_context() {
+                        Err(format!(
+                            "cannot take non-GPU snapshot (gpu=false) with active CUDA context ({summary})"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                InstalledKind::Dxg { proxy } => {
+                    if proxy.has_active_device_context() {
+                        Err(
+                            "cannot take non-GPU snapshot (gpu=false) with active /dev/dxg device context"
+                                .into(),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        /// Tears down all active GPU/CUDA driver state on the existing broker connection
+        /// for an in-place rollback (`sb.rollback(snap)`), preserving assigned GPUs and
+        /// the live broker transport so target GPU state or a fresh CUDA context can be
+        /// restored afterwards.
+        pub fn reset_for_in_place_rollback(&self) -> Result<RollbackResetReport, String> {
+            match &self.kind {
+                InstalledKind::Nvidia { proxy, .. } => proxy
+                    .reset_for_in_place_rollback()
+                    .map_err(|e| e.to_string()),
+                InstalledKind::Dxg { proxy } => {
+                    let closed_fds = proxy
+                        .reset_for_in_place_rollback()
+                        .map_err(|e| e.to_string())?;
+                    Ok(RollbackResetReport {
+                        closed_fds,
+                        ..RollbackResetReport::default()
+                    })
+                }
             }
         }
 

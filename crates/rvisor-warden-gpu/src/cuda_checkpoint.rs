@@ -387,6 +387,15 @@ impl CudaCheckpointDriver for LibcudaCheckpointDriver {
             .restore(pid, &pairs)
             .map_err(|err| map_op_error(tgid, err, "checkpointed"))
     }
+
+    fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+        match self.get_state(tgid)? {
+            CuCheckpointState::Locked => self.unlock_process(tgid),
+            CuCheckpointState::Running
+            | CuCheckpointState::Checkpointed
+            | CuCheckpointState::Failed => Ok(()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +594,15 @@ impl CudaCheckpointDriver for CudaCheckpointCliDriver {
         self.run_cli(&args)
             .map(|_| ())
             .map_err(|err| err.into_op_error(tgid, &self.binary_path, &args))
+    }
+
+    fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+        match self.get_state(tgid)? {
+            CuCheckpointState::Locked => self.unlock_process(tgid),
+            CuCheckpointState::Running
+            | CuCheckpointState::Checkpointed
+            | CuCheckpointState::Failed => Ok(()),
+        }
     }
 }
 
@@ -1110,6 +1128,15 @@ mod remote {
                 "checkpointed",
                 false,
             )
+        }
+
+        fn teardown_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+            match self.get_state(tgid)? {
+                CuCheckpointState::Locked => self.unlock_process(tgid),
+                CuCheckpointState::Running
+                | CuCheckpointState::Checkpointed
+                | CuCheckpointState::Failed => Ok(()),
+            }
         }
     }
 }
