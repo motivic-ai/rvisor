@@ -275,6 +275,15 @@ impl ServiceRouter {
         }
     }
 
+    /// Evict all pooled upstream connections for `replica_id` and advance its reset
+    /// generation across pools attached to this router without removing or draining it.
+    pub fn reset_replica_connections(&self, replica_id: JobId) {
+        for pool in self.core.all_unique_pools() {
+            pool.mark_replica_reset(replica_id);
+        }
+        self.core.upstream.evict_replica(replica_id);
+    }
+
     /// Gracefully drain one departing replica synchronously:
     /// 1. Marks `replica_id` as `Draining` in `ServicePool` (zero new traffic immediately).
     /// 2. Evicts cached idle upstream connections for `replica_id`.

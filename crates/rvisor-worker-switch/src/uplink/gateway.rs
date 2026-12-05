@@ -225,6 +225,11 @@ impl Gateway {
                     self.feed_stacks();
                     self.remove_sandbox(job);
                 }
+                Msg::ResetFlows(job) => {
+                    self.rx_batch.retain(|(id, _)| *id != job);
+                    self.remove_sandbox(job);
+                    self.count(|c| &c.sandbox_flow_resets);
+                }
             }
         }
         self.feed_stacks();
@@ -512,6 +517,10 @@ impl Gateway {
     }
 
     fn remove_sandbox(&mut self, job: JobId) {
+        // Clear any stale scheduling entries so an immediate post-rollback frame for the same
+        // `job_id` in the same event-loop pass cannot create duplicate `ready`/`touched` entries.
+        self.ready.retain(|id| *id != job);
+        self.touched.retain(|id| *id != job);
         let Some(mut sb) = self.sandboxes.remove(&job) else {
             return;
         };

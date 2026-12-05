@@ -10,7 +10,9 @@ use rvisor_protocol::JobId;
 use crate::blackout::{DEFAULT_DATA_PREFIX_48, derive_sandbox_ipv6};
 use crate::proxy_tier::{BalancingPolicy, ServicePool};
 
-use super::push_activate::{INGRESS_ACTIVATE_PATH, MemberPushReceiver, MemberPushReceiverConfig};
+use super::push_activate::{
+    INGRESS_ACTIVATE_PATH, INGRESS_ROLLBACK_PATH, MemberPushReceiver, MemberPushReceiverConfig,
+};
 use super::*;
 
 const TEST_EPOCH_HEX: &str = "0123456789abcdef";
@@ -316,6 +318,160 @@ fn push_receiver_enforces_fail_closed_tenant_job_unknown_service_and_stale_versi
     assert_eq!(
         pool.eligible_replicas(),
         vec![(job_id, "127.0.0.1:8010".parse().unwrap())]
+    );
+
+    receiver.shutdown();
+}
+
+#[test]
+fn push_receiver_handles_rollback_with_fail_closed_auth_and_preserves_pool() {
+    let job_id = JobId::new(1, 701);
+    let wrong_job_id = JobId::new(1, 702);
+    let (dir, pool) = dummy_directory_with_pool("tunnel-rollback", 42, Some(job_id));
+    let endpoint: SocketAddr = "127.0.0.1:8085".parse().unwrap();
+    pool.add_replica(job_id, endpoint);
+
+    let mut receiver = MemberPushReceiver::start(
+        MemberPushReceiverConfig::new("127.0.0.1:0".parse().unwrap()).with_bearer_token(TEST_TOKEN),
+        Arc::clone(&dir),
+    )
+    .expect("start push receiver");
+    let addr = receiver.local_addr();
+
+    // Wrong HTTP method -> 405.
+    assert_eq!(
+        send_raw_request(addr, "GET", INGRESS_ROLLBACK_PATH, Some(TEST_TOKEN), None).status,
+        405
+    );
+
+    let valid_body =
+        format!(r#"{{"service_id":"tunnel-rollback","job_id":"{job_id}","tenant_id":42}}"#);
+
+    // Missing or wrong bearer -> 401.
+    assert_eq!(
+        send_raw_request(addr, "POST", INGRESS_ROLLBACK_PATH, None, Some(&valid_body)).status,
+        401
+    );
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some("rvrt_bad_token"),
+            Some(&valid_body),
+        )
+        .status,
+        401
+    );
+
+    // Malformed body -> 400.
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some(TEST_TOKEN),
+            Some(r#"{"service_id":"","job_id":"1:701"}"#),
+        )
+        .status,
+        400
+    );
+
+    // Tenant mismatch -> 403.
+    let wrong_tenant =
+        format!(r#"{{"service_id":"tunnel-rollback","job_id":"{job_id}","tenant_id":99}}"#);
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some(TEST_TOKEN),
+            Some(&wrong_tenant),
+        )
+        .status,
+        403
+    );
+
+    // Job mismatch against auto_resume_target -> 403.
+    let wrong_job =
+        format!(r#"{{"service_id":"tunnel-rollback","job_id":"{wrong_job_id}","tenant_id":42}}"#);
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some(TEST_TOKEN),
+            Some(&wrong_job),
+        )
+        .status,
+        403
+    );
+
+    // Unknown service -> 404.
+    let unknown_svc = format!(r#"{{"service_id":"no-such-svc","job_id":"{job_id}"}}"#);
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some(TEST_TOKEN),
+            Some(&unknown_svc),
+        )
+        .status,
+        404
+    );
+
+    // Pool without matching member -> 404.
+    let empty_pool = Arc::new(ServicePool::new(
+        "tunnel-empty".to_owned(),
+        42,
+        BalancingPolicy::RoundRobin,
+        true,
+    ));
+    dir.adopt_service_pool(empty_pool).unwrap();
+    let missing_member =
+        format!(r#"{{"service_id":"tunnel-empty","job_id":"{job_id}","tenant_id":42}}"#);
+    assert_eq!(
+        send_raw_request(
+            addr,
+            "POST",
+            INGRESS_ROLLBACK_PATH,
+            Some(TEST_TOKEN),
+            Some(&missing_member),
+        )
+        .status,
+        404
+    );
+
+    // None of the rejected pushes bumped reset_gen.
+    assert_eq!(
+        pool.replica_reset_generations(),
+        vec![(job_id, endpoint, 0)]
+    );
+
+    // Valid rollback push -> 200 reset:true, reset_gen:1, eligible_replica_count() == 1.
+    let resp = send_raw_request(
+        addr,
+        "POST",
+        INGRESS_ROLLBACK_PATH,
+        Some(TEST_TOKEN),
+        Some(&valid_body),
+    );
+    assert_eq!(resp.status, 200);
+    let body = std::str::from_utf8(&resp.body).unwrap();
+    assert!(body.contains(r#""reset":true"#), "body={body}");
+    assert!(body.contains(r#""reset_gen":1"#), "body={body}");
+    assert_eq!(pool.eligible_replica_count(), 1);
+    assert_eq!(
+        pool.replica_reset_generations(),
+        vec![(job_id, endpoint, 1)]
+    );
+    assert_eq!(
+        dir.auto_resume_target("tunnel-rollback"),
+        Some(AutoResumeTarget {
+            job_id,
+            tenant_id: 42,
+        })
     );
 
     receiver.shutdown();

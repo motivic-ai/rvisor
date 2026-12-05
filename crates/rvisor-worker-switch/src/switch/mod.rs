@@ -27,6 +27,7 @@ mod clock;
 mod config;
 mod lifecycle;
 mod migration;
+mod rollback;
 mod rx;
 mod state;
 mod tx;
@@ -45,6 +46,7 @@ pub use config::{
     ImportedSandboxState, MoveInSummary, MoveOutSummary, ReturnError, SandboxRegistration,
     SwitchConfig, SwitchError, SwitchStats,
 };
+pub use rollback::{SandboxRollbackOptions, SandboxRollbackReport};
 pub use state::MAX_EDGE_INGRESS_PEERS;
 
 use state::{

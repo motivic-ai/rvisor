@@ -419,6 +419,7 @@ impl RouterCore {
         let key = ReplicaKey {
             replica_id,
             addr: replica_addr,
+            reset_gen: lease.reset_gen(),
         };
 
         let want_h2 = if self.config.upstream_h2_prior_knowledge {

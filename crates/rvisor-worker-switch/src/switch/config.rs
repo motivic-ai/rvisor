@@ -79,6 +79,13 @@ pub trait EgressUplink: Send + Sync {
     /// no `send` for `job_id` follows unless it registers again.
     fn sandbox_removed(&self, job_id: JobId);
 
+    /// `job_id` rolled back in-place under the same identity: drop and reset all active
+    /// host TCP/UDP conntrack flows and guest stack state without unregistering the sandbox.
+    /// Defaults to [`Self::sandbox_removed`], which tears down per-sandbox uplink state cleanly.
+    fn sandbox_reset_flows(&self, job_id: JobId) {
+        self.sandbox_removed(job_id);
+    }
+
     /// Whether the uplink is alive and accepting frames. While `false`, the switch drops
     /// egress frames and counts them in [`SwitchStats::egress_uplink_down_drops`].
     fn is_running(&self) -> bool {
@@ -486,6 +493,8 @@ pub struct SwitchStats {
     pub move_out_stragglers_forwarded: u64,
     pub move_in_buffered_frames: u64,
     pub move_in_delivered_frames: u64,
+    /// In-place sandbox rollbacks handled without unregistering the sandbox.
+    pub sandbox_rollbacks_in_place: u64,
     /// Passes through [`Switch::run`]'s loop; flat while the switch is idle.
     pub loop_passes: u64,
 }

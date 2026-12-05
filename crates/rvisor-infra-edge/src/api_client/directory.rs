@@ -438,6 +438,62 @@ impl ApiIngressDirectory {
         })
     }
 
+    /// Notify the directory that an existing member of `service_id` rolled back in-place under
+    /// the exact same `job_id`.
+    ///
+    /// Preserves the positive hostname cache, `auto_resume_targets`, variant routing config, and
+    /// `ServicePool` membership with zero teardown while advancing the replica's `reset_gen` so
+    /// [`crate::service_router::ServiceRouter`] evicts all pooled pre-rollback upstream
+    /// connections before the next request.
+    pub fn notify_member_rollback(
+        &self,
+        service_id: &str,
+        job_id: JobId,
+        tenant_id: Option<TenantId>,
+    ) -> Result<u64, ApiClientError> {
+        let service_id = service_id.trim();
+        if service_id.is_empty() {
+            return Err(ApiClientError::InvalidInput("empty service_id".into()));
+        }
+
+        let st = self.state.read().unwrap();
+        let Some(pool) = st.pools_by_service.get(service_id) else {
+            return Err(ApiClientError::ApiError {
+                status: 404,
+                code: "service_not_found".into(),
+                directory_epoch: None,
+                directory_version: None,
+            });
+        };
+        if tenant_id.is_some_and(|tid| tid != pool.tenant_id()) {
+            return Err(ApiClientError::ApiError {
+                status: 403,
+                code: "tenant_mismatch".into(),
+                directory_epoch: None,
+                directory_version: None,
+            });
+        }
+        if st
+            .auto_resume_targets
+            .get(service_id)
+            .is_some_and(|target| target.job_id != job_id)
+        {
+            return Err(ApiClientError::ApiError {
+                status: 403,
+                code: "job_mismatch".into(),
+                directory_epoch: None,
+                directory_version: None,
+            });
+        }
+        pool.mark_replica_reset(job_id)
+            .ok_or_else(|| ApiClientError::ApiError {
+                status: 404,
+                code: "member_not_found".into(),
+                directory_epoch: None,
+                directory_version: None,
+            })
+    }
+
     /// Return the [`AutoResumeTarget`] registered for `service_id`, if it is a single-sandbox
     /// job tunnel with `auto_resume` enabled.
     pub fn auto_resume_target(&self, service_id: &str) -> Option<AutoResumeTarget> {
