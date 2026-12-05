@@ -13,23 +13,23 @@ use rvisor_kernel_core::{PlatformError, SpaceId, VcpuId};
 
 use super::super::common::{
     AbiHasher, CMD_CLOSE, CMD_DRAIN_KICK, CMD_GET_FP, CMD_MMAP, CMD_MMAP_FD, CMD_MMAP_INSTALL,
-    CMD_MPROTECT, CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, EXIT_FAULT, EXIT_KICKED, EXIT_SIGNAL,
-    EXIT_SYSCALL, LIVE_STUB_ARCH_ARM64, LIVE_STUB_EXPORT_MAGIC, LIVE_STUB_EXPORT_VERSION,
-    LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubSlotV1, STATE_BOOTING, STATE_STUB_DEAD,
-    STATE_STUB_EXIT, STATE_STUB_READY, STATE_STUB_RUNNING, STATE_WARDEN_CMD, SharedMapping,
-    SockFilter, SpinBackoff, dup_cloexec_std, errno_to_platform_error, ns_to_timespec,
-    parse_pidfd_pid, pidfd_exited, raw_atomic, raw_atomic_u64, stat_regular_fd,
+    CMD_MPROTECT, CMD_MPROTECT_BATCH, CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, EXIT_FAULT, EXIT_KICKED,
+    EXIT_SIGNAL, EXIT_SYSCALL, LIVE_STUB_ARCH_ARM64, LIVE_STUB_EXPORT_MAGIC,
+    LIVE_STUB_EXPORT_VERSION, LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubSlotV1, STATE_BOOTING,
+    STATE_STUB_DEAD, STATE_STUB_EXIT, STATE_STUB_READY, STATE_STUB_RUNNING, STATE_WARDEN_CMD,
+    SharedMapping, SockFilter, SpinBackoff, dup_cloexec_std, errno_to_platform_error,
+    ns_to_timespec, parse_pidfd_pid, pidfd_exited, raw_atomic, raw_atomic_u64, stat_regular_fd,
     verify_adopted_vcpu_process, verify_socket_fd,
 };
 use super::abi::{
     ALTSTACK_STRIDE, ALTSTACKS_OFFSET, EXIT_NOTIF_SYSCALL, FD_CACHE_BASE, FD_CACHE_SLOTS,
     HANDOVER_ABORTING, HANDOVER_COMMITTED, HANDOVER_DESTROYING, HANDOVER_EXPORTING,
     HANDOVER_FENCED, HANDOVER_IDLE, HANDOVER_STAGED, KICK_SIG, MAX_VCPU_SLOTS, MM_REPLY_SIZE,
-    MM_REQ_OFFSET, MM_REQ_SIZE, MmReqPage, NOTIF_TOKEN_NONE, RO_SIZE, SHM_GLOBAL_SIZE, SHM_OFFSET,
-    SHM_SIZE, SLOT_RO_OFFSET, SLOT_RO_STRIDE, SLOT_SHM_OFFSET, SLOT_SHM_STRIDE, SLOT0_SPAWN_SEQ,
-    STUB_BASE_STEP, STUB_CODE_OFFSET, STUB_CODE_SIZE, STUB_REGION_SIZE, STUB_REPLY_FD,
-    STUB_RESERVED_START, STUB_SOCK_FD, ShmControl, SlotRo, TRAP_DATA_NEG_514, TRAP_DATA_NEG_516,
-    TRAP_DATA_NORMAL, TRAP_DATA_ZERO_514, TRAP_DATA_ZERO_516,
+    MM_REQ_OFFSET, MM_REQ_SIZE, MmReqPage, NOTIF_TOKEN_NONE, PROTECT_BATCH_MAX, RO_SIZE,
+    SHM_GLOBAL_SIZE, SHM_OFFSET, SHM_SIZE, SLOT_RO_OFFSET, SLOT_RO_STRIDE, SLOT_SHM_OFFSET,
+    SLOT_SHM_STRIDE, SLOT0_SPAWN_SEQ, STUB_BASE_STEP, STUB_CODE_OFFSET, STUB_CODE_SIZE,
+    STUB_REGION_SIZE, STUB_REPLY_FD, STUB_RESERVED_START, STUB_SOCK_FD, ShmControl, SlotRo,
+    TRAP_DATA_NEG_514, TRAP_DATA_NEG_516, TRAP_DATA_NORMAL, TRAP_DATA_ZERO_514, TRAP_DATA_ZERO_516,
 };
 use super::bpf::{
     build_mm_bpf, build_noclone_bpf, build_vcpu_bpf, spin_ns_to_ticks, stub_section_offsets,
@@ -238,6 +238,8 @@ pub fn stub_abi_digest() -> [u8; 32] {
             STUB_REPLY_FD as u64,
             FD_CACHE_BASE,
             FD_CACHE_SLOTS as u64,
+            core::mem::offset_of!(MmReqPage, protect_batch) as u64,
+            PROTECT_BATCH_MAX as u64,
         ] {
             h.update_u64(v);
         }
@@ -258,6 +260,7 @@ pub fn stub_abi_digest() -> [u8; 32] {
             CMD_MMAP_INSTALL,
             CMD_MMAP_FD,
             CMD_CLOSE,
+            CMD_MPROTECT_BATCH,
             EXIT_SYSCALL,
             EXIT_FAULT,
             EXIT_SIGNAL,

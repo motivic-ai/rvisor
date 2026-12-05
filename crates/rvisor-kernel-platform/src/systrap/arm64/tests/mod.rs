@@ -11,6 +11,7 @@ use crate::sys;
 mod clean_fp;
 mod handover;
 mod pool;
+mod protect_batch_quiesce;
 mod unit;
 
 fn is_our_child(pid: i32) -> bool {

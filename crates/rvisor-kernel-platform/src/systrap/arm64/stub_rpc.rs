@@ -7,21 +7,23 @@ use std::sync::Arc;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::Regs;
 use rvisor_kernel_arch::arm64::FpState;
-use rvisor_kernel_core::{PlatformError, RegionId};
+use rvisor_kernel_core::{GuestRange, PlatformError, Prot, RegionId};
 
 use super::super::common::{
     CMD_CLOSE, CMD_DRAIN_KICK, CMD_GET_FP, CMD_MMAP, CMD_MMAP_FD, CMD_MMAP_INSTALL, CMD_MPROTECT,
-    CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, FUTEX_POLL_NS, INTERNAL_RPC_TIMEOUT_NS, KICK_DEADLINE_NS,
-    MAX_MM_RANGE_RPC_LEN, STATE_STUB_DEAD, STATE_STUB_READY, STATE_WARDEN_CMD, SpinBackoff,
-    decode_rpc_i64, decode_stub_dead_error, errno_to_platform_error, futex_wait_timeout,
-    futex_wake_shared, monotonic_nanos, pidfd_exited, raw_atomic, send_fd_over_socket,
+    CMD_MPROTECT_BATCH, CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, FUTEX_POLL_NS, INTERNAL_RPC_TIMEOUT_NS,
+    KICK_DEADLINE_NS, MAX_MM_RANGE_RPC_LEN, STATE_STUB_DEAD, STATE_STUB_READY, STATE_WARDEN_CMD,
+    SpinBackoff, decode_rpc_i64, decode_stub_dead_error, errno_to_platform_error,
+    futex_wait_timeout, futex_wake_shared, monotonic_nanos, pidfd_exited, raw_atomic,
+    send_fd_over_socket,
 };
-use super::abi::{FD_CACHE_BASE, FD_CACHE_SLOTS, ShmHeader};
+use super::abi::{FD_CACHE_BASE, FD_CACHE_SLOTS, PROTECT_BATCH_MAX, ProtectBatchEntry, ShmHeader};
 use super::bpf::read_cntvct;
 use super::stub::{
     CachedFd, MmInner, REGS_U64_LEN, Slot, SlotRun, StubExitMeta, StubMmapArgs, StubProcess,
 };
 use crate::host::OwnedFd;
+use crate::ptrace::prot_to_linux;
 use crate::sys;
 
 impl StubProcess {
@@ -580,6 +582,83 @@ impl StubProcess {
         prot: u64,
     ) -> Result<(), PlatformError> {
         self.rpc_mm_range_locked(mm, CMD_MPROTECT, addr, len, prot)
+    }
+
+    /// Apply a batch of validated `(GuestRange, Prot)` updates over as few MM RPCs
+    /// as possible, capping each RPC at [`PROTECT_BATCH_MAX`] entries and
+    /// [`MAX_MM_RANGE_RPC_LEN`] cumulative bytes so no single RPC risks tripping
+    /// [`INTERNAL_RPC_TIMEOUT_NS`].
+    pub(super) fn rpc_mprotect_batch_locked(
+        &self,
+        mm: &mut MmInner,
+        ops: &[(GuestRange, Prot)],
+    ) -> Result<(), PlatformError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if ops.len() == 1 {
+            let (at, prot) = ops[0];
+            return self.rpc_mprotect_locked(mm, at.start, at.len, prot_to_linux(prot) as u64);
+        }
+
+        let flush =
+            |mm: &mut MmInner, count: usize, split_started: bool| -> Result<(), PlatformError> {
+                if count == 0 {
+                    return Ok(());
+                }
+                self.rpc_mm_prepare_locked(mm, CMD_MPROTECT_BATCH, [count as u64, 0, 0, 0, 0, 0]);
+                if let Err(err) = self.rpc_mm_submit_locked(mm) {
+                    if split_started {
+                        self.terminate_and_reap();
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            };
+
+        let req = self.mm_req();
+        let mut batch_len = 0usize;
+        let mut batch_bytes = 0u64;
+        let mut split_in_progress = false;
+
+        for &(at, prot) in ops {
+            let linux_prot = prot_to_linux(prot) as u64;
+            let mut addr = at.start;
+            let mut rem = at.len;
+            let is_split = at.len > MAX_MM_RANGE_RPC_LEN;
+            loop {
+                let chunk = rem.min(MAX_MM_RANGE_RPC_LEN);
+                if batch_len == PROTECT_BATCH_MAX
+                    || (batch_len > 0 && batch_bytes.saturating_add(chunk) > MAX_MM_RANGE_RPC_LEN)
+                {
+                    flush(mm, batch_len, split_in_progress)?;
+                    batch_len = 0;
+                    batch_bytes = 0;
+                    split_in_progress = is_split && addr != at.start;
+                }
+                // SAFETY: Caller holds `mm_lock`; Thread 0 is parked waiting on `mm_req.mm_seq`,
+                // and `batch_len < PROTECT_BATCH_MAX`.
+                unsafe {
+                    let dst = (&raw mut (*req).protect_batch)
+                        .cast::<ProtectBatchEntry>()
+                        .add(batch_len);
+                    core::ptr::write_volatile(&raw mut (*dst).addr, addr);
+                    core::ptr::write_volatile(&raw mut (*dst).len, chunk);
+                    core::ptr::write_volatile(&raw mut (*dst).prot, linux_prot);
+                }
+                batch_len += 1;
+                batch_bytes = batch_bytes.saturating_add(chunk);
+                if is_split && addr != at.start {
+                    split_in_progress = true;
+                }
+                rem -= chunk;
+                if rem == 0 {
+                    break;
+                }
+                addr += chunk;
+            }
+        }
+        flush(mm, batch_len, split_in_progress)
     }
 
     pub(super) fn rpc_munmap_locked(

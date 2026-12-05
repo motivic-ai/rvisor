@@ -610,6 +610,31 @@ impl Platform for SeccompTrapPlatform {
         stub.rpc_mprotect_locked(&mut mm, at.start, at.len, prot_to_linux(prot) as u64)
     }
 
+    fn protect_batch(
+        &self,
+        space: SpaceId,
+        ops: &[(GuestRange, Prot)],
+    ) -> Result<(), PlatformError> {
+        for &(at, _) in ops {
+            validate_guest_range(&ARM64_LAYOUT, at)?;
+        }
+        let stub = self.get_space(space)?;
+        if ops.is_empty() {
+            if stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
+            return Ok(());
+        }
+        let mut mm = stub
+            .mm_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
+        stub.rpc_mprotect_batch_locked(&mut mm, ops)
+    }
+
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
@@ -672,6 +697,11 @@ impl Platform for SeccompTrapPlatform {
         // 4. Execute on `vcpu`'s own stub thread in `space`.
         let slot = self.slot_for(vcpu, &vcpu_state, space, &stub)?;
         self.run_in_slot(vcpu, &vcpu_state, space, &stub, &slot, regs)
+    }
+
+    fn quiesce(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        stub.quiesce()
     }
 
     fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {

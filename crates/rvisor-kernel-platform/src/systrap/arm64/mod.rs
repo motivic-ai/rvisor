@@ -125,6 +125,7 @@ mod bpf;
 mod handover;
 mod platform;
 mod pool;
+mod quiesce;
 mod spawner;
 mod stub;
 mod stub_asm;
