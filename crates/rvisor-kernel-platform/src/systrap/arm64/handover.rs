@@ -814,6 +814,8 @@ impl SeccompTrapPlatform {
                 kicked_at: AtomicU64::new(0),
                 run: Mutex::new(SlotRun {
                     fp_owner: None,
+                    fp_is_zero: false,
+                    fp_dirty_from_guest: true,
                     run_gen,
                 }),
                 notif_mu: Mutex::new(()),
