@@ -17,6 +17,7 @@ pub mod key;
 pub mod mock_s3;
 pub mod replication;
 pub mod s3;
+pub mod segment;
 pub mod sigv4;
 pub mod snapshot;
 pub mod split;
@@ -67,6 +68,17 @@ pub use s3::{
     HttpResponse, HttpTransport, ListPageStats, ObjectVersion, PlainHttpTransport, S3Api, S3Config,
     S3RequestCounter, S3RequestCounts, S3Store, VersionedGcLifecycleConfig,
     build_versioned_gc_lifecycle_xml,
+};
+pub use segment::{
+    AppUsageHourlyReport, ColumnPredicate, ColumnSpec, ColumnType, ColumnValues, CompressionCodec,
+    DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_PARTITION_MS, DEFAULT_ROW_GROUP_ROWS, DatasetKind,
+    ExitedJobRecord, HourlyUsageBucket, IntEncoding, JobTagSearchPage, LogChunkRecord,
+    MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, MAX_TAGS_PER_JOB, MetricPointRecord, PARQUET_MAGIC,
+    ParquetSegmentReader, ParquetSegmentWriter, ProjectId, QueryScope, ReadStats, RowGroupBatch,
+    SEGMENT_CATALOG_MAGIC, SEGMENT_CATALOG_VERSION, SegmentBlobSummary, SegmentCatalog,
+    SegmentEntry, SegmentPartitionKey, SegmentWriteOptions, TaggedJobSummary, UsageIntervalRecord,
+    UsageTotals, dedup_usage_intervals, partition_bucket_start, query_app_usage_hourly,
+    query_exited_job, query_job_logs, query_job_metrics, query_jobs_by_tags,
 };
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sha256_hex,

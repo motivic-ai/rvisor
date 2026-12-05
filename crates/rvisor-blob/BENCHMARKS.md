@@ -635,3 +635,85 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 ### Decided
 
 This is an interim comparison on a shared virtualised host (`RVISOR_CODEC_CORPUS_DIR` unset); **`RVFB` stays per-leaf LZ4 (`lz4_flex` with raw passthrough)**. At the shipped `64 KiB` leaf size, `lz4` has the highest decode throughput among the compressing codecs on `guest_mem_mix` (`5.39` Run 1 / `5.44 GiB/s` Run 2), `real_elf_bins` (`2.98` / `3.00 GiB/s`), and `text_like` (`4.19` / `4.17 GiB/s`), and also leads compressing-codec encode on `guest_mem_mix` (`2.07` / `2.09 GiB/s`) and `text_like` (`1.04` / `1.04 GiB/s`), while `zstd(-5)` leads compressing-codec encode on `real_elf_bins` (`0.66` / `0.66 GiB/s` vs `0.62` / `0.62 GiB/s` for `lz4`, at a lower `1.56x` vs `1.66x` ratio). `zstd(1)` and `zstd(3)` raise payload-only ratios on those three corpora (`4.13x`–`4.23x` vs `3.51x`, `2.09x`–`2.20x` vs `1.66x`, `6.45x` and `6.26x` vs `4.00x`) at lower encode medians (`0.31`–`1.10 GiB/s` in Run 1; `0.31`–`1.09 GiB/s` in Run 2) and lower decode medians (`1.00`–`2.17 GiB/s` in both runs). On `zero_pages` at `64 KiB`, `zstd(-5)`, `zstd(1)`, and `zstd(3)` achieve higher payload-only ratios (`2730.67x` and `3276.80x` vs `244.54x` for `lz4`, excluding `RVFB`'s 52 B/leaf overhead) and faster decode medians (`13.19`–`13.36 GiB/s` Run 1, `12.95`–`13.27 GiB/s` Run 2 vs `6.27` / `6.26 GiB/s` for `lz4`). On `incompress_rnd` at `64 KiB`, the five compressing codecs separate on encode (`snappy` `10.48` / `11.10`, `lz4` `8.25` / `8.90`, `zstd(-5)` `6.15` / `6.49`, `zstd(1)` `4.80` / `4.92`, `zstd(3)` `3.97` / `4.19 GiB/s`) and tie via raw passthrough on decode (`13.69`–`13.79 GiB/s`). Where min–max ranges overlap across candidates within or across the two runs — at `64 KiB`: `incompress_rnd` decode across all six codecs (`13.58`–`13.84 GiB/s`) and `incompress_rnd` encode between `none` (`9.75`–`13.72` / `9.96`–`13.84`) and `snappy` (`10.35`–`10.53` / `10.84`–`11.14`), `guest_mem_mix` encode between `snappy` (`1.78`–`1.84` Run 2) and `zstd(-5)` (`1.80`–`1.81`), `text_like` decode between `zstd(1)` (`1.70`–`1.71` / `1.70`–`1.73`) and `zstd(3)` (`1.69`–`1.71` / `1.70`–`1.70`), `zero_pages` encode across `none`, `zstd(-5)`, `zstd(1)`, `zstd(3)`, `snappy`, and `lz4` (Run 2 `snappy` `14.43`–`14.80` overlaps Run 1 `lz4` `14.70`–`16.83`), and `zero_pages` decode among `zstd(-5)`, `zstd(1)`, `zstd(3)`, and `none` (and likewise for overlapping cells at `16 KiB` and `256 KiB`) — nothing is decided for those cells. A format change waits for the devex shared corpus (`RVISOR_CODEC_CORPUS_DIR`) and an end-to-end snapshot and restore profile showing the codec is the bottleneck. Not measured here: `arm64` hardware, real guest snapshot corpora, multi-threaded scaling, or end-to-end network and storage snapshot/restore.
+
+---
+
+## Wave 3A D2 — Parquet History Segments (`Plain` vs `DeltaBinaryPacked`, `Uncompressed` vs `Lz4Raw`)
+
+Reproducible comparison of standard Apache Parquet (`PAR1`) integer encodings and page compression codecs for per-project time-partitioned exited-job history, bounded logs/metrics, and usage interval segments (`#1636`, `#1669`, `#1571`).
+
+### Command
+
+```sh
+cargo bench -p rvisor-blob --bench segment_bench
+```
+
+Benchmark source: [`benches/segment_bench.rs`](benches/segment_bench.rs).
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (32 vCPUs), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain & Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` / optimized)
+- **Revision:** branch `storage/wave3a-history-segments-d2` (parent `e2e29e59b`)
+
+### Raw Output (Two Back-to-Back Invocations)
+
+#### Run 1
+
+```text
+=== rvisor-blob Wave 3A D2 Parquet Segment Benchmark ===
+
+[1] Metric Series (100000 points across 50 jobs, ~5.15 MiB raw)
+int_encoding         compression         bytes    ratio     enc_ms   enc_MB/s     dec_ms q1job_ms/B
+Plain                Uncompressed      5837545    0.93x     21.46      240.0      3.05  0.17ms/139429B
+Plain                Lz4Raw            1062808    5.08x      9.51      541.7      3.70  0.18ms/43210B
+DeltaBinaryPacked    Uncompressed      2176772    2.48x      8.10      635.7      2.80  0.17ms/65529B
+DeltaBinaryPacked    Lz4Raw             119562   45.16x      7.01      734.3      2.98  0.19ms/23979B
+
+[2] Job Logs (50000 lines across 50 jobs, ~6.62 MiB raw)
+int_encoding         compression         bytes    ratio     enc_ms     q1job_ms    q_bytes
+Plain                Uncompressed      7395884    0.94x     17.59        0.17     177004
+Plain                Lz4Raw            1341454    5.18x     11.16        0.26      55445
+DeltaBinaryPacked    Uncompressed      5804908    1.20x     12.31        0.18     145159
+DeltaBinaryPacked    Lz4Raw             930172    7.47x      7.94        0.18      46943
+
+[3] Usage Queries (50000 intervals across 500 jobs)
+Ingested 50000 intervals into 1 segment(s) (90823 bytes) in 87.33 ms
+Query 1 (hourly app=checkout, env=prod, group_by=team): 10.81 ms | intervals=5000 | buckets=1 | pruned=22/25 RGs | bytes_read=30763
+Query 2 (high-card run_id=run-0251, env=prod):          9.23 ms | matched=1 | pruned=10/25 RGs | bytes_read=60080
+```
+
+#### Run 2
+
+```text
+=== rvisor-blob Wave 3A D2 Parquet Segment Benchmark ===
+
+[1] Metric Series (100000 points across 50 jobs, ~5.15 MiB raw)
+int_encoding         compression         bytes    ratio     enc_ms   enc_MB/s     dec_ms q1job_ms/B
+Plain                Uncompressed      5837545    0.93x     21.69      237.4      2.95  0.15ms/139429B
+Plain                Lz4Raw            1062808    5.08x      9.08      567.1      3.57  0.24ms/43210B
+DeltaBinaryPacked    Uncompressed      2176772    2.48x      7.87      654.7      2.66  0.16ms/65529B
+DeltaBinaryPacked    Lz4Raw             119562   45.16x      6.93      742.6      2.99  0.17ms/23979B
+
+[2] Job Logs (50000 lines across 50 jobs, ~6.62 MiB raw)
+int_encoding         compression         bytes    ratio     enc_ms     q1job_ms    q_bytes
+Plain                Uncompressed      7395884    0.94x     16.64        0.17     177004
+Plain                Lz4Raw            1341454    5.18x      8.00        0.17      55445
+DeltaBinaryPacked    Uncompressed      5804908    1.20x      9.19        0.19     145159
+DeltaBinaryPacked    Lz4Raw             930172    7.47x      7.41        0.18      46943
+
+[3] Usage Queries (50000 intervals across 500 jobs)
+Ingested 50000 intervals into 1 segment(s) (90823 bytes) in 85.87 ms
+Query 1 (hourly app=checkout, env=prod, group_by=team): 9.21 ms | intervals=5000 | buckets=1 | pruned=22/25 RGs | bytes_read=30763
+Query 2 (high-card run_id=run-0251, env=prod):          8.92 ms | matched=1 | pruned=10/25 RGs | bytes_read=60080
+```
+
+### Decided
+
+**Default segment encoding (`SegmentWriteOptions::default()`) is `IntEncoding::DeltaBinaryPacked` + `CompressionCodec::Lz4Raw`.** Across both back-to-back runs, the gap cleanly exceeds run-to-run spread:
+
+- **Metric series (100k points):** `DeltaBinaryPacked + Lz4Raw` achieves **45.16×** compression (`119,562 B` vs `1,062,808 B` for `Plain + Lz4Raw` and `5,837,545 B` for `Plain + Uncompressed`), is the fastest encoder (`6.93–7.01 ms`, `734.3–742.6 MB/s` vs `9.08–9.51 ms` for `Plain + Lz4Raw`), and reduces single-job ranged query I/O to `23,979 B` (`0.17–0.19 ms`, vs `43,210 B` and `139,429 B`).
+- **Job logs (50k lines):** `DeltaBinaryPacked + Lz4Raw` achieves **7.47×** compression (`930,172 B` vs `1,341,454 B` for `Plain + Lz4Raw`), fastest encode (`7.41–7.94 ms`), and lowest ranged query I/O (`46,943 B` in `0.18 ms`).
+- **Usage queries (50k intervals / 500 jobs):** Ingest takes `85.87–87.33 ms` into `90,823 B`; hourly app/tag aggregation completes in `9.21–10.81 ms` (pruning 22/25 row groups, `30,763 B` read), and high-cardinality `run_id` tag search completes in `8.92–9.23 ms` (pruning 10/25 row groups, `60,080 B` read).
+- **Not measured here:** `arm64` hardware, real S3 network latency (this benchmark uses in-memory `MemoryStore` to isolate encoding/decoding/pruning CPU and exact byte-range counts), and multi-hundred-MiB multi-segment fleets.
