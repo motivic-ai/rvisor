@@ -117,6 +117,8 @@ pub(crate) fn default_probe(arch: HostArch, reclaimable: bool) -> HostProbe {
         warden_build_digest: [0x22; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 

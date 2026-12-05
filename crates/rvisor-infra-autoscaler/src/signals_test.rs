@@ -60,6 +60,8 @@ fn gpu_class_spec_and_hardware_profile_match_whole_card_mig_and_empty() {
         warden_build_digest: [0x22; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes,
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     };
 
     let h100_whole = GpuSlotClass {

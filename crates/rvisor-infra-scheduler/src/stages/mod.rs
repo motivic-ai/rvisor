@@ -39,6 +39,8 @@ pub enum FilterReject {
     VividUnavailable,
     VividLazyMemoryUnavailable,
     InsufficientGpus,
+    VividCpuTagMismatch,
+    VividMachineViewMismatch,
 }
 
 impl FilterReject {
@@ -61,6 +63,8 @@ impl FilterReject {
             Self::VividUnavailable => 14,
             Self::VividLazyMemoryUnavailable => 15,
             Self::InsufficientGpus => 16,
+            Self::VividCpuTagMismatch => 17,
+            Self::VividMachineViewMismatch => 18,
         }
     }
 
@@ -83,6 +87,8 @@ impl FilterReject {
             14 => Some(Self::VividUnavailable),
             15 => Some(Self::VividLazyMemoryUnavailable),
             16 => Some(Self::InsufficientGpus),
+            17 => Some(Self::VividCpuTagMismatch),
+            18 => Some(Self::VividMachineViewMismatch),
             _ => None,
         }
     }
@@ -106,6 +112,8 @@ impl FilterReject {
             Self::VividUnavailable => "vivid_unavailable",
             Self::VividLazyMemoryUnavailable => "vivid_lazy_memory_unavailable",
             Self::InsufficientGpus => "insufficient_gpus",
+            Self::VividCpuTagMismatch => "vivid_cpu_tag_mismatch",
+            Self::VividMachineViewMismatch => "vivid_machine_view_mismatch",
         }
     }
 }
@@ -119,6 +127,10 @@ pub struct StageContext<'a> {
     pub user_va_bits: u8,
     pub vivid: bool,
     pub vivid_partial_restore: bool,
+    pub vivid_machine_view_digest: [u8; 32],
+    pub vivid_cpu_tags: &'a [String],
+    pub required_vivid_cpu_tag: Option<&'a str>,
+    pub required_vivid_machine_view_digest: Option<[u8; 32]>,
     pub connected: bool,
     pub lease_expired: bool,
     /// Free slots whose model matches this request.
@@ -165,7 +177,7 @@ pub fn check_host_guardrails(probe: &HostProbe) -> Result<(), FilterReject> {
 
 include!(concat!(env!("OUT_DIR"), "/stages_generated.rs"));
 
-pub(crate) use vivid::check_runtime;
+pub(crate) use vivid::{check_runtime, check_vivid_view_compat};
 
 pub(crate) const fn supports_runtime(request: &JobCreateRequest) -> bool {
     match request.runtime {

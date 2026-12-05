@@ -69,6 +69,8 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         warden_build_digest: [0u8; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     };
     let v_no_gpu = join_request_frame_version(&probe_no_gpu);
     assert_eq!(v_no_gpu, PROTOCOL_VERSION);
@@ -119,6 +121,8 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         warden_build_digest: [0u8; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: classes.clone(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     };
     let v_with_gpu = join_request_frame_version(&probe_with_gpu);
     assert_eq!(v_with_gpu, PROTOCOL_VERSION);

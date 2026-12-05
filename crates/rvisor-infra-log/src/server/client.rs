@@ -423,6 +423,49 @@ impl LogClient {
         }
     }
 
+    /// Record the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// captured for a Vivid snapshot manifest (`#2156`).
+    pub fn record_snapshot_vivid_view(
+        &mut self,
+        manifest: Digest,
+        view: super::VividSnapshotView,
+    ) -> Result<(), RpcError> {
+        match Self::check_error_reply(self.round_trip(
+            &ControlMessage::RecordSnapshotVividView {
+                manifest,
+                cpu_tag: view.cpu_tag,
+                machine_view_digest: view.machine_view_digest,
+            },
+        )?)? {
+            ControlMessage::Ack => Ok(()),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "record_snapshot_vivid_view_reply",
+            ))),
+        }
+    }
+
+    /// Query the baked Vivid compatibility metadata recorded for a Vivid snapshot manifest (`#2156`).
+    pub fn query_snapshot_vivid_view(
+        &mut self,
+        manifest: Digest,
+    ) -> Result<Option<super::VividSnapshotView>, RpcError> {
+        match Self::check_error_reply(
+            self.round_trip(&ControlMessage::QuerySnapshotVividView { manifest })?,
+        )? {
+            ControlMessage::QuerySnapshotVividViewReply {
+                found,
+                cpu_tag,
+                machine_view_digest,
+            } => Ok(found.then_some(super::VividSnapshotView {
+                cpu_tag,
+                machine_view_digest,
+            })),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "query_snapshot_vivid_view_reply",
+            ))),
+        }
+    }
+
     /// Query all home network IDs and mesh IDs hosted by live placements on `worker_identity` (#2352).
     pub fn query_worker_networks(
         &mut self,

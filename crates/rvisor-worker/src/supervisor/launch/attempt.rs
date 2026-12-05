@@ -94,6 +94,8 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                     dir,
                     &spec.socket_path,
                     &spec.exit_journal_path,
+                    &spec.blob_dir,
+                    spec.vivid_cpu_tag.as_deref(),
                     disks,
                 ));
             }

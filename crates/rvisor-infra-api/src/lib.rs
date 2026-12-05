@@ -25,6 +25,7 @@ pub mod constraints;
 pub mod control_store;
 pub mod cron;
 mod cursor;
+mod data_browse;
 pub mod data_grants;
 pub mod directory;
 mod exec;

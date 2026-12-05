@@ -67,6 +67,8 @@ pub struct FreshLaunchSpec {
     /// When `true`, defer `SpawnReadyEvent::Ready` until both `Ready` and `GuestReady`
     /// have arrived on the warden control socket (#338). Defaults to `false`.
     pub wait_for_guest_ready: bool,
+    /// Effective Vivid `--cpu-tag` passed to `rvisor-vivid-monitor` (`#2156`), if any.
+    pub vivid_cpu_tag: Option<String>,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.

@@ -234,6 +234,9 @@ pub(in crate::scheduler) struct TrackedJob {
     /// Exact [`GpuClass`] required when restoring a GPU snapshot (default-on unless
     /// `CreateFlags::allow_gpu_cross_driver_resume()` is set, #1778).
     pub(in crate::scheduler) gpu_exact_class: Option<GpuClass>,
+    /// Baked Vivid CPU generation tag / fail-closed `machine_view_digest` required when
+    /// restoring a Vivid snapshot (`#2156`).
+    pub(in crate::scheduler) vivid_snapshot_view: Option<rvisor_infra_log::VividSnapshotView>,
 }
 
 pub(in crate::scheduler) struct DispatchItem {
@@ -282,6 +285,7 @@ pub(in crate::scheduler) struct CandidateJob {
     pub(in crate::scheduler) following_epoch: u64,
     pub(in crate::scheduler) batch_req: BatchPlacementRequest,
     pub(in crate::scheduler) gpu_exact_class: Option<GpuClass>,
+    pub(in crate::scheduler) vivid_snapshot_view: Option<rvisor_infra_log::VividSnapshotView>,
 }
 
 impl CandidateJob {
@@ -299,6 +303,7 @@ impl CandidateJob {
             following_epoch: job.next_epoch.0.checked_add(1)?,
             batch_req: BatchPlacementRequest::new(job_id, job.request).with_excluded(excluded),
             gpu_exact_class: job.gpu_exact_class.clone(),
+            vivid_snapshot_view: job.vivid_snapshot_view.clone(),
         })
     }
 }

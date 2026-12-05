@@ -139,6 +139,7 @@ fn pass_scheduler_fires_hook_on_commit_and_suppresses_on_lease_expiry_or_shutdow
                 is_checkpointable: true,
                 has_gpu: false,
                 gpu_vram_mib: 0,
+                vivid_cpu_tag: None,
             },
         );
         st.exposure.register_job(
@@ -246,6 +247,7 @@ fn spawn_phase_check_refuses_with_draining_during_shutdown() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let mut guard = shared.state.lock().unwrap();
     let resolved = check_locked_fence_or_existing(

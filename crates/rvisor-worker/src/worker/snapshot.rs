@@ -61,6 +61,8 @@ pub(super) enum SnapshotLookup {
         dirty_bytes: u64,
         control: Arc<SandboxControl>,
         timeout: Duration,
+        is_vivid: bool,
+        vivid_cpu_tag: Option<String>,
     },
 }
 
@@ -139,12 +141,16 @@ pub(super) fn lookup_snapshot_request(
                 }
                 let dirty_bytes = state.exposure.job_exposure_bytes(req.job_id);
                 let timeout = warden_snapshot_timeout(entry.has_gpu, entry.gpu_vram_mib);
+                let is_vivid = entry.record.runtime == JobRuntime::Vivid;
+                let vivid_cpu_tag = entry.vivid_cpu_tag.clone();
                 Ok(SnapshotLookup::Execute {
                     worker_id: state.worker_id,
                     req,
                     dirty_bytes,
                     control: Arc::clone(&entry.control),
                     timeout,
+                    is_vivid,
+                    vivid_cpu_tag,
                 })
             }
         } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
@@ -187,6 +193,8 @@ pub(super) fn handle_snapshot_request(
                 manifest: BlobId::ZERO,
                 dirty_bytes: 0,
                 message,
+                vivid_cpu_tag: None,
+                vivid_machine_view_digest: [0; 32],
             };
             let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
         }
@@ -196,6 +204,8 @@ pub(super) fn handle_snapshot_request(
             dirty_bytes,
             control,
             timeout,
+            is_vivid,
+            vivid_cpu_tag,
         } => {
             let Some(slot_guard) = try_acquire_snapshot_slot(shared) else {
                 let resp = SnapshotResponse {
@@ -206,6 +216,8 @@ pub(super) fn handle_snapshot_request(
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message: "too many concurrent snapshots".into(),
+                    vivid_cpu_tag: None,
+                    vivid_machine_view_digest: [0; 32],
                 };
                 let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
                 return Ok(());
@@ -225,6 +237,8 @@ pub(super) fn handle_snapshot_request(
                     dirty_bytes,
                     &control,
                     timeout,
+                    is_vivid,
+                    vivid_cpu_tag,
                 );
                 let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }) {
@@ -238,6 +252,8 @@ pub(super) fn handle_snapshot_request(
                         manifest: BlobId::ZERO,
                         dirty_bytes: 0,
                         message: format!("failed to spawn snapshot executor: {err}"),
+                        vivid_cpu_tag: None,
+                        vivid_machine_view_digest: [0; 32],
                     };
                     let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
                 }
@@ -261,6 +277,26 @@ pub(super) fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: Snaps
     }
 }
 
+fn read_vivid_manifest_view_digest(shared: &WorkerShared, manifest: BlobId) -> [u8; 32] {
+    // `RVVM0001` binary layout (`rvisor-vivid/src/monitor/snapshot_manifest.rs`):
+    // magic(8) + version(4, LE u32 == 1) + arch(1) + parts(2) + ram_bytes(8) + vcpus(1)
+    // = 24 bytes before the 32-byte `machine_view_digest` at `[24..56]`.
+    if let Ok(store) = rvisor_blob::LocalDirStore::open(&shared.blob_dir)
+        && let Ok(bytes) = rvisor_blob::BlobStore::get(&store, &manifest)
+        && bytes.len() >= 56
+        && &bytes[..8] == b"RVVM0001"
+        && u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 1
+        && let Ok(digest) = <[u8; 32]>::try_from(&bytes[24..56])
+    {
+        return digest;
+    }
+    shared
+        .vivid()
+        .map(|m| m.machine_view_digest())
+        .unwrap_or([0; 32])
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_snapshot_fenced(
     shared: &WorkerShared,
     worker_id: WorkerId,
@@ -268,6 +304,8 @@ pub(super) fn execute_snapshot_fenced(
     dirty_bytes: u64,
     control: &SandboxControl,
     timeout: Duration,
+    is_vivid: bool,
+    vivid_cpu_tag: Option<String>,
 ) -> SnapshotResponse {
     if !control.is_alive() {
         return SnapshotResponse {
@@ -278,6 +316,8 @@ pub(super) fn execute_snapshot_fenced(
             manifest: BlobId::ZERO,
             dirty_bytes: 0,
             message: "sandbox exited before snapshot started".into(),
+            vivid_cpu_tag: None,
+            vivid_machine_view_digest: [0; 32],
         };
     }
 
@@ -304,6 +344,8 @@ pub(super) fn execute_snapshot_fenced(
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message: "snapshot backend produced invalid manifest or captured_parts".into(),
+                    vivid_cpu_tag: None,
+                    vivid_machine_view_digest: [0; 32],
                 };
             }
 
@@ -410,6 +452,8 @@ pub(super) fn execute_snapshot_fenced(
                                     message: format!(
                                         "sandbox exited or was terminated ({reason:?}) before the stop"
                                     ),
+                                    vivid_cpu_tag: None,
+                                    vivid_machine_view_digest: [0; 32],
                                 };
                             }
                             None => {
@@ -423,10 +467,20 @@ pub(super) fn execute_snapshot_fenced(
                                     message: format!(
                                         "sandbox did not exit within {STOP_EXIT_WAIT:?} of the stop"
                                     ),
+                                    vivid_cpu_tag: None,
+                                    vivid_machine_view_digest: [0; 32],
                                 };
                             }
                         }
                     }
+                    let (resp_vivid_cpu_tag, resp_vivid_machine_view_digest) = if is_vivid {
+                        (
+                            vivid_cpu_tag,
+                            read_vivid_manifest_view_digest(shared, exec.manifest),
+                        )
+                    } else {
+                        (None, [0; 32])
+                    };
                     SnapshotResponse {
                         job_id: req.job_id,
                         epoch: req.epoch,
@@ -435,6 +489,8 @@ pub(super) fn execute_snapshot_fenced(
                         manifest: exec.manifest,
                         dirty_bytes: exec.cleared_dirty_bytes,
                         message: exec.message,
+                        vivid_cpu_tag: resp_vivid_cpu_tag,
+                        vivid_machine_view_digest: resp_vivid_machine_view_digest,
                     }
                 }
                 Err((status, message)) => SnapshotResponse {
@@ -445,6 +501,8 @@ pub(super) fn execute_snapshot_fenced(
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message,
+                    vivid_cpu_tag: None,
+                    vivid_machine_view_digest: [0; 32],
                 },
             }
         }
@@ -460,6 +518,8 @@ pub(super) fn execute_snapshot_fenced(
                 manifest: BlobId::ZERO,
                 dirty_bytes: 0,
                 message: err,
+                vivid_cpu_tag: None,
+                vivid_machine_view_digest: [0; 32],
             }
         }
     }

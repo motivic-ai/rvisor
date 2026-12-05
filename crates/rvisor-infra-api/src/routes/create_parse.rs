@@ -65,6 +65,8 @@ pub(super) struct ParsedCreate {
     pub(super) region_fallback: bool,
     pub(super) mesh_names: Vec<String>,
     pub(super) explicit_mesh_ids: Vec<u64>,
+    /// Optional curated Vivid CPU generation tag (`#2156`).
+    pub(super) vivid_cpu_tag: Option<String>,
 }
 
 impl Default for ParsedCreate {
@@ -101,10 +103,12 @@ impl Default for ParsedCreate {
             region_fallback: false,
             mesh_names: Vec::new(),
             explicit_mesh_ids: Vec::new(),
+            vivid_cpu_tag: None,
         }
     }
 }
 
+#[derive(Debug)]
 pub(super) enum CreateParseError {
     InvalidRequest(String),
     InvalidJobKind(String),
@@ -207,12 +211,7 @@ fn set_wait_option<T: PartialEq>(
 
 pub(super) fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
-        JobRuntime::Rvisor => {}
-        JobRuntime::Vivid => {
-            if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
-                return Err(super::VIVID_NO_CHECKPOINT.to_owned());
-            }
-        }
+        JobRuntime::Rvisor | JobRuntime::Vivid => {}
         JobRuntime::Bare => {
             if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
                 return Err(
@@ -328,7 +327,7 @@ pub(crate) fn validate_sandbox_create<'a>(
             Some(PreemptionOutcome::Stop | PreemptionOutcome::Move)
         ) {
             return Err(
-                "runtime `vivid` cannot use preemption outcomes `stop` or `move`: a `vivid` sandbox cannot be checkpointed yet".to_owned(),
+                "runtime `vivid` cannot use preemption outcomes `stop` or `move`".to_owned(),
             );
         }
         for (key, object) in fields {
@@ -371,7 +370,7 @@ pub(crate) fn validate_sandbox_create<'a>(
                 }
                 "runtime" | "kind" | "tenant_id" | "image" | "tier" | "within_ms"
                 | "deadline_unix_ms" | "preemption_outcome" | "wait" | "wait_timeout_ms"
-                | "sensitive" | "egress_kbps" => continue,
+                | "sensitive" | "egress_kbps" | "cpu_tag" | "manifest_digest" | "mode" => continue,
                 _ => return Err(format!("runtime `vivid` does not take `{key}`")),
             };
             return Err(refusal.to_owned());
@@ -431,6 +430,7 @@ fn is_allowed_create_field(key: &str, runtime: JobRuntime) -> bool {
             | constraint_fields::DISK_MIB
             | constraint_fields::SENSITIVE
     ) || (key == "spec_digest" && runtime == JobRuntime::Bare)
+        || (key == "cpu_tag" && runtime == JobRuntime::Vivid)
 }
 
 pub(super) fn parse_create_json(
@@ -505,6 +505,17 @@ pub(super) fn parse_create_json(
             .as_str()
             .ok_or_else(|| "`spec_digest` must be a 64-char hex string".to_owned())?;
         out.spec_digest = parse_digest(s, "spec_digest")?;
+    }
+    if out.runtime == JobRuntime::Vivid
+        && let Some(v) = get_non_null(obj, "cpu_tag")
+    {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`cpu_tag` must be a string".to_owned())?;
+        rvisor_protocol::validate_vivid_cpu_tag(s).map_err(|_| {
+            "invalid `cpu_tag`: expected 1..=64 ASCII `[a-z0-9._-]` characters".to_owned()
+        })?;
+        out.vivid_cpu_tag = Some(s.to_owned());
     }
     if let Some(v) = get_non_null(obj, "image") {
         let s = v

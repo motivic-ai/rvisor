@@ -28,6 +28,8 @@ fn base_probe(arch: HostArch, reclaimable: bool) -> HostProbe {
         warden_build_digest: [0x22; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 
@@ -362,6 +364,91 @@ fn vivid_placement_filters_capabilities_before_scoring_or_sticky_affinity() {
             );
         }
     }
+}
+
+#[test]
+fn vivid_d11_cpu_tag_and_machine_view_digest_filtering() {
+    let now = Instant::now();
+    let excluded = HashSet::new();
+    let mut probe_spr = base_probe(HostArch::X86_64, false);
+    probe_spr.has_kvm = true;
+    probe_spr.vivid = true;
+    probe_spr.vivid_partial_restore = true;
+    probe_spr.vivid_machine_view_digest = [0xAA; 32];
+    probe_spr.vivid_cpu_tags = vec![
+        "intel-ice-lake".to_owned(),
+        "intel-sapphire-rapids".to_owned(),
+    ];
+
+    let mut probe_zen = base_probe(HostArch::X86_64, false);
+    probe_zen.has_kvm = true;
+    probe_zen.vivid = true;
+    probe_zen.vivid_partial_restore = true;
+    probe_zen.vivid_machine_view_digest = [0xBB; 32];
+    probe_zen.vivid_cpu_tags = vec!["amd-zen4".to_owned()];
+
+    let cand_spr = PlacementCandidate {
+        worker_id: 1,
+        probe: &probe_spr,
+        free_cpu_millis: 4000,
+        free_memory_mib: 8192,
+        active_jobs: 0,
+        draining: false,
+        connected: true,
+        lease_expires_at: now + Duration::from_secs(30),
+    };
+    let cand_zen = PlacementCandidate {
+        worker_id: 2,
+        probe: &probe_zen,
+        free_cpu_millis: 4000,
+        free_memory_mib: 8192,
+        active_jobs: 0,
+        draining: false,
+        connected: true,
+        lease_expires_at: now + Duration::from_secs(30),
+    };
+
+    let mut req = base_request(JobTier::OnDemand, 1000, 512);
+    req.runtime = JobRuntime::Vivid;
+    req.manifest_digest = [0x42; 32];
+
+    // 1. Baked cpu_tag matches only workers advertising that tag.
+    assert_eq!(
+        filter_candidate_with_vivid_view(
+            &cand_spr,
+            &req,
+            Some("intel-sapphire-rapids"),
+            Some([0x11; 32]),
+            &excluded,
+            now
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        filter_candidate_with_vivid_view(
+            &cand_zen,
+            &req,
+            Some("intel-sapphire-rapids"),
+            Some([0x11; 32]),
+            &excluded,
+            now
+        ),
+        Err(FilterReject::VividCpuTagMismatch)
+    );
+
+    // 2. Without cpu_tag, fail-closed machine_view_digest backstop enforces exact digest.
+    assert_eq!(
+        filter_candidate_with_vivid_view(&cand_zen, &req, None, Some([0xBB; 32]), &excluded, now),
+        Ok(())
+    );
+    assert_eq!(
+        filter_candidate_with_vivid_view(&cand_spr, &req, None, Some([0xBB; 32]), &excluded, now),
+        Err(FilterReject::VividMachineViewMismatch)
+    );
+    assert_eq!(
+        filter_candidate_with_vivid_view(&cand_spr, &req, None, Some([0; 32]), &excluded, now),
+        Err(FilterReject::VividMachineViewMismatch)
+    );
 }
 
 #[test]

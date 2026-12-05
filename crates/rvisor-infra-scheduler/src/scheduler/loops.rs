@@ -171,10 +171,15 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                 if batch.log_index > after_log_index {
                     after_log_index = batch.log_index;
                 }
-                // Resolve exact GpuClass for GPU snapshot restores outside the state lock (#1778).
+                // Resolve exact GpuClass for GPU snapshot restores outside the state lock (#1778),
+                // and baked Vivid CPU tag / machine_view_digest for Vivid restores (#2156).
                 let mut snapshot_gpu_classes: HashMap<
                     rvisor_protocol::Digest,
                     rvisor_protocol::GpuClass,
+                > = HashMap::new();
+                let mut snapshot_vivid_views: HashMap<
+                    rvisor_protocol::Digest,
+                    rvisor_infra_log::VividSnapshotView,
                 > = HashMap::new();
                 for item in &batch.items {
                     if item.request.gpu_count > 0
@@ -186,6 +191,15 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                             .query_snapshot_gpu_class(item.request.manifest_digest)
                     {
                         snapshot_gpu_classes.insert(item.request.manifest_digest, gc);
+                    }
+                    if item.request.runtime == rvisor_protocol::JobRuntime::Vivid
+                        && item.request.manifest_digest != [0u8; 32]
+                        && !snapshot_vivid_views.contains_key(&item.request.manifest_digest)
+                        && let Ok(Some(view)) = shared
+                            .log
+                            .query_snapshot_vivid_view(item.request.manifest_digest)
+                    {
+                        snapshot_vivid_views.insert(item.request.manifest_digest, view);
                     }
                 }
                 let (woke, updated_summaries) = {
@@ -271,6 +285,16 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                                     } else {
                                         None
                                     };
+                                    let vivid_snapshot_view = if item.request.runtime
+                                        == rvisor_protocol::JobRuntime::Vivid
+                                        && item.request.manifest_digest != [0u8; 32]
+                                    {
+                                        snapshot_vivid_views
+                                            .get(&item.request.manifest_digest)
+                                            .cloned()
+                                    } else {
+                                        None
+                                    };
                                     state.refused_jobs.remove(&item.job_id);
                                     state.jobs.insert(
                                         item.job_id,
@@ -290,6 +314,7 @@ pub(super) fn run_log_poller(shared: Arc<SchedulerShared>) {
                                             active_placement: None,
                                             batch_promote_at,
                                             gpu_exact_class,
+                                            vivid_snapshot_view,
                                         },
                                     );
                                     state.enqueue_pending_back(item.job_id);

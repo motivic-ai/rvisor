@@ -410,6 +410,8 @@ fn handle_create_job_group(
         fallback_regions: regions,
         region_fallback,
         exact_gpu_class: None,
+        vivid_cpu_tag: None,
+        vivid_machine_view_digest: None,
     };
     if let Err(err) = placement_spec.encode() {
         return invalid(&format!("invalid placement spec: {err}"));

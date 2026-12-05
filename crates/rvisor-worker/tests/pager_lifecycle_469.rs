@@ -369,6 +369,7 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     }
 }
 

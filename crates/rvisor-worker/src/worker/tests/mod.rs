@@ -260,6 +260,7 @@ pub(super) fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSand
         is_checkpointable: true,
         has_gpu: false,
         gpu_vram_mib: 0,
+        vivid_cpu_tag: None,
     }
 }
 
@@ -283,6 +284,7 @@ pub(super) fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     }
 }
 

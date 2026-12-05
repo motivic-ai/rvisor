@@ -210,6 +210,12 @@ pub(super) fn assert_args(
         "--exit-journal".into(),
         journal,
     ];
+    if !operator_args
+        .iter()
+        .any(|arg| *arg == "--blob-dir" || arg.starts_with("--blob-dir="))
+    {
+        want.extend(["--blob-dir".into(), worker.shared.blob_dir.clone()]);
+    }
     if let Some(cpio) = cpio {
         want.extend([
             "--initrd".into(),

@@ -149,18 +149,59 @@ fn a_host_whose_monitor_reports_kvm_runs_vivid_jobs() {
             partial_restore: false,
             overlay: false,
             agent: false,
+            machine_view_digest: [0; 32],
+            cpu_tags: Vec::new(),
         })
     );
 
-    let (config, dirs) = tmp.host("echo 'userfaultfd=1 kvm=1 overlay=1 agent=1 view=00'");
+    let view_hex = "ab".repeat(32);
+    let (config, dirs) = tmp.host(&format!(
+        "echo 'userfaultfd=1 kvm=1 overlay=1 agent=1 view={view_hex} cpu_tags=x86_64-v2,x86_64-v3'"
+    ));
     assert_eq!(
         probe(&config, true, &dirs),
         Ok(VividCaps {
             partial_restore: true,
             overlay: true,
             agent: true,
+            machine_view_digest: [0xAB; 32],
+            cpu_tags: vec!["x86_64-v2".into(), "x86_64-v3".into()],
         })
     );
+}
+
+#[test]
+fn vivid_probe_rejects_malformed_view_and_cpu_tags() {
+    let tmp = TempDir::new();
+    for (body, expected) in [
+        ("echo 'kvm=1 view=00'", "64 hex"),
+        (
+            &format!("echo 'kvm=1 view={}z'", "a".repeat(63)),
+            "malformed hex",
+        ),
+        ("echo 'kvm=1 cpu_tags=BadUpper'", "cpu_tags"),
+        ("echo 'kvm=1 cpu_tags=x86_64-v3,x86_64-v3'", "cpu_tags"),
+        ("echo 'kvm=1 cpu_tags=x86_64-v3,'", "cpu_tags"),
+        (
+            &format!(
+                "echo 'kvm=1 cpu_tags={}'",
+                (0..=rvisor_protocol::MAX_VIVID_CPU_TAGS)
+                    .map(|i| format!("tag-{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            "cpu_tags",
+        ),
+    ] {
+        let (config, dirs) = tmp.host(body);
+        let err = probe(&config, true, &dirs).expect_err("must reject malformed probe word");
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+
+    // Empty `cpu_tags=` is accepted as no tags.
+    let (config, dirs) = tmp.host("echo 'kvm=1 userfaultfd=1 cpu_tags='");
+    let caps = probe(&config, true, &dirs).unwrap();
+    assert!(caps.cpu_tags.is_empty());
 }
 
 #[test]
@@ -316,13 +357,20 @@ fn a_worker_advertises_what_the_probe_found_and_keeps_the_monitor_only_then() {
     assert!(!host.vivid && !host.vivid_partial_restore);
 
     host.has_kvm = true;
-    assert_eq!(
-        advertise(Some(config.clone()), &mut host, &dirs)
-            .unwrap()
-            .bin,
-        config.monitor_bin
-    );
+    let view_hex = "cd".repeat(32);
+    let (config, dirs) = tmp.host(&format!(
+        "echo 'kvm=1 userfaultfd=1 view={view_hex} cpu_tags=gen1,gen2'"
+    ));
+    let monitor = advertise(Some(config.clone()), &mut host, &dirs).unwrap();
+    assert_eq!(monitor.bin, config.monitor_bin);
+    assert_eq!(monitor.machine_view_digest(), [0xCD; 32]);
+    assert_eq!(monitor.cpu_tags(), &["gen1".to_owned(), "gen2".to_owned()]);
+    assert!(monitor.supports_cpu_tag("gen1"));
+    assert!(!monitor.supports_cpu_tag("gen3"));
+    assert_eq!(monitor.default_cpu_tag(), Some("gen2"));
     assert!(host.vivid && host.vivid_partial_restore);
+    assert_eq!(host.vivid_machine_view_digest, [0xCD; 32]);
+    assert_eq!(host.vivid_cpu_tags, vec!["gen1", "gen2"]);
 
     let (config, dirs) = tmp.host("echo 'kvm=1'");
     let mut host = HostProbe {
@@ -344,10 +392,12 @@ fn the_monitor_gets_its_own_command_line() {
         monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
     };
     let args = monitor_args(
-        &Monitor::new(config, VividCaps::PLAIN),
+        &Monitor::new(config.clone(), VividCaps::PLAIN),
         Path::new("/run/j.d"),
         Path::new("/run/j.sock"),
         Path::new("/run/j.exit"),
+        Path::new("/var/blobs"),
+        Some("x86_64-v3"),
         None,
     );
     assert_eq!(
@@ -359,9 +409,84 @@ fn the_monitor_gets_its_own_command_line() {
             "/run/j.sock",
             "--exit-journal",
             "/run/j.exit",
+            "--blob-dir",
+            "/var/blobs",
+            "--cpu-tag",
+            "x86_64-v3",
             "--kernel=/boot/k",
             "--vcpus",
             "2",
+        ]
+    );
+
+    // Explicit `--blob-dir` in operator args suppresses worker-generated `--blob-dir`.
+    // Per-job `cpu_tag` overrides operator `--cpu-tag`; when `cpu_tag` is `None`, operator
+    // `--cpu-tag` is preserved and reported via `explicit_cpu_tag_arg()` / `default_cpu_tag()`.
+    let mut explicit = config;
+    explicit.monitor_args.extend([
+        "--blob-dir=/custom/blobs".into(),
+        "--cpu-tag=custom-v1".into(),
+    ]);
+    let mon = Monitor::new(
+        explicit,
+        VividCaps {
+            cpu_tags: vec!["x86_64-v3".into()],
+            ..VividCaps::PLAIN
+        },
+    );
+    assert!(mon.has_explicit_blob_dir_arg());
+    assert!(mon.has_explicit_cpu_tag_arg());
+    assert_eq!(mon.explicit_cpu_tag_arg(), Some("custom-v1"));
+    assert_eq!(mon.default_cpu_tag(), Some("custom-v1"));
+    let args_override = monitor_args(
+        &mon,
+        Path::new("/run/j.d"),
+        Path::new("/run/j.sock"),
+        Path::new("/run/j.exit"),
+        Path::new("/var/blobs"),
+        Some("x86_64-v3"),
+        None,
+    );
+    assert_eq!(
+        args_override,
+        [
+            "--job-dir",
+            "/run/j.d",
+            "--control-socket",
+            "/run/j.sock",
+            "--exit-journal",
+            "/run/j.exit",
+            "--cpu-tag",
+            "x86_64-v3",
+            "--kernel=/boot/k",
+            "--vcpus",
+            "2",
+            "--blob-dir=/custom/blobs",
+        ]
+    );
+    let args_default = monitor_args(
+        &mon,
+        Path::new("/run/j.d"),
+        Path::new("/run/j.sock"),
+        Path::new("/run/j.exit"),
+        Path::new("/var/blobs"),
+        None,
+        None,
+    );
+    assert_eq!(
+        args_default,
+        [
+            "--job-dir",
+            "/run/j.d",
+            "--control-socket",
+            "/run/j.sock",
+            "--exit-journal",
+            "/run/j.exit",
+            "--kernel=/boot/k",
+            "--vcpus",
+            "2",
+            "--blob-dir=/custom/blobs",
+            "--cpu-tag=custom-v1",
         ]
     );
 }

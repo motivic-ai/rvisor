@@ -32,7 +32,7 @@ use rvisor_infra_log::rpc::{
 use rvisor_infra_log::{
     CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
     JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
-    WorkerNetworks,
+    VividSnapshotView, WorkerNetworks,
 };
 use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
@@ -1249,6 +1249,33 @@ impl ShardHandle {
         }
     }
 
+    fn record_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+        view: VividSnapshotView,
+    ) -> Result<(), BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.record_snapshot_vivid_view(manifest, view.clone()))
+            }
+            ShardClientKind::Embedded(s) => s
+                .record_snapshot_vivid_view(manifest, view)
+                .map_err(|err| BackendError::new(err.to_string())),
+        }
+    }
+
+    fn query_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+    ) -> Result<Option<VividSnapshotView>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.query_snapshot_vivid_view(manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s.query_snapshot_vivid_view(&manifest)),
+        }
+    }
+
     fn remove_manifest_owner(
         &self,
         tenant_id: TenantId,
@@ -1639,6 +1666,49 @@ impl MultiShardBackend {
             }
         }
         failed.map_or(Ok(false), Err)
+    }
+
+    /// Record the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// captured for a Vivid snapshot manifest on `shard_id` (`#2156`).
+    pub fn record_snapshot_vivid_view(
+        &self,
+        shard_id: ShardId,
+        manifest: Digest,
+        view: VividSnapshotView,
+    ) -> Result<(), BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.record_snapshot_vivid_view(manifest, view)
+    }
+
+    /// Query the baked Vivid compatibility metadata for `manifest`, preferring `shard_id` and
+    /// falling back across other shards if absent so cross-shard clones/resumes find it (`#2156`).
+    pub fn query_snapshot_vivid_view(
+        &self,
+        shard_id: ShardId,
+        manifest: Digest,
+    ) -> Result<Option<VividSnapshotView>, BackendError> {
+        let mut failed = None;
+        if let Some(handle) = self.shards.get(&shard_id) {
+            match handle.query_snapshot_vivid_view(manifest) {
+                Ok(Some(view)) => return Ok(Some(view)),
+                Ok(None) => {}
+                Err(err) => failed = Some(err),
+            }
+        }
+        for (&id, handle) in &self.shards {
+            if id == shard_id {
+                continue;
+            }
+            match handle.query_snapshot_vivid_view(manifest) {
+                Ok(Some(view)) => return Ok(Some(view)),
+                Ok(None) => {}
+                Err(err) => failed = Some(err),
+            }
+        }
+        failed.map_or(Ok(None), Err)
     }
 
     /// Remove `(tenant_id, manifest)` ownership across all shards and clear `last_snapshot` on

@@ -33,6 +33,8 @@ fn sample_record(
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         locality,
         lease_term: LeaseTerm(lease_term),
@@ -522,6 +524,8 @@ fn live_bridge_observes_renewals_and_expires_unrenewed_short_leases() {
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     };
     let loc = MembershipLocality::new("us-east-1", "us-east-1a", "vpc-renew");

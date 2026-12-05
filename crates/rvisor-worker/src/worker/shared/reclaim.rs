@@ -263,6 +263,7 @@ impl WorkerShared {
                 is_checkpointable,
                 has_gpu,
                 gpu_vram_mib: 0,
+                vivid_cpu_tag: None,
             },
         );
     }
@@ -477,6 +478,8 @@ impl WorkerShared {
                 manifest: BlobId::ZERO,
                 dirty_bytes: 0,
                 message,
+                vivid_cpu_tag: None,
+                vivid_machine_view_digest: [0; 32],
             },
             Ok(SnapshotLookup::Execute {
                 worker_id,
@@ -484,7 +487,18 @@ impl WorkerShared {
                 dirty_bytes,
                 control,
                 timeout,
-            }) => execute_snapshot_fenced(self, worker_id, req, dirty_bytes, &control, timeout),
+                is_vivid,
+                vivid_cpu_tag,
+            }) => execute_snapshot_fenced(
+                self,
+                worker_id,
+                req,
+                dirty_bytes,
+                &control,
+                timeout,
+                is_vivid,
+                vivid_cpu_tag,
+            ),
             Err(err) => SnapshotResponse {
                 job_id: req.job_id,
                 epoch: req.epoch,
@@ -493,6 +507,8 @@ impl WorkerShared {
                 manifest: BlobId::ZERO,
                 dirty_bytes: 0,
                 message: format!("journal persist failed: {err}"),
+                vivid_cpu_tag: None,
+                vivid_machine_view_digest: [0; 32],
             },
         }
     }

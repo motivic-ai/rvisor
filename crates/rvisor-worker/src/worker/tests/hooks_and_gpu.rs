@@ -204,6 +204,7 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
             environment_id: 0,
             mesh_ids: [0; 4],
             sealed_secrets: Vec::new(),
+            vivid_cpu_tag: None,
         },
         worker_id: 1,
         warden_protocol_version: PROTOCOL_VERSION,
@@ -222,6 +223,7 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
         prestarted: None,
         console: None,
         wait_for_guest_ready: false,
+        vivid_cpu_tag: None,
     };
 
     let handle = crate::supervisor::spawn_fresh_supervisor(Arc::clone(&shared), spec).unwrap();

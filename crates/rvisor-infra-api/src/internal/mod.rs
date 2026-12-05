@@ -2,7 +2,7 @@
 //! alias lookup, scale-from-zero wakeup, directory version long-poll, certificate fetch,
 //! and remote TLS 1.3 signing.
 
-mod codec;
+pub(crate) mod codec;
 mod dispatch;
 mod handlers;
 mod rate_limit;

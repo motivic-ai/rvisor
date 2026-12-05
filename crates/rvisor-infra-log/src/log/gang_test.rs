@@ -281,3 +281,49 @@ fn job_group_persists_across_wal_replay_and_snapshot_compaction() {
     assert!(after_remove.group_of_job(j0).is_none());
     assert!(after_remove.list_groups(None).is_empty());
 }
+
+#[test]
+fn snapshot_vivid_view_persists_across_wal_replay_and_snapshot_compaction() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let term = LeaderTerm(1);
+    let m_tagged = [0xA1; 32];
+    let m_untagged = [0xB2; 32];
+    let v_tagged = crate::log::VividSnapshotView {
+        cpu_tag: Some("intel-sapphire-rapids".to_owned()),
+        machine_view_digest: [0x11; 32],
+    };
+    let v_untagged = crate::log::VividSnapshotView {
+        cpu_tag: None,
+        machine_view_digest: [0x22; 32],
+    };
+
+    {
+        let mut log = ShardLog::open(dir.path(), 0, term).unwrap();
+        // Zero manifest digest must be rejected.
+        assert!(
+            log.record_snapshot_vivid_view([0u8; 32], v_tagged.clone())
+                .is_err()
+        );
+        log.record_snapshot_vivid_view(m_tagged, v_tagged.clone())
+            .unwrap();
+        log.record_snapshot_vivid_view(m_untagged, v_untagged.clone())
+            .unwrap();
+        assert_eq!(log.snapshot_vivid_view(&m_tagged), Some(&v_tagged));
+        assert_eq!(log.snapshot_vivid_view(&m_untagged), Some(&v_untagged));
+    }
+
+    // Reopen from WAL only (before compaction): both Vivid views must survive.
+    let mut reopened = ShardLog::open(dir.path(), 0, term).unwrap();
+    assert_eq!(reopened.snapshot_vivid_view(&m_tagged), Some(&v_tagged));
+    assert_eq!(reopened.snapshot_vivid_view(&m_untagged), Some(&v_untagged));
+
+    // Compact into snapshot.bin (with empty manifest_owners and empty groups) and reopen.
+    reopened.compact(2_000).unwrap();
+    drop(reopened);
+    let after_snap = ShardLog::open(dir.path(), 0, term).unwrap();
+    assert_eq!(after_snap.snapshot_vivid_view(&m_tagged), Some(&v_tagged));
+    assert_eq!(
+        after_snap.snapshot_vivid_view(&m_untagged),
+        Some(&v_untagged)
+    );
+}

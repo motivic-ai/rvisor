@@ -689,7 +689,8 @@ fn vivid_create_modes_outcomes_and_tiers() {
     assert_eq!(status, 201, "{body}");
     let vivid_id = job_id_of(&body);
 
-    // Explicit resume on a vivid sandbox is rejected with 400.
+    // Explicit resume on a live vivid sandbox is no longer rejected as uncheckpointable;
+    // it reaches the shard log and returns 409 already_live.
     let (status, body) = send(
         api.local_addr(),
         "POST",
@@ -698,11 +699,8 @@ fn vivid_create_modes_outcomes_and_tiers() {
         "application/json",
         "{}",
     );
-    assert_eq!(status, 400, "{body}");
-    assert!(
-        body.contains("vivid") && body.contains("cannot be checkpointed yet"),
-        "{body}"
-    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("already_live"), "{body}");
 
     let api = ApiServer::start(
         ApiConfig::new(

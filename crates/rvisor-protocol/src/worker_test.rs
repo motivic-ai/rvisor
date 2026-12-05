@@ -579,3 +579,175 @@ fn worker_fs_rejects_malformed_frames() {
         Err(WireError::TrailingBytes(1))
     );
 }
+
+#[test]
+fn vivid_probe_spawn_snapshot_and_job_series_roundtrip() {
+    let join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "w-vivid".to_owned(),
+        listen_addr: "127.0.0.1:9000".to_owned(),
+        tunnel_addr: String::new(),
+        probe: HostProbe {
+            arch: HostArch::X86_64,
+            cpu_feature_fingerprint: [1; 32],
+            total_memory_mib: 8192,
+            total_cpu_millis: 4000,
+            has_kvm: true,
+            vivid: true,
+            vivid_partial_restore: true,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count: 0,
+            kernel_major: 6,
+            kernel_minor: 12,
+            page_size_bytes: 4096,
+            user_va_bits: 47,
+            warden_build_digest: [2; 32],
+            gpu_topology: crate::GpuTopologySummary::default(),
+            gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0x5A; 32],
+            vivid_cpu_tags: vec![
+                "intel-ice-lake".to_owned(),
+                "intel-sapphire-rapids".to_owned(),
+            ],
+        },
+    });
+    let frame = join.encode_frame(11).unwrap();
+    let (_, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+    assert_eq!(decoded, join);
+
+    // Reject vivid_cpu_tags when vivid == false.
+    let WorkerMessage::JoinRequest(mut bad_join) = join.clone() else {
+        unreachable!()
+    };
+    bad_join.probe.vivid = false;
+    bad_join.probe.vivid_partial_restore = false;
+    assert_eq!(
+        WorkerMessage::JoinRequest(bad_join).encode_frame(12),
+        Err(WireError::InvalidField("host_probe.vivid_cpu_tags"))
+    );
+
+    // Reject duplicate vivid_cpu_tags.
+    let WorkerMessage::JoinRequest(mut dup_join) = join else {
+        unreachable!()
+    };
+    dup_join.probe.vivid_cpu_tags = vec!["amd-zen4".into(), "amd-zen4".into()];
+    assert_eq!(
+        WorkerMessage::JoinRequest(dup_join).encode_frame(13),
+        Err(WireError::InvalidField("host_probe.vivid_cpu_tags"))
+    );
+
+    // SpawnItem vivid_cpu_tag roundtrip + non-Vivid rejection.
+    let mut item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: crate::GpuKind::ANY,
+        request_id: [3; 16],
+        job_id: JobId::new(1, 2),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
+        mode: SpawnMode::Clone,
+        runtime: JobRuntime::Vivid,
+        limits: JobLimits {
+            cpu_millis: 1000,
+            memory_mib: 512,
+        },
+        deadline_unix_ms: 10_000,
+        tenant_id: 7,
+        environment_id: 0,
+        mesh_ids: [0; MAX_MESH_MEMBERSHIPS],
+        sealed_secrets: Vec::new(),
+        vivid_cpu_tag: Some("amd-zen4".to_owned()),
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item.clone()],
+    });
+    let (_, decoded_batch) = WorkerMessage::decode_frame(&batch.encode_frame(14).unwrap()).unwrap();
+    assert_eq!(decoded_batch, batch);
+
+    item.runtime = JobRuntime::Rvisor;
+    assert_eq!(
+        WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        })
+        .encode_frame(15),
+        Err(WireError::InvalidField("spawn_item.vivid_cpu_tag"))
+    );
+
+    // SnapshotResponse vivid metadata roundtrip.
+    let snap = WorkerMessage::SnapshotResponse(SnapshotResponse {
+        job_id: JobId::new(1, 2),
+        epoch: PlacementEpoch(1),
+        status: SnapshotStatus::Committed,
+        captured_parts: SnapshotParts::FS_AND_MEMORY,
+        manifest: BlobId::new(
+            crate::BlobTag::new(crate::HashAlgorithm::Sha256Leaf, crate::BlobClass::Index),
+            [0x77; 32],
+        ),
+        dirty_bytes: 4096,
+        message: "ok".to_owned(),
+        vivid_cpu_tag: Some("arm64-neoverse-v2".to_owned()),
+        vivid_machine_view_digest: [0x99; 32],
+    });
+    let (_, decoded_snap) = WorkerMessage::decode_frame(&snap.encode_frame(16).unwrap()).unwrap();
+    assert_eq!(decoded_snap, snap);
+
+    // WorkerJobSeriesRequest + peer_auth_input + WorkerJobSeriesResponse roundtrip.
+    let series_req = WorkerMessage::JobSeriesRequest(WorkerJobSeriesRequest {
+        lease_term: LeaseTerm(4),
+        job_id: JobId::new(2, 9),
+        attempt: Attempt(1),
+        t0_unix_ms: 1_000,
+        t1_unix_ms: 20_000,
+        auth: [0xEE; PEER_AUTH_LEN],
+    });
+    assert!(series_req.peer_auth_input().is_some());
+    let (_, decoded_req) =
+        WorkerMessage::decode_frame(&series_req.encode_frame(17).unwrap()).unwrap();
+    assert_eq!(decoded_req, series_req);
+
+    let series_resp = WorkerMessage::JobSeriesResponse(WorkerJobSeriesResponse {
+        job_id: JobId::new(2, 9),
+        attempt: Attempt(1),
+        status: WorkerJobSeriesStatus::Points,
+        epoch: PlacementEpoch(3),
+        interval_ms: 10_000,
+        peaks_sampled: false,
+        points: vec![WorkerJobSeriesPoint {
+            t_unix_ms: 10_000,
+            cpu_usec_total: 250_000,
+            memory_bytes: 64 * 1024 * 1024,
+            memory_peak_bytes: 72 * 1024 * 1024,
+        }],
+    });
+    let (_, decoded_resp) =
+        WorkerMessage::decode_frame(&series_resp.encode_frame(18).unwrap()).unwrap();
+    assert_eq!(decoded_resp, series_resp);
+
+    let too_many = WorkerMessage::JobSeriesResponse(WorkerJobSeriesResponse {
+        job_id: JobId::new(2, 9),
+        attempt: Attempt(1),
+        status: WorkerJobSeriesStatus::Points,
+        epoch: PlacementEpoch(3),
+        interval_ms: 10_000,
+        peaks_sampled: false,
+        points: vec![
+            WorkerJobSeriesPoint {
+                t_unix_ms: 1,
+                cpu_usec_total: 1,
+                memory_bytes: 1,
+                memory_peak_bytes: 1,
+            };
+            MAX_JOB_SERIES_POINTS + 1
+        ],
+    });
+    assert_eq!(
+        too_many.encode_frame(19),
+        Err(WireError::InvalidField("job_series_response.points"))
+    );
+}

@@ -2,9 +2,11 @@ use rvisor_common::id::{ID_PREFIX_SNAP, validate_opaque_id};
 use rvisor_infra_log::{CreateOutcome, JobQueryStatus, stage_trace};
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
-    JobCreateRequest, JobId, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION, RequestId,
-    ShardId, SnapshotMode,
+    JobCreateRequest, JobId, JobRuntime, JobTier, PlacementSpec, PreemptionOutcome, RECORD_VERSION,
+    RequestId, ShardId, SnapshotMode,
 };
+
+use crate::backend::BackendError;
 
 use crate::constraints::apply_constraints_selective;
 use crate::http::{HttpRequest, HttpResponse, parse_bool_query_param};
@@ -29,7 +31,7 @@ use super::snapshot::{
     snapshot_error_response, snapshot_job, spawn_failed_response,
 };
 use super::view::{SandboxView, backend_unavailable_response, format_sandbox_response};
-use super::{ApiState, OPERATOR_TENANT_ID, VIVID_NO_CHECKPOINT};
+use super::{ApiState, OPERATOR_TENANT_ID};
 
 pub(crate) struct RoutedCreateResult {
     pub(crate) outcome: CreateOutcome,
@@ -393,15 +395,6 @@ pub(super) fn handle_clone_snapshot(
         Ok(p) => p,
         Err(err) => return map_create_parse_error(err),
     };
-    if parsed.runtime == JobRuntime::Vivid {
-        return HttpResponse::error(
-            true,
-            400,
-            "Bad Request",
-            "invalid_request",
-            VIVID_NO_CHECKPOINT,
-        );
-    }
     if parsed.runtime == JobRuntime::Bare {
         return HttpResponse::error(
             true,
@@ -507,9 +500,6 @@ pub(super) fn handle_fork(
         );
     };
     let invalid = |msg: &str| HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg);
-    if record.runtime == JobRuntime::Vivid {
-        return invalid(VIVID_NO_CHECKPOINT);
-    }
     if record.runtime == JobRuntime::Bare {
         return invalid("a `bare` job has no snapshot to fork from");
     }
@@ -1018,6 +1008,25 @@ fn execute_create_sandbox(
                     }
                 };
             }
+            if job_req.runtime == JobRuntime::Vivid
+                && (job_req.manifest_digest != [0u8; 32] || parsed.vivid_cpu_tag.is_some())
+                && let Some(placement_spec) = resolve_vivid_placement_spec(
+                    state,
+                    target_shard,
+                    job_req.manifest_digest,
+                    parsed.vivid_cpu_tag.as_deref(),
+                )
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?
+                && let Err(err) = placement_spec.encode()
+            {
+                return Err(HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &format!("invalid vivid placement spec: {err}"),
+                ));
+            }
             if let (Some(spec_store), Some(composed)) =
                 (&state.spec_store, inherited_policy_spec.take())
                 && state
@@ -1325,6 +1334,39 @@ fn spawn_resume_ready_tunnel_push(state: &ApiState, job_id: JobId, timeout_ms: u
             .unwrap_or_else(|e| e.into_inner());
         in_flight.remove(&job_id);
     }
+}
+
+/// Resolve the bounded TLV [`PlacementSpec`] for a `JobRuntime::Vivid` create, resume, clone,
+/// or fork (`#2156`): merges any explicit `cpu_tag` with the snapshot manifest's recorded
+/// [`rvisor_infra_log::VividSnapshotView`] (`cpu_tag` and non-zero `machine_view_digest`).
+pub(super) fn resolve_vivid_placement_spec(
+    state: &ApiState,
+    shard: ShardId,
+    manifest_digest: Digest,
+    explicit_cpu_tag: Option<&str>,
+) -> Result<Option<PlacementSpec>, BackendError> {
+    let view = if manifest_digest != [0u8; 32] {
+        state
+            .backend
+            .query_snapshot_vivid_view(shard, manifest_digest)?
+    } else {
+        None
+    };
+    let vivid_cpu_tag = explicit_cpu_tag
+        .map(str::to_owned)
+        .or_else(|| view.as_ref().and_then(|v| v.cpu_tag.clone()));
+    let vivid_machine_view_digest = view
+        .as_ref()
+        .map(|v| v.machine_view_digest)
+        .filter(|d| *d != [0u8; 32]);
+    if vivid_cpu_tag.is_none() && vivid_machine_view_digest.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(PlacementSpec {
+        vivid_cpu_tag,
+        vivid_machine_view_digest,
+        ..PlacementSpec::default()
+    }))
 }
 
 /// Both a recorded create and its retry name a spec, and not the same one.

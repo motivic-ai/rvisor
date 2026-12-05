@@ -426,6 +426,7 @@ fn track_placement(
             }),
             batch_promote_at: None,
             gpu_exact_class: None,
+            vivid_snapshot_view: None,
         },
     );
     request

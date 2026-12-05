@@ -22,8 +22,8 @@ use super::create_parse::get_non_null;
 use super::parse_helpers::{deleted_response, job_tier_str, now_unix_ms, parse_job_id};
 use super::view::backend_unavailable_response;
 use super::{
-    ApiState, DEFAULT_TENANT_ID, DEFAULT_WAIT_TIMEOUT_MS, GPU_RESUME_WAIT_TIMEOUT_MS,
-    VIVID_NO_CHECKPOINT,
+    ApiState, BARE_NO_CHECKPOINT, DEFAULT_TENANT_ID, DEFAULT_WAIT_TIMEOUT_MS,
+    GPU_RESUME_WAIT_TIMEOUT_MS,
 };
 
 /// Deterministically derive the canonical opaque snapshot ID (`snap-<20 Crockford base32>`)
@@ -217,7 +217,7 @@ pub(crate) fn snapshot_error_response(
     let id = job_id.to_string();
     match err {
         SnapshotOpError::NotCheckpointable => {
-            not_resumable_response(VIVID_NO_CHECKPOINT, wants_json)
+            not_resumable_response(BARE_NO_CHECKPOINT, wants_json)
         }
         SnapshotOpError::NotFound => HttpResponse::error(
             wants_json,
@@ -397,7 +397,7 @@ fn snapshot_target(
         return Err(SnapshotOpError::NotFound);
     }
     if q.create_request
-        .is_some_and(|r| r.runtime == JobRuntime::Vivid)
+        .is_some_and(|r| r.runtime == JobRuntime::Bare)
     {
         return Err(SnapshotOpError::NotCheckpointable);
     }
@@ -515,6 +515,22 @@ pub(super) fn snapshot_job(
             SnapshotStatus::Failed,
             "hosting worker returned an invalid snapshot manifest".to_owned(),
         ));
+    }
+    if q.create_request
+        .is_some_and(|r| r.runtime == JobRuntime::Vivid)
+        && (resp.vivid_cpu_tag.is_some() || resp.vivid_machine_view_digest != [0; 32])
+    {
+        state
+            .backend
+            .record_snapshot_vivid_view(
+                job_id.shard,
+                resp.manifest.digest,
+                rvisor_infra_log::VividSnapshotView {
+                    cpu_tag: resp.vivid_cpu_tag.clone(),
+                    machine_view_digest: resp.vivid_machine_view_digest,
+                },
+            )
+            .map_err(SnapshotOpError::BackendUnavailable)?;
     }
     let owner_tid = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
     if record_owner {

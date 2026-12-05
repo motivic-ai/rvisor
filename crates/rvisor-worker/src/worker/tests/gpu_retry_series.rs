@@ -348,6 +348,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let spec = FreshLaunchSpec {
         item,
@@ -368,6 +369,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         console: None,
         job_dir: None,
         wait_for_guest_ready: false,
+        vivid_cpu_tag: None,
     };
     let sup_handle = spawn_fresh_supervisor(Arc::clone(&shared), spec).expect("spawn");
 

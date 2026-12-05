@@ -802,6 +802,20 @@ impl ShardLog {
             WalPayload::RemoveGroup { group_id } => {
                 self.apply_remove_group_committed(record.log_index, *group_id);
             }
+            WalPayload::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => {
+                self.apply_record_snapshot_vivid_view_committed(
+                    record.log_index,
+                    *manifest,
+                    super::VividSnapshotView {
+                        cpu_tag: cpu_tag.clone(),
+                        machine_view_digest: *machine_view_digest,
+                    },
+                );
+            }
         }
     }
 
@@ -1069,7 +1083,99 @@ impl ShardLog {
             WalPayload::RemoveGroup { group_id } => {
                 self.apply_remove_group_committed(idx, group_id);
             }
+            WalPayload::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => {
+                if manifest == [0u8; 32] {
+                    return Err(LogError::Corruption(format!(
+                        "WAL record snapshot vivid view has zero manifest digest at index {idx}"
+                    )));
+                }
+                if let Some(ref tag) = cpu_tag {
+                    rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+                }
+                self.apply_record_snapshot_vivid_view_committed(
+                    idx,
+                    manifest,
+                    super::VividSnapshotView {
+                        cpu_tag,
+                        machine_view_digest,
+                    },
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Return the durably recorded Vivid snapshot compatibility view for `manifest`, if any.
+    pub fn snapshot_vivid_view(&self, manifest: &Digest) -> Option<&super::VividSnapshotView> {
+        self.snapshot_vivid_views.get(manifest)
+    }
+
+    /// Durably record the Vivid snapshot compatibility view for `manifest` (`#2156`).
+    pub fn record_snapshot_vivid_view(
+        &mut self,
+        manifest: Digest,
+        view: super::VividSnapshotView,
+    ) -> Result<(), LogError> {
+        let wal_record = self.prepare_record_snapshot_vivid_view(manifest, view)?;
+        if let Some(wal) = self.wal.as_mut() {
+            wal.append(&wal_record)?;
+        }
+        let WalPayload::RecordSnapshotVividView {
+            manifest,
+            cpu_tag,
+            machine_view_digest,
+        } = wal_record.payload
+        else {
+            unreachable!()
+        };
+        self.apply_record_snapshot_vivid_view_committed(
+            wal_record.log_index,
+            manifest,
+            super::VividSnapshotView {
+                cpu_tag,
+                machine_view_digest,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn prepare_record_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+        view: super::VividSnapshotView,
+    ) -> Result<WalRecord, LogError> {
+        if manifest == [0u8; 32] {
+            return Err(LogError::Wire(rvisor_protocol::WireError::InvalidField(
+                "record_snapshot_vivid_view.manifest",
+            )));
+        }
+        if let Some(ref tag) = view.cpu_tag {
+            rvisor_protocol::validate_vivid_cpu_tag(tag)?;
+        }
+        let next_index = self.log_index.checked_add(1).ok_or_else(|| {
+            LogError::Corruption("log_index overflow recording snapshot vivid view".into())
+        })?;
+        Ok(WalRecord {
+            log_index: next_index,
+            payload: WalPayload::RecordSnapshotVividView {
+                manifest,
+                cpu_tag: view.cpu_tag,
+                machine_view_digest: view.machine_view_digest,
+            },
+        })
+    }
+
+    pub(crate) fn apply_record_snapshot_vivid_view_committed(
+        &mut self,
+        log_index: u64,
+        manifest: Digest,
+        view: super::VividSnapshotView,
+    ) {
+        self.log_index = log_index;
+        self.snapshot_vivid_views.insert(manifest, view);
     }
 }

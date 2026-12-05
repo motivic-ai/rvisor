@@ -112,6 +112,8 @@ pub(crate) fn probe_with_gpus_and_topology(
         warden_build_digest,
         gpu_topology,
         gpu_classes,
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 

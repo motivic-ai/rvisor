@@ -146,6 +146,8 @@ fn bench_placement_spec_tlv() -> LatencySummary {
         fallback_regions: vec!["us-east-1".to_owned(), "us-west-2".to_owned()],
         region_fallback: true,
         exact_gpu_class: Some("h100-sxm5-80gb".to_owned()),
+        vivid_cpu_tag: None,
+        vivid_machine_view_digest: None,
     };
     let mut buf = Vec::with_capacity(256);
     for _ in 0..WARMUP_ITERS {

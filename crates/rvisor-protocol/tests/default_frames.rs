@@ -44,6 +44,8 @@ fn join() -> JoinRequest {
             warden_build_digest: [0x44; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     }
 }
@@ -107,6 +109,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         environment_id: 0,
                         mesh_ids: [0; 4],
                         sealed_secrets: Vec::new(),
+                        vivid_cpu_tag: None,
                     },
                     SpawnItem {
                         gpu_count: 0,
@@ -130,6 +133,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         environment_id: 0,
                         mesh_ids: [0; 4],
                         sealed_secrets: Vec::new(),
+                        vivid_cpu_tag: None,
                     },
                 ],
             }),
@@ -288,6 +292,8 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                 manifest: BlobId::new(index, [0x5A; 32]),
                 dirty_bytes: 16 * 1024 * 1024,
                 message: "ok".into(),
+                vivid_cpu_tag: None,
+                vivid_machine_view_digest: [0; 32],
             }),
         ),
     ]

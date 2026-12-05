@@ -345,6 +345,12 @@ pub(super) fn admit_fresh_item(
         PreemptionOutcome::Terminate
     };
 
+    let vivid_cpu_tag_unsupported = vivid
+        && item
+            .vivid_cpu_tag
+            .as_deref()
+            .is_some_and(|tag| !shared.vivid().is_some_and(|m| m.supports_cpu_tag(tag)));
+
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
     // and `handle_cancel_request`: once a request's deadline has passed, its
     // tombstone or completed-request record may have been evicted, so a delayed
@@ -367,7 +373,10 @@ pub(super) fn admit_fresh_item(
         .is_err()
     {
         Some(RefusalReason::InvalidSpec)
-    } else if (self_supervised && self_bin.is_none()) || (vivid && shared.vivid.is_none()) {
+    } else if (self_supervised && self_bin.is_none())
+        || (vivid && shared.vivid.is_none())
+        || vivid_cpu_tag_unsupported
+    {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
         Some(RefusalReason::InvalidSpec)
@@ -461,6 +470,20 @@ pub(super) fn admit_fresh_item(
         process_start_ticks: 0,
     };
 
+    let effective_vivid_cpu_tag = if vivid {
+        if let Some(ref tag) = item.vivid_cpu_tag {
+            Some(tag.clone())
+        } else if matches!(item.source, SpawnSource::ColdBoot { .. }) {
+            shared
+                .vivid()
+                .and_then(|m| m.default_cpu_tag().map(ToOwned::to_owned))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if leader_term_advanced {
         state.highest_leader_term = leader_term;
     }
@@ -472,9 +495,10 @@ pub(super) fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
-            is_checkpointable: warden,
+            is_checkpointable: !self_supervised,
             has_gpu: gpu_count > 0,
             gpu_vram_mib: 0,
+            vivid_cpu_tag: effective_vivid_cpu_tag.clone(),
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -523,5 +547,6 @@ pub(super) fn admit_fresh_item(
         prestarted,
         console,
         wait_for_guest_ready: false,
+        vivid_cpu_tag: effective_vivid_cpu_tag,
     })))
 }

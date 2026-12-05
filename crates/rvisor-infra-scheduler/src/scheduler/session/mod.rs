@@ -274,6 +274,11 @@ pub(super) fn handle_worker_connection(
             state
                 .worker_table
                 .set_worker_gpu_topology(worker_id, join_req.probe.gpu_topology);
+            state.worker_table.set_worker_vivid_view(
+                worker_id,
+                join_req.probe.vivid_machine_view_digest,
+                &join_req.probe.vivid_cpu_tags,
+            );
             state.reservations.advance_lease_term(worker_id, lease_term);
             let now = Instant::now();
             state.session_leases.retain(|_, at| now < *at);

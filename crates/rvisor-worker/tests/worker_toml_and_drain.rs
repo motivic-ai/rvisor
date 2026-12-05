@@ -352,6 +352,7 @@ fn worker_runtime_drain_and_uncordon_updates_telemetry_and_refuses_spawns() {
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     write_worker_frame_with_version(
         &mut cp,

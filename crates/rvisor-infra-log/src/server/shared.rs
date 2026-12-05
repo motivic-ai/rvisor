@@ -1158,6 +1158,61 @@ impl SharedShardLog {
         Ok(outcomes)
     }
 
+    /// Durably record the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// captured for a Vivid snapshot manifest (`#2156`).
+    pub fn record_snapshot_vivid_view(
+        &self,
+        manifest: Digest,
+        view: super::VividSnapshotView,
+    ) -> Result<(), LogError> {
+        let mut solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
+        let wal_record = self
+            .lock_state()
+            .log
+            .prepare_record_snapshot_vivid_view(manifest, view)?;
+
+        if let Some(wal) = wal_guard.as_mut() {
+            solo.set_wal_touched(true);
+            let start = Instant::now();
+            let res = wal.append(&wal_record);
+            let now = Instant::now();
+            solo.record_if_slow(
+                "record_snapshot_vivid_view",
+                now.saturating_duration_since(start),
+                now,
+            );
+            if let Err(err) = res {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
+        }
+
+        let crate::wal::WalPayload::RecordSnapshotVividView {
+            manifest,
+            cpu_tag,
+            machine_view_digest,
+        } = wal_record.payload
+        else {
+            unreachable!()
+        };
+        self.lock_state()
+            .log
+            .apply_record_snapshot_vivid_view_committed(
+                wal_record.log_index,
+                manifest,
+                super::VividSnapshotView {
+                    cpu_tag,
+                    machine_view_digest,
+                },
+            );
+        solo.set_wal_touched(false);
+        Ok(())
+    }
+
     /// Durably register a `JobGroup` and its ordered member `JobId`s on this shard.
     pub fn register_group(
         &self,

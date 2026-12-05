@@ -74,6 +74,8 @@ fn join_at(
         warden_build_digest: [0x22; 32],
         gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     };
     let join = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
@@ -231,6 +233,8 @@ fn an_older_worker_cannot_join_and_a_v5_worker_receives_bare_jobs() {
             warden_build_digest: [0x22; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     });
     old_stream

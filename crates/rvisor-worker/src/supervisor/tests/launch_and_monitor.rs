@@ -74,6 +74,7 @@ fn make_test_launch_spec(
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets: Vec::new(),
+        vivid_cpu_tag: None,
     };
     let prestarted = PrestartedWarden::for_test(
         child,
@@ -100,6 +101,7 @@ fn make_test_launch_spec(
         console: None,
         job_dir: None,
         wait_for_guest_ready: false,
+        vivid_cpu_tag: None,
     };
     (spec, cp_server)
 }

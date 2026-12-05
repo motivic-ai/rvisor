@@ -361,6 +361,7 @@ impl WorkerShared {
                         | WorkerMessage::FsRequest(_)
                         | WorkerMessage::ConsoleAttachRequest(_)
                         | WorkerMessage::ConsoleReadRequest(_)
+                        | WorkerMessage::JobSeriesRequest(_)
                 ),
                 SvidRoleKind::Edge => matches!(
                     msg,

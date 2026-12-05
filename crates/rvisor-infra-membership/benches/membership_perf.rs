@@ -194,6 +194,8 @@ fn sample_join_request(identity: &str, port: u16, idx: usize) -> JoinRequest {
             warden_build_digest: [0xAB; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
     }
 }

@@ -19,7 +19,7 @@ use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
     CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
     JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
-    SlowWriteTimer, WorkerNetworks,
+    SlowWriteTimer, VividSnapshotView, WorkerNetworks,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -417,6 +417,43 @@ impl LogBackend {
             }
             LogBackendInner::Embedded(shared) => Ok(shared.manifest_owned(tenant_id, &manifest)),
             LogBackendInner::Multi(ms) => ms.manifest_owned(tenant_id, manifest),
+        }
+    }
+
+    /// Record the baked Vivid CPU generation tag and fail-closed `machine_view_digest`
+    /// captured for a Vivid snapshot manifest (`#2156`).
+    pub(crate) fn record_snapshot_vivid_view(
+        &self,
+        shard_id: ShardId,
+        manifest: Digest,
+        view: VividSnapshotView,
+    ) -> Result<(), BackendError> {
+        self.slow
+            .time("record_snapshot_vivid_view", || match &self.inner {
+                LogBackendInner::Remote(pool) => {
+                    pool.execute(|c| c.record_snapshot_vivid_view(manifest, view.clone()))
+                }
+                LogBackendInner::Embedded(shared) => shared
+                    .record_snapshot_vivid_view(manifest, view)
+                    .map_err(|err| BackendError::new(err.to_string())),
+                LogBackendInner::Multi(ms) => {
+                    ms.record_snapshot_vivid_view(shard_id, manifest, view)
+                }
+            })
+    }
+
+    /// Query the baked Vivid compatibility metadata recorded for a Vivid snapshot manifest (`#2156`).
+    pub(crate) fn query_snapshot_vivid_view(
+        &self,
+        shard_id: ShardId,
+        manifest: Digest,
+    ) -> Result<Option<VividSnapshotView>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => {
+                pool.execute(|c| c.query_snapshot_vivid_view(manifest))
+            }
+            LogBackendInner::Embedded(shared) => Ok(shared.query_snapshot_vivid_view(&manifest)),
+            LogBackendInner::Multi(ms) => ms.query_snapshot_vivid_view(shard_id, manifest),
         }
     }
 

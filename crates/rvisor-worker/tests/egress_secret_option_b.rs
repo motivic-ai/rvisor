@@ -102,6 +102,7 @@ fn make_spawn_item(
         environment_id: 0,
         mesh_ids: [0; 4],
         sealed_secrets,
+        vivid_cpu_tag: None,
     }
 }
 

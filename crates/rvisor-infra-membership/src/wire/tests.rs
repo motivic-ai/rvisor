@@ -37,6 +37,8 @@ fn sample_record() -> WorkerRecord {
             warden_build_digest: [0x44; 32],
             gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
+            vivid_machine_view_digest: [0; 32],
+            vivid_cpu_tags: Vec::new(),
         },
         locality: Locality::new("us-east-1", "us-east-1c", "vpc-42"),
         lease_term: LeaseTerm(9),

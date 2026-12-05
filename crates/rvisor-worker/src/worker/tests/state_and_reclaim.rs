@@ -115,6 +115,7 @@ fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
                 is_checkpointable: true,
                 has_gpu: false,
                 gpu_vram_mib: 0,
+                vivid_cpu_tag: None,
             },
         );
     };

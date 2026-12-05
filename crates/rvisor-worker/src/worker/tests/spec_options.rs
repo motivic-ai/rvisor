@@ -225,6 +225,7 @@ pub(super) fn make_spec_options_launch(
             gpu_count: 0,
             gpu_kind: rvisor_protocol::GpuKind::ANY,
             sealed_secrets: Vec::new(),
+            vivid_cpu_tag: None,
         },
         worker_id: 1,
         correlation_id: 1,
@@ -243,6 +244,7 @@ pub(super) fn make_spec_options_launch(
         console: None,
         job_dir,
         wait_for_guest_ready: false,
+        vivid_cpu_tag: None,
     };
     (spec, control, cp_server)
 }

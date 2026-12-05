@@ -6,10 +6,12 @@
 
 use std::collections::BTreeSet;
 
+use crate::Digest;
 use crate::WireError;
 use crate::constraints::validate_region_name;
 use crate::gpu::GpuAffinitySpec;
 use crate::group::MAX_GROUP_WORLD_SIZE;
+use crate::worker::validate_vivid_cpu_tag;
 
 /// Current binary TLV encoding version for [`PlacementSpec`].
 pub const PLACEMENT_SPEC_VERSION: u8 = 1;
@@ -32,6 +34,8 @@ const TAG_GANG_WORLD_SIZE: u8 = 3;
 const TAG_GPU_AFFINITY: u8 = 4;
 const TAG_FALLBACK_REGIONS: u8 = 5;
 const TAG_EXACT_GPU_CLASS: u8 = 6;
+const TAG_VIVID_CPU_TAG: u8 = 7;
+const TAG_VIVID_MACHINE_VIEW_DIGEST: u8 = 8;
 
 const FALLBACK_FLAG_ALLOW_FALLBACK: u8 = 1 << 0;
 const FALLBACK_VALID_FLAGS: u8 = FALLBACK_FLAG_ALLOW_FALLBACK;
@@ -63,6 +67,11 @@ pub struct PlacementSpec {
     pub region_fallback: bool,
     /// Optional exact GPU class / model selector (e.g. `"h100-sxm5-80gb"`).
     pub exact_gpu_class: Option<String>,
+    /// Optional curated Vivid CPU generation tag required on target workers (`#2156`).
+    pub vivid_cpu_tag: Option<String>,
+    /// Optional fail-closed Vivid machine view digest required when restoring a snapshot
+    /// without a curated `cpu_tag` (`#2156`). Must be non-zero when `Some`.
+    pub vivid_machine_view_digest: Option<Digest>,
 }
 
 impl PlacementSpec {
@@ -76,6 +85,8 @@ impl PlacementSpec {
             && self.fallback_regions.is_empty()
             && !self.region_fallback
             && self.exact_gpu_class.is_none()
+            && self.vivid_cpu_tag.is_none()
+            && self.vivid_machine_view_digest.is_none()
     }
 
     /// Validates all fields and cross-field invariants.
@@ -126,6 +137,17 @@ impl PlacementSpec {
                 || !gpu_class.bytes().all(|b| b.is_ascii_graphic()))
         {
             return Err(WireError::InvalidField("placement_spec.exact_gpu_class"));
+        }
+        if let Some(ref tag) = self.vivid_cpu_tag {
+            validate_vivid_cpu_tag(tag)
+                .map_err(|_| WireError::InvalidField("placement_spec.vivid_cpu_tag"))?;
+        }
+        if let Some(digest) = self.vivid_machine_view_digest
+            && digest == [0; 32]
+        {
+            return Err(WireError::InvalidField(
+                "placement_spec.vivid_machine_view_digest",
+            ));
         }
         Ok(())
     }
@@ -184,6 +206,14 @@ impl PlacementSpec {
         }
         if let Some(ref gpu_class) = self.exact_gpu_class {
             push_tlv(out, TAG_EXACT_GPU_CLASS, gpu_class.as_bytes());
+            tlv_count += 1;
+        }
+        if let Some(ref tag) = self.vivid_cpu_tag {
+            push_tlv(out, TAG_VIVID_CPU_TAG, tag.as_bytes());
+            tlv_count += 1;
+        }
+        if let Some(digest) = self.vivid_machine_view_digest {
+            push_tlv(out, TAG_VIVID_MACHINE_VIEW_DIGEST, &digest);
             tlv_count += 1;
         }
 
@@ -312,6 +342,22 @@ impl PlacementSpec {
                         .map_err(|_| WireError::InvalidField("placement_spec.exact_gpu_class"))?
                         .to_owned();
                     spec.exact_gpu_class = Some(s);
+                }
+                TAG_VIVID_CPU_TAG => {
+                    let s = std::str::from_utf8(val)
+                        .map_err(|_| WireError::InvalidField("placement_spec.vivid_cpu_tag"))?
+                        .to_owned();
+                    spec.vivid_cpu_tag = Some(s);
+                }
+                TAG_VIVID_MACHINE_VIEW_DIGEST => {
+                    if val.len() != 32 {
+                        return Err(WireError::InvalidField(
+                            "placement_spec.vivid_machine_view_digest",
+                        ));
+                    }
+                    let mut digest = [0u8; 32];
+                    digest.copy_from_slice(val);
+                    spec.vivid_machine_view_digest = Some(digest);
                 }
                 other => {
                     return Err(WireError::InvalidDiscriminant {

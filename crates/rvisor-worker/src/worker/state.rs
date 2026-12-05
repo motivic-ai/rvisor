@@ -61,6 +61,8 @@ pub(super) struct ActiveSandboxEntry {
     /// Total attached GPU device memory (MiB) reported by host inventory (`0` for CPU
     /// sandboxes or when VRAM could not be determined, e.g. adopted/stub brokers).
     pub(super) gpu_vram_mib: u64,
+    /// Curated Vivid CPU generation tag active for this Vivid sandbox (`#2156`), if any.
+    pub(super) vivid_cpu_tag: Option<String>,
 }
 
 pub(super) type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);

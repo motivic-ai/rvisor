@@ -78,6 +78,7 @@ struct MockWorker {
     terminates: Arc<Mutex<Vec<TerminateRequest>>>,
     status: Arc<Mutex<SnapshotStatus>>,
     manifest: Arc<Mutex<[u8; 32]>>,
+    vivid_view: Arc<Mutex<(Option<String>, [u8; 32])>>,
     on_terminate: Arc<Mutex<Option<OnTerminate>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -93,13 +94,16 @@ impl MockWorker {
         let status = Arc::new(Mutex::new(SnapshotStatus::Committed));
         let stop = Arc::new(AtomicBool::new(false));
         let manifest = Arc::new(Mutex::new(MANIFEST));
+        let vivid_view: Arc<Mutex<(Option<String>, [u8; 32])>> =
+            Arc::new(Mutex::new((None, [0; 32])));
         let on_terminate: Arc<Mutex<Option<OnTerminate>>> = Arc::new(Mutex::new(None));
-        let (snaps, terms, st, stop_c, manifest_c, on_term) = (
+        let (snaps, terms, st, stop_c, manifest_c, vivid_view_c, on_term) = (
             Arc::clone(&snapshots),
             Arc::clone(&terminates),
             Arc::clone(&status),
             Arc::clone(&stop),
             Arc::clone(&manifest),
+            Arc::clone(&vivid_view),
             Arc::clone(&on_terminate),
         );
         let handle = thread::spawn(move || {
@@ -154,6 +158,16 @@ impl MockWorker {
                             },
                             dirty_bytes: 0,
                             message: format!("{status:?}"),
+                            vivid_cpu_tag: if committed {
+                                vivid_view_c.lock().unwrap().0.clone()
+                            } else {
+                                None
+                            },
+                            vivid_machine_view_digest: if committed {
+                                vivid_view_c.lock().unwrap().1
+                            } else {
+                                [0; 32]
+                            },
                         })
                     }
                     WorkerMessage::ExecRequest(req) if req.exec.argv == ["hostname"] => {
@@ -192,6 +206,7 @@ impl MockWorker {
             terminates,
             status,
             manifest,
+            vivid_view,
             on_terminate,
             stop,
             handle: Some(handle),
@@ -204,6 +219,10 @@ impl MockWorker {
 
     fn set_status(&self, s: SnapshotStatus) {
         *self.status.lock().unwrap() = s;
+    }
+
+    fn set_vivid_view(&self, cpu_tag: Option<String>, machine_view_digest: [u8; 32]) {
+        *self.vivid_view.lock().unwrap() = (cpu_tag, machine_view_digest);
     }
 }
 
@@ -3607,8 +3626,13 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
 }
 
 #[test]
-fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
+fn vivid_snapshot_records_vivid_view_and_admits_resume_clone_fork_on_both_protocols() {
     let stack = Stack::start_with(true);
+    let view_digest = [0x5au8; 32];
+    stack
+        .worker
+        .set_vivid_view(Some("intel-icelake-v1".to_owned()), view_digest);
+
     let (status, body) = stack.post_as(
         KEY_A,
         "/v1/sandboxes?stream_shell=1",
@@ -3620,7 +3644,13 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         "{body}"
     );
     assert!(stack.log.list_jobs().is_empty());
-    let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
+
+    // Cold create with explicit cpu_tag succeeds.
+    let (status, body) = stack.post_as(
+        KEY_A,
+        "/v1/sandboxes",
+        r#"{"runtime":"vivid","cpu_tag":"intel-icelake-v1"}"#,
+    );
     assert_eq!(status, 201, "{body}");
     let id = job_id_of(&body);
     stack.run(id, 1);
@@ -3632,38 +3662,71 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(&format!(r#""stdout":"{id}""#)), "{body}");
-    let checkpoint = |message: &str| {
-        assert!(
-            message.contains("vivid") && message.contains("cannot be checkpointed yet"),
-            "{message}"
-        );
-    };
-    for (path, request) in [
-        (format!("{path}/snapshot"), "{}"),
-        (format!("{path}/snapshot"), r#"{"mode":"stop"}"#),
-        (format!("{path}/snapshot"), r#"{"mode":"template"}"#),
-        (format!("{path}/snapshot"), r#"{"mode":"pass"}"#),
-        (format!("{path}/fork"), "{}"),
-        (
-            format!("{path}/exec"),
-            r#"{"command":["true"],"snapshot":true}"#,
-        ),
-        (format!("{path}/resume"), "{}"),
-    ] {
-        let (status, body) = stack.post_as(KEY_B, &path, request);
-        assert_eq!(status, 404, "{path}: {body}");
-        let (status, body) = stack.post_as(KEY_A, &path, request);
-        assert_eq!(status, 400, "{path}: {body}");
-        checkpoint(&body);
-    }
-    let dummy_snap = snap_id_of(&[0xab; 32]);
+
+    // Exec with snapshot remains refused on vivid.
     let (status, body) = stack.post_as(
         KEY_A,
-        &format!("/v1/snapshots/{dummy_snap}/clone"),
+        &format!("{path}/exec"),
+        r#"{"command":["true"],"snapshot":true}"#,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("vivid"), "{body}");
+
+    // Tenant B still sees 404 on snapshot/fork/resume.
+    for (p, req_body) in [
+        (format!("{path}/snapshot"), "{}"),
+        (format!("{path}/fork"), "{}"),
+        (format!("{path}/resume"), "{}"),
+    ] {
+        let (status, body) = stack.post_as(KEY_B, &p, req_body);
+        assert_eq!(status, 404, "{p}: {body}");
+    }
+
+    // Fork snapshot on Vivid succeeds and records VividSnapshotView in the shard log.
+    let (status, body) = stack.post_as(KEY_A, &format!("{path}/snapshot"), "{}");
+    assert_eq!(status, 200, "{body}");
+    let snap_id = snap_id_of(&MANIFEST);
+    assert!(body.contains(&snap_id), "{body}");
+    let recorded_view = stack
+        .log
+        .query_snapshot_vivid_view(&MANIFEST)
+        .expect("vivid view recorded in log");
+    assert_eq!(recorded_view.cpu_tag.as_deref(), Some("intel-icelake-v1"));
+    assert_eq!(recorded_view.machine_view_digest, view_digest);
+
+    // Clone from Vivid snapshot succeeds and preserves runtime=vivid.
+    let (status, body) = stack.post_as(
+        KEY_A,
+        &format!("/v1/snapshots/{snap_id}/clone"),
         r#"{"runtime":"vivid"}"#,
     );
-    assert_eq!(status, 400, "vivid clone: {body}");
-    checkpoint(&body);
+    assert_eq!(status, 201, "vivid clone: {body}");
+    let cloned_id = job_id_of(&body);
+    let cloned = stack.log.query_job(cloned_id).create_request.unwrap();
+    assert_eq!(cloned.runtime, rvisor_protocol::JobRuntime::Vivid);
+    assert_eq!(cloned.manifest_digest, MANIFEST);
+
+    // Fork from running Vivid sandbox succeeds.
+    let fork_manifest = [0x33u8; 32];
+    stack.worker.set_manifest(fork_manifest);
+    let (status, body) = stack.post_as(KEY_A, &format!("{path}/fork"), "{}");
+    assert_eq!(status, 201, "vivid fork: {body}");
+    let forked_id = job_id_of(&body);
+    let forked = stack.log.query_job(forked_id).create_request.unwrap();
+    assert_eq!(forked.runtime, rvisor_protocol::JobRuntime::Vivid);
+    assert_eq!(forked.manifest_digest, fork_manifest);
+    assert_eq!(
+        stack
+            .log
+            .query_snapshot_vivid_view(&fork_manifest)
+            .expect("fork vivid view recorded")
+            .machine_view_digest,
+        view_digest
+    );
+
+    // RVRP Stop snapshot + RVRP Resume on Vivid both succeed.
+    let stop_manifest = [0x44u8; 32];
+    stack.worker.set_manifest(stop_manifest);
     let conn = ClientConn::connect(
         stack.api.rpc_addr().unwrap(),
         ClientConnectConfig::default(),
@@ -3671,24 +3734,23 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
     .unwrap();
     let client = EdgeServiceClient::new(conn);
     let opts = CallOptions::with_auth(KEY_A).with_deadline(Duration::from_secs(5));
-    for mode in [RpcSnapshotMode::Fork, RpcSnapshotMode::Stop] {
-        let err = client
-            .snapshot_sandbox(
-                &SnapshotSandboxRequest {
-                    job_id: id.to_string(),
-                    mode,
-                },
-                &opts,
-            )
-            .unwrap_err();
-        assert_eq!(err.code, StatusCode::InvalidArgument);
-        checkpoint(&err.message);
-    }
-    let err = client
+    let snap_resp = client
+        .snapshot_sandbox(
+            &SnapshotSandboxRequest {
+                job_id: id.to_string(),
+                mode: RpcSnapshotMode::Stop,
+            },
+            &opts,
+        )
+        .expect("vivid RVRP stop snapshot");
+    assert_eq!(snap_resp.manifest_digest, stop_manifest);
+    assert_eq!(stack.log.query_job(id).state, JobState::Exited);
+
+    let resumed = client
         .restore_sandbox(
             &RestoreSandboxRequest {
                 request_id: [7; 16],
-                manifest_digest: MANIFEST,
+                manifest_digest: stop_manifest,
                 mode: RestoreMode::Resume,
                 job_id: id.to_string(),
                 tier: RpcTier::Spot,
@@ -3700,12 +3762,14 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
             },
             &opts,
         )
-        .unwrap_err();
-    assert_eq!(err.code, StatusCode::InvalidArgument);
-    checkpoint(&err.message);
-    assert!(stack.worker.snapshots.lock().unwrap().is_empty());
-    assert_eq!(stack.log.list_jobs().len(), 1);
-    assert_eq!(stack.log.query_job(id).state, JobState::Running);
+        .expect("vivid RVRP resume");
+    assert_eq!(resumed.sandbox.job_id, id.to_string());
+    let resumed_q = stack.log.query_job(id);
+    assert_eq!(resumed_q.state, JobState::Pending);
+    assert_eq!(
+        resumed_q.create_request.unwrap().manifest_digest,
+        stop_manifest
+    );
 }
 
 #[test]

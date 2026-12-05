@@ -14,24 +14,15 @@ use rvisor_protocol::{
 };
 
 #[test]
-fn vivid_and_bare_jobs_have_no_checkpoint_to_resume() {
+fn vivid_is_resumable_and_bare_jobs_have_no_checkpoint_to_resume() {
     assert_eq!(runtime_resumable(JobRuntime::Rvisor), Ok(()));
+    assert_eq!(runtime_resumable(JobRuntime::Vivid), Ok(()));
 
     let bare = runtime_resumable(JobRuntime::Bare).unwrap_err();
     assert!(bare.contains("`bare`"));
     let resp = not_resumable_response(bare, true);
     assert_eq!(resp.status, 400);
     assert!(String::from_utf8_lossy(&resp.body).contains(r#""error":"invalid_request""#));
-
-    let vivid = runtime_resumable(JobRuntime::Vivid).unwrap_err();
-    let resp = not_resumable_response(vivid, true);
-    assert_eq!(resp.status, 400);
-    let body = String::from_utf8_lossy(&resp.body);
-    assert!(body.contains(r#""error":"invalid_request""#), "{body}");
-    assert!(
-        body.contains("a `vivid` sandbox cannot be checkpointed yet"),
-        "{body}"
-    );
 }
 
 #[test]
@@ -153,12 +144,10 @@ fn parse_create_request_validates_explicit_job_kind() {
 
     // Omitted and explicit `"sandbox"` both resolve to `JobKind::Sandbox`.
     let omitted = parse_create_request(&make_json_req(r#"{"tier":"on-demand"}"#))
-        .ok()
         .expect("omitted kind should succeed");
     assert_eq!(omitted.kind, JobKind::Sandbox);
 
     let explicit = parse_create_request(&make_json_req(r#"{"kind":"sandbox"}"#))
-        .ok()
         .expect("sandbox kind should succeed");
     assert_eq!(explicit.kind, JobKind::Sandbox);
 
@@ -196,7 +185,6 @@ fn parse_create_request_validates_explicit_job_kind() {
     }
 
     let batch = parse_create_request(&make_json_req(r#"{"tier":"batch","within_ms":5}"#))
-        .ok()
         .expect("batch tier should parse");
     assert_eq!(batch.tier, JobTier::Batch);
     assert_eq!(batch.within_ms, Some(Ok(5)));
@@ -350,7 +338,6 @@ fn parse_create_request_rejects_removed_and_unknown_fields_and_accepts_command()
     };
 
     let ok = parse_create_request(&make_req(r#"{"command":["/bin/echo","hi"]}"#, None))
-        .ok()
         .expect("command should parse");
     assert!(ok.inline_given);
     assert_eq!(ok.inline.argv, vec!["/bin/echo", "hi"]);
@@ -397,4 +384,40 @@ fn snapshot_id_map_roundtrips_deterministic_opaque_ids() {
     assert_eq!(map.resolve(8, &id), None);
     map.remove(7, &id);
     assert_eq!(map.resolve(7, &id), None);
+}
+
+#[test]
+fn vivid_cpu_tag_is_parsed_validated_and_rejected_on_non_vivid() {
+    let mut parsed = ParsedCreate::default();
+    parse_create_json(
+        r#"{"runtime":"vivid","cpu_tag":"intel-icelake-v1"}"#,
+        &mut parsed,
+    )
+    .expect("valid vivid cpu_tag");
+    assert_eq!(parsed.vivid_cpu_tag.as_deref(), Some("intel-icelake-v1"));
+
+    // Invalid cpu_tag characters (uppercase, spaces, empty) are rejected.
+    for bad in [
+        r#"{"runtime":"vivid","cpu_tag":""}"#,
+        r#"{"runtime":"vivid","cpu_tag":"Intel-IceLake"}"#,
+        r#"{"runtime":"vivid","cpu_tag":"bad tag"}"#,
+        r#"{"runtime":"vivid","cpu_tag":123}"#,
+    ] {
+        assert!(
+            matches!(
+                parse_create_json(bad, &mut ParsedCreate::default()),
+                Err(CreateParseError::InvalidRequest(_))
+            ),
+            "expected InvalidRequest for {bad}"
+        );
+    }
+
+    // cpu_tag is rejected on rvisor runtime.
+    assert!(matches!(
+        parse_create_json(
+            r#"{"runtime":"rvisor","cpu_tag":"intel-icelake-v1"}"#,
+            &mut ParsedCreate::default()
+        ),
+        Err(CreateParseError::InvalidRequest(_))
+    ));
 }

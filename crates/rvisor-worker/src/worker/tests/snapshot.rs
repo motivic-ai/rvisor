@@ -69,6 +69,7 @@ fn inbound_snapshot_from_another_host_reads_like_an_unknown_job() {
             is_checkpointable: true,
             has_gpu: false,
             gpu_vram_mib: 0,
+            vivid_cpu_tag: None,
         },
     );
     let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
@@ -150,6 +151,7 @@ fn execute_snapshot_fenced_rejects_commit_if_worker_fences_mid_flight() {
             is_checkpointable: true,
             has_gpu: false,
             gpu_vram_mib: 0,
+            vivid_cpu_tag: None,
         },
     );
     let initial_dirty = 64 * 1024 * 1024;
@@ -192,6 +194,8 @@ fn execute_snapshot_fenced_rejects_commit_if_worker_fences_mid_flight() {
         initial_dirty,
         &control,
         crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+        false,
+        None,
     );
     assert_eq!(resp.status, SnapshotStatus::StaleTerm);
     assert_eq!(resp.captured_parts, SnapshotParts::NONE);
@@ -266,6 +270,7 @@ fn execute_snapshot_fenced_does_not_fire_hook_on_backend_failure() {
             is_checkpointable: true,
             has_gpu: false,
             gpu_vram_mib: 0,
+            vivid_cpu_tag: None,
         },
     );
     let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -290,6 +295,8 @@ fn execute_snapshot_fenced_does_not_fire_hook_on_backend_failure() {
         1024,
         &control,
         crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+        false,
+        None,
     );
     assert_eq!(resp.status, SnapshotStatus::Failed);
     assert_eq!(resp.captured_parts, SnapshotParts::NONE);
@@ -364,6 +371,7 @@ fn execute_snapshot_fenced_rejects_invalid_backend_output_and_mid_flight_shutdow
                 is_checkpointable: true,
                 has_gpu: false,
                 gpu_vram_mib: 0,
+                vivid_cpu_tag: None,
             },
         );
         st.exposure
@@ -405,6 +413,8 @@ fn execute_snapshot_fenced_rejects_invalid_backend_output_and_mid_flight_shutdow
             4096,
             &control,
             crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+            false,
+            None,
         );
         assert_eq!(resp.status, SnapshotStatus::Failed);
         assert_eq!(hook.0.load(Ordering::Relaxed), 0);
@@ -450,6 +460,8 @@ fn execute_snapshot_fenced_rejects_invalid_backend_output_and_mid_flight_shutdow
         4096,
         &control,
         crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+        false,
+        None,
     );
     assert_eq!(resp.status, SnapshotStatus::StaleTerm);
     assert_eq!(hook.0.load(Ordering::Relaxed), 0);
@@ -503,6 +515,8 @@ fn execute_snapshot_fenced_rejects_invalid_backend_output_and_mid_flight_shutdow
         4096,
         &control,
         crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+        false,
+        None,
     );
     assert_eq!(resp_stop.status, SnapshotStatus::Committed);
     assert!(

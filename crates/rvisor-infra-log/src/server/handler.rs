@@ -241,6 +241,36 @@ impl SharedShardLog {
                     error: Some(err.to_string()),
                 },
             },
+            ControlMessage::RecordSnapshotVividView {
+                manifest,
+                cpu_tag,
+                machine_view_digest,
+            } => match self.record_snapshot_vivid_view(
+                manifest,
+                super::VividSnapshotView {
+                    cpu_tag,
+                    machine_view_digest,
+                },
+            ) {
+                Ok(()) => ControlMessage::Ack,
+                Err(err) => ControlMessage::Error {
+                    message: err.to_string(),
+                },
+            },
+            ControlMessage::QuerySnapshotVividView { manifest } => {
+                match self.query_snapshot_vivid_view(&manifest) {
+                    Some(view) => ControlMessage::QuerySnapshotVividViewReply {
+                        found: true,
+                        cpu_tag: view.cpu_tag,
+                        machine_view_digest: view.machine_view_digest,
+                    },
+                    None => ControlMessage::QuerySnapshotVividViewReply {
+                        found: false,
+                        cpu_tag: None,
+                        machine_view_digest: [0; 32],
+                    },
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -263,6 +293,7 @@ impl SharedShardLog {
             | ControlMessage::GetGroupReply { .. }
             | ControlMessage::ListGroupsReply { .. }
             | ControlMessage::RemoveGroupReply { .. }
+            | ControlMessage::QuerySnapshotVividViewReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

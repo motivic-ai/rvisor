@@ -182,7 +182,7 @@ pub(crate) fn locate_worker(
             400,
             "Bad Request",
             "invalid_request",
-            crate::routes::VIVID_NO_CHECKPOINT,
+            "exec with snapshot is not supported on a `vivid` sandbox",
         ));
     }
     if matches!(operation, WorkerOperation::ExecHandle | WorkerOperation::Fs)

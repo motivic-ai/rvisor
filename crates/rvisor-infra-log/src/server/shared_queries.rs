@@ -394,6 +394,12 @@ impl SharedShardLog {
             .cloned()
     }
 
+    /// Query the durably recorded Vivid CPU generation tag and `machine_view_digest` for
+    /// a Vivid snapshot manifest (`#2156`).
+    pub fn query_snapshot_vivid_view(&self, manifest: &Digest) -> Option<super::VividSnapshotView> {
+        self.lock_state().log.snapshot_vivid_view(manifest).cloned()
+    }
+
     /// Query all home network IDs and mesh IDs hosted by live placements on `worker_identity` (#2352).
     pub fn query_worker_networks(&self, worker_identity: &str) -> WorkerNetworks {
         let guard = self.lock_state();

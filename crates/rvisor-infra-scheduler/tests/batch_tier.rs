@@ -130,6 +130,8 @@ fn probe(reclaimable: bool) -> HostProbe {
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [0x22; 32],
+        vivid_machine_view_digest: [0; 32],
+        vivid_cpu_tags: Vec::new(),
     }
 }
 
