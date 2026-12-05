@@ -1,5 +1,71 @@
 # `rvisor-vivid` Benchmarks
 
+## Partial-restore paging strategy: worker-overlapped async `fetch_image_ranges` vs monitor-only UFFD demand paging (`restore_partial`, #1788)
+
+Compares six restore arms in the same invocation on a 256 MiB / 1 vCPU Vivid Linux guest holding 4 MiB of random bytes in `/tmp/held` (26.27 MiB non-zero guest RAM across four 8 MiB-capped blobs, simulated 20 ms per origin read/head/manifest):
+- `mapped`: local private file COW (`restore_mapped`).
+- `partial-resident`: pager cache pre-warmed (all 4 blobs resident).
+- `partial-cold`: monitor-only `userfaultfd` demand paging (`RamRestorePlan` + `RamRestoreResolver`, zero prefetch).
+- `partial-prefetch`: synchronous `fetch_image_ranges(restore_touched_ranges)` before `RamRestorePlan::build`.
+- `partial-async-prefetch`: worker-overlapped background thread running `fetch_image_ranges(restore_touched_ranges)` on a second `PagerClient` concurrently with `RamRestorePlan::build`, `restore_partial`, and `prepared.start()`.
+- `partial-replay`: upfront replay of 67 profiled first-touch ranges before starting vCPUs.
+
+### Environment
+
+- **Machine:** AMD Ryzen 7 9700X (x86-64, 15 vCPUs, 47 GiB RAM, nested KVM VM with `/dev/kvm` and `/dev/userfaultfd`; not bare metal)
+- **OS:** Ubuntu 22.04 LTS, Linux `6.8.0-149-generic` x86_64 (`ext4` workdir)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimised)
+- **Measured commit:** `dc7bdd917` (two back-to-back invocations of `TRIALS=5`)
+
+Not measured here: bare-metal x86-64 Linux, arm64 Linux, and multi-vCPU (>1 vCPU) snapshots.
+
+### Command
+
+```sh
+RVISOR_VIVID_FIXTURE=target/fixtures/x86_64-vivid \
+RVISOR_VIVID_TRIALS=5 RVISOR_VIVID_ORIGIN_DELAY_MS=20 \
+cargo bench -p rvisor-vivid --bench restore_partial
+```
+
+### Two-Run Summary (5 trials/arm per run; median with min–max)
+
+| Arm | Run 1 `restore_ms` | Run 1 `first_reply_ms` | Run 2 `restore_ms` | Run 2 `first_reply_ms` | Restore / First / End Demand Faults (med) | Upstream Fetches |
+|---|---:|---:|---:|---:|---:|---:|
+| `mapped` | 0.60 (0.57–1.04) | 10.50 (10.10–10.91) | 0.85 (0.83–1.00) | 11.26 (10.09–11.64) | — | — |
+| `partial-resident` | 2.17 (1.91–2.22) | 11.23 (10.92–11.68) | 2.34 (2.12–2.59) | 11.89 (11.36–12.48) | 0 / 0 / 0 | 0 |
+| `partial-cold` | 66.90 (66.46–68.88) | 277.51 (273.62–280.15) | 67.24 (66.91–68.50) | 277.04 (273.47–280.01) | 1 / 69 / 90–91 | 4 |
+| `partial-prefetch` | 67.70 (66.98–68.02) | 275.97 (272.91–276.56) | 67.62 (67.00–68.81) | 277.15 (274.78–277.50) | 0 / 51 / 70–71 | 4 |
+| `partial-async-prefetch` | 67.05 (65.87–67.62) | 275.78 (274.87–277.08) | 66.98 (65.76–68.13) | 276.12 (274.51–278.38) | 1 / 67–69 / 90–91 | 4 |
+| `partial-replay` | 264.48 (263.46–267.17) | 274.36 (273.31–276.80) | 264.18 (262.90–265.47) | 274.58 (272.20–275.14) | 0 / 0 / 23–24 | 4 |
+
+All trials passed end-to-end `ls -lR /bin` (`8.9–10.1 ms` median) and verified the exact SHA-256 of the 4 MiB `/tmp/held` tmpfs payload (`23.2–24.3 ms` median).
+
+### Representative Raw Summary Lines (Run 1 & Run 2 medians)
+
+```text
+# Run 1 (ram_bytes=268435456 data_bytes=26267648 blobs=4 fetch_unit_bytes=8388608 origin_delay_ms=20)
+summary arm=mapped stat=median restore_ms=0.603254 first_reply_ms=10.49646 walk_ms=8.9637 hash_ms=23.247957
+summary arm=partial-resident stat=median restore_ms=2.170908 first_reply_ms=11.227989 restore_demand_faults=0 first_demand_faults=0 end_demand_faults=0 end_upstream_fetches=0
+summary arm=partial-cold stat=median restore_ms=66.899444 first_reply_ms=277.508995 restore_demand_faults=1 first_demand_faults=69 end_demand_faults=90 end_upstream_fetches=4 end_upstream_bytes=26267648
+summary arm=partial-prefetch stat=median restore_ms=67.696477 first_reply_ms=275.973695 prefetch_ms=66.029719 restore_demand_faults=0 first_demand_faults=51 end_demand_faults=70 end_upstream_fetches=4 end_upstream_bytes=26267648
+summary arm=partial-async-prefetch stat=median restore_ms=67.049696 first_reply_ms=275.777578 prefetch_ms=66.728383 restore_demand_faults=1 first_demand_faults=67 end_demand_faults=90 end_upstream_fetches=4 end_upstream_bytes=26267648
+summary arm=partial-replay stat=median restore_ms=264.475705 first_reply_ms=274.362867 restore_demand_faults=0 first_demand_faults=0 end_demand_faults=23 end_upstream_fetches=4 end_upstream_bytes=26267648
+
+# Run 2 (ram_bytes=268435456 data_bytes=26271744 blobs=4 fetch_unit_bytes=8388608 origin_delay_ms=20)
+summary arm=mapped stat=median restore_ms=0.85478 first_reply_ms=11.26201 walk_ms=8.98378 hash_ms=23.620783
+summary arm=partial-resident stat=median restore_ms=2.336612 first_reply_ms=11.890909 restore_demand_faults=0 first_demand_faults=0 end_demand_faults=0 end_upstream_fetches=0
+summary arm=partial-cold stat=median restore_ms=67.240734 first_reply_ms=277.043663 restore_demand_faults=1 first_demand_faults=69 end_demand_faults=91 end_upstream_fetches=4 end_upstream_bytes=26271744
+summary arm=partial-prefetch stat=median restore_ms=67.621712 first_reply_ms=277.148391 prefetch_ms=66.057304 restore_demand_faults=0 first_demand_faults=51 end_demand_faults=71 end_upstream_fetches=4 end_upstream_bytes=26271744
+summary arm=partial-async-prefetch stat=median restore_ms=66.977821 first_reply_ms=276.119652 prefetch_ms=66.793362 restore_demand_faults=1 first_demand_faults=69 end_demand_faults=91 end_upstream_fetches=4 end_upstream_bytes=26271744
+summary arm=partial-replay stat=median restore_ms=264.182684 first_reply_ms=274.575197 restore_demand_faults=0 first_demand_faults=0 end_demand_faults=24 end_upstream_fetches=4 end_upstream_bytes=26271744
+```
+
+### Decision
+
+Keep **monitor-only `userfaultfd` demand paging (`partial-cold`)** for `rvisor-vivid-monitor` `--pager-socket` `StartFromManifest`. Because KVM VM setup + `RamRestorePlan::build` + `restore_partial` take under `0.2 ms` while a cold origin blob fetch (`head + manifest + get`) takes `~66 ms`, overlapping `fetch_image_ranges(restore_touched_ranges)` in a background thread (`partial-async-prefetch`: `275.78–276.12 ms`) stays well inside the trial spread of `partial-cold` (`277.04–277.51 ms`, range `273.47–280.15 ms`) and `partial-prefetch` (`275.97–277.15 ms`, range `272.91–277.50 ms`), while adding a second `PagerClient` connection, a helper thread, and x86-64-only `restore_touched_ranges` handling. Monitor-only UFFD demand paging gives equivalent latency (`11.2–11.9 ms` when cache-warm, `277 ms` cold) with the simplest arch-neutral (`x86_64` + `aarch64`) implementation.
+
+---
+
 ## Virtio console receive queue size (`console_probe`: 256 vs 16)
 
 When Linux binds its virtio console driver (`virtio_console_init`), it fills every entry of the receive queue (`receiveq`) with a page-sized buffer and notifies the device after each one. This benchmark compares advertising 256 receive entries against 16 (with the transmit queue left at 256) in alternating pairs within one invocation.

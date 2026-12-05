@@ -10,9 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_protocol::{
-    WardenControlMessage as Msg, WardenExecResult, WardenSnapshotCommitted,
-};
+use rvisor_protocol::{WardenControlMessage as Msg, WardenExecResult, WardenSnapshotCommitted};
 use rvisor_warden_control::{ControlHandle, WardenControlServer};
 
 use crate::output::lock_unpoison;

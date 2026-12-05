@@ -9,7 +9,6 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use rvisor_blob::{
@@ -17,16 +16,12 @@ use rvisor_blob::{
     ExtentSource, ExtentTree, ExtentTreeWriter, ExtentWriteStats, LeafManifest, LocalDirStore,
     hash_index,
 };
-use rvisor_kernel_core::PlatformError;
 use rvisor_protocol::{
     LifecycleEvent, SnapshotMode, SnapshotParts, SpawnMode, WardenSnapshot,
     WardenSnapshotCommitted, WardenStartFromManifest,
 };
-use rvisor_worker_pager::{
-    PagerClient, RamRegion, RamRestorePlan, RamRestoreResolver, fetch_image_ranges,
-};
+use rvisor_worker_pager::{PagerClient, RamRegion, RamRestorePlan, RamRestoreResolver};
 
-use crate::error::Error;
 use crate::machine::{ExtraDevices, MachineConfig};
 use crate::ram_image::{RamImage, RamPiece};
 use crate::snapshot::snapshot_view_digest;
@@ -36,7 +31,7 @@ use super::answers::Answers;
 use super::snapshot_manifest::{VividArchTag, VividSnapshotManifest};
 use super::{
     HostMachine, MonitorConfig, StartFailure, error_codes, machine_config, next_operation_id,
-    now_unix_ns, open_disk, start_failure_from_vivid,
+    open_disk, start_failure_from_vivid,
 };
 
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
@@ -129,8 +124,19 @@ pub(super) fn capture_snapshot(
     let operation_id = next_operation_id();
     let mut quiesced = false;
     if let Some(a) = agent.as_deref_mut() {
-        a.quiesce(operation_id, QUIESCE_TIMEOUT, answers)
-            .map_err(|msg| (error_codes::SNAPSHOT_FAILED, msg))?;
+        if let Err(msg) = a.quiesce(operation_id, QUIESCE_TIMEOUT, answers) {
+            // If `quiesce` timed out just as the guest finished flushing and latched
+            // `quiesced = Some(operation_id)`, releasing with `Continued` is idempotent
+            // and prevents leaving the agent permanently wedged.
+            let _ = a.lifecycle(
+                LifecycleEvent::Continued,
+                operation_id,
+                0,
+                LIFECYCLE_TIMEOUT,
+                answers,
+            );
+            return Err((error_codes::SNAPSHOT_FAILED, msg));
+        }
         quiesced = true;
     }
 
@@ -139,7 +145,7 @@ pub(super) fn capture_snapshot(
             let _ = a.lifecycle(
                 LifecycleEvent::Continued,
                 operation_id,
-                now_unix_ns(),
+                0,
                 LIFECYCLE_TIMEOUT,
                 answers,
             );
@@ -160,7 +166,7 @@ pub(super) fn capture_snapshot(
                     let _ = a.lifecycle(
                         LifecycleEvent::Continued,
                         operation_id,
-                        now_unix_ns(),
+                        0,
                         LIFECYCLE_TIMEOUT,
                         answers,
                     );
@@ -177,7 +183,7 @@ pub(super) fn capture_snapshot(
                 let _ = a.lifecycle(
                     LifecycleEvent::Continued,
                     operation_id,
-                    now_unix_ns(),
+                    0,
                     LIFECYCLE_TIMEOUT,
                     answers,
                 );
@@ -349,7 +355,12 @@ pub(super) fn open_and_restore_machine(
         .as_ref()
         .map(|o| o.upper.as_path())
         .or(config.root_disk.as_deref());
-    if let (Some(disk_tree_blob), Some(disk_path)) = (manifest.disk_tree_blob, writable_disk) {
+    if let Some(disk_tree_blob) = manifest.disk_tree_blob {
+        let Some(disk_path) = writable_disk else {
+            return Err(snap_fail(String::from(
+                "snapshot manifest includes a disk image, but neither --root-disk nor --upper-disk was configured",
+            )));
+        };
         let tree_len = page_aligned_len(manifest.disk_bytes)
             .map_err(|err| snap_fail(format!("invalid snapshot disk length: {err}")))?;
         let disk_tree = ExtentTree::load(&store, disk_tree_blob, tree_len)
@@ -505,45 +516,22 @@ fn restore_via_pager(
         ))
     })?;
 
-    let touched = match HostMachine::restore_touched_ranges(state) {
-        Ok(ranges) => ranges,
-        Err(Error::Platform(PlatformError::Unsupported)) => Vec::new(),
-        Err(err) => return Err(start_failure_from_vivid(err)),
-    };
+    // Benchmarked in `benches/restore_partial.rs` (`BENCHMARKS.md`, #1788): overlapping
+    // `fetch_image_ranges(restore_touched_ranges)` with restore setup overlaps within
+    // measurement noise (< 1.5 ms on 276–278 ms cold restores) against monitor-only UFFD
+    // demand paging, so keep the simpler arch-neutral monitor-only UFFD path.
+    let mut plan = RamRestorePlan::build(ram_tree, ram_bytes, &mut client)
+        .map_err(|err| snap_fail(format!("failed to build RAM restore plan: {err}")))?;
+    let missing = plan.missing_ranges();
 
-    thread::scope(|scope| {
-        let prefetch_handle = if !touched.is_empty() {
-            if let Ok(mut prefetch_client) = PagerClient::connect_unix(req.job_id, pager_sock) {
-                Some(scope.spawn(move || {
-                    let _ = fetch_image_ranges(ram_tree, &touched, &mut prefetch_client);
-                }))
-            } else {
-                let _ = fetch_image_ranges(ram_tree, &touched, &mut client);
-                None
-            }
-        } else {
-            None
-        };
-
-        let mut plan = RamRestorePlan::build(ram_tree, ram_bytes, &mut client)
-            .map_err(|err| snap_fail(format!("failed to build RAM restore plan: {err}")))?;
-        let missing = plan.missing_ranges();
-
-        let prepared = HostMachine::restore_partial(machine_cfg, state, &missing, |image| {
-            let region = MonitorRamRegion { image };
-            plan.apply_resident(&region).map_err(io::Error::other)?;
-            let resolver =
-                RamRestoreResolver::from_plan(ram_tree.clone(), &plan, client, region, 0)
-                    .map_err(io::Error::other)?;
-            Ok(move |off, len| resolver.on_missing(off, len).map_err(io::Error::other))
-        })
-        .map_err(start_failure_from_vivid);
-
-        if let Some(handle) = prefetch_handle {
-            let _ = handle.join();
-        }
-        prepared
+    HostMachine::restore_partial(machine_cfg, state, &missing, |image| {
+        let region = MonitorRamRegion { image };
+        plan.apply_resident(&region).map_err(io::Error::other)?;
+        let resolver = RamRestoreResolver::from_plan(ram_tree.clone(), &plan, client, region, 0)
+            .map_err(io::Error::other)?;
+        Ok(move |off, len| resolver.on_missing(off, len).map_err(io::Error::other))
     })
+    .map_err(start_failure_from_vivid)
 }
 
 fn write_leaf_manifest_sidecars(store: &LocalDirStore, tree: &ExtentTree) -> Result<(), String> {
@@ -627,12 +615,17 @@ fn materialize_disk_file(
 
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     for run in tree.all_runs() {
-        let ExtentSource::Blob {
-            blob_id,
-            blob_offset,
-        } = run.source
-        else {
-            continue;
+        let (blob_id, blob_offset) = match run.source {
+            ExtentSource::Zero => continue,
+            ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } => (blob_id, blob_offset),
+            ExtentSource::Peer { .. } => {
+                return Err(String::from(
+                    "peer disk extent runs are not supported by local restore",
+                ));
+            }
         };
         if run.guest_offset >= exact_len {
             continue;

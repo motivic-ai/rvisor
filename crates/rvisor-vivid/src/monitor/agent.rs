@@ -213,7 +213,8 @@ impl Agent {
                     msg,
                     received,
                 }) => {
-                    self.mux.handle_agent_frame(other_id, msg, received, answers);
+                    self.mux
+                        .handle_agent_frame(other_id, msg, received, answers);
                 }
                 Ok(AgentEvent::Hello) => {}
                 Err(RecvTimeoutError::Timeout) => {
@@ -275,7 +276,8 @@ impl Agent {
                     msg,
                     received,
                 }) => {
-                    self.mux.handle_agent_frame(other_id, msg, received, answers);
+                    self.mux
+                        .handle_agent_frame(other_id, msg, received, answers);
                 }
                 Ok(AgentEvent::Hello) => {}
                 Err(RecvTimeoutError::Timeout) => {

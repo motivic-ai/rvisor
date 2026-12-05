@@ -146,11 +146,7 @@ impl GuestMux {
         self.active_exec.is_some()
     }
 
-    pub fn send_control_frame(
-        &mut self,
-        deadline: Instant,
-        msg: Msg,
-    ) -> Result<u64, PushError> {
+    pub fn send_control_frame(&mut self, deadline: Instant, msg: Msg) -> Result<u64, PushError> {
         let id = self.alloc_id();
         self.outbound.push(
             Priority::High,
