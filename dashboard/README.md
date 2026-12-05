@@ -1,155 +1,41 @@
-# rvisor Dashboard Prototype
+# rvisor Console (`dashboard/`)
 
-A read-only React + TypeScript inventory dashboard prototype for inspecting `rvisor-infra-api`'s `/v1/*` JSON routes at scale (100,000+ sandboxes).
+High-density Obsidian & Opal engineering console for managing rvisor sandboxes, warm function pools, server templates, data primitives, write-only secrets, multi-locale worker fleets, and billing.
 
-The app is built with Vite into `dashboard/dist/` and paired with either the native Rust proxy (`rvisor local dashboard`) or a Python 3.10+ standard-library development server (`dev_server.py` + `synthetic.py`) that serves the built bundle and either proxies read-only `/v1/*` requests to a local API or generates deterministic synthetic cluster data.
+## Architecture
 
-## Stack and Pinned Dependencies
+- **Direct `@rvisor/sdk` consumption:** `tsconfig.json` and `vite.config.ts` map `@rvisor/sdk` directly to `../sdk/ts/src/index.ts`. No hand-maintained duplicate API schemas or Python proxy layer.
+- **Native Vite proxy to `rvisor-infra-api`:** `vite.config.ts` proxies `/v1` (HTTP + WebSocket `ws: true`) and `/healthz` directly to `RVISOR_API_URL` (default `http://127.0.0.1:8080`), automatically attaching `Authorization: Bearer $RVISOR_API_KEY` when `RVISOR_API_KEY` is set.
+- **Live API + Interactive Preview Mode:** Connects to `/v1` by default and falls back cleanly (or toggles via the top bar / `Cmd+K`) to an interactive in-browser preview state when no control plane is running locally.
 
-All package versions in `package.json` are pinned without ranges. React tracks the current supported release listed on the [official React versions page](https://react.dev/versions). No UI kit, CSS framework, state library, router library, or data-fetching library is used.
+## Feature Surfaces
 
-| Package | Version | Role |
-|---|---|---|
-| `react` | `19.3.1` | Core UI component library on the current supported release ([react.dev/versions](https://react.dev/versions)). |
-| `react-dom` | `19.3.1` | Browser DOM renderer paired with `react`. |
-| `@tanstack/react-virtual` | `3.14.31` | Fixed-height row windowing so 100,000+ sandboxes keep only the visible slice mounted in the DOM. |
-| `vite` | `8.4.0` | Development server (with `/v1` proxy) and production bundler emitting `dashboard/dist/`. |
-| `@vitejs/plugin-react` | `6.3.0` | Official Vite plugin for React JSX compilation and Fast Refresh. |
-| `typescript` | `7.0.2` | Static type-checker run by `npm run build` (`tsc --noEmit`). |
-| `@types/react` | `19.3.3` | TypeScript declarations for `react`. |
-| `@types/react-dom` | `19.3.0` | TypeScript declarations for `react-dom`. |
-| `vitest` | `5.1.2` | Single-run unit test runner integrated with Vite (`npm test`). |
-| `jsdom` | `29.1.1` | DOM test environment for Vitest component and polling tests (latest line compatible with Node 22.13+). |
+- **Sandbox Workbench (`src/features/workbench/`):**
+  - **Terminal & Exec:** `@xterm/xterm` + `@xterm/addon-fit` WebSocket PTY attach (`/v1/sandboxes/{job_id}/attach`) plus interactive Exec Runner (`execStart`, `execOutput`, `execStdin`, `execKill`).
+  - **Logs:** `@tanstack/react-virtual` streaming ANSI SGR log viewer with safe regex filtering, stream selector, and auto-follow.
+  - **Metrics (`#1543`):** Gap-preserving SVG charts for CPU rate, memory current/peak, GPU, and network throughput with explicit `peaks_sampled` badges and non-`points` empty states (`never_sampled`, `expired`, `runtime_has_no_cgroup`, `not_placed`).
+  - **Filesystem:** `sb.fs.*` directory explorer, breadcrumbs, inline file reader/editor, mkdir, and delete.
+  - **Desktop (noVNC):** Embedded sandboxed iframe for port-6080 VNC tunnels with resolution selector, reconnect, and open-in-new-tab.
+  - **Lineage & Snapshots:** SVG DAG showing `image -> sandbox -> snapshot -> clone` with one-click Snapshot (opt-in GPU checkbox, default `false`), Clone, and Rollback.
+- **Apps & Pools (`src/features/apps/`):** Function warm pools with inline scaling and `ServerTemplate` variant routing split bars.
+- **Data Inspector (`src/features/data/`):** `#1580` namespace browser, dict prefix scan (`dict_version`, `live_len`, UTF-8/base64), queue peek (`queued`/`in_flight`), and refusal of reserved `rvisor.*` namespaces.
+- **Assets & Write-Only Secrets (`src/features/assets/`):** Named images, named snapshots, volumes, and write-only secrets manager (`PUT /v1/secrets/{name}` with MITM `allowed_hosts` chips; values are never displayed or retained).
+- **Fleet & Workers (`src/features/fleet/`):** Region-grouped workers, CPU/Vivid tags, GPU/MIG slice occupancy blocks, rolling upgrade progress, and Drain/Uncordon actions.
+- **Billing & Usage (`src/features/billing/`):** DictDebit credit balance, hourly allocated vs observed usage bars, and billing ledger table.
+- **Global Command Palette (`Cmd+K` / `Ctrl+K`):** Fuzzy jump & action runner across all resources.
 
-## Read-Only Surface and Authentication
+## Development, Build, and Test
 
-The browser page issues same-origin relative `GET` requests only:
-
-- `GET /v1/sandboxes` — paginated sandbox inventory (`?limit=&cursor=&state=`) and summary counts
-- `GET /v1/sandboxes/<job_id>` — full detail for one sandbox
-- `GET /v1/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
-- `GET /v1/quotas` — tenant tier quota configuration and active usage
-
-The page never holds, accepts, or transmits an API key. A same-origin proxy in front of it injects `Authorization: Bearer ...` and enforces read-only (`GET`/`HEAD`) access.
-
-## Building
-
-Install dependencies and build `dashboard/dist/` from inside `dashboard/`:
-
-```sh
+```bash
 cd dashboard
 npm install
+
+# Run against a local rvisor-infra-api (default http://127.0.0.1:8080)
+RVISOR_API_URL=http://127.0.0.1:8080 RVISOR_API_KEY=... npm run dev
+
+# Type-check and production build (outputs dashboard/dist/)
 npm run build
-```
 
-`npm run build` runs `tsc --noEmit` followed by `vite build` and writes static assets to `dashboard/dist/`.
-
-## Running
-
-### Native `rvisor local dashboard` CLI proxy
-
-Once `dashboard/dist/` is built, you can serve the static bundle and proxy read-only `/v1/*` requests directly with the native Rust CLI (no Python required):
-
-```sh
-rvisor local dashboard \
-  --url http://127.0.0.1:8080 \
-  --api-key-file /path/to/api.key
-```
-
-`rvisor local dashboard` also reads `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_API_KEY_FILE` from the environment, binds `127.0.0.1:0` by default, prints the listening URL to stdout, and enforces the same read-only (`GET`/`HEAD`), path-validation, no-redirect, body-size (`--max-upstream-bytes`), deadline (`--upstream-deadline`), and key-redaction guarantees as `dev_server.py`. Pass `--dist <DIR>` to override `dashboard/dist`, `--addr-file <PATH>` to write the bound URL atomically, and `--exit-on-stdin-eof` for supervised lifecycles.
-
-### Against a local `rvisor-infra-api` stack (`dev_server.py`)
-
-Build `dashboard/dist/` first, then start `dev_server.py` with the upstream API URL and bearer key via environment variables (or a key file):
-
-```sh
-RVISOR_API_URL=http://127.0.0.1:8080 \
-RVISOR_API_KEY_FILE=/path/to/api.key \
-python3 dashboard/dev_server.py
-```
-
-`RVISOR_API_KEY` is also accepted instead of `RVISOR_API_KEY_FILE`. Without `--synthetic`, `RVISOR_API_URL` must be an `http://` or `https://` URL with a host (otherwise `dev_server.py` exits with status `2`). The server binds `127.0.0.1` on an ephemeral port (`--port 0` by default), prints the listening URL to stdout, serves the built bundle from `dashboard/dist/`, decodes each request path once before routing, rejects `/v1/` paths containing `.`/`..` segments, backslashes, or encoded slashes with `400`, forwards only `GET` and `HEAD` requests under `/v1/*`, rejects every other HTTP method on all paths with `405 Method Not Allowed`, never follows upstream `3xx` redirects (returning `502 {"error":"upstream_redirect"}`), bounds upstream response reads by `--max-upstream-bytes` (`502 {"error":"upstream_too_large"}`) and `--upstream-deadline-seconds` (`504 {"error":"upstream_timeout"}`), and never logs or returns the bearer key.
-
-### Synthetic mode (100,000 sandboxes with live churn)
-
-```sh
-python3 dashboard/dev_server.py --synthetic 100000 --churn 100
-```
-
-Options:
-
-- `--synthetic N` — generate `N` sandboxes in the JSON shapes emitted by `/v1/*` (including `rvisor`, `vivid`, and `bare` runtimes and cursor pagination).
-- `--churn R` — apply `R` deterministic creation/transition/exit events per second.
-- `--seed S` — seed for deterministic initial state and churn (default `1`).
-- `--shards K` — shard count (default `4`).
-- `--host` / `--port` — bind address and port (default `127.0.0.1` and `0`).
-- `--max-upstream-bytes BYTES` — maximum upstream proxy response size in bytes (default `67108864`, 64 MiB).
-- `--upstream-deadline-seconds SECONDS` — total upstream proxy request deadline in seconds (default `30`).
-
-### Vite dev server with hot reload
-
-Run `dev_server.py` (in synthetic or proxy mode) in one terminal, then point Vite's `/v1` proxy at its listening URL via `RVISOR_DEV_SERVER_URL`:
-
-```sh
-cd dashboard
-RVISOR_DEV_SERVER_URL=http://127.0.0.1:<port> npm run dev
-```
-
-## Testing
-
-Run the frontend unit tests (Vitest, single run):
-
-```sh
-cd dashboard
+# Run Vitest unit & component test suite
 npm test
 ```
-
-Run the Python `dev_server.py` unit tests:
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dashboard -v
-```
-
-## URL-State Format
-
-All view state lives in the URL query string (nothing is stored in `localStorage`). Copying a URL reproduces the same view, and browser Back/Forward navigate cleanly across view changes, selections, filters, and sort orders.
-
-| Parameter | Default | Values |
-|---|---|---|
-| `view` | `sandboxes` | `sandboxes`, `workers`, `quotas` |
-| `q` | empty | Case-insensitive substring filter matching `job_id` or `state` |
-| `states` | all enabled | Comma-separated subset of `running,pending,placed,stopped,exited`, or `none` |
-| `sort` | `id:asc` | `id:asc`, `id:desc`, `state:asc`, `state:desc` |
-| `id` | none | Selected sandbox `job_id` (`job-` and 16 characters) shown in the detail pane |
-| `t0`, `t1` | none | Absolute RFC 3339 UTC timestamps (e.g. `2026-12-01T10:00:00Z`) carried and displayed in the detail pane as a time-range placeholder |
-
-Example:
-
-```text
-/?q=running&states=running,pending&sort=state:asc&id=job-000000000000002a&t0=2026-12-01T10:00:00Z&t1=2026-12-01T11:00:00Z
-```
-
-## Instrumentation Hooks (`window.__dash`)
-
-Always-on, low-overhead instrumentation is exposed on `window.__dash` for browser benchmarks:
-
-- `window.__dash.rows()` — number of data row elements currently mounted in the virtualized list DOM.
-- `window.__dash.total()` — total number of sandboxes in the in-memory store.
-- `window.__dash.visibleRange()` — `{ start, end }` index bounds of the currently mounted window in the filtered/sorted list.
-- `window.__dash.firstPainted` — `Map<string, number>` mapping each live sandbox `job_id` to epoch milliseconds (`performance.timeOrigin + performance.now()`) of the animation frame after the row model first contained that id. Entries for sandboxes that leave the store are deleted from this map and from the pending animation-frame set, so `firstPainted.size` stays bounded by `total()`.
-- `window.__dash.polls` — array (capped to the last 1,000 entries) of `{ sent, received, applied, painted, bytes, status }` with epoch-millisecond timestamps and raw HTTP response byte counts.
-- `window.__dash.events` — array (capped to the last 5,000 entries) of `{ name, duration, startTime }` collected from `PerformanceObserver` (`type: "event"`, `durationThreshold: 16`) where supported.
-- `window.__dash.longTasks` — array (capped to the last 5,000 entries) of `{ name, duration, startTime }` collected from `PerformanceObserver` (`type: "longtask"`) where supported.
-- `window.__dash.renders` — total count of memoized row component renders since page load.
-
-## Not Implemented Yet
-
-This is a read-only inventory prototype. The following capabilities are intentionally absent:
-
-- Project and environment scoping
-- Live or historical sandbox logs
-- Time-series metrics (the `t0`/`t1` time range is carried in the URL and displayed as a placeholder only)
-- Interactive console or exec terminal
-- Configuration history and diffs
-- User sign-in, session management, or RBAC administration
-- Any mutating actions (create, terminate, pause, resume, quota edits)

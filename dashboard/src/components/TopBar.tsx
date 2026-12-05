@@ -1,83 +1,63 @@
-import type { ViewName } from '../types';
+import type { ConsoleMode, NavView } from '../api/types';
 
-export interface TopBarProps {
-  view: ViewName;
-  pollIntervalMs: number;
-  paused: boolean;
-  onSelectView: (view: ViewName) => void;
-  onChangePollInterval: (ms: number) => void;
-  onTogglePause: () => void;
+const VIEW_TITLES: Record<NavView, string> = {
+  sandboxes: 'Sandbox Workbench',
+  apps: 'Apps & Warm Pools',
+  data: 'Data Primitives Inspector',
+  assets: 'Assets & Write-Only Secrets',
+  fleet: 'Multi-Locale Fleet & Workers',
+  billing: 'Billing & Usage',
+};
+
+interface TopBarProps {
+  activeView: NavView;
+  mode: ConsoleMode;
+  apiHealthy: boolean;
+  onToggleMode: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenCreateSandbox: () => void;
   onRefresh: () => void;
 }
 
-const VIEWS: readonly { id: ViewName; label: string }[] = [
-  { id: 'sandboxes', label: 'Sandboxes' },
-  { id: 'workers', label: 'Workers' },
-  { id: 'quotas', label: 'Quotas' },
-];
-
 export function TopBar({
-  view,
-  pollIntervalMs,
-  paused,
-  onSelectView,
-  onChangePollInterval,
-  onTogglePause,
+  activeView,
+  mode,
+  apiHealthy,
+  onToggleMode,
+  onOpenCommandPalette,
+  onOpenCreateSandbox,
   onRefresh,
 }: TopBarProps) {
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <span className="brand">rvisor</span>
-        <span className="tag">read-only prototype</span>
-        <nav className="nav" aria-label="Views">
-          {VIEWS.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              className="nav-btn"
-              data-view={v.id}
-              aria-pressed={view === v.id ? 'true' : 'false'}
-              onClick={() => onSelectView(v.id)}
-            >
-              {v.label}
-            </button>
-          ))}
-        </nav>
-      </div>
-      <div className="topbar-right">
-        <label className="ctrl-group" htmlFor="poll-interval">
-          <span className="ctrl-label">Poll</span>
-          <select
-            id="poll-interval"
-            className="ctrl-select"
-            aria-label="Polling interval"
-            value={String(pollIntervalMs)}
-            onChange={(e) => {
-              const val = Number(e.target.value);
-              if (Number.isFinite(val) && val >= 250) {
-                onChangePollInterval(val);
-              }
-            }}
-          >
-            <option value="1000">1s</option>
-            <option value="2000">2s</option>
-            <option value="5000">5s</option>
-            <option value="10000">10s</option>
-            <option value="30000">30s</option>
-          </select>
-        </label>
+        <h1 className="topbar-title">{VIEW_TITLES[activeView]}</h1>
         <button
           type="button"
-          id="poll-pause"
-          className="ctrl-btn"
-          aria-pressed={paused ? 'true' : 'false'}
-          onClick={onTogglePause}
+          className={`badge ${mode === 'live' ? (apiHealthy ? 'badge-running' : 'badge-error') : 'badge-stopped'}`}
+          onClick={onToggleMode}
+          title="Switch between Live API mode and Offline Preview mode"
         >
-          {paused ? 'Resume' : 'Pause'}
+          <span className={`status-dot ${mode === 'live' ? (apiHealthy ? 'live' : 'error') : 'stopped'}`} />
+          <span>{mode === 'live' ? (apiHealthy ? 'Live API' : 'Live (unreachable)') : 'Preview Mode'}</span>
         </button>
-        <button type="button" id="poll-now" className="ctrl-btn" onClick={onRefresh}>
+      </div>
+
+      <div className="topbar-right">
+        <button
+          type="button"
+          className="cmdk-trigger"
+          onClick={onOpenCommandPalette}
+          aria-label="Open command palette"
+        >
+          <span>Search or jump…</span>
+          <span className="kbd">⌘K</span>
+        </button>
+        <button type="button" className="btn" onClick={onRefresh}>
           Refresh
+        </button>
+        <button type="button" className="btn btn-primary" onClick={onOpenCreateSandbox}>
+          + New Sandbox
         </button>
       </div>
     </header>
