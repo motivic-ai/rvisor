@@ -34,6 +34,7 @@ pub mod hold;
 pub mod json;
 pub mod maintenance;
 pub mod meta;
+pub mod network;
 pub mod signal;
 pub mod transaction;
 #[cfg(target_os = "linux")]
@@ -53,6 +54,11 @@ pub use maintenance::{
     MaintenanceEvent, MaintenanceKind, parse_maintenance, read_exit_reason, select_exit_reason,
 };
 pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
+pub use network::{
+    DEFAULT_GUEST_DNS, DEFAULT_GUEST_NETWORK_DOC_PATH, DEFAULT_GUEST_RESOLV_CONF,
+    DEFAULT_GUEST_SEARCH, GUEST_NETWORK_DOC_VERSION, GuestNetworkConfig, install_resolv_conf,
+    load_and_install_resolv_conf,
+};
 pub use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
 pub use signal::{
     SignalEvent, SignalRegistration, SignalTable, format_signal_batch, format_signal_command,

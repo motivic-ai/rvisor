@@ -228,6 +228,13 @@ fn start(config: AgentConfig) -> Result<(), String> {
         create_directory("/run")?;
     }
     mount_if_missing("/run", "tmpfs")?;
+    if let Err(err) = crate::network::load_and_install_resolv_conf(Path::new("/")) {
+        report(
+            io::stderr().as_fd(),
+            Path::new("/dev/console"),
+            &format!("rvisor-init: warning: resolv.conf setup failed: {err}\n"),
+        );
+    }
     let device = boot.agent.to_owned();
     step(
         "start agent",
