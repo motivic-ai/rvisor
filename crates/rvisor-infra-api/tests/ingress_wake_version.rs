@@ -211,7 +211,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-cold","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-cold","tenant_id":10,"image":"app:v1","spec_digest":"abababababababababababababababababababababababababababababababab","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn_resp.status, 201, "body={}", fn_resp.body);
 
@@ -279,7 +279,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-blk","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-blk","tenant_id":10,"image":"app:v1","spec_digest":"abababababababababababababababababababababababababababababababab","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn_blk.status, 201, "body={}", fn_blk.body);
 
