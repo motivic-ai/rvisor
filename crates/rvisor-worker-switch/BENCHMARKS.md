@@ -3384,3 +3384,100 @@ mtu: host_a=9001, host_b=9001 (the link each host routes the other over; 0 = unk
   [1000 sb | quiet ] lock-free handles:   0.66 us/read [0.66..0.66] | mutex snapshot:  13.41 us/read [13.29..13.87] (speedup: 20.2x, fwd: 0)
   [1000 sb | active] lock-free handles:   0.67 us/read [0.66..0.74] | mutex snapshot:  32.60 us/read [32.21..34.75] (speedup: 48.9x, fwd: 7584)
 ```
+
+---
+
+## Wave 3A D5 (#2896): Secrets Injection & Switch-Hosted MITM Egress Proxy — Option A vs Option B
+
+### Environment & Reproduction
+
+- **Commit**: `bdb2cb00f`
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-worker-switch --bench secrets_mitm_ab_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (32 vCPUs), 78 GiB RAM
+- **Repetitions**: 3 consecutive trials inside the same invocation (200 spawns / 200 HTTPS requests / 1,000-sandbox scale per trial)
+
+### Summary (3 Trials, Median + Min–Max Spread)
+
+#### 1. Per-Sandbox Spawn Setup Latency (`3 trials x 200 sandboxes`)
+
+| Path | Median p50 | Min–Max p50 | p99 | Mean | Throughput |
+|---|---:|---:|---:|---:|---:|
+| Option A (always-on SVID fetch + switch MITM admin RPC) | **758.2 us** | `757.9–774.2 us` | `1,007.0 us` | `770.5 us` | `1,297.6/s` |
+| Option B (no secrets: no-op) | **0.0 us** | `0.0–0.0 us` | `0.0 us` | `0.0 us` | — |
+| Option B (`env_secrets`: sealed AEAD unseal + JSON) | **0.5 us** | `0.5–0.5 us` | `0.8 us` | `0.5 us` | `1,957,291.9/s` |
+| Option B (`egress_secrets`: opt-in MITM admin RPC + ephemeral CA) | **152.4 us** | `150.8–159.1 us` | `300.4 us` | `159.2 us` | `6,277.2/s` |
+
+- **Fleet-weighted spawn overhead (70% no-secret / 20% `env_secrets` / 10% `egress_secrets`):** Option A = **770.5 us/sandbox** vs Option B = **16.0 us/sandbox** (**48.11x reduction**).
+
+#### 2. HTTPS Egress Request Latency & Throughput (`3 trials x 200 reqs`, loopback TLS 1.3)
+
+| Path | Median p50 | Min–Max p50 | p99 | Mean | Throughput |
+|---|---:|---:|---:|---:|---:|
+| Direct TLS (warm keep-alive) | **150.0 us** | `149.3–151.4 us` | `244.2 us` | `152.9 us` | `6,533.2/s` |
+| Direct TLS (fresh TCP+TLS) | **592.1 us** | `585.2–597.6 us` | `802.7 us` | `600.3 us` | `1,664.8/s` |
+| Switch blind passthrough (warm keep-alive) | **262.4 us** | `261.8–274.7 us` | `360.4 us` | `269.9 us` | `3,703.0/s` |
+| Switch blind passthrough (fresh CONNECT+TLS) | **1,104.6 us** | `1,100.5–1,109.9 us` | `1,353.0 us` | `1,115.3 us` | `896.4/s` |
+| MITM header-only (warm keep-alive) | **300.4 us** | `299.0–303.4 us` | `422.1 us` | `308.7 us` | `3,237.4/s` |
+| MITM header-only (fresh CONNECT, warm leaf) | **1,286.9 us** | `1,277.2–1,289.6 us` | `1,539.1 us` | `1,300.5 us` | `768.7/s` |
+| MITM header-only (fresh CONNECT, cold leaf) | **1,507.3 us** | `1,462.5–1,513.0 us` | `1,761.8 us` | `1,521.8 us` | `656.7/s` |
+| MITM header + 4 KiB body (warm keep-alive) | **334.0 us** | `333.6–342.5 us` | `471.1 us` | `342.9 us` | `2,915.1/s` |
+| MITM header + 4 KiB body (fresh CONNECT+TLS) | **1,321.3 us** | `1,320.5–1,337.7 us` | `1,577.4 us` | `1,340.0 us` | `746.1/s` |
+
+#### 3. 1,000-Sandbox Registration Scale & Memory (`3 trials`, 10% `egress_secrets` adoption)
+
+| Strategy | Median Total | Min–Max | RSS Delta |
+|---|---:|---:|---:|
+| Option A (1,000 ephemeral CAs registered) | **156.52 ms** | `154.83–159.62 ms` | `+1,748 KiB` |
+| Option B (100 CAs + 200 AEAD + 700 no-ops) | **15.93 ms** | `15.75–16.04 ms` | `0 KiB` |
+
+- **1,000-sandbox registration speedup:** **9.83x** (Option B vs Option A), with spread (`< 5 ms` / `< 0.3 ms`) far narrower than the `140.6 ms` gap.
+
+### Decision Guided by These Numbers
+
+**Adopt Option B** (sealed `env_secrets` carried in `SpawnItem` + opt-in switch-hosted MITM via `EgressProxyAdminClient` only when `egress_secrets` are configured):
+
+1. **Zero tax on the ~90% of sandboxes without `egress_secrets`:** Option A imposes `758.2 us` p50 spawn overhead per sandbox (including SVID/secret fetch + ECDSA P-256 CA minting) plus **+112.4 us (+74.9%)** warm keep-alive and **+512.5 us (+86.6%)** fresh-connection HTTPS latency even for blind-passthrough traffic that needs no secret substitution.
+2. **Negligible cost for `env_secrets`:** Unsealing AEAD-encrypted `env_secrets` from `SpawnItem` takes **0.5 us p50** (zero extra network RTT, zero ephemeral CA, zero proxy hop).
+3. **Clean opt-in isolation for `egress_secrets`:** Sandboxes that configure `egress_secrets` register on-demand over the switch's `0o600` Unix admin socket in **152.4 us p50**, inject real credentials only on allowlisted hosts (`300.4 us` warm keep-alive header-only, `334.0 us` warm header + 4 KiB body), and pay zero overhead for other sandboxes on the same worker.
+
+### What Was Not Measured Here
+
+- Cross-host WAN RTT to real external API endpoints (loopback TLS 1.3 isolates switch/proxy CPU and handshake overhead; real WAN RTT amortizes the ~150 us MITM hop further).
+- Real control-plane network RTT for Option A's SVID secret fetch (modeled via local loopback HTTP, so real cross-AZ RTT makes Option A slower still).
+- arm64 Linux hardware (x86-64 WSL2 Linux only).
+
+### Raw Output
+
+```text
+=== Option A vs Option B Secrets & Switch-Hosted MITM Benchmark (#2896) ===
+config: trials=3 spawn_n=200 req_n=200 scale_n=1000
+
+--- Bench 1: Per-sandbox spawn setup latency (3 trials x 200 sandboxes) ---
+  Option A (always-on SVID + MITM register)    p50=   758.2 us (min= 757.9, max= 774.2)  p99=  1007.0 us  mean=   770.5 us  rate=   1297.6/s
+  Option B (no secrets: no-op)                 p50=     0.0 us (min=   0.0, max=   0.0)  p99=     0.0 us  mean=     0.0 us  rate=      inf/s
+  Option B (env_secrets: AEAD + JSON)          p50=     0.5 us (min=   0.5, max=   0.5)  p99=     0.8 us  mean=     0.5 us  rate=1957291.9/s
+  Option B (egress_secrets: MITM register)     p50=   152.4 us (min= 150.8, max= 159.1)  p99=   300.4 us  mean=   159.2 us  rate=   6277.2/s
+  Fleet-weighted spawn overhead (70/20/10 mix): Option A = 770.5 us/sandbox vs Option B = 16.0 us/sandbox (48.11x reduction)
+
+--- Bench 2: HTTPS egress request latency & throughput (3 trials x 200 reqs) ---
+  Direct TLS (warm keep-alive)                 p50=   150.0 us (min= 149.3, max= 151.4)  p99=   244.2 us  mean=   152.9 us  rate=   6533.2/s
+  Direct TLS (fresh TCP+TLS)                   p50=   592.1 us (min= 585.2, max= 597.6)  p99=   802.7 us  mean=   600.3 us  rate=   1664.8/s
+  Switch blind passthrough (warm keep-alive)   p50=   262.4 us (min= 261.8, max= 274.7)  p99=   360.4 us  mean=   269.9 us  rate=   3703.0/s
+  Switch blind passthrough (fresh CONNECT+TLS) p50=  1104.6 us (min=1100.5, max=1109.9)  p99=  1353.0 us  mean=  1115.3 us  rate=    896.4/s
+  MITM header-only (warm keep-alive)           p50=   300.4 us (min= 299.0, max= 303.4)  p99=   422.1 us  mean=   308.7 us  rate=   3237.4/s
+  MITM header-only (fresh CONNECT, warm leaf)  p50=  1286.9 us (min=1277.2, max=1289.6)  p99=  1539.1 us  mean=  1300.5 us  rate=    768.7/s
+  MITM header-only (fresh CONNECT, cold leaf)  p50=  1507.3 us (min=1462.5, max=1513.0)  p99=  1761.8 us  mean=  1521.8 us  rate=    656.7/s
+  MITM header+4KiB body (warm keep-alive)      p50=   334.0 us (min= 333.6, max= 342.5)  p99=   471.1 us  mean=   342.9 us  rate=   2915.1/s
+  MITM header+4KiB body (fresh CONNECT+TLS)    p50=  1321.3 us (min=1320.5, max=1337.7)  p99=  1577.4 us  mean=  1340.0 us  rate=    746.1/s
+
+--- Bench 3: 1000-sandbox registration scale (3 trials, 10% egress_secrets adoption) ---
+  Option A (1000 CAs registered):              total=  156.52 ms (min=154.83, max=159.62)  rss_delta_kib=1748
+  Option B (100 CAs + 200 AEAD + 700 no-ops):  total=   15.93 ms (min= 15.75, max= 16.04)  rss_delta_kib=0
+  1,000-sandbox registration speedup: 9.83x (Option B vs Option A)
+```
