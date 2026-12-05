@@ -234,6 +234,22 @@ fn snapshot_live_rejects_fs_only_with_snapshot_error() {
             WardenError::Snapshot(SnapshotError::InvalidParts(_))
         ));
 
+        // Bare TmpFs-only roots reject `export_image_live` and `fs_diff` cleanly before STW.
+        let img_err = state
+            .export_image_live(&store, false, None)
+            .expect_err("export_image_live must fail closed on bare TmpFs root");
+        assert!(matches!(
+            img_err,
+            WardenError::Snapshot(SnapshotError::InvalidParts(_))
+        ));
+        let diff_err = state
+            .fs_diff(&crate::fs_diff::FsDiffOptions::default())
+            .expect_err("fs_diff must fail closed on bare TmpFs root");
+        assert!(matches!(
+            diff_err,
+            WardenError::Snapshot(SnapshotError::InvalidArgument(_))
+        ));
+
         mm.destroy_address_space(&reg, as_h).unwrap();
     });
 }

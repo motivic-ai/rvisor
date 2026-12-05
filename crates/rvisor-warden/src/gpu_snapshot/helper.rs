@@ -34,6 +34,11 @@ pub fn validate_control_snapshot_request(
     installed_gpus: Option<&InstalledSandboxGpus>,
     parts: rvisor_protocol::SnapshotParts,
 ) -> Result<(), String> {
+    if parts.is_image_only() {
+        // Exporting a portable rootfs `RVIM` image never captures RAM or GPU state
+        // and is valid on both GPU and non-GPU sandboxes.
+        return Ok(());
+    }
     let wants_gpu = parts.contains(rvisor_protocol::SnapshotParts::GPU);
     let wants_mem = parts.contains(rvisor_protocol::SnapshotParts::MEMORY);
     let wants_fs = parts.contains(rvisor_protocol::SnapshotParts::FILESYSTEM);

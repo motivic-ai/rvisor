@@ -1642,6 +1642,7 @@ dependencies = [
  "rvisor-guest",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
  "rvisor-kernel-task",

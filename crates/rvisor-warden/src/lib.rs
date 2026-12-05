@@ -13,6 +13,7 @@ pub mod direct;
 pub mod direct_fs;
 pub mod error;
 pub mod exec;
+pub mod fs_diff;
 pub mod fs_mount;
 pub mod gpu_handover;
 pub mod gpu_migration;

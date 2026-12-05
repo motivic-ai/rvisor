@@ -22,6 +22,7 @@
 
 pub mod context;
 pub mod events;
+pub mod fs_diff;
 pub mod hold;
 pub mod lifetime;
 pub mod maintenance;
@@ -50,6 +51,10 @@ pub use context::{
     with_calling_context, with_calling_thread_group, with_calling_uid,
 };
 pub use events::{EventCounters, EventKey};
+pub use fs_diff::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PATCH_BYTES, FsDiff, FsDiffEntry, FsDiffFileKind,
+    FsDiffOptions, compute_extent_fs_diff,
+};
 pub use hold::ActiveHold;
 pub use lifetime::Lifetime;
 pub use maintenance::{ActiveMaintenance, MaintenanceKind};

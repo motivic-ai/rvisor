@@ -334,6 +334,17 @@ impl LiveSnapshotter {
         self.0.snapshot_and_end(store, options, end)
     }
 
+    /// Export a portable `RVIM` rootfs image under a brief STW pause without capturing
+    /// RAM, `RVFS`, `RVPT`, or GPU state.
+    pub(crate) fn export_image_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        stop_after: bool,
+        on_committed: Option<&mut dyn FnMut(&crate::rootfs::ExportedImage) -> bool>,
+    ) -> Result<crate::rootfs::ExportedImage, WardenError> {
+        self.0.export_image_live(store, stop_after, on_committed)
+    }
+
     /// Return `true` when this sandbox has mounted shared volumes.
     pub(crate) fn has_mounted_volumes(&self) -> bool {
         self.0.has_mounted_volumes()
@@ -374,6 +385,22 @@ impl LiveSnapshotter {
                 end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
             ) -> Result<CommittedSnapshot, WardenError> {
                 self.0.snapshot_and_end(store, options, end)
+            }
+
+            fn fs_diff(
+                &self,
+                opts: &rvisor_warden_guestfs::FsDiffOptions,
+            ) -> Result<rvisor_warden_guestfs::FsDiff, WardenError> {
+                self.0.fs_diff(opts)
+            }
+
+            fn export_image_live(
+                &self,
+                store: &Arc<dyn BlobStore>,
+                stop_after: bool,
+                on_committed: Option<&mut dyn FnMut(&crate::rootfs::ExportedImage) -> bool>,
+            ) -> Result<crate::rootfs::ExportedImage, WardenError> {
+                self.0.export_image_live(store, stop_after, on_committed)
             }
 
             fn backing_stats(&self) -> BackingStatsSnapshot {
@@ -2446,6 +2473,25 @@ impl RunningSandbox {
     /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.
     pub fn live_snapshotter(&self) -> LiveSnapshotter {
         LiveSnapshotter(Arc::clone(&self.live_snapshot))
+    }
+
+    /// Compute a host-side `O(dirty_inodes)` overlay upper-layer diff (`FsDiff`) under a
+    /// brief stop-the-world pause with zero guest `exec` and zero scan of untouched base
+    /// directories. Fails closed on non-image (`TmpFs`-only) roots.
+    pub fn fs_diff(
+        &self,
+        opts: &crate::fs_diff::FsDiffOptions,
+    ) -> Result<crate::fs_diff::FsDiff, WardenError> {
+        self.live_snapshot.fs_diff(opts)
+    }
+
+    /// Export a portable `RVIM` rootfs image from this running sandbox under a brief
+    /// stop-the-world pause without capturing RAM, `RVFS`, `RVPT`, or GPU state.
+    pub fn export_image(
+        &self,
+        store: &Arc<dyn BlobStore>,
+    ) -> Result<crate::rootfs::ExportedImage, WardenError> {
+        self.live_snapshot.export_image_live(store, false, None)
     }
 
     /// Aggregate lazy demand-paging / warm-cache statistics across every restored

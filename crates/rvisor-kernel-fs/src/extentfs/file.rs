@@ -13,7 +13,7 @@ use rvisor_kernel_core::kind::FileContent;
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::{FileBacking, MmError, PageInExtent, PageInOutcome};
 use rvisor_kernel_table::{Handle, TableConfig, held_lock_count};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -66,6 +66,20 @@ pub struct ExtentFsStats {
 pub struct ExtentOverlayChanges {
     pub dirs: Vec<ExtentDirChange>,
     pub inodes: Vec<ExtentInodeChange>,
+}
+
+/// [`ExtentOverlayChanges`] paired with minimal parent-chain maps needed to reconstruct
+/// canonical `/` paths for every changed directory and inode in `O(dirty_inodes * path_depth)`
+/// without scanning untouched base directories.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtentOverlayPaths {
+    pub changes: ExtentOverlayChanges,
+    /// Ancestor directory parent links (`dir_ino -> (parent_ino, name)`) covering ONLY
+    /// the ancestor chains of dirty directories and dirty base inodes.
+    pub dir_parents: BTreeMap<u64, (u64, Vec<u8>)>,
+    /// Parent links (`base_ino -> sorted [(parent_ino, name)]`) for ONLY dirty base inodes
+    /// present in `changes.inodes`.
+    pub base_parents: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
 }
 
 /// A directory whose entries differ from the base image. Its entries are the base image's,

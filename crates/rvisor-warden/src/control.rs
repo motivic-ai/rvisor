@@ -521,6 +521,17 @@ where
                 Err(_) => break,
             }
         }
+        while !server_shutdown {
+            match server.try_recv_fs_diff() {
+                Ok(Some(cmd)) => crate::fs_diff::handle_wave4_fs_diff_command(cmd, &sandbox),
+                Ok(None) => break,
+                Err(ControlError::Shutdown) => {
+                    server_shutdown = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         if server_shutdown {
             break SandboxCompletion {
                 result: Err(rvisor_kernel_sys::RunLoopError::Platform(
@@ -1062,6 +1073,12 @@ impl From<&WardenStartFromManifest> for StartIdentity {
 }
 
 fn drain_admitted_commands_on_exit(server: &WardenControlServer) {
+    while let Ok(Some(cmd)) = server.try_recv_fs_diff() {
+        cmd.reply(Err((
+            -Errno::ESRCH.raw(),
+            "sandbox has already exited".into(),
+        )));
+    }
     while let Ok(Some(cmd)) = server.try_recv_command() {
         match cmd {
             ControlCommand::Exec {
@@ -1504,6 +1521,46 @@ fn take_snapshot_with_store(
     options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
 
     let stops_sandbox = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
+    if request.parts.is_image_only() {
+        // Portable rootfs `RVIM` image export: never captures RAM, `RVFS`, `RVPT`,
+        // or GPU state, and strips empty mountpoint scaffolds (including volume mounts).
+        if stops_sandbox {
+            let mut replied = false;
+            let result = snapshotter.export_image_live(
+                &store,
+                true,
+                Some(&mut |exported| {
+                    let message = WardenSnapshotCommitted {
+                        manifest: exported.image_id,
+                        captured_parts: SnapshotParts::FILESYSTEM,
+                        bytes_written: exported.bytes_written,
+                    };
+                    let moved = ending.claim_moved();
+                    reply(Ok(message));
+                    replied = true;
+                    if moved {
+                        ending.wait_requested(STOP_HOLD);
+                    }
+                    console_output.drain_within(STOP_DRAIN_LIMIT);
+                    true
+                }),
+            );
+            if !replied && let Err(err) = result {
+                reply(Err(wire_error(&err)));
+            }
+        } else {
+            let result = snapshotter
+                .export_image_live(&store, false, None)
+                .map(|exported| WardenSnapshotCommitted {
+                    manifest: exported.image_id,
+                    captured_parts: SnapshotParts::FILESYSTEM,
+                    bytes_written: exported.bytes_written,
+                });
+            reply(result.map_err(|err| wire_error(&err)));
+        }
+        return;
+    }
+
     if snapshotter.has_mounted_volumes()
         && (!stops_sandbox
             || !options

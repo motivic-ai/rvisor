@@ -104,8 +104,8 @@ pub use eventfd::{
 pub use extentfs::{
     DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentDataChange,
     ExtentDirChange, ExtentFileStore, ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource,
-    ExtentInodeChange, ExtentOverlayChanges, FileContentHost, ImageBlobId, ImageDirEntry,
-    ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
+    ExtentInodeChange, ExtentOverlayChanges, ExtentOverlayPaths, FileContentHost, ImageBlobId,
+    ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
     StandaloneFileContentHost,
 };
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};

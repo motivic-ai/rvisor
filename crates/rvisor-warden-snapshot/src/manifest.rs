@@ -1003,6 +1003,14 @@ impl SnapshotManifest {
             .iter()
             .find(|t| t.table_name == table_name)
     }
+
+    /// Return the `root_blob` [`BlobId`] of the root (`/`) `RVIM` image entry, if present.
+    pub fn rootfs_image_id(&self) -> Option<BlobId> {
+        self.fs_roots
+            .iter()
+            .find(|r| r.mount_path == "/" && r.fs_kind == RVIM_FS_KIND)
+            .map(|r| r.root_blob)
+    }
 }
 
 // ===========================================================================
