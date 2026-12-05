@@ -106,7 +106,7 @@ export function MetricsTab({ api, jobId }: MetricsTabProps) {
     setLoading(true);
     setError(null);
     api
-      .getSandboxMetrics(jobId)
+      .getJobMetrics(jobId)
       .then((res) => {
         if (!cancelled) {
           setOverlay(res);

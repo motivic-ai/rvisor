@@ -33,14 +33,14 @@
     "/v1/quotas": {
       "get": {
         "operationId": "get_quotas",
-        "summary": "Get tenant resource quotas",
+        "summary": "Get project resource quotas",
         "tags": ["system"],
         "responses": {
           "200": {
             "description": "Success",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/QuotasResponse" }
+                "schema": { "$ref": "#/components/schemas/ProjectQuotaSnapshot" }
               }
             }
           },
@@ -145,14 +145,65 @@
         }
       }
     },
-    "/v1/sandboxes/{id}": {
+    "/v1/jobs": {
       "get": {
-        "operationId": "get_sandbox",
-        "summary": "Get a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "list_jobs",
+        "summary": "List jobs",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/SandboxState" }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SandboxListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}": {
+      "get": {
+        "operationId": "get_job",
+        "summary": "Get a job",
+        "tags": ["jobs"],
+        "parameters": [
+          {
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -178,12 +229,12 @@
         }
       },
       "delete": {
-        "operationId": "delete_sandbox",
-        "summary": "Delete a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "delete_job",
+        "summary": "Delete a job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -209,14 +260,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/terminate": {
+    "/v1/jobs/{job_id}/terminate": {
       "post": {
-        "operationId": "terminate_sandbox",
-        "summary": "Terminate a running sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "terminate_job",
+        "summary": "Terminate a running job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -250,14 +301,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/resume": {
+    "/v1/jobs/{job_id}/resume": {
       "post": {
-        "operationId": "resume_sandbox",
-        "summary": "Resume a stopped sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "resume_job",
+        "summary": "Resume a stopped job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -297,14 +348,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/fork": {
+    "/v1/jobs/{job_id}/fork": {
       "post": {
-        "operationId": "fork_sandbox",
-        "summary": "Fork a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "fork_job",
+        "summary": "Fork a job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -344,14 +395,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/snapshot": {
+    "/v1/jobs/{job_id}/snapshot": {
       "post": {
-        "operationId": "snapshot_sandbox",
-        "summary": "Snapshot a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "snapshot_job",
+        "summary": "Snapshot a job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -367,7 +418,7 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/SnapshotSandboxRequest" }
+              "schema": { "$ref": "#/components/schemas/SnapshotJobRequest" }
             }
           }
         },
@@ -391,14 +442,159 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/logs": {
-      "get": {
-        "operationId": "get_sandbox_logs",
-        "summary": "Fetch sandbox logs",
-        "tags": ["sandboxes"],
+    "/v1/jobs/{job_id}/rollback": {
+      "post": {
+        "operationId": "rollback_job",
+        "summary": "Rollback a job to a prior snapshot",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RollbackJobRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RollbackJobResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/image": {
+      "post": {
+        "operationId": "export_job_image",
+        "summary": "Export a job filesystem as a named image",
+        "tags": ["jobs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ExportJobImageRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NamedImage" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/diff": {
+      "get": {
+        "operationId": "diff_job",
+        "summary": "Compute filesystem diff for a job",
+        "tags": ["jobs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "include_patch",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "max_patch_bytes",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/JobDiffResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{job_id}/logs": {
+      "get": {
+        "operationId": "get_job_logs",
+        "summary": "Fetch job logs",
+        "tags": ["jobs"],
+        "parameters": [
+          {
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -427,7 +623,7 @@
             "description": "Success",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/SandboxLogsResponse" }
+                "schema": { "$ref": "#/components/schemas/LogsResponse" }
               }
             }
           },
@@ -442,14 +638,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/exec": {
+    "/v1/jobs/{job_id}/exec": {
       "post": {
-        "operationId": "exec_sandbox",
-        "summary": "Execute a command in a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "exec_job",
+        "summary": "Execute a command in a job",
+        "tags": ["jobs"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -486,7 +682,7 @@
     "/v1/snapshots": {
       "get": {
         "operationId": "list_named_snapshots",
-        "summary": "List tenant-scoped named snapshots",
+        "summary": "List project-scoped named snapshots",
         "tags": ["snapshots"],
         "parameters": [
           {
@@ -672,14 +868,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/tunnels/{port}": {
+    "/v1/jobs/{job_id}/tunnels/{port}": {
       "put": {
         "operationId": "put_tunnel",
-        "summary": "Create or update a sandbox tunnel",
+        "summary": "Create or update a job tunnel",
         "tags": ["tunnels"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -720,11 +916,11 @@
       },
       "get": {
         "operationId": "get_tunnel",
-        "summary": "Get a sandbox tunnel",
+        "summary": "Get a job tunnel",
         "tags": ["tunnels"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -757,11 +953,11 @@
       },
       "delete": {
         "operationId": "delete_tunnel",
-        "summary": "Delete a sandbox tunnel",
+        "summary": "Delete a job tunnel",
         "tags": ["tunnels"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -793,14 +989,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/tunnels": {
+    "/v1/jobs/{job_id}/tunnels": {
       "get": {
         "operationId": "list_tunnels",
-        "summary": "List sandbox tunnels",
+        "summary": "List job tunnels",
         "tags": ["tunnels"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -826,14 +1022,14 @@
         }
       }
     },
-    "/v1/sandboxes/{id}/tunnels/{port}/rotate": {
+    "/v1/jobs/{job_id}/tunnels/{port}/rotate": {
       "post": {
         "operationId": "rotate_tunnel",
-        "summary": "Rotate a sandbox tunnel token",
+        "summary": "Rotate a job tunnel token",
         "tags": ["tunnels"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -1155,6 +1351,160 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/FunctionPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}/variants": {
+      "get": {
+        "operationId": "list_function_variants",
+        "summary": "List variant pools for a function",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPoolListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/functions/{name}/variants/{variant}": {
+      "get": {
+        "operationId": "get_function_variant",
+        "summary": "Get a function variant pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_function_variant",
+        "summary": "Create or update a function variant pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpsertVariantPoolRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VariantPool" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_function_variant",
+        "summary": "Delete a function variant pool",
+        "tags": ["functions"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "variant",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
               }
             }
           },
@@ -1740,14 +2090,14 @@
         }
       }
     },
-    "/v1/image-builds/{id}": {
+    "/v1/image-builds/{job_id}": {
       "get": {
         "operationId": "get_image_build",
         "summary": "Get an image build",
         "tags": ["image-builds"],
         "parameters": [
           {
-            "name": "id",
+            "name": "job_id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
@@ -1776,7 +2126,7 @@
     "/v1/aliases": {
       "get": {
         "operationId": "list_aliases",
-        "summary": "List tenant aliases",
+        "summary": "List project aliases",
         "tags": ["aliases"],
         "responses": {
           "200": {
@@ -2287,10 +2637,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/stat": {
+    "/v1/jobs/{job_id}/fs/stat": {
       "get": {
         "operationId": "fs_stat",
-        "summary": "Stat a path in a sandbox filesystem",
+        "summary": "Stat a path in a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2338,10 +2688,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/ls": {
+    "/v1/jobs/{job_id}/fs/ls": {
       "get": {
         "operationId": "fs_ls",
-        "summary": "List directory entries in a sandbox filesystem",
+        "summary": "List directory entries in a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2383,10 +2733,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/mkdir": {
+    "/v1/jobs/{job_id}/fs/mkdir": {
       "post": {
         "operationId": "fs_mkdir",
-        "summary": "Create a directory in a sandbox filesystem",
+        "summary": "Create a directory in a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2424,10 +2774,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs": {
+    "/v1/jobs/{job_id}/fs": {
       "delete": {
         "operationId": "fs_rm",
-        "summary": "Remove a file or directory in a sandbox filesystem",
+        "summary": "Remove a file or directory in a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2481,10 +2831,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/mv": {
+    "/v1/jobs/{job_id}/fs/mv": {
       "post": {
         "operationId": "fs_mv",
-        "summary": "Move or rename a path in a sandbox filesystem",
+        "summary": "Move or rename a path in a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2522,10 +2872,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/file": {
+    "/v1/jobs/{job_id}/fs/file": {
       "get": {
         "operationId": "fs_read_file",
-        "summary": "Read raw file bytes from a sandbox filesystem",
+        "summary": "Read raw file bytes from a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2580,7 +2930,7 @@
       },
       "put": {
         "operationId": "fs_write_file",
-        "summary": "Write raw file bytes to a sandbox filesystem",
+        "summary": "Write raw file bytes to a job filesystem",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2648,10 +2998,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/fs/watch": {
+    "/v1/jobs/{job_id}/fs/watch": {
       "get": {
         "operationId": "fs_watch",
-        "summary": "Stream NDJSON filesystem watch events from a sandbox",
+        "summary": "Stream NDJSON filesystem watch events from a job",
         "tags": ["fs"],
         "parameters": [
           {
@@ -2699,7 +3049,7 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/exec/start": {
+    "/v1/jobs/{job_id}/exec/start": {
       "post": {
         "operationId": "exec_start",
         "summary": "Start a managed streaming or detached exec handle",
@@ -2740,10 +3090,10 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/exec/{exec_id}": {
+    "/v1/jobs/{job_id}/exec/{exec_id}": {
       "get": {
-        "operationId": "exec_poll",
-        "summary": "Poll status of a managed exec handle",
+        "operationId": "exec_get",
+        "summary": "Get status of a managed exec handle",
         "tags": ["exec"],
         "parameters": [
           {
@@ -2779,7 +3129,7 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/exec/{exec_id}/output": {
+    "/v1/jobs/{job_id}/exec/{exec_id}/output": {
       "get": {
         "operationId": "exec_output",
         "summary": "Fetch buffered stdout/stderr output from a managed exec handle",
@@ -2836,7 +3186,7 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/exec/{exec_id}/kill": {
+    "/v1/jobs/{job_id}/exec/{exec_id}/kill": {
       "post": {
         "operationId": "exec_kill",
         "summary": "Send a POSIX signal to a managed exec handle",
@@ -2883,7 +3233,7 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/exec/{exec_id}/stream": {
+    "/v1/jobs/{job_id}/exec/{exec_id}/stream": {
       "get": {
         "operationId": "exec_stream",
         "summary": "Stream NDJSON output and exit events from a managed exec handle",
@@ -2937,7 +3287,7 @@
     "/v1/secrets/{name}": {
       "put": {
         "operationId": "put_secret",
-        "summary": "Create or update a tenant secret",
+        "summary": "Create or update a project secret",
         "tags": ["secrets"],
         "parameters": [
           {
@@ -2976,7 +3326,7 @@
       },
       "get": {
         "operationId": "get_secret",
-        "summary": "Get tenant secret metadata",
+        "summary": "Get project secret metadata",
         "tags": ["secrets"],
         "parameters": [
           {
@@ -3007,7 +3357,7 @@
       },
       "delete": {
         "operationId": "delete_secret",
-        "summary": "Delete a tenant secret",
+        "summary": "Delete a project secret",
         "tags": ["secrets"],
         "parameters": [
           {
@@ -3040,7 +3390,7 @@
     "/v1/secrets": {
       "get": {
         "operationId": "list_secrets",
-        "summary": "List tenant secrets",
+        "summary": "List project secrets",
         "tags": ["secrets"],
         "parameters": [
           {
@@ -3079,7 +3429,7 @@
     "/v1/billing/usage": {
       "get": {
         "operationId": "get_billing_usage",
-        "summary": "Get tenant billing usage summary",
+        "summary": "Get project billing usage summary",
         "tags": ["billing"],
         "parameters": [
           {
@@ -3118,7 +3468,7 @@
     "/v1/billing/ledger": {
       "get": {
         "operationId": "list_billing_ledger",
-        "summary": "List tenant billing debit ledger entries",
+        "summary": "List project billing debit ledger entries",
         "tags": ["billing"],
         "parameters": [
           {
@@ -3169,7 +3519,7 @@
     "/v1/images": {
       "get": {
         "operationId": "list_named_images",
-        "summary": "List tenant-scoped named images",
+        "summary": "List project-scoped named images",
         "tags": ["images"],
         "parameters": [
           {
@@ -3308,342 +3658,7 @@
         }
       }
     },
-    "/v1/server-templates": {
-      "get": {
-        "operationId": "list_server_templates",
-        "summary": "List server templates",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "cursor",
-            "in": "query",
-            "required": false,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": { "type": "integer", "format": "int32" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ServerTemplateListResponse" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "create_server_template",
-        "summary": "Create a server template",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpsertServerTemplateRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/server-templates/{name}": {
-      "get": {
-        "operationId": "get_server_template",
-        "summary": "Get a server template",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "operationId": "put_server_template",
-        "summary": "Create or update a server template",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpsertServerTemplateRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ServerTemplate" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "operationId": "delete_server_template",
-        "summary": "Delete a server template",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/server-templates/{name}/pools": {
-      "get": {
-        "operationId": "list_variant_pools",
-        "summary": "List variant pools for a server template",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/VariantPoolListResponse" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/server-templates/{name}/pools/{variant}": {
-      "get": {
-        "operationId": "get_variant_pool",
-        "summary": "Get a variant pool",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "variant",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/VariantPool" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "operationId": "put_variant_pool",
-        "summary": "Create or update a variant pool",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "variant",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpsertVariantPoolRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/VariantPool" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "operationId": "delete_variant_pool",
-        "summary": "Delete a variant pool",
-        "tags": ["server-templates"],
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "variant",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin": {
+    "/v1/jobs/{job_id}/exec/{exec_id}/stdin": {
       "post": {
         "operationId": "exec_stdin",
         "summary": "Write stdin bytes or EOF to a managed exec handle",
@@ -3690,11 +3705,11 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/data-grants": {
+    "/v1/jobs/{job_id}/data-grants": {
       "post": {
         "operationId": "issue_data_grant",
-        "summary": "Issue a signed job-scoped DataGrant for a running sandbox",
-        "tags": ["sandboxes"],
+        "summary": "Issue a signed job-scoped DataGrant for a running job",
+        "tags": ["jobs"],
         "parameters": [
           {
             "name": "job_id",
@@ -3734,7 +3749,7 @@
     "/v1/meshes": {
       "post": {
         "operationId": "create_mesh",
-        "summary": "Create or get a durable tenant-scoped mesh",
+        "summary": "Create or get a durable project-scoped mesh",
         "tags": ["meshes"],
         "parameters": [
           {
@@ -3773,7 +3788,7 @@
       },
       "get": {
         "operationId": "list_meshes",
-        "summary": "List tenant-scoped meshes",
+        "summary": "List project-scoped meshes",
         "tags": ["meshes"],
         "responses": {
           "200": {
@@ -3798,7 +3813,7 @@
     "/v1/meshes/{name}": {
       "get": {
         "operationId": "get_mesh",
-        "summary": "Get a tenant-scoped mesh by name",
+        "summary": "Get a project-scoped mesh by name",
         "tags": ["meshes"],
         "parameters": [
           {
@@ -3829,7 +3844,7 @@
       },
       "delete": {
         "operationId": "delete_mesh",
-        "summary": "Delete a tenant-scoped mesh by name",
+        "summary": "Delete a project-scoped mesh by name",
         "tags": ["meshes"],
         "parameters": [
           {
@@ -3958,7 +3973,7 @@
     "/v1/data/objects": {
       "get": {
         "operationId": "list_data_objects",
-        "summary": "List tenant-scoped data objects in a namespace",
+        "summary": "List project-scoped data objects in a namespace",
         "tags": ["data"],
         "parameters": [
           {
@@ -4021,7 +4036,7 @@
     "/v1/data/objects/{namespace}/{key}": {
       "get": {
         "operationId": "get_data_object",
-        "summary": "Get metadata for a tenant-scoped data object",
+        "summary": "Get metadata for a project-scoped data object",
         "tags": ["data"],
         "parameters": [
           {
@@ -4072,7 +4087,7 @@
     "/v1/data/dicts/{namespace}/{name}": {
       "get": {
         "operationId": "scan_data_dict",
-        "summary": "Scan entries in a tenant-scoped data dictionary",
+        "summary": "Scan entries in a project-scoped data dictionary",
         "tags": ["data"],
         "parameters": [
           {
@@ -4153,7 +4168,7 @@
     "/v1/data/queues/{namespace}/{name}/peek": {
       "get": {
         "operationId": "peek_data_queue",
-        "summary": "Peek messages in a tenant-scoped data queue",
+        "summary": "Peek messages in a project-scoped data queue",
         "tags": ["data"],
         "parameters": [
           {
@@ -4213,11 +4228,11 @@
         }
       }
     },
-    "/v1/sandboxes/{job_id}/metrics": {
+    "/v1/jobs/{job_id}/metrics": {
       "get": {
-        "operationId": "get_sandbox_metrics",
-        "summary": "Fetch runtime CPU and memory metrics for a sandbox",
-        "tags": ["sandboxes"],
+        "operationId": "get_job_metrics",
+        "summary": "Fetch runtime CPU and memory metrics for a job",
+        "tags": ["jobs"],
         "parameters": [
           {
             "name": "job_id",
@@ -4249,7 +4264,7 @@
             "description": "Success",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/SandboxMetricsResponse" }
+                "schema": { "$ref": "#/components/schemas/JobMetricsResponse" }
               }
             }
           },
@@ -4273,7 +4288,7 @@
       },
       "JobRuntime": {
         "type": "string",
-        "enum": ["rvisor", "vivid", "bare"]
+        "enum": ["warden", "vivid", "bare"]
       },
       "PreemptionOutcome": {
         "type": "string",
@@ -4379,9 +4394,13 @@
         "type": "string",
         "enum": ["waiting", "in_flight"]
       },
-      "SandboxMetricsStatus": {
+      "JobMetricsStatus": {
         "type": "string",
         "enum": ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+      },
+      "FsDiffFileKind": {
+        "type": "string",
+        "enum": ["regular", "directory", "symlink", "fifo", "socket", "char_dev", "block_dev", "other"]
       },
       "ApiErrorEnvelope": {
         "type": "object",
@@ -4417,11 +4436,21 @@
           "used": { "type": "integer", "format": "int32" }
         }
       },
-      "QuotasResponse": {
+      "ProjectRecord": {
         "type": "object",
-        "required": ["tenant_id", "max_vcpus", "used_vcpus", "max_ram_mib", "used_ram_mib", "max_sandboxes", "used_sandboxes"],
+        "required": ["id", "name", "created_unix_ms", "updated_unix_ms"],
         "properties": {
-          "tenant_id": { "type": "string" },
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ProjectQuotaSnapshot": {
+        "type": "object",
+        "required": ["project_id", "max_vcpus", "used_vcpus", "max_ram_mib", "used_ram_mib", "max_sandboxes", "used_sandboxes"],
+        "properties": {
+          "project_id": { "type": "string" },
           "max_vcpus": { "type": "number", "format": "double" },
           "used_vcpus": { "type": "number", "format": "double" },
           "max_ram_mib": { "type": "integer", "format": "int64" },
@@ -4551,21 +4580,35 @@
           "wait_timeout_ms": { "type": "integer", "format": "int64" }
         }
       },
-      "SnapshotSandboxRequest": {
+      "SnapshotJobRequest": {
         "type": "object",
         "required": ["mode"],
         "properties": {
           "mode": { "$ref": "#/components/schemas/SnapshotMode" },
+          "gpu": { "type": "boolean" },
           "name": { "type": "string" }
+        }
+      },
+      "SnapshotGpuMeta": {
+        "type": "object",
+        "required": ["vendor", "gpu_class", "driver_version", "compute_capability", "runtime_version"],
+        "properties": {
+          "vendor": { "type": "string" },
+          "gpu_class": { "type": "string" },
+          "driver_version": { "type": "string" },
+          "compute_capability": { "type": "string" },
+          "runtime_version": { "type": "string" }
         }
       },
       "Snapshot": {
         "type": "object",
-        "required": ["id", "sandbox_id", "mode", "size_bytes", "created_unix_ms"],
+        "required": ["id", "job_id", "mode", "gpu", "size_bytes", "created_unix_ms"],
         "properties": {
           "id": { "type": "string" },
-          "sandbox_id": { "type": "string" },
+          "job_id": { "type": "string" },
           "mode": { "$ref": "#/components/schemas/SnapshotMode" },
+          "gpu": { "type": "boolean" },
+          "gpu_meta": { "$ref": "#/components/schemas/SnapshotGpuMeta" },
           "size_bytes": { "type": "integer", "format": "int64" },
           "created_unix_ms": { "type": "integer", "format": "int64" },
           "name": { "type": "string" }
@@ -4578,8 +4621,59 @@
           "vcpus": { "type": "number", "format": "double" },
           "ram_mib": { "type": "integer", "format": "int32" },
           "tier": { "$ref": "#/components/schemas/JobTier" },
+          "count": { "type": "integer", "format": "int32" },
           "wait": { "type": "boolean" },
           "wait_timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "RollbackJobRequest": {
+        "type": "object",
+        "required": ["snapshot_id"],
+        "properties": {
+          "snapshot_id": { "type": "string" }
+        }
+      },
+      "RollbackJobResponse": {
+        "type": "object",
+        "required": ["job_id", "snapshot_id", "sandbox_epoch", "restored_gpu"],
+        "properties": {
+          "job_id": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "sandbox_epoch": { "type": "integer", "format": "int64" },
+          "restored_gpu": { "type": "boolean" }
+        }
+      },
+      "ExportJobImageRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "tag": { "type": "string" }
+        }
+      },
+      "FsDiffEntry": {
+        "type": "object",
+        "required": ["path", "kind", "size", "mode", "delta_bytes"],
+        "properties": {
+          "path": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/FsDiffFileKind" },
+          "size": { "type": "integer", "format": "int64" },
+          "old_size": { "type": "integer", "format": "int64" },
+          "mode": { "type": "integer", "format": "int32" },
+          "delta_bytes": { "type": "integer", "format": "int64" }
+        }
+      },
+      "JobDiffResponse": {
+        "type": "object",
+        "required": ["job_id", "added", "modified", "deleted", "total_delta_bytes", "patch_truncated"],
+        "properties": {
+          "job_id": { "type": "string" },
+          "added": { "type": "array", "items": { "$ref": "#/components/schemas/FsDiffEntry" } },
+          "modified": { "type": "array", "items": { "$ref": "#/components/schemas/FsDiffEntry" } },
+          "deleted": { "type": "array", "items": { "$ref": "#/components/schemas/FsDiffEntry" } },
+          "total_delta_bytes": { "type": "integer", "format": "int64" },
+          "patch": { "type": "string" },
+          "patch_truncated": { "type": "boolean" }
         }
       },
       "SandboxLogEntry": {
@@ -4591,11 +4685,11 @@
           "line": { "type": "string" }
         }
       },
-      "SandboxLogsResponse": {
+      "LogsResponse": {
         "type": "object",
-        "required": ["sandbox_id", "entries"],
+        "required": ["job_id", "entries"],
         "properties": {
-          "sandbox_id": { "type": "string" },
+          "job_id": { "type": "string" },
           "entries": { "type": "array", "items": { "$ref": "#/components/schemas/SandboxLogEntry" } },
           "truncated": { "type": "boolean" }
         }
@@ -4632,10 +4726,10 @@
       },
       "Tunnel": {
         "type": "object",
-        "required": ["id", "sandbox_id", "port", "auth", "url", "generation", "created_unix_ms"],
+        "required": ["id", "job_id", "port", "auth", "url", "generation", "created_unix_ms"],
         "properties": {
           "id": { "type": "string" },
-          "sandbox_id": { "type": "string" },
+          "job_id": { "type": "string" },
           "port": { "type": "integer", "format": "int32" },
           "auth": { "$ref": "#/components/schemas/TunnelAuth" },
           "url": { "type": "string" },
@@ -4667,7 +4761,9 @@
           "env": { "type": "object", "additionalProperties": { "type": "string" } },
           "init_snapshot": { "type": "boolean" },
           "init_snapshot_id": { "type": "string" },
-          "base_snapshot_id": { "type": "string" }
+          "base_snapshot_id": { "type": "string" },
+          "default_variant": { "type": "string" },
+          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } }
         }
       },
       "UpdateFunctionRequest": {
@@ -4684,7 +4780,9 @@
           "env": { "type": "object", "additionalProperties": { "type": "string" } },
           "init_snapshot": { "type": "boolean" },
           "init_snapshot_id": { "type": "string" },
-          "base_snapshot_id": { "type": "string" }
+          "base_snapshot_id": { "type": "string" },
+          "default_variant": { "type": "string" },
+          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } }
         }
       },
       "RollbackFunctionRequest": {
@@ -4721,6 +4819,9 @@
           "init_snapshot": { "type": "boolean" },
           "init_snapshot_id": { "type": "string" },
           "base_snapshot_id": { "type": "string" },
+          "default_variant": { "type": "string" },
+          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } },
+          "variants": { "type": "array", "items": { "$ref": "#/components/schemas/VariantPool" } },
           "created_unix_ms": { "type": "integer", "format": "int64" },
           "updated_unix_ms": { "type": "integer", "format": "int64" }
         }
@@ -5315,9 +5416,9 @@
       },
       "BillingUsageSummary": {
         "type": "object",
-        "required": ["tenant_id", "period_start_unix_ms", "period_end_unix_ms", "cpu_ms", "memory_mib_ms", "gpu_ms", "egress_bytes", "storage_gib_hours", "total_cost_micros"],
+        "required": ["project_id", "period_start_unix_ms", "period_end_unix_ms", "cpu_ms", "memory_mib_ms", "gpu_ms", "egress_bytes", "storage_gib_hours", "total_cost_micros"],
         "properties": {
-          "tenant_id": { "type": "string" },
+          "project_id": { "type": "string" },
           "period_start_unix_ms": { "type": "integer", "format": "int64" },
           "period_end_unix_ms": { "type": "integer", "format": "int64" },
           "cpu_ms": { "type": "integer", "format": "int64" },
@@ -5427,10 +5528,10 @@
       },
       "VariantPool": {
         "type": "object",
-        "required": ["variant", "template_name", "service_id", "init_snapshot", "env", "gpu_count", "created_unix_ms", "updated_unix_ms"],
+        "required": ["variant", "function_name", "service_id", "init_snapshot", "env", "gpu_count", "created_unix_ms", "updated_unix_ms"],
         "properties": {
           "variant": { "type": "string" },
-          "template_name": { "type": "string" },
+          "function_name": { "type": "string" },
           "service_id": { "type": "string" },
           "init_snapshot": { "type": "boolean" },
           "init_snapshot_id": { "type": "string" },
@@ -5455,46 +5556,10 @@
       },
       "VariantPoolListResponse": {
         "type": "object",
-        "required": ["template_name", "items"],
+        "required": ["function_name", "items"],
         "properties": {
-          "template_name": { "type": "string" },
+          "function_name": { "type": "string" },
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/VariantPool" } }
-        }
-      },
-      "ServerTemplate": {
-        "type": "object",
-        "required": ["name", "service_id", "init_snapshot", "variant_rules", "pools", "created_unix_ms", "updated_unix_ms"],
-        "properties": {
-          "name": { "type": "string" },
-          "service_id": { "type": "string" },
-          "base_image": { "type": "string" },
-          "base_snapshot_id": { "type": "string" },
-          "init_snapshot": { "type": "boolean" },
-          "default_variant": { "type": "string" },
-          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } },
-          "pools": { "type": "array", "items": { "$ref": "#/components/schemas/VariantPool" } },
-          "created_unix_ms": { "type": "integer", "format": "int64" },
-          "updated_unix_ms": { "type": "integer", "format": "int64" }
-        }
-      },
-      "UpsertServerTemplateRequest": {
-        "type": "object",
-        "properties": {
-          "name": { "type": "string" },
-          "service_id": { "type": "string" },
-          "base_image": { "type": "string" },
-          "base_snapshot_id": { "type": "string" },
-          "init_snapshot": { "type": "boolean" },
-          "default_variant": { "type": "string" },
-          "variant_rules": { "type": "array", "items": { "$ref": "#/components/schemas/VariantRule" } }
-        }
-      },
-      "ServerTemplateListResponse": {
-        "type": "object",
-        "required": ["items"],
-        "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ServerTemplate" } },
-          "next_cursor": { "type": "string" }
         }
       },
       "ExecStdinRequest": {
@@ -5560,10 +5625,10 @@
       },
       "Mesh": {
         "type": "object",
-        "required": ["mesh_id", "tenant_id", "name", "created_unix_ms"],
+        "required": ["mesh_id", "project_id", "name", "created_unix_ms"],
         "properties": {
           "mesh_id": { "type": "integer", "format": "int64" },
-          "tenant_id": { "type": "integer", "format": "int64" },
+          "project_id": { "type": "integer", "format": "int64" },
           "name": { "type": "string" },
           "created_unix_ms": { "type": "integer", "format": "int64" }
         }
@@ -5716,7 +5781,7 @@
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/DataQueuePeekItem" } }
         }
       },
-      "SandboxMetricsPoint": {
+      "JobMetricsPoint": {
         "type": "object",
         "required": ["t_unix_ms", "cpu_usec_total", "memory_bytes", "memory_peak_bytes"],
         "properties": {
@@ -5726,18 +5791,18 @@
           "memory_peak_bytes": { "type": "integer", "format": "int64" }
         }
       },
-      "SandboxMetricsResponse": {
+      "JobMetricsResponse": {
         "type": "object",
         "required": ["job_id", "attempt", "status", "interval_ms", "peaks_sampled", "allocated_cpu_millis", "allocated_memory_mib", "points"],
         "properties": {
           "job_id": { "type": "string" },
           "attempt": { "type": "integer", "format": "int32" },
-          "status": { "$ref": "#/components/schemas/SandboxMetricsStatus" },
+          "status": { "$ref": "#/components/schemas/JobMetricsStatus" },
           "interval_ms": { "type": "integer", "format": "int64" },
           "peaks_sampled": { "type": "boolean" },
           "allocated_cpu_millis": { "type": "integer", "format": "int64" },
           "allocated_memory_mib": { "type": "integer", "format": "int64" },
-          "points": { "type": "array", "items": { "$ref": "#/components/schemas/SandboxMetricsPoint" } }
+          "points": { "type": "array", "items": { "$ref": "#/components/schemas/JobMetricsPoint" } }
         }
       }
     }

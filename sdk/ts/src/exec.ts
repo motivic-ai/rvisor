@@ -7,6 +7,8 @@ import type {
   ExecStartedResponse,
   ExecStateKind,
   ExecStatusResponse,
+  ExecStdinRequest,
+  ExecStdinResponse,
   RequestOptions,
 } from "./generated.ts";
 import type { FetchTransport } from "./transport.ts";
@@ -76,7 +78,7 @@ export class ExecHandle {
     req: ExecStartRequest,
     options?: RequestOptions,
   ): Promise<ExecHandle> {
-    const path = `/v1/sandboxes/${encodeURIComponent(jobId)}/exec/start`;
+    const path = `/v1/jobs/${encodeURIComponent(jobId)}/exec/start`;
     const started = await transport.request<ExecStartedResponse>("POST", path, {
       ...options,
       body: req,
@@ -85,7 +87,7 @@ export class ExecHandle {
   }
 
   private execPath(): string {
-    return `/v1/sandboxes/${encodeURIComponent(this.jobId)}/exec/${encodeURIComponent(this.execId)}`;
+    return `/v1/jobs/${encodeURIComponent(this.jobId)}/exec/${encodeURIComponent(this.execId)}`;
   }
 
   async poll(options?: RequestOptions): Promise<ExecStatusResponse> {
@@ -135,6 +137,20 @@ export class ExecHandle {
           stderr_offset: options?.stderrOffset,
           max_bytes: options?.maxBytes,
         },
+      },
+    );
+  }
+
+  async stdin(
+    req: ExecStdinRequest,
+    options?: RequestOptions,
+  ): Promise<ExecStdinResponse> {
+    return this.transport.request<ExecStdinResponse>(
+      "POST",
+      `${this.execPath()}/stdin`,
+      {
+        ...options,
+        body: req,
       },
     );
   }

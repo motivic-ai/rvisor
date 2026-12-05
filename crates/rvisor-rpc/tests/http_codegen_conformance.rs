@@ -104,13 +104,26 @@ fn conformance_spec_operations_match_generated_rust_wire() {
     // Exercise generated Rust endpoint builders against conformance paths.
     assert_eq!(http_wire::endpoints::CREATE_SANDBOX_METHOD, "POST");
     assert_eq!(http_wire::endpoints::create_sandbox_path(), "/v1/sandboxes");
+    assert_eq!(http_wire::endpoints::list_jobs_path(), "/v1/jobs");
+    assert_eq!(
+        http_wire::endpoints::rollback_job_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/rollback"
+    );
+    assert_eq!(
+        http_wire::endpoints::export_job_image_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/image"
+    );
+    assert_eq!(
+        http_wire::endpoints::diff_job_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/diff"
+    );
     assert_eq!(
         http_wire::endpoints::put_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/tunnels/8080"
     );
     assert_eq!(
         http_wire::endpoints::rotate_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080/rotate"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/tunnels/8080/rotate"
     );
     assert_eq!(
         http_wire::endpoints::clone_snapshot_path("snap-01JSNAP00000000000002"),
@@ -126,22 +139,29 @@ fn conformance_spec_operations_match_generated_rust_wire() {
     );
     assert_eq!(
         http_wire::endpoints::fs_stat_path("sbx-01JABC1234567890XYZ01"),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/stat"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/fs/stat"
     );
     assert_eq!(
         http_wire::endpoints::fs_read_file_path("sbx-01JABC1234567890XYZ01"),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/file"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/fs/file"
     );
     assert_eq!(
         http_wire::endpoints::exec_start_path("sbx-01JABC1234567890XYZ01"),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/start"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/exec/start"
+    );
+    assert_eq!(
+        http_wire::endpoints::exec_get_path(
+            "sbx-01JABC1234567890XYZ01",
+            "exec-01JEXEC000000000001"
+        ),
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001"
     );
     assert_eq!(
         http_wire::endpoints::exec_stream_path(
             "sbx-01JABC1234567890XYZ01",
             "exec-01JEXEC000000000001"
         ),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stream"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stream"
     );
     assert_eq!(
         http_wire::endpoints::put_secret_path("openai-key"),
@@ -156,8 +176,8 @@ fn conformance_spec_operations_match_generated_rust_wire() {
         "/v1/images/python-ml"
     );
     assert_eq!(
-        http_wire::endpoints::put_variant_pool_path("llm-srv", "canary"),
-        "/v1/server-templates/llm-srv/pools/canary"
+        http_wire::endpoints::put_function_variant_path("llm-srv", "canary"),
+        "/v1/functions/llm-srv/variants/canary"
     );
     assert_eq!(
         http_wire::endpoints::set_function_init_snapshot_path("img-resize"),
@@ -168,11 +188,11 @@ fn conformance_spec_operations_match_generated_rust_wire() {
             "sbx-01JABC1234567890XYZ01",
             "exec-01JEXEC000000000001"
         ),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stdin"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stdin"
     );
     assert_eq!(
         http_wire::endpoints::issue_data_grant_path("sbx-01JABC1234567890XYZ01"),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/data-grants"
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/data-grants"
     );
     assert_eq!(http_wire::endpoints::create_mesh_path(), "/v1/meshes");
     assert_eq!(
@@ -201,8 +221,8 @@ fn conformance_spec_operations_match_generated_rust_wire() {
         "/v1/data/queues/tenant-1/jobs/peek"
     );
     assert_eq!(
-        http_wire::endpoints::get_sandbox_metrics_path("sbx-01JABC1234567890XYZ01"),
-        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/metrics"
+        http_wire::endpoints::get_job_metrics_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/jobs/sbx-01JABC1234567890XYZ01/metrics"
     );
 
     // Verify endpoint body format metadata.
@@ -242,7 +262,7 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
         vcpus: Some(1.5),
         ram_mib: Some(512),
         tier: Some(http_wire::JobTier::OnDemand),
-        runtime: Some(http_wire::JobRuntime::Rvisor),
+        runtime: Some(http_wire::JobRuntime::Warden),
         preemption: None,
         wait: Some(true),
         wait_timeout_ms: None,
@@ -308,27 +328,36 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
         ev
     );
 
-    // Round-trip Wave 2B ServerTemplate with nested VariantRule & VariantPool.
+    // Round-trip FunctionPool with nested VariantRule & VariantPool (#3182).
     let mut pool_env = BTreeMap::new();
     pool_env.insert("MODEL".to_owned(), "v2".to_owned());
-    let tpl = http_wire::ServerTemplate {
+    let fn_pool = http_wire::FunctionPool {
         name: "llm-srv".to_owned(),
-        service_id: "llm-srv".to_owned(),
-        base_image: Some("rvisor/llm:v1".to_owned()),
+        revision: 1,
+        image: "rvisor/llm:v1".to_owned(),
+        command: None,
+        vcpus: 4.0,
+        ram_mib: 8192,
+        min_replicas: 1,
+        max_replicas: 8,
+        concurrency: 4,
+        queue_name: None,
+        active_replicas: 1,
+        init_snapshot: Some(true),
+        init_snapshot_id: None,
         base_snapshot_id: None,
-        init_snapshot: true,
         default_variant: Some("stable".to_owned()),
-        variant_rules: vec![http_wire::VariantRule {
+        variant_rules: Some(vec![http_wire::VariantRule {
             kind: http_wire::VariantRuleKind::HeaderExact,
             header_name: Some("x-variant".to_owned()),
             value: Some("canary".to_owned()),
             prefix: None,
             strip_prefix: None,
             variant: Some("canary".to_owned()),
-        }],
-        pools: vec![http_wire::VariantPool {
+        }]),
+        variants: Some(vec![http_wire::VariantPool {
             variant: "canary".to_owned(),
-            template_name: "llm-srv".to_owned(),
+            function_name: "llm-srv".to_owned(),
             service_id: "llm-srv--canary".to_owned(),
             init_snapshot: true,
             init_snapshot_id: Some("snap-01JSNAP00000000000001".to_owned()),
@@ -337,14 +366,72 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
             gpu_count: 2,
             created_unix_ms: 1_733_340_000_000,
             updated_unix_ms: 1_733_340_001_000,
-        }],
+        }]),
         created_unix_ms: 1_733_340_000_000,
         updated_unix_ms: 1_733_340_001_000,
     };
-    let tpl_json = tpl.to_json();
+    let fn_pool_json = fn_pool.to_json();
     assert_eq!(
-        http_wire::ServerTemplate::from_json_str(&tpl_json).expect("decode ServerTemplate"),
-        tpl
+        http_wire::FunctionPool::from_json_str(&fn_pool_json).expect("decode FunctionPool"),
+        fn_pool
+    );
+
+    // Round-trip Wave 4 GPU Snapshot + Rollback + Diff models.
+    let gpu_snap = http_wire::Snapshot {
+        id: "snap-01JSNAPGPU00000000001".to_owned(),
+        job_id: "sbx-01JABC1234567890XYZ01".to_owned(),
+        mode: http_wire::SnapshotMode::Stop,
+        gpu: true,
+        gpu_meta: Some(http_wire::SnapshotGpuMeta {
+            vendor: "nvidia".to_owned(),
+            gpu_class: "h100".to_owned(),
+            driver_version: "570.86.15".to_owned(),
+            compute_capability: "sm_90".to_owned(),
+            runtime_version: "12.8".to_owned(),
+        }),
+        size_bytes: 4_294_967_296,
+        created_unix_ms: 1_733_340_140_000,
+        name: Some("gpu-checkpoint-1".to_owned()),
+    };
+    let gpu_snap_json = gpu_snap.to_json();
+    assert_eq!(
+        http_wire::Snapshot::from_json_str(&gpu_snap_json).expect("decode gpu Snapshot"),
+        gpu_snap
+    );
+
+    let rollback = http_wire::RollbackJobResponse {
+        job_id: "sbx-01JABC1234567890XYZ01".to_owned(),
+        snapshot_id: "snap-01JSNAP00000000000002".to_owned(),
+        sandbox_epoch: 3,
+        restored_gpu: false,
+    };
+    let rollback_json = rollback.to_json();
+    assert_eq!(
+        http_wire::RollbackJobResponse::from_json_str(&rollback_json)
+            .expect("decode RollbackJobResponse"),
+        rollback
+    );
+
+    let diff = http_wire::JobDiffResponse {
+        job_id: "sbx-01JABC1234567890XYZ01".to_owned(),
+        added: vec![http_wire::FsDiffEntry {
+            path: "/workspace/out.txt".to_owned(),
+            kind: http_wire::FsDiffFileKind::Regular,
+            size: 12,
+            old_size: None,
+            mode: 420,
+            delta_bytes: 12,
+        }],
+        modified: vec![],
+        deleted: vec![],
+        total_delta_bytes: 12,
+        patch: None,
+        patch_truncated: false,
+    };
+    let diff_json = diff.to_json();
+    assert_eq!(
+        http_wire::JobDiffResponse::from_json_str(&diff_json).expect("decode JobDiffResponse"),
+        diff
     );
 
     // Wave 3B nullable optional fields decode cleanly from explicit JSON `null`.
@@ -371,14 +458,11 @@ fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
     .expect("decode DataObjectsListResponse with null cursor");
     assert_eq!(objects_list.cursor, None);
 
-    let metrics = http_wire::SandboxMetricsResponse::from_json_str(
+    let metrics = http_wire::JobMetricsResponse::from_json_str(
         r#"{"job_id":"sbx-01","attempt":1,"status":"never_sampled","interval_ms":1000,"peaks_sampled":false,"allocated_cpu_millis":1000,"allocated_memory_mib":512,"points":[]}"#,
     )
-    .expect("decode SandboxMetricsResponse");
-    assert_eq!(
-        metrics.status,
-        http_wire::SandboxMetricsStatus::NeverSampled
-    );
+    .expect("decode JobMetricsResponse");
+    assert_eq!(metrics.status, http_wire::JobMetricsStatus::NeverSampled);
 
     // Strict rejection cases.
     // 1. Non-object root.

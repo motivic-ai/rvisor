@@ -176,7 +176,7 @@ export function WorkbenchView({
                       type="button"
                       className="btn btn-sm"
                       disabled={actionBusy}
-                      onClick={() => runAction(`Paused ${selected.id}`, () => api.pauseSandbox(selected.id))}
+                      onClick={() => runAction(`Paused ${selected.id}`, () => api.pauseJob(selected.id))}
                     >
                       Pause
                     </button>
@@ -186,7 +186,7 @@ export function WorkbenchView({
                       type="button"
                       className="btn btn-primary btn-sm"
                       disabled={actionBusy}
-                      onClick={() => runAction(`Resumed ${selected.id}`, () => api.resumeSandbox(selected.id, selected.last_snapshot_id))}
+                      onClick={() => runAction(`Resumed ${selected.id}`, () => api.resumeJob(selected.id, selected.last_snapshot_id))}
                     >
                       Resume
                     </button>
@@ -196,7 +196,7 @@ export function WorkbenchView({
                       type="button"
                       className="btn btn-danger btn-sm"
                       disabled={actionBusy}
-                      onClick={() => runAction(`Terminated ${selected.id}`, () => api.terminateSandbox(selected.id))}
+                      onClick={() => runAction(`Terminated ${selected.id}`, () => api.terminateJob(selected.id))}
                     >
                       Terminate
                     </button>

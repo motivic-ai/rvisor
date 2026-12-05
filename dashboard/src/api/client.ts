@@ -15,25 +15,29 @@ import type {
   ExecStartRequest,
   ExecStartedResponse,
   ExecStdinResponse,
+  ExportJobImageRequest,
   FsLsResponse,
   FsOpResponse,
   FsStat,
   FunctionListResponse,
   FunctionPool,
   HealthResponse,
+  JobDiffResponse,
+  LogsResponse,
+  NamedImage,
   NamedImageListResponse,
   NamedSnapshotListResponse,
   PutSecretRequest,
+  RollbackJobResponse,
   SandboxRecord,
   SandboxListResponse,
-  SandboxLogsResponse,
   SecretListResponse,
   SecretMetadata,
-  ServerTemplateListResponse,
   Snapshot,
   TerminateSandboxResponse,
   TunnelListResponse,
   UsageQueryResponse,
+  VariantPoolListResponse,
 } from '@rvisor/sdk';
 import { isReservedNamespace } from '../utils/format';
 import { DemoDashboardApi } from './demoStore';
@@ -95,55 +99,64 @@ export class LiveDashboardApi implements DashboardApi {
     return sb.record;
   }
 
-  async terminateSandbox(jobId: string): Promise<TerminateSandboxResponse> {
-    return this.sdk.api.terminateSandbox(jobId, { wait: true });
+  async terminateJob(jobId: string): Promise<TerminateSandboxResponse> {
+    return this.sdk.api.terminateJob(jobId, { wait: true });
   }
 
-  async pauseSandbox(jobId: string): Promise<Snapshot> {
-    return this.sdk.api.snapshotSandbox(jobId, { mode: 'stop' });
+  async pauseJob(jobId: string): Promise<Snapshot> {
+    return this.sdk.api.snapshotJob(jobId, { mode: 'stop' });
   }
 
-  async resumeSandbox(jobId: string, snapshotId?: string): Promise<SandboxRecord> {
-    return this.sdk.api.resumeSandbox(jobId, { snapshot_id: snapshotId, wait: true });
+  async resumeJob(jobId: string, snapshotId?: string): Promise<SandboxRecord> {
+    return this.sdk.api.resumeJob(jobId, { snapshot_id: snapshotId, wait: true });
   }
 
-  async snapshotSandbox(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot> {
-    const body = {
+  async snapshotJob(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot> {
+    return this.sdk.api.snapshotJob(jobId, {
       mode: opts.mode,
       name: opts.name,
       ...(opts.gpu ? { gpu: true } : {}),
-    };
-    return this.sdk.transport.request<Snapshot>(
-      'POST',
-      `/v1/sandboxes/${encodeURIComponent(jobId)}/snapshot`,
-      { body },
-    );
+    });
   }
 
   async cloneSnapshot(snapshotId: string, req?: CloneSnapshotRequest): Promise<SandboxRecord> {
     return this.sdk.api.cloneSnapshot(snapshotId, req);
   }
 
-  async rollbackSandbox(jobId: string, snapshotId: string): Promise<SandboxRecord> {
-    return this.sdk.api.resumeSandbox(jobId, { snapshot_id: snapshotId, wait: true });
+  async rollbackJob(jobId: string, snapshotId: string): Promise<RollbackJobResponse> {
+    return this.sdk.api.rollbackJob(jobId, { snapshot_id: snapshotId });
+  }
+
+  async exportJobImage(jobId: string, req: ExportJobImageRequest): Promise<NamedImage> {
+    return this.sdk.api.exportJobImage(jobId, req);
+  }
+
+  async diffJob(
+    jobId: string,
+    opts?: { since?: string; includePatch?: boolean },
+  ): Promise<JobDiffResponse> {
+    return this.sdk.api.diffJob(jobId, {
+      since: opts?.since,
+      include_patch: opts?.includePatch,
+    });
   }
 
   async listTunnels(jobId: string): Promise<TunnelListResponse> {
     return this.sdk.tunnels.list(jobId);
   }
 
-  async getSandboxLogs(jobId: string, tail = 500): Promise<SandboxLogsResponse> {
-    return this.sdk.api.getSandboxLogs(jobId, { tail });
+  async getJobLogs(jobId: string, tail = 500): Promise<LogsResponse> {
+    return this.sdk.api.getJobLogs(jobId, { tail });
   }
 
-  async getSandboxMetrics(jobId: string): Promise<MetricsOverlay> {
-    const response = await this.sdk.api.getSandboxMetrics(jobId);
+  async getJobMetrics(jobId: string): Promise<MetricsOverlay> {
+    const response = await this.sdk.api.getJobMetrics(jobId);
     return { response };
   }
 
   async getLineage(jobId: string): Promise<LineageNode[]> {
     const [sb, snaps] = await Promise.all([
-      this.sdk.api.getSandbox(jobId),
+      this.sdk.api.getJob(jobId),
       this.sdk.api.listNamedSnapshots({ limit: 100 }).catch(() => ({ items: [] })),
     ]);
     const nodes: LineageNode[] = [
@@ -172,8 +185,8 @@ export class LiveDashboardApi implements DashboardApi {
     return nodes;
   }
 
-  async execSandbox(jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse> {
-    return this.sdk.api.execSandbox(jobId, req);
+  async execJob(jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse> {
+    return this.sdk.api.execJob(jobId, req);
   }
 
   async execStart(jobId: string, req: ExecStartRequest): Promise<ExecStartedResponse> {
@@ -197,7 +210,7 @@ export class LiveDashboardApi implements DashboardApi {
 
   getAttachWebSocketUrl(jobId: string): string {
     const wsBase = this.baseUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-    return `${wsBase}/v1/sandboxes/${encodeURIComponent(jobId)}/attach`;
+    return `${wsBase}/v1/jobs/${encodeURIComponent(jobId)}/attach`;
   }
 
   async fsLs(jobId: string, path: string): Promise<FsLsResponse> {
@@ -237,8 +250,8 @@ export class LiveDashboardApi implements DashboardApi {
     });
   }
 
-  async listServerTemplates(): Promise<ServerTemplateListResponse> {
-    return this.sdk.api.listServerTemplates({ limit: 100 });
+  async listFunctionVariants(name: string): Promise<VariantPoolListResponse> {
+    return this.sdk.listFunctionVariants(name);
   }
 
   async listDataObjects(namespace: string, prefix?: string): Promise<DataObjectsListResponse> {

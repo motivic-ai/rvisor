@@ -7,12 +7,12 @@ import {
 } from "./errors.ts";
 import { IDEMPOTENCY_KEY_HEADER } from "./generated.ts";
 import type {
-  GetSandboxLogsQuery,
+  GetJobLogsQuery,
   HttpRequestParams,
   HttpTransport,
+  LogsResponse,
   RequestOptions,
   SandboxLogEntry,
-  SandboxLogsResponse,
 } from "./generated.ts";
 
 export interface FetchTransportConfig {
@@ -351,11 +351,11 @@ export class FetchTransport implements HttpTransport {
   }
 
   async *streamLogs(
-    sandboxId: string,
-    query?: GetSandboxLogsQuery,
+    jobId: string,
+    query?: GetJobLogsQuery,
     options?: RequestOptions,
   ): AsyncGenerator<SandboxLogEntry, void, undefined> {
-    const path = `/v1/sandboxes/${encodeURIComponent(sandboxId)}/logs`;
+    const path = `/v1/jobs/${encodeURIComponent(jobId)}/logs`;
     const mergedQuery: Record<string, string | number | boolean | undefined> = {
       ...(query as Record<string, string | number | boolean | undefined> | undefined),
       follow: query?.follow ?? true,
@@ -379,7 +379,7 @@ export class FetchTransport implements HttpTransport {
 
       const contentType = resp.headers.get("content-type") ?? "";
       if (contentType.includes("application/json") || !resp.body) {
-        const payload = (await resp.json()) as SandboxLogsResponse;
+        const payload = (await resp.json()) as LogsResponse;
         for (const entry of payload.entries ?? []) {
           yield entry;
         }

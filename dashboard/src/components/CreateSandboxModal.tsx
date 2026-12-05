@@ -13,7 +13,7 @@ export function CreateSandboxModal({ open, onClose, onCreate }: CreateSandboxMod
   const [vcpus, setVcpus] = useState(2);
   const [ramMib, setRamMib] = useState(2048);
   const [tier, setTier] = useState<JobTier>('on-demand');
-  const [runtime, setRuntime] = useState<JobRuntime>('rvisor');
+  const [runtime, setRuntime] = useState<JobRuntime>('warden');
   const [region, setRegion] = useState('us-east-1');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -129,8 +129,9 @@ export function CreateSandboxModal({ open, onClose, onCreate }: CreateSandboxMod
                 value={runtime}
                 onChange={(e) => setRuntime(e.target.value as JobRuntime)}
               >
-                <option value="rvisor">rvisor</option>
+                <option value="warden">warden</option>
                 <option value="vivid">vivid</option>
+                <option value="bare">bare</option>
               </select>
             </div>
             <div className="form-field">

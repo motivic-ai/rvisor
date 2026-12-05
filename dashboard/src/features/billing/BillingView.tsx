@@ -25,7 +25,7 @@ export function BillingView({ billingUsage, ledger, usage }: BillingViewProps) {
               ? formatMicrosUsd(billingUsage.credit_balance_micros)
               : '—'}
           </span>
-          <span className="kpi-meta">tenant {billingUsage?.tenant_id ?? '—'}</span>
+          <span className="kpi-meta">project {billingUsage?.project_id ?? '—'}</span>
         </div>
 
         <div className="kpi-card">

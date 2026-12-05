@@ -13,15 +13,27 @@ fn parses_production_http_schema_and_enforces_2906_invariants() {
     let schema = parse_http_schema(HTTP_SCHEMA).expect("parse rvisor_http.toml");
     assert_eq!(schema.api_name, "rvisor");
     assert_eq!(schema.base_path, "/v1");
-    assert!(schema.enums.len() >= 29);
-    assert!(schema.models.len() >= 95);
-    assert_eq!(schema.endpoints.len(), 107);
+    assert!(schema.enums.len() >= 30);
+    assert!(schema.models.len() >= 120);
+    assert_eq!(schema.endpoints.len(), 106);
 
-    // #2906 Part 2 invariants: zero compat shims, no /v1/frontend/*, no queue_object_id/next_revision.
+    // #2906 Part 2 & #3182 invariants: zero compat shims, no /v1/frontend/*,
+    // no /v1/server-templates*, no /v1/sandboxes/{...} job-action paths,
+    // no queue_object_id/next_revision/sandbox_id/tenant_id, JobRuntime == ["warden", "vivid", "bare"].
     for ep in &schema.endpoints {
         assert!(
             !ep.path.starts_with("/v1/frontend"),
             "unexpected frontend route: {}",
+            ep.path
+        );
+        assert!(
+            !ep.path.starts_with("/v1/server-templates"),
+            "unexpected server-templates route: {}",
+            ep.path
+        );
+        assert!(
+            !ep.path.starts_with("/v1/sandboxes/{"),
+            "unexpected /v1/sandboxes/{{...}} job-action route: {}",
             ep.path
         );
     }
@@ -30,8 +42,24 @@ fn parses_production_http_schema_and_enforces_2906_invariants() {
             assert_ne!(field.name, "wait_ready");
             assert_ne!(field.name, "queue_object_id");
             assert_ne!(field.name, "next_revision");
+            assert_ne!(
+                field.name, "sandbox_id",
+                "unexpected sandbox_id field on model {}",
+                model.name
+            );
+            assert_ne!(
+                field.name, "tenant_id",
+                "unexpected tenant_id field on model {}",
+                model.name
+            );
         }
     }
+    let job_runtime = schema
+        .enums
+        .iter()
+        .find(|e| e.name == "JobRuntime")
+        .expect("JobRuntime enum");
+    assert_eq!(job_runtime.values, vec!["warden", "vivid", "bare"]);
 
     // Verify explicit body formats on streaming / binary routes.
     let fs_read = schema
@@ -215,8 +243,13 @@ fn emitters_are_deterministic_and_include_key_symbols() {
     assert!(rs1.contains("pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError>"));
     assert!(rs1.contains("pub fn put_tunnel_path("));
     assert!(rs1.contains("pub fn put_named_image_path("));
-    assert!(rs1.contains("pub fn create_server_template_path("));
+    assert!(rs1.contains("pub fn put_function_variant_path("));
     assert!(rs1.contains("pub fn set_function_init_snapshot_path("));
+    assert!(rs1.contains("pub fn list_jobs_path("));
+    assert!(rs1.contains("pub fn rollback_job_path("));
+    assert!(rs1.contains("pub fn export_job_image_path("));
+    assert!(rs1.contains("pub fn diff_job_path("));
+    assert!(rs1.contains("pub fn exec_get_path("));
     assert!(rs1.contains("pub fn exec_stdin_path("));
     assert!(rs1.contains("pub fn issue_data_grant_path("));
     assert!(rs1.contains("pub fn create_mesh_path("));
@@ -225,7 +258,7 @@ fn emitters_are_deterministic_and_include_key_symbols() {
     assert!(rs1.contains("pub fn list_data_objects_path("));
     assert!(rs1.contains("pub fn scan_data_dict_path("));
     assert!(rs1.contains("pub fn peek_data_queue_path("));
-    assert!(rs1.contains("pub fn get_sandbox_metrics_path("));
+    assert!(rs1.contains("pub fn get_job_metrics_path("));
     assert!(rs1.contains("response_format: BodyFormat::Bytes"));
     assert!(rs1.contains("response_format: BodyFormat::Ndjson"));
 
@@ -256,9 +289,12 @@ fn emitters_are_deterministic_and_include_key_symbols() {
     let oa2 = emit_openapi(&http);
     assert_eq!(oa1, oa2);
     assert!(oa1.contains("\"openapi\": \"3.1.0\""));
-    assert!(oa1.contains("\"/v1/sandboxes/{id}/tunnels/{port}/rotate\""));
+    assert!(oa1.contains("\"/v1/jobs/{job_id}/tunnels/{port}/rotate\""));
+    assert!(oa1.contains("\"/v1/jobs/{job_id}/rollback\""));
+    assert!(oa1.contains("\"/v1/jobs/{job_id}/image\""));
+    assert!(oa1.contains("\"/v1/jobs/{job_id}/diff\""));
     assert!(oa1.contains("\"/v1/images/{name}\""));
-    assert!(oa1.contains("\"/v1/server-templates/{name}/pools/{variant}\""));
+    assert!(oa1.contains("\"/v1/functions/{name}/variants/{variant}\""));
     assert!(oa1.contains("\"/v1/functions/{name}/init-snapshot\""));
     assert!(oa1.contains("\"application/octet-stream\""));
     assert!(oa1.contains("\"application/x-ndjson\""));

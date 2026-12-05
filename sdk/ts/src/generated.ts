@@ -9,8 +9,8 @@ export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key" as const;
 export type JobTier = "on-demand" | "spot" | "batch";
 export const JOB_TIER_VALUES = ["on-demand", "spot", "batch"] as const;
 
-export type JobRuntime = "rvisor" | "vivid" | "bare";
-export const JOB_RUNTIME_VALUES = ["rvisor", "vivid", "bare"] as const;
+export type JobRuntime = "warden" | "vivid" | "bare";
+export const JOB_RUNTIME_VALUES = ["warden", "vivid", "bare"] as const;
 
 export type PreemptionOutcome = "move" | "stop" | "terminate";
 export const PREEMPTION_OUTCOME_VALUES = ["move", "stop", "terminate"] as const;
@@ -90,8 +90,11 @@ export const DATA_CONSISTENCY_VALUES = ["regional", "global"] as const;
 export type QueuePeekMessageState = "waiting" | "in_flight";
 export const QUEUE_PEEK_MESSAGE_STATE_VALUES = ["waiting", "in_flight"] as const;
 
-export type SandboxMetricsStatus = "points" | "never_sampled" | "expired" | "runtime_has_no_cgroup" | "not_placed";
-export const SANDBOX_METRICS_STATUS_VALUES = ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"] as const;
+export type JobMetricsStatus = "points" | "never_sampled" | "expired" | "runtime_has_no_cgroup" | "not_placed";
+export const JOB_METRICS_STATUS_VALUES = ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"] as const;
+
+export type FsDiffFileKind = "regular" | "directory" | "symlink" | "fifo" | "socket" | "char_dev" | "block_dev" | "other";
+export const FS_DIFF_FILE_KIND_VALUES = ["regular", "directory", "symlink", "fifo", "socket", "char_dev", "block_dev", "other"] as const;
 
 export interface ApiErrorEnvelope {
   error: string;
@@ -115,8 +118,15 @@ export interface TierQuota {
   used: number;
 }
 
-export interface QuotasResponse {
-  tenant_id: string;
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  created_unix_ms: number;
+  updated_unix_ms: number;
+}
+
+export interface ProjectQuotaSnapshot {
+  project_id: string;
   max_vcpus: number;
   used_vcpus: number;
   max_ram_mib: number;
@@ -225,15 +235,26 @@ export interface ForkSandboxRequest {
   wait_timeout_ms?: number;
 }
 
-export interface SnapshotSandboxRequest {
+export interface SnapshotJobRequest {
   mode: SnapshotMode;
+  gpu?: boolean;
   name?: string;
+}
+
+export interface SnapshotGpuMeta {
+  vendor: string;
+  gpu_class: string;
+  driver_version: string;
+  compute_capability: string;
+  runtime_version: string;
 }
 
 export interface Snapshot {
   id: string;
-  sandbox_id: string;
+  job_id: string;
   mode: SnapshotMode;
+  gpu: boolean;
+  gpu_meta?: SnapshotGpuMeta;
   size_bytes: number;
   created_unix_ms: number;
   name?: string;
@@ -244,8 +265,44 @@ export interface CloneSnapshotRequest {
   vcpus?: number;
   ram_mib?: number;
   tier?: JobTier;
+  count?: number;
   wait?: boolean;
   wait_timeout_ms?: number;
+}
+
+export interface RollbackJobRequest {
+  snapshot_id: string;
+}
+
+export interface RollbackJobResponse {
+  job_id: string;
+  snapshot_id: string;
+  sandbox_epoch: number;
+  restored_gpu: boolean;
+}
+
+export interface ExportJobImageRequest {
+  name: string;
+  tag?: string;
+}
+
+export interface FsDiffEntry {
+  path: string;
+  kind: FsDiffFileKind;
+  size: number;
+  old_size?: number;
+  mode: number;
+  delta_bytes: number;
+}
+
+export interface JobDiffResponse {
+  job_id: string;
+  added: FsDiffEntry[];
+  modified: FsDiffEntry[];
+  deleted: FsDiffEntry[];
+  total_delta_bytes: number;
+  patch?: string;
+  patch_truncated: boolean;
 }
 
 export interface SandboxLogEntry {
@@ -254,8 +311,8 @@ export interface SandboxLogEntry {
   line: string;
 }
 
-export interface SandboxLogsResponse {
-  sandbox_id: string;
+export interface LogsResponse {
+  job_id: string;
   entries: SandboxLogEntry[];
   truncated?: boolean;
 }
@@ -283,7 +340,7 @@ export interface PutTunnelRequest {
 
 export interface Tunnel {
   id: string;
-  sandbox_id: string;
+  job_id: string;
   port: number;
   auth: TunnelAuth;
   url: string;
@@ -310,6 +367,8 @@ export interface CreateFunctionRequest {
   init_snapshot?: boolean;
   init_snapshot_id?: string;
   base_snapshot_id?: string;
+  default_variant?: string;
+  variant_rules?: VariantRule[];
 }
 
 export interface UpdateFunctionRequest {
@@ -325,6 +384,8 @@ export interface UpdateFunctionRequest {
   init_snapshot?: boolean;
   init_snapshot_id?: string;
   base_snapshot_id?: string;
+  default_variant?: string;
+  variant_rules?: VariantRule[];
 }
 
 export interface RollbackFunctionRequest {
@@ -353,6 +414,9 @@ export interface FunctionPool {
   init_snapshot?: boolean;
   init_snapshot_id?: string;
   base_snapshot_id?: string;
+  default_variant?: string;
+  variant_rules?: VariantRule[];
+  variants?: VariantPool[];
   created_unix_ms: number;
   updated_unix_ms: number;
 }
@@ -786,7 +850,7 @@ export interface CloudBucketMount {
 }
 
 export interface BillingUsageSummary {
-  tenant_id: string;
+  project_id: string;
   period_start_unix_ms: number;
   period_end_unix_ms: number;
   cpu_ms: number;
@@ -871,7 +935,7 @@ export interface VariantRule {
 
 export interface VariantPool {
   variant: string;
-  template_name: string;
+  function_name: string;
   service_id: string;
   init_snapshot: boolean;
   init_snapshot_id?: string;
@@ -893,36 +957,8 @@ export interface UpsertVariantPoolRequest {
 }
 
 export interface VariantPoolListResponse {
-  template_name: string;
+  function_name: string;
   items: VariantPool[];
-}
-
-export interface ServerTemplate {
-  name: string;
-  service_id: string;
-  base_image?: string;
-  base_snapshot_id?: string;
-  init_snapshot: boolean;
-  default_variant?: string;
-  variant_rules: VariantRule[];
-  pools: VariantPool[];
-  created_unix_ms: number;
-  updated_unix_ms: number;
-}
-
-export interface UpsertServerTemplateRequest {
-  name?: string;
-  service_id?: string;
-  base_image?: string;
-  base_snapshot_id?: string;
-  init_snapshot?: boolean;
-  default_variant?: string;
-  variant_rules?: VariantRule[];
-}
-
-export interface ServerTemplateListResponse {
-  items: ServerTemplate[];
-  next_cursor?: string;
 }
 
 export interface ExecStdinRequest {
@@ -972,7 +1008,7 @@ export interface CreateMeshRequest {
 
 export interface Mesh {
   mesh_id: number;
-  tenant_id: number;
+  project_id: number;
   name: string;
   created_unix_ms: number;
 }
@@ -1089,22 +1125,22 @@ export interface DataQueuePeekResponse {
   items: DataQueuePeekItem[];
 }
 
-export interface SandboxMetricsPoint {
+export interface JobMetricsPoint {
   t_unix_ms: number;
   cpu_usec_total: number;
   memory_bytes: number;
   memory_peak_bytes: number;
 }
 
-export interface SandboxMetricsResponse {
+export interface JobMetricsResponse {
   job_id: string;
   attempt: number;
-  status: SandboxMetricsStatus;
+  status: JobMetricsStatus;
   interval_ms: number;
   peaks_sampled: boolean;
   allocated_cpu_millis: number;
   allocated_memory_mib: number;
-  points: SandboxMetricsPoint[];
+  points: JobMetricsPoint[];
 }
 
 export interface ListSandboxesQuery {
@@ -1114,7 +1150,20 @@ export interface ListSandboxesQuery {
   state?: SandboxState;
 }
 
-export interface GetSandboxLogsQuery {
+export interface ListJobsQuery {
+  state?: SandboxState;
+  kind?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface DiffJobQuery {
+  since?: string;
+  include_patch?: boolean;
+  max_patch_bytes?: number;
+}
+
+export interface GetJobLogsQuery {
   tail?: number;
   follow?: boolean;
   since_unix_ms?: number;
@@ -1223,11 +1272,6 @@ export interface ListNamedImagesQuery {
   limit?: number;
 }
 
-export interface ListServerTemplatesQuery {
-  cursor?: string;
-  limit?: number;
-}
-
 export interface GetUsageQuery {
   app_id?: string;
   env?: string;
@@ -1268,7 +1312,7 @@ export interface PeekDataQueueQuery {
   stale_ok?: boolean;
 }
 
-export interface GetSandboxMetricsQuery {
+export interface GetJobMetricsQuery {
   from_unix_ms?: number;
   to_unix_ms?: number;
   attempt?: number;
@@ -1314,24 +1358,28 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "get_quotas", method: "GET", path: "/v1/quotas", tag: "system", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_sandbox", method: "POST", path: "/v1/sandboxes", tag: "sandboxes", idempotent: true, requestFormat: "json", responseFormat: "json" },
   { name: "list_sandboxes", method: "GET", path: "/v1/sandboxes", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "get_sandbox", method: "GET", path: "/v1/sandboxes/{id}", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "delete_sandbox", method: "DELETE", path: "/v1/sandboxes/{id}", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "terminate_sandbox", method: "POST", path: "/v1/sandboxes/{id}/terminate", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "resume_sandbox", method: "POST", path: "/v1/sandboxes/{id}/resume", tag: "sandboxes", idempotent: true, requestFormat: "json", responseFormat: "json" },
-  { name: "fork_sandbox", method: "POST", path: "/v1/sandboxes/{id}/fork", tag: "sandboxes", idempotent: true, requestFormat: "json", responseFormat: "json" },
-  { name: "snapshot_sandbox", method: "POST", path: "/v1/sandboxes/{id}/snapshot", tag: "sandboxes", idempotent: true, requestFormat: "json", responseFormat: "json" },
-  { name: "get_sandbox_logs", method: "GET", path: "/v1/sandboxes/{id}/logs", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_sandbox", method: "POST", path: "/v1/sandboxes/{id}/exec", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "list_jobs", method: "GET", path: "/v1/jobs", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_job", method: "GET", path: "/v1/jobs/{job_id}", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "delete_job", method: "DELETE", path: "/v1/jobs/{job_id}", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "terminate_job", method: "POST", path: "/v1/jobs/{job_id}/terminate", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "resume_job", method: "POST", path: "/v1/jobs/{job_id}/resume", tag: "jobs", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "fork_job", method: "POST", path: "/v1/jobs/{job_id}/fork", tag: "jobs", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "snapshot_job", method: "POST", path: "/v1/jobs/{job_id}/snapshot", tag: "jobs", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "rollback_job", method: "POST", path: "/v1/jobs/{job_id}/rollback", tag: "jobs", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "export_job_image", method: "POST", path: "/v1/jobs/{job_id}/image", tag: "jobs", idempotent: true, requestFormat: "json", responseFormat: "json" },
+  { name: "diff_job", method: "GET", path: "/v1/jobs/{job_id}/diff", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_job_logs", method: "GET", path: "/v1/jobs/{job_id}/logs", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_job", method: "POST", path: "/v1/jobs/{job_id}/exec", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "list_named_snapshots", method: "GET", path: "/v1/snapshots", tag: "snapshots", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_named_snapshot", method: "GET", path: "/v1/snapshots/{snapshot_id}", tag: "snapshots", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "put_named_snapshot", method: "PUT", path: "/v1/snapshots/{snapshot_id}", tag: "snapshots", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "clone_snapshot", method: "POST", path: "/v1/snapshots/{snapshot_id}/clone", tag: "snapshots", idempotent: true, requestFormat: "json", responseFormat: "json" },
   { name: "delete_snapshot", method: "DELETE", path: "/v1/snapshots/{snapshot_id}", tag: "snapshots", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "put_tunnel", method: "PUT", path: "/v1/sandboxes/{id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "list_tunnels", method: "GET", path: "/v1/sandboxes/{id}/tunnels", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "get_tunnel", method: "GET", path: "/v1/sandboxes/{id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "delete_tunnel", method: "DELETE", path: "/v1/sandboxes/{id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "rotate_tunnel", method: "POST", path: "/v1/sandboxes/{id}/tunnels/{port}/rotate", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "put_tunnel", method: "PUT", path: "/v1/jobs/{job_id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "list_tunnels", method: "GET", path: "/v1/jobs/{job_id}/tunnels", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_tunnel", method: "GET", path: "/v1/jobs/{job_id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "delete_tunnel", method: "DELETE", path: "/v1/jobs/{job_id}/tunnels/{port}", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "rotate_tunnel", method: "POST", path: "/v1/jobs/{job_id}/tunnels/{port}/rotate", tag: "tunnels", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_function", method: "POST", path: "/v1/functions", tag: "functions", idempotent: true, requestFormat: "json", responseFormat: "json" },
   { name: "list_functions", method: "GET", path: "/v1/functions", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_function", method: "GET", path: "/v1/functions/{name}", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
@@ -1340,6 +1388,10 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "rollback_function", method: "POST", path: "/v1/functions/{name}/rollback", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "admit_function", method: "POST", path: "/v1/functions/{name}/admissions", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "set_function_init_snapshot", method: "POST", path: "/v1/functions/{name}/init-snapshot", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "list_function_variants", method: "GET", path: "/v1/functions/{name}/variants", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_function_variant", method: "GET", path: "/v1/functions/{name}/variants/{variant}", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "put_function_variant", method: "PUT", path: "/v1/functions/{name}/variants/{variant}", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "delete_function_variant", method: "DELETE", path: "/v1/functions/{name}/variants/{variant}", tag: "functions", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_workflow", method: "POST", path: "/v1/workflows", tag: "workflows", idempotent: true, requestFormat: "json", responseFormat: "json" },
   { name: "list_workflows", method: "GET", path: "/v1/workflows", tag: "workflows", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_workflow", method: "GET", path: "/v1/workflows/{name}", tag: "workflows", idempotent: false, requestFormat: "json", responseFormat: "json" },
@@ -1355,7 +1407,7 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "delete_cron_trigger", method: "DELETE", path: "/v1/triggers/cron/{id}", tag: "cron", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_image_build_context", method: "POST", path: "/v1/image-builds/contexts", tag: "image-builds", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_image_build", method: "POST", path: "/v1/image-builds", tag: "image-builds", idempotent: true, requestFormat: "json", responseFormat: "json" },
-  { name: "get_image_build", method: "GET", path: "/v1/image-builds/{id}", tag: "image-builds", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_image_build", method: "GET", path: "/v1/image-builds/{job_id}", tag: "image-builds", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "list_aliases", method: "GET", path: "/v1/aliases", tag: "aliases", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "put_alias", method: "PUT", path: "/v1/aliases/{alias}", tag: "aliases", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "delete_alias", method: "DELETE", path: "/v1/aliases/{alias}", tag: "aliases", idempotent: false, requestFormat: "json", responseFormat: "json" },
@@ -1372,19 +1424,19 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "list_job_groups", method: "GET", path: "/v1/job-groups", tag: "job-groups", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_job_group", method: "GET", path: "/v1/job-groups/{group_id}", tag: "job-groups", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "delete_job_group", method: "DELETE", path: "/v1/job-groups/{group_id}", tag: "job-groups", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_stat", method: "GET", path: "/v1/sandboxes/{job_id}/fs/stat", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_ls", method: "GET", path: "/v1/sandboxes/{job_id}/fs/ls", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_mkdir", method: "POST", path: "/v1/sandboxes/{job_id}/fs/mkdir", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_rm", method: "DELETE", path: "/v1/sandboxes/{job_id}/fs", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_mv", method: "POST", path: "/v1/sandboxes/{job_id}/fs/mv", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "fs_read_file", method: "GET", path: "/v1/sandboxes/{job_id}/fs/file", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "bytes" },
-  { name: "fs_write_file", method: "PUT", path: "/v1/sandboxes/{job_id}/fs/file", tag: "fs", idempotent: false, requestFormat: "bytes", responseFormat: "json" },
-  { name: "fs_watch", method: "GET", path: "/v1/sandboxes/{job_id}/fs/watch", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "ndjson" },
-  { name: "exec_start", method: "POST", path: "/v1/sandboxes/{job_id}/exec/start", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_poll", method: "GET", path: "/v1/sandboxes/{job_id}/exec/{exec_id}", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_output", method: "GET", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/output", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_kill", method: "POST", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/kill", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_stream", method: "GET", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/stream", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "ndjson" },
+  { name: "fs_stat", method: "GET", path: "/v1/jobs/{job_id}/fs/stat", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "fs_ls", method: "GET", path: "/v1/jobs/{job_id}/fs/ls", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "fs_mkdir", method: "POST", path: "/v1/jobs/{job_id}/fs/mkdir", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "fs_rm", method: "DELETE", path: "/v1/jobs/{job_id}/fs", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "fs_mv", method: "POST", path: "/v1/jobs/{job_id}/fs/mv", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "fs_read_file", method: "GET", path: "/v1/jobs/{job_id}/fs/file", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "bytes" },
+  { name: "fs_write_file", method: "PUT", path: "/v1/jobs/{job_id}/fs/file", tag: "fs", idempotent: false, requestFormat: "bytes", responseFormat: "json" },
+  { name: "fs_watch", method: "GET", path: "/v1/jobs/{job_id}/fs/watch", tag: "fs", idempotent: false, requestFormat: "json", responseFormat: "ndjson" },
+  { name: "exec_start", method: "POST", path: "/v1/jobs/{job_id}/exec/start", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_get", method: "GET", path: "/v1/jobs/{job_id}/exec/{exec_id}", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_output", method: "GET", path: "/v1/jobs/{job_id}/exec/{exec_id}/output", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_kill", method: "POST", path: "/v1/jobs/{job_id}/exec/{exec_id}/kill", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_stream", method: "GET", path: "/v1/jobs/{job_id}/exec/{exec_id}/stream", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "ndjson" },
   { name: "put_secret", method: "PUT", path: "/v1/secrets/{name}", tag: "secrets", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "list_secrets", method: "GET", path: "/v1/secrets", tag: "secrets", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_secret", method: "GET", path: "/v1/secrets/{name}", tag: "secrets", idempotent: false, requestFormat: "json", responseFormat: "json" },
@@ -1395,17 +1447,8 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "get_named_image", method: "GET", path: "/v1/images/{name}", tag: "images", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "put_named_image", method: "PUT", path: "/v1/images/{name}", tag: "images", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "delete_named_image", method: "DELETE", path: "/v1/images/{name}", tag: "images", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "list_server_templates", method: "GET", path: "/v1/server-templates", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "create_server_template", method: "POST", path: "/v1/server-templates", tag: "server-templates", idempotent: true, requestFormat: "json", responseFormat: "json" },
-  { name: "get_server_template", method: "GET", path: "/v1/server-templates/{name}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "put_server_template", method: "PUT", path: "/v1/server-templates/{name}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "delete_server_template", method: "DELETE", path: "/v1/server-templates/{name}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "list_variant_pools", method: "GET", path: "/v1/server-templates/{name}/pools", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "get_variant_pool", method: "GET", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "put_variant_pool", method: "PUT", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "delete_variant_pool", method: "DELETE", path: "/v1/server-templates/{name}/pools/{variant}", tag: "server-templates", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "exec_stdin", method: "POST", path: "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "issue_data_grant", method: "POST", path: "/v1/sandboxes/{job_id}/data-grants", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "exec_stdin", method: "POST", path: "/v1/jobs/{job_id}/exec/{exec_id}/stdin", tag: "exec", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "issue_data_grant", method: "POST", path: "/v1/jobs/{job_id}/data-grants", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "create_mesh", method: "POST", path: "/v1/meshes", tag: "meshes", idempotent: true, requestFormat: "json", responseFormat: "json" },
   { name: "list_meshes", method: "GET", path: "/v1/meshes", tag: "meshes", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "get_mesh", method: "GET", path: "/v1/meshes/{name}", tag: "meshes", idempotent: false, requestFormat: "json", responseFormat: "json" },
@@ -1416,7 +1459,7 @@ export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [
   { name: "get_data_object", method: "GET", path: "/v1/data/objects/{namespace}/{key}", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "scan_data_dict", method: "GET", path: "/v1/data/dicts/{namespace}/{name}", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
   { name: "peek_data_queue", method: "GET", path: "/v1/data/queues/{namespace}/{name}/peek", tag: "data", idempotent: false, requestFormat: "json", responseFormat: "json" },
-  { name: "get_sandbox_metrics", method: "GET", path: "/v1/sandboxes/{job_id}/metrics", tag: "sandboxes", idempotent: false, requestFormat: "json", responseFormat: "json" },
+  { name: "get_job_metrics", method: "GET", path: "/v1/jobs/{job_id}/metrics", tag: "jobs", idempotent: false, requestFormat: "json", responseFormat: "json" },
 ] as const;
 
 export class GeneratedApiClient {
@@ -1430,8 +1473,8 @@ export class GeneratedApiClient {
     return this.transport.request<HealthResponse>("GET", "/healthz", { ...options });
   }
 
-  async getQuotas(options?: RequestOptions): Promise<QuotasResponse> {
-    return this.transport.request<QuotasResponse>("GET", "/v1/quotas", { ...options });
+  async getQuotas(options?: RequestOptions): Promise<ProjectQuotaSnapshot> {
+    return this.transport.request<ProjectQuotaSnapshot>("GET", "/v1/quotas", { ...options });
   }
 
   async createSandbox(body?: CreateSandboxRequest, options?: RequestOptions): Promise<Sandbox> {
@@ -1442,36 +1485,52 @@ export class GeneratedApiClient {
     return this.transport.request<SandboxListResponse>("GET", "/v1/sandboxes", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
-  async getSandbox(id: string, options?: RequestOptions): Promise<Sandbox> {
-    return this.transport.request<Sandbox>("GET", `/v1/sandboxes/${encodeURIComponent(String(id))}`, { ...options });
+  async listJobs(query?: ListJobsQuery, options?: RequestOptions): Promise<SandboxListResponse> {
+    return this.transport.request<SandboxListResponse>("GET", "/v1/jobs", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
-  async deleteSandbox(id: string, options?: RequestOptions): Promise<DeleteResponse> {
-    return this.transport.request<DeleteResponse>("DELETE", `/v1/sandboxes/${encodeURIComponent(String(id))}`, { ...options });
+  async getJob(jobId: string, options?: RequestOptions): Promise<Sandbox> {
+    return this.transport.request<Sandbox>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}`, { ...options });
   }
 
-  async terminateSandbox(id: string, body?: TerminateSandboxRequest, options?: RequestOptions): Promise<TerminateSandboxResponse> {
-    return this.transport.request<TerminateSandboxResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/terminate`, { body, ...options });
+  async deleteJob(jobId: string, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/jobs/${encodeURIComponent(String(jobId))}`, { ...options });
   }
 
-  async resumeSandbox(id: string, body?: ResumeSandboxRequest, options?: RequestOptions): Promise<Sandbox> {
-    return this.transport.request<Sandbox>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/resume`, { body, ...options });
+  async terminateJob(jobId: string, body?: TerminateSandboxRequest, options?: RequestOptions): Promise<TerminateSandboxResponse> {
+    return this.transport.request<TerminateSandboxResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/terminate`, { body, ...options });
   }
 
-  async forkSandbox(id: string, body?: ForkSandboxRequest, options?: RequestOptions): Promise<Sandbox> {
-    return this.transport.request<Sandbox>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/fork`, { body, ...options });
+  async resumeJob(jobId: string, body?: ResumeSandboxRequest, options?: RequestOptions): Promise<Sandbox> {
+    return this.transport.request<Sandbox>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/resume`, { body, ...options });
   }
 
-  async snapshotSandbox(id: string, body?: SnapshotSandboxRequest, options?: RequestOptions): Promise<Snapshot> {
-    return this.transport.request<Snapshot>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/snapshot`, { body, ...options });
+  async forkJob(jobId: string, body?: ForkSandboxRequest, options?: RequestOptions): Promise<Sandbox> {
+    return this.transport.request<Sandbox>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/fork`, { body, ...options });
   }
 
-  async getSandboxLogs(id: string, query?: GetSandboxLogsQuery, options?: RequestOptions): Promise<SandboxLogsResponse> {
-    return this.transport.request<SandboxLogsResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(id))}/logs`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  async snapshotJob(jobId: string, body?: SnapshotJobRequest, options?: RequestOptions): Promise<Snapshot> {
+    return this.transport.request<Snapshot>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/snapshot`, { body, ...options });
   }
 
-  async execSandbox(id: string, body?: ExecSandboxRequest, options?: RequestOptions): Promise<ExecSandboxResponse> {
-    return this.transport.request<ExecSandboxResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/exec`, { body, ...options });
+  async rollbackJob(jobId: string, body?: RollbackJobRequest, options?: RequestOptions): Promise<RollbackJobResponse> {
+    return this.transport.request<RollbackJobResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/rollback`, { body, ...options });
+  }
+
+  async exportJobImage(jobId: string, body?: ExportJobImageRequest, options?: RequestOptions): Promise<NamedImage> {
+    return this.transport.request<NamedImage>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/image`, { body, ...options });
+  }
+
+  async diffJob(jobId: string, query?: DiffJobQuery, options?: RequestOptions): Promise<JobDiffResponse> {
+    return this.transport.request<JobDiffResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/diff`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async getJobLogs(jobId: string, query?: GetJobLogsQuery, options?: RequestOptions): Promise<LogsResponse> {
+    return this.transport.request<LogsResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/logs`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  }
+
+  async execJob(jobId: string, body?: ExecSandboxRequest, options?: RequestOptions): Promise<ExecSandboxResponse> {
+    return this.transport.request<ExecSandboxResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec`, { body, ...options });
   }
 
   async listNamedSnapshots(query?: ListNamedSnapshotsQuery, options?: RequestOptions): Promise<NamedSnapshotListResponse> {
@@ -1494,24 +1553,24 @@ export class GeneratedApiClient {
     return this.transport.request<DeleteResponse>("DELETE", `/v1/snapshots/${encodeURIComponent(String(snapshotId))}`, { ...options });
   }
 
-  async putTunnel(id: string, port: number, body?: PutTunnelRequest, options?: RequestOptions): Promise<Tunnel> {
-    return this.transport.request<Tunnel>("PUT", `/v1/sandboxes/${encodeURIComponent(String(id))}/tunnels/${encodeURIComponent(String(port))}`, { body, ...options });
+  async putTunnel(jobId: string, port: number, body?: PutTunnelRequest, options?: RequestOptions): Promise<Tunnel> {
+    return this.transport.request<Tunnel>("PUT", `/v1/jobs/${encodeURIComponent(String(jobId))}/tunnels/${encodeURIComponent(String(port))}`, { body, ...options });
   }
 
-  async listTunnels(id: string, options?: RequestOptions): Promise<TunnelListResponse> {
-    return this.transport.request<TunnelListResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(id))}/tunnels`, { ...options });
+  async listTunnels(jobId: string, options?: RequestOptions): Promise<TunnelListResponse> {
+    return this.transport.request<TunnelListResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/tunnels`, { ...options });
   }
 
-  async getTunnel(id: string, port: number, options?: RequestOptions): Promise<Tunnel> {
-    return this.transport.request<Tunnel>("GET", `/v1/sandboxes/${encodeURIComponent(String(id))}/tunnels/${encodeURIComponent(String(port))}`, { ...options });
+  async getTunnel(jobId: string, port: number, options?: RequestOptions): Promise<Tunnel> {
+    return this.transport.request<Tunnel>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/tunnels/${encodeURIComponent(String(port))}`, { ...options });
   }
 
-  async deleteTunnel(id: string, port: number, options?: RequestOptions): Promise<DeleteResponse> {
-    return this.transport.request<DeleteResponse>("DELETE", `/v1/sandboxes/${encodeURIComponent(String(id))}/tunnels/${encodeURIComponent(String(port))}`, { ...options });
+  async deleteTunnel(jobId: string, port: number, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/jobs/${encodeURIComponent(String(jobId))}/tunnels/${encodeURIComponent(String(port))}`, { ...options });
   }
 
-  async rotateTunnel(id: string, port: number, options?: RequestOptions): Promise<Tunnel> {
-    return this.transport.request<Tunnel>("POST", `/v1/sandboxes/${encodeURIComponent(String(id))}/tunnels/${encodeURIComponent(String(port))}/rotate`, { ...options });
+  async rotateTunnel(jobId: string, port: number, options?: RequestOptions): Promise<Tunnel> {
+    return this.transport.request<Tunnel>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/tunnels/${encodeURIComponent(String(port))}/rotate`, { ...options });
   }
 
   async createFunction(body?: CreateFunctionRequest, options?: RequestOptions): Promise<FunctionPool> {
@@ -1544,6 +1603,22 @@ export class GeneratedApiClient {
 
   async setFunctionInitSnapshot(name: string, body?: SetInitSnapshotRequest, options?: RequestOptions): Promise<FunctionPool> {
     return this.transport.request<FunctionPool>("POST", `/v1/functions/${encodeURIComponent(String(name))}/init-snapshot`, { body, ...options });
+  }
+
+  async listFunctionVariants(name: string, options?: RequestOptions): Promise<VariantPoolListResponse> {
+    return this.transport.request<VariantPoolListResponse>("GET", `/v1/functions/${encodeURIComponent(String(name))}/variants`, { ...options });
+  }
+
+  async getFunctionVariant(name: string, variant: string, options?: RequestOptions): Promise<VariantPool> {
+    return this.transport.request<VariantPool>("GET", `/v1/functions/${encodeURIComponent(String(name))}/variants/${encodeURIComponent(String(variant))}`, { ...options });
+  }
+
+  async putFunctionVariant(name: string, variant: string, body?: UpsertVariantPoolRequest, options?: RequestOptions): Promise<VariantPool> {
+    return this.transport.request<VariantPool>("PUT", `/v1/functions/${encodeURIComponent(String(name))}/variants/${encodeURIComponent(String(variant))}`, { body, ...options });
+  }
+
+  async deleteFunctionVariant(name: string, variant: string, options?: RequestOptions): Promise<DeleteResponse> {
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/functions/${encodeURIComponent(String(name))}/variants/${encodeURIComponent(String(variant))}`, { ...options });
   }
 
   async createWorkflow(body?: CreateWorkflowRequest, options?: RequestOptions): Promise<Workflow> {
@@ -1606,8 +1681,8 @@ export class GeneratedApiClient {
     return this.transport.request<ImageBuild>("POST", "/v1/image-builds", { body, ...options });
   }
 
-  async getImageBuild(id: string, options?: RequestOptions): Promise<ImageBuild> {
-    return this.transport.request<ImageBuild>("GET", `/v1/image-builds/${encodeURIComponent(String(id))}`, { ...options });
+  async getImageBuild(jobId: string, options?: RequestOptions): Promise<ImageBuild> {
+    return this.transport.request<ImageBuild>("GET", `/v1/image-builds/${encodeURIComponent(String(jobId))}`, { ...options });
   }
 
   async listAliases(options?: RequestOptions): Promise<AliasListResponse> {
@@ -1675,55 +1750,55 @@ export class GeneratedApiClient {
   }
 
   async fsStat(jobId: string, query?: FsStatQuery, options?: RequestOptions): Promise<FsStat> {
-    return this.transport.request<FsStat>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/stat`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.request<FsStat>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/stat`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async fsLs(jobId: string, query?: FsLsQuery, options?: RequestOptions): Promise<FsLsResponse> {
-    return this.transport.request<FsLsResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/ls`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.request<FsLsResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/ls`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async fsMkdir(jobId: string, body?: FsMkdirRequest, options?: RequestOptions): Promise<FsOpResponse> {
-    return this.transport.request<FsOpResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/mkdir`, { body, ...options });
+    return this.transport.request<FsOpResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/mkdir`, { body, ...options });
   }
 
   async fsRm(jobId: string, query?: FsRmQuery, options?: RequestOptions): Promise<DeleteResponse> {
-    return this.transport.request<DeleteResponse>("DELETE", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.request<DeleteResponse>("DELETE", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async fsMv(jobId: string, body?: FsMvRequest, options?: RequestOptions): Promise<FsOpResponse> {
-    return this.transport.request<FsOpResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/mv`, { body, ...options });
+    return this.transport.request<FsOpResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/mv`, { body, ...options });
   }
 
   async fsReadFile(jobId: string, query?: FsReadFileQuery, options?: RequestOptions): Promise<Uint8Array> {
-    return this.transport.requestBytes("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/file`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.requestBytes("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/file`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async fsWriteFile(jobId: string, payload: Uint8Array, query?: FsWriteFileQuery, options?: RequestOptions): Promise<FsOpResponse> {
-    return this.transport.sendBytes<FsOpResponse>("PUT", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/file`, payload, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.sendBytes<FsOpResponse>("PUT", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/file`, payload, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   fsWatch(jobId: string, query?: FsWatchQuery, options?: RequestOptions): AsyncGenerator<FsWatchEvent, void, undefined> {
-    return this.transport.streamNdjson<FsWatchEvent>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/fs/watch`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.streamNdjson<FsWatchEvent>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/fs/watch`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async execStart(jobId: string, body?: ExecStartRequest, options?: RequestOptions): Promise<ExecStartedResponse> {
-    return this.transport.request<ExecStartedResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/start`, { body, ...options });
+    return this.transport.request<ExecStartedResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/start`, { body, ...options });
   }
 
-  async execPoll(jobId: string, execId: string, options?: RequestOptions): Promise<ExecStatusResponse> {
-    return this.transport.request<ExecStatusResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}`, { ...options });
+  async execGet(jobId: string, execId: string, options?: RequestOptions): Promise<ExecStatusResponse> {
+    return this.transport.request<ExecStatusResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}`, { ...options });
   }
 
   async execOutput(jobId: string, execId: string, query?: ExecOutputQuery, options?: RequestOptions): Promise<ExecOutputResponse> {
-    return this.transport.request<ExecOutputResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/output`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.request<ExecOutputResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/output`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async execKill(jobId: string, execId: string, body?: ExecKillRequest, options?: RequestOptions): Promise<ExecKillResponse> {
-    return this.transport.request<ExecKillResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/kill`, { body, ...options });
+    return this.transport.request<ExecKillResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/kill`, { body, ...options });
   }
 
   execStream(jobId: string, execId: string, query?: ExecStreamQuery, options?: RequestOptions): AsyncGenerator<ExecStreamEvent, void, undefined> {
-    return this.transport.streamNdjson<ExecStreamEvent>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/stream`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+    return this.transport.streamNdjson<ExecStreamEvent>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/stream`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
   async putSecret(name: string, body?: PutSecretRequest, options?: RequestOptions): Promise<SecretMetadata> {
@@ -1766,48 +1841,12 @@ export class GeneratedApiClient {
     return this.transport.request<DeleteResponse>("DELETE", `/v1/images/${encodeURIComponent(String(name))}`, { ...options });
   }
 
-  async listServerTemplates(query?: ListServerTemplatesQuery, options?: RequestOptions): Promise<ServerTemplateListResponse> {
-    return this.transport.request<ServerTemplateListResponse>("GET", "/v1/server-templates", { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
-  }
-
-  async createServerTemplate(body?: UpsertServerTemplateRequest, options?: RequestOptions): Promise<ServerTemplate> {
-    return this.transport.request<ServerTemplate>("POST", "/v1/server-templates", { body, ...options });
-  }
-
-  async getServerTemplate(name: string, options?: RequestOptions): Promise<ServerTemplate> {
-    return this.transport.request<ServerTemplate>("GET", `/v1/server-templates/${encodeURIComponent(String(name))}`, { ...options });
-  }
-
-  async putServerTemplate(name: string, body?: UpsertServerTemplateRequest, options?: RequestOptions): Promise<ServerTemplate> {
-    return this.transport.request<ServerTemplate>("PUT", `/v1/server-templates/${encodeURIComponent(String(name))}`, { body, ...options });
-  }
-
-  async deleteServerTemplate(name: string, options?: RequestOptions): Promise<DeleteResponse> {
-    return this.transport.request<DeleteResponse>("DELETE", `/v1/server-templates/${encodeURIComponent(String(name))}`, { ...options });
-  }
-
-  async listVariantPools(name: string, options?: RequestOptions): Promise<VariantPoolListResponse> {
-    return this.transport.request<VariantPoolListResponse>("GET", `/v1/server-templates/${encodeURIComponent(String(name))}/pools`, { ...options });
-  }
-
-  async getVariantPool(name: string, variant: string, options?: RequestOptions): Promise<VariantPool> {
-    return this.transport.request<VariantPool>("GET", `/v1/server-templates/${encodeURIComponent(String(name))}/pools/${encodeURIComponent(String(variant))}`, { ...options });
-  }
-
-  async putVariantPool(name: string, variant: string, body?: UpsertVariantPoolRequest, options?: RequestOptions): Promise<VariantPool> {
-    return this.transport.request<VariantPool>("PUT", `/v1/server-templates/${encodeURIComponent(String(name))}/pools/${encodeURIComponent(String(variant))}`, { body, ...options });
-  }
-
-  async deleteVariantPool(name: string, variant: string, options?: RequestOptions): Promise<DeleteResponse> {
-    return this.transport.request<DeleteResponse>("DELETE", `/v1/server-templates/${encodeURIComponent(String(name))}/pools/${encodeURIComponent(String(variant))}`, { ...options });
-  }
-
   async execStdin(jobId: string, execId: string, body?: ExecStdinRequest, options?: RequestOptions): Promise<ExecStdinResponse> {
-    return this.transport.request<ExecStdinResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/stdin`, { body, ...options });
+    return this.transport.request<ExecStdinResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/exec/${encodeURIComponent(String(execId))}/stdin`, { body, ...options });
   }
 
   async issueDataGrant(jobId: string, body?: IssueDataGrantRequest, options?: RequestOptions): Promise<IssuedDataGrantResponse> {
-    return this.transport.request<IssuedDataGrantResponse>("POST", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/data-grants`, { body, ...options });
+    return this.transport.request<IssuedDataGrantResponse>("POST", `/v1/jobs/${encodeURIComponent(String(jobId))}/data-grants`, { body, ...options });
   }
 
   async createMesh(body?: CreateMeshRequest, options?: RequestOptions): Promise<Mesh> {
@@ -1850,8 +1889,8 @@ export class GeneratedApiClient {
     return this.transport.request<DataQueuePeekResponse>("GET", `/v1/data/queues/${encodeURIComponent(String(namespace))}/${encodeURIComponent(String(name))}/peek`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
-  async getSandboxMetrics(jobId: string, query?: GetSandboxMetricsQuery, options?: RequestOptions): Promise<SandboxMetricsResponse> {
-    return this.transport.request<SandboxMetricsResponse>("GET", `/v1/sandboxes/${encodeURIComponent(String(jobId))}/metrics`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
+  async getJobMetrics(jobId: string, query?: GetJobMetricsQuery, options?: RequestOptions): Promise<JobMetricsResponse> {
+    return this.transport.request<JobMetricsResponse>("GET", `/v1/jobs/${encodeURIComponent(String(jobId))}/metrics`, { query: query as Record<string, string | number | boolean | undefined> | undefined, ...options });
   }
 
 }

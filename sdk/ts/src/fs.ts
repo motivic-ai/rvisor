@@ -64,7 +64,7 @@ export class SandboxFs {
   }
 
   private basePath(): string {
-    return `/v1/sandboxes/${encodeURIComponent(this.jobId)}/fs`;
+    return `/v1/jobs/${encodeURIComponent(this.jobId)}/fs`;
   }
 
   async stat(path: string, options?: FsStatOptions): Promise<FsStat> {

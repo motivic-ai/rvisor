@@ -104,10 +104,12 @@ class GeneratedConformanceTest(unittest.TestCase):
         cls.server.close()
 
     def test_schema_surface(self) -> None:
-        self.assertEqual(len(gen.ENDPOINTS), 107)
+        self.assertEqual(len(gen.ENDPOINTS), 106)
         self.assertEqual(gen.IDEMPOTENCY_KEY_HEADER, "Idempotency-Key")
         for ep in gen.ENDPOINTS.values():
             self.assertFalse(ep["path"].startswith("/v1/frontend"))
+            self.assertFalse(ep["path"].startswith("/v1/server-templates"))
+            self.assertFalse(ep["path"].startswith("/v1/sandboxes/{"))
 
     def test_all_conformance_cases(self) -> None:
         client = gen.GeneratedHttpClient(self.server.base_url, api_key="test-api-key")
@@ -147,7 +149,7 @@ class GeneratedConformanceTest(unittest.TestCase):
     def test_build_url_uses_rfc3986_percent_encoding_for_spaces(self) -> None:
         client = gen.GeneratedHttpClient(self.server.base_url, api_key="test-api-key")
         url = client._build_url(
-            "/v1/sandboxes/sbx-1/fs/file",
+            "/v1/jobs/sbx-1/fs/file",
             {"path": "/workspace/my file.txt", "as_root": True},
         )
         self.assertIn("path=%2Fworkspace%2Fmy%20file.txt", url)

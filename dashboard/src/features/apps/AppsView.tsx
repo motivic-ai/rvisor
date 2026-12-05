@@ -1,17 +1,20 @@
 import { useState } from 'react';
-import type { FunctionPool, ServerTemplate } from '@rvisor/sdk';
+import type { FunctionPool } from '@rvisor/sdk';
 import type { DashboardApi } from '../../api/types';
 
 interface AppsViewProps {
   api: DashboardApi;
   functions: FunctionPool[];
-  templates: ServerTemplate[];
   onRefresh: () => void;
 }
 
-export function AppsView({ api, functions, templates, onRefresh }: AppsViewProps) {
+export function AppsView({ api, functions, onRefresh }: AppsViewProps) {
   const [busyName, setBusyName] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const variantFunctions = functions.filter(
+    (fn) => (fn.variants && fn.variants.length > 0) || (fn.variant_rules && fn.variant_rules.length > 0),
+  );
 
   const handleScale = async (fn: FunctionPool, delta: number) => {
     const nextMin = Math.max(0, fn.min_replicas + delta);
@@ -106,35 +109,37 @@ export function AppsView({ api, functions, templates, onRefresh }: AppsViewProps
 
       <section className="flex-col" style={{ gap: 10 }}>
         <div className="flex-between">
-          <h2 className="card-title">Server Templates & Variant Routing</h2>
-          <span className="badge mono">{templates.length} templates</span>
+          <h2 className="card-title">Function Variants & Routing</h2>
+          <span className="badge mono">{variantFunctions.length} routed functions</span>
         </div>
 
-        {templates.length === 0 ? (
-          <div className="empty-state">No server templates configured.</div>
+        {variantFunctions.length === 0 ? (
+          <div className="empty-state">No function variant routing rules configured.</div>
         ) : (
-          templates.map((tpl) => {
-            const totalPools = Math.max(1, tpl.pools.length);
+          variantFunctions.map((fn) => {
+            const variants = fn.variants ?? [];
+            const rules = fn.variant_rules ?? [];
+            const totalPools = Math.max(1, variants.length);
             const colors = ['bar-fill-cyan', 'bar-fill-violet', 'bar-fill-pink', 'bar-fill-ice'];
             return (
-              <div key={tpl.name} className="card">
+              <div key={fn.name} className="card">
                 <div className="flex-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <div>
-                    <h3 className="card-title mono">{tpl.name}</h3>
+                    <h3 className="card-title mono">{fn.name}</h3>
                     <span className="mono text-muted" style={{ fontSize: 11 }}>
-                      service {tpl.service_id} · default={tpl.default_variant ?? '—'} · base_snapshot={tpl.base_snapshot_id ?? 'none'}
+                      rev {fn.revision} · default={fn.default_variant ?? '—'} · base_snapshot={fn.base_snapshot_id ?? 'none'}
                     </span>
                   </div>
-                  <span className="badge mono">{tpl.variant_rules.length} routing rules</span>
+                  <span className="badge mono">{rules.length} routing rules</span>
                 </div>
 
                 <div>
                   <div className="flex-between text-secondary" style={{ fontSize: 11, marginBottom: 4 }}>
                     <span>variant_routing split</span>
-                    <span className="mono">{tpl.pools.map((p) => p.variant).join(' / ')}</span>
+                    <span className="mono">{variants.map((p) => p.variant).join(' / ')}</span>
                   </div>
                   <div className="bar-track" style={{ height: 8 }}>
-                    {tpl.pools.map((pool, idx) => (
+                    {variants.map((pool, idx) => (
                       <div
                         key={pool.variant}
                         className={colors[idx % colors.length]}
@@ -156,15 +161,15 @@ export function AppsView({ api, functions, templates, onRefresh }: AppsViewProps
                       </tr>
                     </thead>
                     <tbody>
-                      {tpl.pools.map((pool) => {
-                        const rule = tpl.variant_rules.find((r) => r.variant === pool.variant);
+                      {variants.map((pool) => {
+                        const rule = rules.find((r) => r.variant === pool.variant);
                         const ruleText = rule
                           ? rule.kind === 'header_exact'
                             ? `${rule.header_name} == "${rule.value}"`
                             : rule.kind === 'path_prefix'
                               ? `path prefix ${rule.prefix}`
                               : rule.kind
-                          : pool.variant === tpl.default_variant
+                          : pool.variant === fn.default_variant
                             ? 'default fallback'
                             : '—';
                         return (

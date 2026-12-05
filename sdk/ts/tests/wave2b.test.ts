@@ -150,7 +150,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       vcpus: 1,
       ram_mib: 512,
       tier: "on-demand",
-      runtime: "rvisor",
+      runtime: "warden",
       preemption: "terminate",
       created_unix_ms: 1733340000000,
       updated_unix_ms: 1733340000000,
@@ -202,7 +202,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
     assert.deepEqual(events, ["created:/workspace/a.txt"]);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(watchClosed, true);
-    assert.ok(calls.some((c) => c.startsWith("PUT /v1/sandboxes/")));
+    assert.ok(calls.some((c) => c.startsWith("PUT /v1/jobs/")));
   });
 
   test("ExecHandle start, poll, wait, output, kill, and NDJSON stream with AbortSignal", async () => {
@@ -316,7 +316,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       vcpus: 1,
       ram_mib: 512,
       tier: "on-demand",
-      runtime: "rvisor",
+      runtime: "warden",
       preemption: "terminate",
       created_unix_ms: 1733340000000,
       updated_unix_ms: 1733340000000,
@@ -531,7 +531,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
             vcpus: 1,
             ram_mib: 512,
             tier: "on-demand",
-            runtime: "rvisor",
+            runtime: "warden",
             preemption: "stop",
             auto_pause: true,
             auto_resume: true,
@@ -546,7 +546,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       }
       if (
         req.method === "GET" &&
-        url.pathname === "/v1/sandboxes/sbx-01JW2BREG000000000001"
+        url.pathname === "/v1/jobs/sbx-01JW2BREG000000000001"
       ) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -557,7 +557,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
             vcpus: 1,
             ram_mib: 512,
             tier: "on-demand",
-            runtime: "rvisor",
+            runtime: "warden",
             preemption: "stop",
             auto_resume: true,
             placed_region: "us-west-2",
@@ -569,7 +569,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       }
       if (
         req.method === "POST" &&
-        url.pathname === "/v1/sandboxes/sbx-01JW2BREG000000000001/resume"
+        url.pathname === "/v1/jobs/sbx-01JW2BREG000000000001/resume"
       ) {
         sandboxState = "running";
         res.writeHead(200, { "content-type": "application/json" });
@@ -581,7 +581,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
             vcpus: 1,
             ram_mib: 512,
             tier: "on-demand",
-            runtime: "rvisor",
+            runtime: "warden",
             preemption: "stop",
             auto_resume: true,
             placed_region: "us-west-2",
@@ -593,7 +593,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       }
       if (
         req.method === "POST" &&
-        url.pathname === "/v1/sandboxes/sbx-01JW2BREG000000000001/exec"
+        url.pathname === "/v1/jobs/sbx-01JW2BREG000000000001/exec"
       ) {
         assert.equal(sandboxState, "running");
         res.writeHead(200, { "content-type": "application/json" });
@@ -612,7 +612,7 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
-            tenant_id: "ten-01",
+            project_id: "proj-01",
             period_start_unix_ms: 1733300000000,
             period_end_unix_ms: 1733386400000,
             cpu_ms: 120000,
@@ -703,11 +703,261 @@ describe("TypeScript SDK Wave 2B surfaces", () => {
       start_unix_ms: 1733300000000,
       end_unix_ms: 1733386400000,
     });
+    assert.equal(usage.project_id, "proj-01");
     assert.equal(usage.total_cost_micros, 42000);
 
     const ledger = await client.billing.ledger({ limit: 50 });
     assert.equal(ledger.items.length, 1);
     assert.equal(ledger.items[0]?.id, "deb-01");
-    assert.ok(seen.includes("POST /v1/sandboxes/sbx-01JW2BREG000000000001/resume"));
+    assert.ok(seen.includes("POST /v1/jobs/sbx-01JW2BREG000000000001/resume"));
+  });
+
+  test("Wave 4 job routes: rollback, image export, diff, GPU snapshot, listJobs, batch clone, function variants", async () => {
+    const seen: string[] = [];
+
+    activeHandler = (req, res, rawBody) => {
+      const url = new URL(req.url ?? "/", baseUrl);
+      seen.push(`${req.method} ${url.pathname}${url.search}`);
+
+      if (req.method === "GET" && url.pathname === "/v1/jobs") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: "job-01JW40000000000000001",
+                state: "running",
+                image: "pytorch:2.5-cuda12",
+                vcpus: 4,
+                ram_mib: 8192,
+                tier: "on-demand",
+                runtime: "warden",
+                preemption: "stop",
+                created_unix_ms: 1733340000000,
+                updated_unix_ms: 1733340000000,
+              },
+            ],
+            summary: { total: 1, pending: 0, running: 1, stopped: 0, exited: 0 },
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/jobs/job-01JW40000000000000001/snapshot"
+      ) {
+        const body = JSON.parse(rawBody.toString("utf8")) as {
+          mode: string;
+          gpu?: boolean;
+          name?: string;
+        };
+        assert.equal(body.mode, "fork");
+        assert.equal(body.gpu, true);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "snap-gpu-01",
+            job_id: "job-01JW40000000000000001",
+            mode: "fork",
+            gpu: true,
+            gpu_meta: {
+              vendor: "nvidia",
+              gpu_class: "h100-sxm5-80gb",
+              driver_version: "560.35.03",
+              compute_capability: "9.0",
+              runtime_version: "cuda-12.6",
+            },
+            size_bytes: 536870912,
+            created_unix_ms: 1733340001000,
+            name: body.name,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/jobs/job-01JW40000000000000001/rollback"
+      ) {
+        const body = JSON.parse(rawBody.toString("utf8")) as {
+          snapshot_id: string;
+        };
+        assert.equal(body.snapshot_id, "snap-gpu-01");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            job_id: "job-01JW40000000000000001",
+            snapshot_id: "snap-gpu-01",
+            sandbox_epoch: 3,
+            restored_gpu: true,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/jobs/job-01JW40000000000000001/image"
+      ) {
+        const body = JSON.parse(rawBody.toString("utf8")) as {
+          name: string;
+          tag?: string;
+        };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            name: body.name,
+            image_id: "img-01JW4EXPORT",
+            labels: {},
+            created_unix_ms: 1733340002000,
+            updated_unix_ms: 1733340002000,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/jobs/job-01JW40000000000000001/diff"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            job_id: "job-01JW40000000000000001",
+            added: [
+              {
+                path: "/workspace/weights.safetensors",
+                kind: "regular",
+                size: 4096,
+                mode: 0o644,
+                delta_bytes: 4096,
+              },
+            ],
+            modified: [],
+            deleted: [],
+            total_delta_bytes: 4096,
+            patch: "--- /dev/null\n+++ /workspace/weights.safetensors\n",
+            patch_truncated: false,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/snapshots/snap-gpu-01/clone"
+      ) {
+        const body = JSON.parse(rawBody.toString("utf8")) as {
+          count?: number;
+        };
+        assert.equal(body.count, 3);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "job-01JW4CLONE01",
+            state: "running",
+            image: "pytorch:2.5-cuda12",
+            vcpus: 4,
+            ram_mib: 8192,
+            tier: "on-demand",
+            runtime: "warden",
+            preemption: "stop",
+            created_unix_ms: 1733340003000,
+            updated_unix_ms: 1733340003000,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "PUT" &&
+        url.pathname === "/v1/functions/inference-fn/variants/v2-h100"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            variant: "v2-h100",
+            function_name: "inference-fn",
+            service_id: "svc-inf-v2",
+            init_snapshot: true,
+            init_snapshot_id: "snap-gpu-01",
+            env: { MODEL_REV: "v2" },
+            gpu_kind: "h100",
+            gpu_count: 1,
+            created_unix_ms: 1733340004000,
+            updated_unix_ms: 1733340004000,
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/functions/inference-fn/variants"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            function_name: "inference-fn",
+            items: [
+              {
+                variant: "v2-h100",
+                function_name: "inference-fn",
+                service_id: "svc-inf-v2",
+                init_snapshot: true,
+                init_snapshot_id: "snap-gpu-01",
+                env: { MODEL_REV: "v2" },
+                gpu_kind: "h100",
+                gpu_count: 1,
+                created_unix_ms: 1733340004000,
+                updated_unix_ms: 1733340004000,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+
+    const client = new RvisorClient({ baseUrl });
+    const jobs = await client.listJobs({ state: "running" });
+    assert.equal(jobs.items.length, 1);
+    assert.equal(jobs.items[0]?.runtime, "warden");
+
+    const sbx = new Sandbox(client, jobs.items[0]!);
+    const snap = await sbx.snapshot({ mode: "fork", gpu: true, name: "ckpt-1" });
+    assert.equal(snap.job_id, "job-01JW40000000000000001");
+    assert.equal(snap.gpu, true);
+    assert.equal(snap.gpu_meta?.gpu_class, "h100-sxm5-80gb");
+
+    const rb = await sbx.rollback(snap.id);
+    assert.equal(rb.restored_gpu, true);
+    assert.equal(rb.sandbox_epoch, 3);
+
+    const img = await sbx.image({ name: "my-ckpt", tag: "v1" });
+    assert.equal(img.image_id, "img-01JW4EXPORT");
+
+    const diff = await sbx.diff({ since: snap.id, include_patch: true });
+    assert.equal(diff.added.length, 1);
+    assert.equal(diff.total_delta_bytes, 4096);
+
+    const cloned = await client.cloneSnapshot(snap.id, { count: 3 });
+    assert.equal(cloned.id, "job-01JW4CLONE01");
+
+    const variant = await client.putFunctionVariant("inference-fn", "v2-h100", {
+      init_snapshot: true,
+      init_snapshot_id: snap.id,
+      gpu_kind: "h100",
+      gpu_count: 1,
+    });
+    assert.equal(variant.function_name, "inference-fn");
+
+    const variants = await client.listFunctionVariants("inference-fn");
+    assert.equal(variants.items.length, 1);
+    assert.equal(variants.items[0]?.variant, "v2-h100");
+
+    assert.ok(seen.includes("POST /v1/jobs/job-01JW40000000000000001/rollback"));
+    assert.ok(seen.includes("POST /v1/jobs/job-01JW40000000000000001/image"));
+    assert.ok(
+      seen.some((c) =>
+        c.startsWith("GET /v1/jobs/job-01JW40000000000000001/diff?"),
+      ),
+    );
   });
 });

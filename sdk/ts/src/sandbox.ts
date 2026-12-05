@@ -5,19 +5,27 @@ import type {
   CloneSnapshotRequest,
   CreateSandboxRequest,
   DeleteResponse,
+  DiffJobQuery,
   ExecSandboxRequest,
   ExecSandboxResponse,
   ExecStartRequest,
+  ExportJobImageRequest,
   ForkSandboxRequest,
-  GetSandboxLogsQuery,
+  GetJobLogsQuery,
+  GetJobMetricsQuery,
+  JobDiffResponse,
+  JobMetricsResponse,
+  LogsResponse,
+  NamedImage,
   PutTunnelRequest,
   RequestOptions,
   ResumeSandboxRequest,
+  RollbackJobRequest,
+  RollbackJobResponse,
   Sandbox as SandboxRecord,
   SandboxLogEntry,
-  SandboxLogsResponse,
   Snapshot,
-  SnapshotSandboxRequest,
+  SnapshotJobRequest,
   TerminateSandboxRequest,
   TerminateSandboxResponse,
   Tunnel,
@@ -60,7 +68,7 @@ export class Sandbox {
     id: string,
     options?: SandboxFromIdOptions,
   ): Promise<Sandbox> {
-    const record = await client.api.getSandbox(id, options);
+    const record = await client.api.getJob(id, options);
     const sbx = new Sandbox(client, record);
     if (options?.autoResume && sbx.record.state === "stopped") {
       await sbx.resume({ wait: true }, options);
@@ -69,7 +77,7 @@ export class Sandbox {
   }
 
   async refresh(options?: RequestOptions): Promise<SandboxRecord> {
-    this.record = await this.client.api.getSandbox(this.id, options);
+    this.record = await this.client.api.getJob(this.id, options);
     return this.record;
   }
 
@@ -85,7 +93,7 @@ export class Sandbox {
     options?: SandboxExecOptions,
   ): Promise<ExecSandboxResponse> {
     await this.maybeAutoResume(options);
-    return this.client.api.execSandbox(this.id, req, options);
+    return this.client.api.execJob(this.id, req, options);
   }
 
   async execStart(
@@ -97,24 +105,56 @@ export class Sandbox {
   }
 
   async logs(
-    query?: GetSandboxLogsQuery,
+    query?: GetJobLogsQuery,
     options?: RequestOptions,
-  ): Promise<SandboxLogsResponse> {
-    return this.client.api.getSandboxLogs(this.id, query, options);
+  ): Promise<LogsResponse> {
+    return this.client.api.getJobLogs(this.id, query, options);
   }
 
   streamLogs(
-    query?: GetSandboxLogsQuery,
+    query?: GetJobLogsQuery,
     options?: RequestOptions,
   ): AsyncGenerator<SandboxLogEntry, void, undefined> {
     return this.client.transport.streamLogs(this.id, query, options);
   }
 
+  async metrics(
+    query?: GetJobMetricsQuery,
+    options?: RequestOptions,
+  ): Promise<JobMetricsResponse> {
+    return this.client.api.getJobMetrics(this.id, query, options);
+  }
+
   async snapshot(
-    req: SnapshotSandboxRequest,
+    req: SnapshotJobRequest,
     options?: RequestOptions,
   ): Promise<Snapshot> {
-    return this.client.api.snapshotSandbox(this.id, req, options);
+    return this.client.api.snapshotJob(this.id, req, options);
+  }
+
+  async rollback(
+    snapshotIdOrReq: string | RollbackJobRequest,
+    options?: RequestOptions,
+  ): Promise<RollbackJobResponse> {
+    const req: RollbackJobRequest =
+      typeof snapshotIdOrReq === "string"
+        ? { snapshot_id: snapshotIdOrReq }
+        : snapshotIdOrReq;
+    return this.client.api.rollbackJob(this.id, req, options);
+  }
+
+  async image(
+    req: ExportJobImageRequest,
+    options?: RequestOptions,
+  ): Promise<NamedImage> {
+    return this.client.api.exportJobImage(this.id, req, options);
+  }
+
+  async diff(
+    query?: DiffJobQuery,
+    options?: RequestOptions,
+  ): Promise<JobDiffResponse> {
+    return this.client.api.diffJob(this.id, query, options);
   }
 
   async clone(
@@ -130,7 +170,7 @@ export class Sandbox {
     req?: ResumeSandboxRequest,
     options?: RequestOptions,
   ): Promise<SandboxRecord> {
-    this.record = await this.client.api.resumeSandbox(this.id, req, options);
+    this.record = await this.client.api.resumeJob(this.id, req, options);
     return this.record;
   }
 
@@ -138,7 +178,7 @@ export class Sandbox {
     req?: ForkSandboxRequest,
     options?: RequestOptions,
   ): Promise<Sandbox> {
-    const record = await this.client.api.forkSandbox(this.id, req, options);
+    const record = await this.client.api.forkJob(this.id, req, options);
     return new Sandbox(this.client, record);
   }
 
@@ -169,11 +209,11 @@ export class Sandbox {
     req?: TerminateSandboxRequest,
     options?: RequestOptions,
   ): Promise<TerminateSandboxResponse> {
-    return this.client.api.terminateSandbox(this.id, req, options);
+    return this.client.api.terminateJob(this.id, req, options);
   }
 
   async delete(options?: RequestOptions): Promise<DeleteResponse> {
-    return this.client.api.deleteSandbox(this.id, options);
+    return this.client.api.deleteJob(this.id, options);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

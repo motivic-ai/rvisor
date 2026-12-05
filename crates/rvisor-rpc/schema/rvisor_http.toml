@@ -1,4 +1,4 @@
-# Single-source public HTTP `/v1/*` API schema for rvisor (#2892, #2906 Part 2, #3119).
+# Single-source public HTTP `/v1/*` API schema for rvisor (#2892, #2906 Part 2, #3119, #3182).
 # Processed by `rvrpc-codegen` (zero external dependencies) to emit:
 #   - Rust HTTP wire types + bidirectional JSON codec + endpoint builders (`crates/rvisor-rpc/src/http_wire.rs`)
 #   - Python 3.10+ stdlib dataclasses + HTTP client (`python/src/rvisor/_generated.py`)
@@ -29,7 +29,7 @@ values = ["on-demand", "spot", "batch"]
 
 [[enum]]
 name = "JobRuntime"
-values = ["rvisor", "vivid", "bare"]
+values = ["warden", "vivid", "bare"]
 
 [[enum]]
 name = "PreemptionOutcome"
@@ -136,8 +136,12 @@ name = "QueuePeekMessageState"
 values = ["waiting", "in_flight"]
 
 [[enum]]
-name = "SandboxMetricsStatus"
+name = "JobMetricsStatus"
 values = ["points", "never_sampled", "expired", "runtime_has_no_cgroup", "not_placed"]
+
+[[enum]]
+name = "FsDiffFileKind"
+values = ["regular", "directory", "symlink", "fifo", "socket", "char_dev", "block_dev", "other"]
 
 # ---------------------------------------------------------------------------
 # Common, Health & Quotas
@@ -174,9 +178,18 @@ fields = [
 ]
 
 [[model]]
-name = "QuotasResponse"
+name = "ProjectRecord"
 fields = [
-  { name = "tenant_id", ty = "string", required = true },
+  { name = "id", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "ProjectQuotaSnapshot"
+fields = [
+  { name = "project_id", ty = "string", required = true },
   { name = "max_vcpus", ty = "f64", required = true },
   { name = "used_vcpus", ty = "f64", required = true },
   { name = "max_ram_mib", ty = "u64", required = true },
@@ -306,18 +319,31 @@ fields = [
 ]
 
 [[model]]
-name = "SnapshotSandboxRequest"
+name = "SnapshotJobRequest"
 fields = [
   { name = "mode", ty = "SnapshotMode", required = true },
+  { name = "gpu", ty = "bool" },
   { name = "name", ty = "string" },
+]
+
+[[model]]
+name = "SnapshotGpuMeta"
+fields = [
+  { name = "vendor", ty = "string", required = true },
+  { name = "gpu_class", ty = "string", required = true },
+  { name = "driver_version", ty = "string", required = true },
+  { name = "compute_capability", ty = "string", required = true },
+  { name = "runtime_version", ty = "string", required = true },
 ]
 
 [[model]]
 name = "Snapshot"
 fields = [
   { name = "id", ty = "string", required = true },
-  { name = "sandbox_id", ty = "string", required = true },
+  { name = "job_id", ty = "string", required = true },
   { name = "mode", ty = "SnapshotMode", required = true },
+  { name = "gpu", ty = "bool", required = true },
+  { name = "gpu_meta", ty = "SnapshotGpuMeta" },
   { name = "size_bytes", ty = "u64", required = true },
   { name = "created_unix_ms", ty = "u64", required = true },
   { name = "name", ty = "string" },
@@ -330,8 +356,54 @@ fields = [
   { name = "vcpus", ty = "f64" },
   { name = "ram_mib", ty = "u32" },
   { name = "tier", ty = "JobTier" },
+  { name = "count", ty = "u32" },
   { name = "wait", ty = "bool" },
   { name = "wait_timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "RollbackJobRequest"
+fields = [
+  { name = "snapshot_id", ty = "string", required = true },
+]
+
+[[model]]
+name = "RollbackJobResponse"
+fields = [
+  { name = "job_id", ty = "string", required = true },
+  { name = "snapshot_id", ty = "string", required = true },
+  { name = "sandbox_epoch", ty = "u64", required = true },
+  { name = "restored_gpu", ty = "bool", required = true },
+]
+
+[[model]]
+name = "ExportJobImageRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "tag", ty = "string" },
+]
+
+[[model]]
+name = "FsDiffEntry"
+fields = [
+  { name = "path", ty = "string", required = true },
+  { name = "kind", ty = "FsDiffFileKind", required = true },
+  { name = "size", ty = "u64", required = true },
+  { name = "old_size", ty = "u64" },
+  { name = "mode", ty = "u32", required = true },
+  { name = "delta_bytes", ty = "u64", required = true },
+]
+
+[[model]]
+name = "JobDiffResponse"
+fields = [
+  { name = "job_id", ty = "string", required = true },
+  { name = "added", ty = "list<FsDiffEntry>", required = true },
+  { name = "modified", ty = "list<FsDiffEntry>", required = true },
+  { name = "deleted", ty = "list<FsDiffEntry>", required = true },
+  { name = "total_delta_bytes", ty = "u64", required = true },
+  { name = "patch", ty = "string" },
+  { name = "patch_truncated", ty = "bool", required = true },
 ]
 
 [[model]]
@@ -343,9 +415,9 @@ fields = [
 ]
 
 [[model]]
-name = "SandboxLogsResponse"
+name = "LogsResponse"
 fields = [
-  { name = "sandbox_id", ty = "string", required = true },
+  { name = "job_id", ty = "string", required = true },
   { name = "entries", ty = "list<SandboxLogEntry>", required = true },
   { name = "truncated", ty = "bool" },
 ]
@@ -385,7 +457,7 @@ fields = [
 name = "Tunnel"
 fields = [
   { name = "id", ty = "string", required = true },
-  { name = "sandbox_id", ty = "string", required = true },
+  { name = "job_id", ty = "string", required = true },
   { name = "port", ty = "u16", required = true },
   { name = "auth", ty = "TunnelAuth", required = true },
   { name = "url", ty = "string", required = true },
@@ -420,6 +492,8 @@ fields = [
   { name = "init_snapshot", ty = "bool" },
   { name = "init_snapshot_id", ty = "string" },
   { name = "base_snapshot_id", ty = "string" },
+  { name = "default_variant", ty = "string" },
+  { name = "variant_rules", ty = "list<VariantRule>" },
 ]
 
 [[model]]
@@ -437,6 +511,8 @@ fields = [
   { name = "init_snapshot", ty = "bool" },
   { name = "init_snapshot_id", ty = "string" },
   { name = "base_snapshot_id", ty = "string" },
+  { name = "default_variant", ty = "string" },
+  { name = "variant_rules", ty = "list<VariantRule>" },
 ]
 
 [[model]]
@@ -471,6 +547,9 @@ fields = [
   { name = "init_snapshot", ty = "bool" },
   { name = "init_snapshot_id", ty = "string" },
   { name = "base_snapshot_id", ty = "string" },
+  { name = "default_variant", ty = "string" },
+  { name = "variant_rules", ty = "list<VariantRule>" },
+  { name = "variants", ty = "list<VariantPool>" },
   { name = "created_unix_ms", ty = "u64", required = true },
   { name = "updated_unix_ms", ty = "u64", required = true },
 ]
@@ -1052,7 +1131,7 @@ fields = [
 [[model]]
 name = "BillingUsageSummary"
 fields = [
-  { name = "tenant_id", ty = "string", required = true },
+  { name = "project_id", ty = "string", required = true },
   { name = "period_start_unix_ms", ty = "u64", required = true },
   { name = "period_end_unix_ms", ty = "u64", required = true },
   { name = "cpu_ms", ty = "u64", required = true },
@@ -1147,7 +1226,7 @@ fields = [
 ]
 
 # ---------------------------------------------------------------------------
-# Wave 2B: ServerTemplates & Variant Pools
+# Wave 2B: Function Variant Pools
 # ---------------------------------------------------------------------------
 
 [[model]]
@@ -1165,7 +1244,7 @@ fields = [
 name = "VariantPool"
 fields = [
   { name = "variant", ty = "string", required = true },
-  { name = "template_name", ty = "string", required = true },
+  { name = "function_name", ty = "string", required = true },
   { name = "service_id", ty = "string", required = true },
   { name = "init_snapshot", ty = "bool", required = true },
   { name = "init_snapshot_id", ty = "string" },
@@ -1191,42 +1270,8 @@ fields = [
 [[model]]
 name = "VariantPoolListResponse"
 fields = [
-  { name = "template_name", ty = "string", required = true },
+  { name = "function_name", ty = "string", required = true },
   { name = "items", ty = "list<VariantPool>", required = true },
-]
-
-[[model]]
-name = "ServerTemplate"
-fields = [
-  { name = "name", ty = "string", required = true },
-  { name = "service_id", ty = "string", required = true },
-  { name = "base_image", ty = "string" },
-  { name = "base_snapshot_id", ty = "string" },
-  { name = "init_snapshot", ty = "bool", required = true },
-  { name = "default_variant", ty = "string" },
-  { name = "variant_rules", ty = "list<VariantRule>", required = true },
-  { name = "pools", ty = "list<VariantPool>", required = true },
-  { name = "created_unix_ms", ty = "u64", required = true },
-  { name = "updated_unix_ms", ty = "u64", required = true },
-]
-
-[[model]]
-name = "UpsertServerTemplateRequest"
-fields = [
-  { name = "name", ty = "string" },
-  { name = "service_id", ty = "string" },
-  { name = "base_image", ty = "string" },
-  { name = "base_snapshot_id", ty = "string" },
-  { name = "init_snapshot", ty = "bool" },
-  { name = "default_variant", ty = "string" },
-  { name = "variant_rules", ty = "list<VariantRule>" },
-]
-
-[[model]]
-name = "ServerTemplateListResponse"
-fields = [
-  { name = "items", ty = "list<ServerTemplate>", required = true },
-  { name = "next_cursor", ty = "string" },
 ]
 
 # ---------------------------------------------------------------------------
@@ -1294,7 +1339,7 @@ fields = [
 name = "Mesh"
 fields = [
   { name = "mesh_id", ty = "u64", required = true },
-  { name = "tenant_id", ty = "u64", required = true },
+  { name = "project_id", ty = "u64", required = true },
   { name = "name", ty = "string", required = true },
   { name = "created_unix_ms", ty = "u64", required = true },
 ]
@@ -1436,7 +1481,7 @@ fields = [
 ]
 
 [[model]]
-name = "SandboxMetricsPoint"
+name = "JobMetricsPoint"
 fields = [
   { name = "t_unix_ms", ty = "u64", required = true },
   { name = "cpu_usec_total", ty = "u64", required = true },
@@ -1445,16 +1490,16 @@ fields = [
 ]
 
 [[model]]
-name = "SandboxMetricsResponse"
+name = "JobMetricsResponse"
 fields = [
   { name = "job_id", ty = "string", required = true },
   { name = "attempt", ty = "u32", required = true },
-  { name = "status", ty = "SandboxMetricsStatus", required = true },
+  { name = "status", ty = "JobMetricsStatus", required = true },
   { name = "interval_ms", ty = "u64", required = true },
   { name = "peaks_sampled", ty = "bool", required = true },
   { name = "allocated_cpu_millis", ty = "u64", required = true },
   { name = "allocated_memory_mib", ty = "u64", required = true },
-  { name = "points", ty = "list<SandboxMetricsPoint>", required = true },
+  { name = "points", ty = "list<JobMetricsPoint>", required = true },
 ]
 
 # ---------------------------------------------------------------------------
@@ -1474,11 +1519,11 @@ name = "get_quotas"
 method = "GET"
 path = "/v1/quotas"
 tag = "system"
-summary = "Get tenant resource quotas"
-response = "QuotasResponse"
+summary = "Get project resource quotas"
+response = "ProjectQuotaSnapshot"
 
 # ---------------------------------------------------------------------------
-# Endpoints: Sandboxes
+# Endpoints: Sandboxes & Jobs
 # ---------------------------------------------------------------------------
 
 [[endpoint]]
@@ -1506,102 +1551,158 @@ query_params = [
 ]
 
 [[endpoint]]
-name = "get_sandbox"
+name = "list_jobs"
 method = "GET"
-path = "/v1/sandboxes/{id}"
-tag = "sandboxes"
-summary = "Get a sandbox"
+path = "/v1/jobs"
+tag = "jobs"
+summary = "List jobs"
+response = "SandboxListResponse"
+query_params = [
+  { name = "state", ty = "SandboxState" },
+  { name = "kind", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "cursor", ty = "string" },
+]
+
+[[endpoint]]
+name = "get_job"
+method = "GET"
+path = "/v1/jobs/{job_id}"
+tag = "jobs"
+summary = "Get a job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 response = "Sandbox"
 
 [[endpoint]]
-name = "delete_sandbox"
+name = "delete_job"
 method = "DELETE"
-path = "/v1/sandboxes/{id}"
-tag = "sandboxes"
-summary = "Delete a sandbox"
+path = "/v1/jobs/{job_id}"
+tag = "jobs"
+summary = "Delete a job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 response = "DeleteResponse"
 
 [[endpoint]]
-name = "terminate_sandbox"
+name = "terminate_job"
 method = "POST"
-path = "/v1/sandboxes/{id}/terminate"
-tag = "sandboxes"
-summary = "Terminate a running sandbox"
+path = "/v1/jobs/{job_id}/terminate"
+tag = "jobs"
+summary = "Terminate a running job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 request = "TerminateSandboxRequest"
 response = "TerminateSandboxResponse"
 
 [[endpoint]]
-name = "resume_sandbox"
+name = "resume_job"
 method = "POST"
-path = "/v1/sandboxes/{id}/resume"
-tag = "sandboxes"
-summary = "Resume a stopped sandbox"
+path = "/v1/jobs/{job_id}/resume"
+tag = "jobs"
+summary = "Resume a stopped job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 request = "ResumeSandboxRequest"
 response = "Sandbox"
 idempotent = true
 
 [[endpoint]]
-name = "fork_sandbox"
+name = "fork_job"
 method = "POST"
-path = "/v1/sandboxes/{id}/fork"
-tag = "sandboxes"
-summary = "Fork a sandbox"
+path = "/v1/jobs/{job_id}/fork"
+tag = "jobs"
+summary = "Fork a job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 request = "ForkSandboxRequest"
 response = "Sandbox"
 idempotent = true
 
 [[endpoint]]
-name = "snapshot_sandbox"
+name = "snapshot_job"
 method = "POST"
-path = "/v1/sandboxes/{id}/snapshot"
-tag = "sandboxes"
-summary = "Snapshot a sandbox"
+path = "/v1/jobs/{job_id}/snapshot"
+tag = "jobs"
+summary = "Snapshot a job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
-request = "SnapshotSandboxRequest"
+request = "SnapshotJobRequest"
 response = "Snapshot"
 idempotent = true
 
 [[endpoint]]
-name = "get_sandbox_logs"
-method = "GET"
-path = "/v1/sandboxes/{id}/logs"
-tag = "sandboxes"
-summary = "Fetch sandbox logs"
+name = "rollback_job"
+method = "POST"
+path = "/v1/jobs/{job_id}/rollback"
+tag = "jobs"
+summary = "Rollback a job to a prior snapshot"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
+]
+request = "RollbackJobRequest"
+response = "RollbackJobResponse"
+idempotent = true
+
+[[endpoint]]
+name = "export_job_image"
+method = "POST"
+path = "/v1/jobs/{job_id}/image"
+tag = "jobs"
+summary = "Export a job filesystem as a named image"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+request = "ExportJobImageRequest"
+response = "NamedImage"
+idempotent = true
+
+[[endpoint]]
+name = "diff_job"
+method = "GET"
+path = "/v1/jobs/{job_id}/diff"
+tag = "jobs"
+summary = "Compute filesystem diff for a job"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "since", ty = "string" },
+  { name = "include_patch", ty = "bool" },
+  { name = "max_patch_bytes", ty = "u64" },
+]
+response = "JobDiffResponse"
+
+[[endpoint]]
+name = "get_job_logs"
+method = "GET"
+path = "/v1/jobs/{job_id}/logs"
+tag = "jobs"
+summary = "Fetch job logs"
+path_params = [
+  { name = "job_id", ty = "string" },
 ]
 query_params = [
   { name = "tail", ty = "u32" },
   { name = "follow", ty = "bool" },
   { name = "since_unix_ms", ty = "u64" },
 ]
-response = "SandboxLogsResponse"
+response = "LogsResponse"
 
 [[endpoint]]
-name = "exec_sandbox"
+name = "exec_job"
 method = "POST"
-path = "/v1/sandboxes/{id}/exec"
-tag = "sandboxes"
-summary = "Execute a command in a sandbox"
+path = "/v1/jobs/{job_id}/exec"
+tag = "jobs"
+summary = "Execute a command in a job"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 request = "ExecSandboxRequest"
 response = "ExecSandboxResponse"
@@ -1615,7 +1716,7 @@ name = "list_named_snapshots"
 method = "GET"
 path = "/v1/snapshots"
 tag = "snapshots"
-summary = "List tenant-scoped named snapshots"
+summary = "List project-scoped named snapshots"
 query_params = [
   { name = "cursor", ty = "string" },
   { name = "limit", ty = "u32" },
@@ -1676,11 +1777,11 @@ response = "DeleteResponse"
 [[endpoint]]
 name = "put_tunnel"
 method = "PUT"
-path = "/v1/sandboxes/{id}/tunnels/{port}"
+path = "/v1/jobs/{job_id}/tunnels/{port}"
 tag = "tunnels"
-summary = "Create or update a sandbox tunnel"
+summary = "Create or update a job tunnel"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
   { name = "port", ty = "u16" },
 ]
 request = "PutTunnelRequest"
@@ -1689,22 +1790,22 @@ response = "Tunnel"
 [[endpoint]]
 name = "list_tunnels"
 method = "GET"
-path = "/v1/sandboxes/{id}/tunnels"
+path = "/v1/jobs/{job_id}/tunnels"
 tag = "tunnels"
-summary = "List sandbox tunnels"
+summary = "List job tunnels"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 response = "TunnelListResponse"
 
 [[endpoint]]
 name = "get_tunnel"
 method = "GET"
-path = "/v1/sandboxes/{id}/tunnels/{port}"
+path = "/v1/jobs/{job_id}/tunnels/{port}"
 tag = "tunnels"
-summary = "Get a sandbox tunnel"
+summary = "Get a job tunnel"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
   { name = "port", ty = "u16" },
 ]
 response = "Tunnel"
@@ -1712,11 +1813,11 @@ response = "Tunnel"
 [[endpoint]]
 name = "delete_tunnel"
 method = "DELETE"
-path = "/v1/sandboxes/{id}/tunnels/{port}"
+path = "/v1/jobs/{job_id}/tunnels/{port}"
 tag = "tunnels"
-summary = "Delete a sandbox tunnel"
+summary = "Delete a job tunnel"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
   { name = "port", ty = "u16" },
 ]
 response = "DeleteResponse"
@@ -1724,11 +1825,11 @@ response = "DeleteResponse"
 [[endpoint]]
 name = "rotate_tunnel"
 method = "POST"
-path = "/v1/sandboxes/{id}/tunnels/{port}/rotate"
+path = "/v1/jobs/{job_id}/tunnels/{port}/rotate"
 tag = "tunnels"
-summary = "Rotate a sandbox tunnel token"
+summary = "Rotate a job tunnel token"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
   { name = "port", ty = "u16" },
 ]
 response = "Tunnel"
@@ -1828,6 +1929,54 @@ path_params = [
 ]
 request = "SetInitSnapshotRequest"
 response = "FunctionPool"
+
+[[endpoint]]
+name = "list_function_variants"
+method = "GET"
+path = "/v1/functions/{name}/variants"
+tag = "functions"
+summary = "List variant pools for a function"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "VariantPoolListResponse"
+
+[[endpoint]]
+name = "get_function_variant"
+method = "GET"
+path = "/v1/functions/{name}/variants/{variant}"
+tag = "functions"
+summary = "Get a function variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+response = "VariantPool"
+
+[[endpoint]]
+name = "put_function_variant"
+method = "PUT"
+path = "/v1/functions/{name}/variants/{variant}"
+tag = "functions"
+summary = "Create or update a function variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+request = "UpsertVariantPoolRequest"
+response = "VariantPool"
+
+[[endpoint]]
+name = "delete_function_variant"
+method = "DELETE"
+path = "/v1/functions/{name}/variants/{variant}"
+tag = "functions"
+summary = "Delete a function variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+response = "DeleteResponse"
 
 # ---------------------------------------------------------------------------
 # Endpoints: Workflows
@@ -2016,11 +2165,11 @@ idempotent = true
 [[endpoint]]
 name = "get_image_build"
 method = "GET"
-path = "/v1/image-builds/{id}"
+path = "/v1/image-builds/{job_id}"
 tag = "image-builds"
 summary = "Get an image build"
 path_params = [
-  { name = "id", ty = "string" },
+  { name = "job_id", ty = "string" },
 ]
 response = "ImageBuild"
 
@@ -2033,7 +2182,7 @@ name = "list_aliases"
 method = "GET"
 path = "/v1/aliases"
 tag = "aliases"
-summary = "List tenant aliases"
+summary = "List project aliases"
 response = "AliasListResponse"
 
 [[endpoint]]
@@ -2201,9 +2350,9 @@ response = "DeleteResponse"
 [[endpoint]]
 name = "fs_stat"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/fs/stat"
+path = "/v1/jobs/{job_id}/fs/stat"
 tag = "fs"
-summary = "Stat a path in a sandbox filesystem"
+summary = "Stat a path in a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2217,9 +2366,9 @@ response = "FsStat"
 [[endpoint]]
 name = "fs_ls"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/fs/ls"
+path = "/v1/jobs/{job_id}/fs/ls"
 tag = "fs"
-summary = "List directory entries in a sandbox filesystem"
+summary = "List directory entries in a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2232,9 +2381,9 @@ response = "FsLsResponse"
 [[endpoint]]
 name = "fs_mkdir"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/fs/mkdir"
+path = "/v1/jobs/{job_id}/fs/mkdir"
 tag = "fs"
-summary = "Create a directory in a sandbox filesystem"
+summary = "Create a directory in a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2244,9 +2393,9 @@ response = "FsOpResponse"
 [[endpoint]]
 name = "fs_rm"
 method = "DELETE"
-path = "/v1/sandboxes/{job_id}/fs"
+path = "/v1/jobs/{job_id}/fs"
 tag = "fs"
-summary = "Remove a file or directory in a sandbox filesystem"
+summary = "Remove a file or directory in a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2261,9 +2410,9 @@ response = "DeleteResponse"
 [[endpoint]]
 name = "fs_mv"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/fs/mv"
+path = "/v1/jobs/{job_id}/fs/mv"
 tag = "fs"
-summary = "Move or rename a path in a sandbox filesystem"
+summary = "Move or rename a path in a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2273,9 +2422,9 @@ response = "FsOpResponse"
 [[endpoint]]
 name = "fs_read_file"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/fs/file"
+path = "/v1/jobs/{job_id}/fs/file"
 tag = "fs"
-summary = "Read raw file bytes from a sandbox filesystem"
+summary = "Read raw file bytes from a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2290,9 +2439,9 @@ response_format = "bytes"
 [[endpoint]]
 name = "fs_write_file"
 method = "PUT"
-path = "/v1/sandboxes/{job_id}/fs/file"
+path = "/v1/jobs/{job_id}/fs/file"
 tag = "fs"
-summary = "Write raw file bytes to a sandbox filesystem"
+summary = "Write raw file bytes to a job filesystem"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2309,9 +2458,9 @@ response = "FsOpResponse"
 [[endpoint]]
 name = "fs_watch"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/fs/watch"
+path = "/v1/jobs/{job_id}/fs/watch"
 tag = "fs"
-summary = "Stream NDJSON filesystem watch events from a sandbox"
+summary = "Stream NDJSON filesystem watch events from a job"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2330,7 +2479,7 @@ response = "FsWatchEvent"
 [[endpoint]]
 name = "exec_start"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/exec/start"
+path = "/v1/jobs/{job_id}/exec/start"
 tag = "exec"
 summary = "Start a managed streaming or detached exec handle"
 path_params = [
@@ -2340,11 +2489,11 @@ request = "ExecStartRequest"
 response = "ExecStartedResponse"
 
 [[endpoint]]
-name = "exec_poll"
+name = "exec_get"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/exec/{exec_id}"
+path = "/v1/jobs/{job_id}/exec/{exec_id}"
 tag = "exec"
-summary = "Poll status of a managed exec handle"
+summary = "Get status of a managed exec handle"
 path_params = [
   { name = "job_id", ty = "string" },
   { name = "exec_id", ty = "string" },
@@ -2354,7 +2503,7 @@ response = "ExecStatusResponse"
 [[endpoint]]
 name = "exec_output"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/exec/{exec_id}/output"
+path = "/v1/jobs/{job_id}/exec/{exec_id}/output"
 tag = "exec"
 summary = "Fetch buffered stdout/stderr output from a managed exec handle"
 path_params = [
@@ -2371,7 +2520,7 @@ response = "ExecOutputResponse"
 [[endpoint]]
 name = "exec_kill"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/exec/{exec_id}/kill"
+path = "/v1/jobs/{job_id}/exec/{exec_id}/kill"
 tag = "exec"
 summary = "Send a POSIX signal to a managed exec handle"
 path_params = [
@@ -2384,7 +2533,7 @@ response = "ExecKillResponse"
 [[endpoint]]
 name = "exec_stream"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/exec/{exec_id}/stream"
+path = "/v1/jobs/{job_id}/exec/{exec_id}/stream"
 tag = "exec"
 summary = "Stream NDJSON output and exit events from a managed exec handle"
 path_params = [
@@ -2407,7 +2556,7 @@ name = "put_secret"
 method = "PUT"
 path = "/v1/secrets/{name}"
 tag = "secrets"
-summary = "Create or update a tenant secret"
+summary = "Create or update a project secret"
 path_params = [
   { name = "name", ty = "string" },
 ]
@@ -2419,7 +2568,7 @@ name = "list_secrets"
 method = "GET"
 path = "/v1/secrets"
 tag = "secrets"
-summary = "List tenant secrets"
+summary = "List project secrets"
 query_params = [
   { name = "cursor", ty = "string" },
   { name = "limit", ty = "u32" },
@@ -2431,7 +2580,7 @@ name = "get_secret"
 method = "GET"
 path = "/v1/secrets/{name}"
 tag = "secrets"
-summary = "Get tenant secret metadata"
+summary = "Get project secret metadata"
 path_params = [
   { name = "name", ty = "string" },
 ]
@@ -2442,7 +2591,7 @@ name = "delete_secret"
 method = "DELETE"
 path = "/v1/secrets/{name}"
 tag = "secrets"
-summary = "Delete a tenant secret"
+summary = "Delete a project secret"
 path_params = [
   { name = "name", ty = "string" },
 ]
@@ -2457,7 +2606,7 @@ name = "get_billing_usage"
 method = "GET"
 path = "/v1/billing/usage"
 tag = "billing"
-summary = "Get tenant billing usage summary"
+summary = "Get project billing usage summary"
 query_params = [
   { name = "start_unix_ms", ty = "u64" },
   { name = "end_unix_ms", ty = "u64" },
@@ -2469,7 +2618,7 @@ name = "list_billing_ledger"
 method = "GET"
 path = "/v1/billing/ledger"
 tag = "billing"
-summary = "List tenant billing debit ledger entries"
+summary = "List project billing debit ledger entries"
 query_params = [
   { name = "cursor", ty = "string" },
   { name = "limit", ty = "u32" },
@@ -2487,7 +2636,7 @@ name = "list_named_images"
 method = "GET"
 path = "/v1/images"
 tag = "images"
-summary = "List tenant-scoped named images"
+summary = "List project-scoped named images"
 query_params = [
   { name = "cursor", ty = "string" },
   { name = "limit", ty = "u32" },
@@ -2529,121 +2678,13 @@ path_params = [
 response = "DeleteResponse"
 
 # ---------------------------------------------------------------------------
-# Endpoints: Wave 2B ServerTemplates & Variant Pools
-# ---------------------------------------------------------------------------
-
-[[endpoint]]
-name = "list_server_templates"
-method = "GET"
-path = "/v1/server-templates"
-tag = "server-templates"
-summary = "List server templates"
-query_params = [
-  { name = "cursor", ty = "string" },
-  { name = "limit", ty = "u32" },
-]
-response = "ServerTemplateListResponse"
-
-[[endpoint]]
-name = "create_server_template"
-method = "POST"
-path = "/v1/server-templates"
-tag = "server-templates"
-summary = "Create a server template"
-request = "UpsertServerTemplateRequest"
-response = "ServerTemplate"
-idempotent = true
-
-[[endpoint]]
-name = "get_server_template"
-method = "GET"
-path = "/v1/server-templates/{name}"
-tag = "server-templates"
-summary = "Get a server template"
-path_params = [
-  { name = "name", ty = "string" },
-]
-response = "ServerTemplate"
-
-[[endpoint]]
-name = "put_server_template"
-method = "PUT"
-path = "/v1/server-templates/{name}"
-tag = "server-templates"
-summary = "Create or update a server template"
-path_params = [
-  { name = "name", ty = "string" },
-]
-request = "UpsertServerTemplateRequest"
-response = "ServerTemplate"
-
-[[endpoint]]
-name = "delete_server_template"
-method = "DELETE"
-path = "/v1/server-templates/{name}"
-tag = "server-templates"
-summary = "Delete a server template"
-path_params = [
-  { name = "name", ty = "string" },
-]
-response = "DeleteResponse"
-
-[[endpoint]]
-name = "list_variant_pools"
-method = "GET"
-path = "/v1/server-templates/{name}/pools"
-tag = "server-templates"
-summary = "List variant pools for a server template"
-path_params = [
-  { name = "name", ty = "string" },
-]
-response = "VariantPoolListResponse"
-
-[[endpoint]]
-name = "get_variant_pool"
-method = "GET"
-path = "/v1/server-templates/{name}/pools/{variant}"
-tag = "server-templates"
-summary = "Get a variant pool"
-path_params = [
-  { name = "name", ty = "string" },
-  { name = "variant", ty = "string" },
-]
-response = "VariantPool"
-
-[[endpoint]]
-name = "put_variant_pool"
-method = "PUT"
-path = "/v1/server-templates/{name}/pools/{variant}"
-tag = "server-templates"
-summary = "Create or update a variant pool"
-path_params = [
-  { name = "name", ty = "string" },
-  { name = "variant", ty = "string" },
-]
-request = "UpsertVariantPoolRequest"
-response = "VariantPool"
-
-[[endpoint]]
-name = "delete_variant_pool"
-method = "DELETE"
-path = "/v1/server-templates/{name}/pools/{variant}"
-tag = "server-templates"
-summary = "Delete a variant pool"
-path_params = [
-  { name = "name", ty = "string" },
-  { name = "variant", ty = "string" },
-]
-response = "DeleteResponse"
-
-# ---------------------------------------------------------------------------
 # Endpoints: Wave 3B Exec Stdin, Data Grants, Meshes, Usage & History, Data Browse, Metrics
 # ---------------------------------------------------------------------------
 
 [[endpoint]]
 name = "exec_stdin"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin"
+path = "/v1/jobs/{job_id}/exec/{exec_id}/stdin"
 tag = "exec"
 summary = "Write stdin bytes or EOF to a managed exec handle"
 path_params = [
@@ -2656,9 +2697,9 @@ response = "ExecStdinResponse"
 [[endpoint]]
 name = "issue_data_grant"
 method = "POST"
-path = "/v1/sandboxes/{job_id}/data-grants"
-tag = "sandboxes"
-summary = "Issue a signed job-scoped DataGrant for a running sandbox"
+path = "/v1/jobs/{job_id}/data-grants"
+tag = "jobs"
+summary = "Issue a signed job-scoped DataGrant for a running job"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2670,7 +2711,7 @@ name = "create_mesh"
 method = "POST"
 path = "/v1/meshes"
 tag = "meshes"
-summary = "Create or get a durable tenant-scoped mesh"
+summary = "Create or get a durable project-scoped mesh"
 request = "CreateMeshRequest"
 response = "Mesh"
 idempotent = true
@@ -2680,7 +2721,7 @@ name = "list_meshes"
 method = "GET"
 path = "/v1/meshes"
 tag = "meshes"
-summary = "List tenant-scoped meshes"
+summary = "List project-scoped meshes"
 response = "MeshListResponse"
 
 [[endpoint]]
@@ -2688,7 +2729,7 @@ name = "get_mesh"
 method = "GET"
 path = "/v1/meshes/{name}"
 tag = "meshes"
-summary = "Get a tenant-scoped mesh by name"
+summary = "Get a project-scoped mesh by name"
 path_params = [
   { name = "name", ty = "string" },
 ]
@@ -2699,7 +2740,7 @@ name = "delete_mesh"
 method = "DELETE"
 path = "/v1/meshes/{name}"
 tag = "meshes"
-summary = "Delete a tenant-scoped mesh by name"
+summary = "Delete a project-scoped mesh by name"
 path_params = [
   { name = "name", ty = "string" },
 ]
@@ -2737,7 +2778,7 @@ name = "list_data_objects"
 method = "GET"
 path = "/v1/data/objects"
 tag = "data"
-summary = "List tenant-scoped data objects in a namespace"
+summary = "List project-scoped data objects in a namespace"
 query_params = [
   { name = "namespace", ty = "string" },
   { name = "kind", ty = "DataObjectKind" },
@@ -2753,7 +2794,7 @@ name = "get_data_object"
 method = "GET"
 path = "/v1/data/objects/{namespace}/{key}"
 tag = "data"
-summary = "Get metadata for a tenant-scoped data object"
+summary = "Get metadata for a project-scoped data object"
 path_params = [
   { name = "namespace", ty = "string" },
   { name = "key", ty = "string" },
@@ -2769,7 +2810,7 @@ name = "scan_data_dict"
 method = "GET"
 path = "/v1/data/dicts/{namespace}/{name}"
 tag = "data"
-summary = "Scan entries in a tenant-scoped data dictionary"
+summary = "Scan entries in a project-scoped data dictionary"
 path_params = [
   { name = "namespace", ty = "string" },
   { name = "name", ty = "string" },
@@ -2790,7 +2831,7 @@ name = "peek_data_queue"
 method = "GET"
 path = "/v1/data/queues/{namespace}/{name}/peek"
 tag = "data"
-summary = "Peek messages in a tenant-scoped data queue"
+summary = "Peek messages in a project-scoped data queue"
 path_params = [
   { name = "namespace", ty = "string" },
   { name = "name", ty = "string" },
@@ -2804,11 +2845,11 @@ query_params = [
 response = "DataQueuePeekResponse"
 
 [[endpoint]]
-name = "get_sandbox_metrics"
+name = "get_job_metrics"
 method = "GET"
-path = "/v1/sandboxes/{job_id}/metrics"
-tag = "sandboxes"
-summary = "Fetch runtime CPU and memory metrics for a sandbox"
+path = "/v1/jobs/{job_id}/metrics"
+tag = "jobs"
+summary = "Fetch runtime CPU and memory metrics for a job"
 path_params = [
   { name = "job_id", ty = "string" },
 ]
@@ -2817,4 +2858,4 @@ query_params = [
   { name = "to_unix_ms", ty = "u64" },
   { name = "attempt", ty = "u32" },
 ]
-response = "SandboxMetricsResponse"
+response = "JobMetricsResponse"

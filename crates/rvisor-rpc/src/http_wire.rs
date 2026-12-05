@@ -351,7 +351,7 @@ impl WireDecode for JobTier {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum JobRuntime {
-    Rvisor,
+    Warden,
     Vivid,
     Bare,
 }
@@ -359,7 +359,7 @@ pub enum JobRuntime {
 impl JobRuntime {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Rvisor => "rvisor",
+            Self::Warden => "warden",
             Self::Vivid => "vivid",
             Self::Bare => "bare",
         }
@@ -367,7 +367,7 @@ impl JobRuntime {
 
     pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
         match s {
-            "rvisor" => Ok(Self::Rvisor),
+            "warden" => Ok(Self::Warden),
             "vivid" => Ok(Self::Vivid),
             "bare" => Ok(Self::Bare),
             other => Err(WireDecodeError::InvalidValue {
@@ -2138,7 +2138,7 @@ impl WireDecode for QueuePeekMessageState {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum SandboxMetricsStatus {
+pub enum JobMetricsStatus {
     Points,
     NeverSampled,
     Expired,
@@ -2146,7 +2146,7 @@ pub enum SandboxMetricsStatus {
     NotPlaced,
 }
 
-impl SandboxMetricsStatus {
+impl JobMetricsStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Points => "points",
@@ -2165,8 +2165,8 @@ impl SandboxMetricsStatus {
             "runtime_has_no_cgroup" => Ok(Self::RuntimeHasNoCgroup),
             "not_placed" => Ok(Self::NotPlaced),
             other => Err(WireDecodeError::InvalidValue {
-                field: String::from("SandboxMetricsStatus"),
-                detail: format!("invalid SandboxMetricsStatus value `{other}`"),
+                field: String::from("JobMetricsStatus"),
+                detail: format!("invalid JobMetricsStatus value `{other}`"),
             }),
         }
     }
@@ -2176,23 +2176,23 @@ impl SandboxMetricsStatus {
     }
 
     pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
-        Self::from_json_value_at(val, "SandboxMetricsStatus")
+        Self::from_json_value_at(val, "JobMetricsStatus")
     }
 }
 
-impl fmt::Display for SandboxMetricsStatus {
+impl fmt::Display for JobMetricsStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl WireEncode for SandboxMetricsStatus {
+impl WireEncode for JobMetricsStatus {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for SandboxMetricsStatus {
+impl WireDecode for JobMetricsStatus {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         let s = val.as_str().ok_or_else(|| {
             WireDecodeError::Json(JsonError::WrongType {
@@ -2202,7 +2202,86 @@ impl WireDecode for SandboxMetricsStatus {
         })?;
         Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
             field: field.to_owned(),
-            detail: format!("invalid SandboxMetricsStatus value `{s}`"),
+            detail: format!("invalid JobMetricsStatus value `{s}`"),
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FsDiffFileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Fifo,
+    Socket,
+    CharDev,
+    BlockDev,
+    Other,
+}
+
+impl FsDiffFileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Fifo => "fifo",
+            Self::Socket => "socket",
+            Self::CharDev => "char_dev",
+            Self::BlockDev => "block_dev",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, WireDecodeError> {
+        match s {
+            "regular" => Ok(Self::Regular),
+            "directory" => Ok(Self::Directory),
+            "symlink" => Ok(Self::Symlink),
+            "fifo" => Ok(Self::Fifo),
+            "socket" => Ok(Self::Socket),
+            "char_dev" => Ok(Self::CharDev),
+            "block_dev" => Ok(Self::BlockDev),
+            "other" => Ok(Self::Other),
+            other => Err(WireDecodeError::InvalidValue {
+                field: String::from("FsDiffFileKind"),
+                detail: format!("invalid FsDiffFileKind value `{other}`"),
+            }),
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        Value::String(String::from(self.as_str()))
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        Self::from_json_value_at(val, "FsDiffFileKind")
+    }
+}
+
+impl fmt::Display for FsDiffFileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl WireEncode for FsDiffFileKind {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for FsDiffFileKind {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        let s = val.as_str().ok_or_else(|| {
+            WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "a string",
+            })
+        })?;
+        Self::parse(s).map_err(|_| WireDecodeError::InvalidValue {
+            field: field.to_owned(),
+            detail: format!("invalid FsDiffFileKind value `{s}`"),
         })
     }
 }
@@ -2440,8 +2519,69 @@ impl WireDecode for TierQuota {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct QuotasResponse {
-    pub tenant_id: String,
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+impl ProjectRecord {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "id", &self.id);
+        insert_field(&mut map, "name", &self.name);
+        insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
+        insert_field(&mut map, "updated_unix_ms", &self.updated_unix_ms);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            id: decode_req(obj, "id")?,
+            name: decode_req(obj, "name")?,
+            created_unix_ms: decode_req(obj, "created_unix_ms")?,
+            updated_unix_ms: decode_req(obj, "updated_unix_ms")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for ProjectRecord {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for ProjectRecord {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectQuotaSnapshot {
+    pub project_id: String,
     pub max_vcpus: f64,
     pub used_vcpus: f64,
     pub max_ram_mib: u64,
@@ -2453,10 +2593,10 @@ pub struct QuotasResponse {
     pub batch: Option<TierQuota>,
 }
 
-impl QuotasResponse {
+impl ProjectQuotaSnapshot {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
-        insert_field(&mut map, "tenant_id", &self.tenant_id);
+        insert_field(&mut map, "project_id", &self.project_id);
         insert_field(&mut map, "max_vcpus", &self.max_vcpus);
         insert_field(&mut map, "used_vcpus", &self.used_vcpus);
         insert_field(&mut map, "max_ram_mib", &self.max_ram_mib);
@@ -2482,7 +2622,7 @@ impl QuotasResponse {
     pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
         let obj = json::as_object(val)?;
         Ok(Self {
-            tenant_id: decode_req(obj, "tenant_id")?,
+            project_id: decode_req(obj, "project_id")?,
             max_vcpus: decode_req(obj, "max_vcpus")?,
             used_vcpus: decode_req(obj, "used_vcpus")?,
             max_ram_mib: decode_req(obj, "max_ram_mib")?,
@@ -2506,13 +2646,13 @@ impl QuotasResponse {
     }
 }
 
-impl WireEncode for QuotasResponse {
+impl WireEncode for ProjectQuotaSnapshot {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for QuotasResponse {
+impl WireDecode for ProjectQuotaSnapshot {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -3242,15 +3382,19 @@ impl WireDecode for ForkSandboxRequest {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SnapshotSandboxRequest {
+pub struct SnapshotJobRequest {
     pub mode: SnapshotMode,
+    pub gpu: Option<bool>,
     pub name: Option<String>,
 }
 
-impl SnapshotSandboxRequest {
+impl SnapshotJobRequest {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "mode", &self.mode);
+        if let Some(val) = &self.gpu {
+            insert_field(&mut map, "gpu", val);
+        }
         if let Some(val) = &self.name {
             insert_field(&mut map, "name", val);
         }
@@ -3265,6 +3409,7 @@ impl SnapshotSandboxRequest {
         let obj = json::as_object(val)?;
         Ok(Self {
             mode: decode_req(obj, "mode")?,
+            gpu: decode_opt(obj, "gpu")?,
             name: decode_opt(obj, "name")?,
         })
     }
@@ -3280,13 +3425,77 @@ impl SnapshotSandboxRequest {
     }
 }
 
-impl WireEncode for SnapshotSandboxRequest {
+impl WireEncode for SnapshotJobRequest {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for SnapshotSandboxRequest {
+impl WireDecode for SnapshotJobRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotGpuMeta {
+    pub vendor: String,
+    pub gpu_class: String,
+    pub driver_version: String,
+    pub compute_capability: String,
+    pub runtime_version: String,
+}
+
+impl SnapshotGpuMeta {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "vendor", &self.vendor);
+        insert_field(&mut map, "gpu_class", &self.gpu_class);
+        insert_field(&mut map, "driver_version", &self.driver_version);
+        insert_field(&mut map, "compute_capability", &self.compute_capability);
+        insert_field(&mut map, "runtime_version", &self.runtime_version);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            vendor: decode_req(obj, "vendor")?,
+            gpu_class: decode_req(obj, "gpu_class")?,
+            driver_version: decode_req(obj, "driver_version")?,
+            compute_capability: decode_req(obj, "compute_capability")?,
+            runtime_version: decode_req(obj, "runtime_version")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for SnapshotGpuMeta {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for SnapshotGpuMeta {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -3301,8 +3510,10 @@ impl WireDecode for SnapshotSandboxRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub id: String,
-    pub sandbox_id: String,
+    pub job_id: String,
     pub mode: SnapshotMode,
+    pub gpu: bool,
+    pub gpu_meta: Option<SnapshotGpuMeta>,
     pub size_bytes: u64,
     pub created_unix_ms: u64,
     pub name: Option<String>,
@@ -3312,8 +3523,12 @@ impl Snapshot {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "id", &self.id);
-        insert_field(&mut map, "sandbox_id", &self.sandbox_id);
+        insert_field(&mut map, "job_id", &self.job_id);
         insert_field(&mut map, "mode", &self.mode);
+        insert_field(&mut map, "gpu", &self.gpu);
+        if let Some(val) = &self.gpu_meta {
+            insert_field(&mut map, "gpu_meta", val);
+        }
         insert_field(&mut map, "size_bytes", &self.size_bytes);
         insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
         if let Some(val) = &self.name {
@@ -3330,8 +3545,10 @@ impl Snapshot {
         let obj = json::as_object(val)?;
         Ok(Self {
             id: decode_req(obj, "id")?,
-            sandbox_id: decode_req(obj, "sandbox_id")?,
+            job_id: decode_req(obj, "job_id")?,
             mode: decode_req(obj, "mode")?,
+            gpu: decode_req(obj, "gpu")?,
+            gpu_meta: decode_opt(obj, "gpu_meta")?,
             size_bytes: decode_req(obj, "size_bytes")?,
             created_unix_ms: decode_req(obj, "created_unix_ms")?,
             name: decode_opt(obj, "name")?,
@@ -3373,6 +3590,7 @@ pub struct CloneSnapshotRequest {
     pub vcpus: Option<f64>,
     pub ram_mib: Option<u32>,
     pub tier: Option<JobTier>,
+    pub count: Option<u32>,
     pub wait: Option<bool>,
     pub wait_timeout_ms: Option<u64>,
 }
@@ -3391,6 +3609,9 @@ impl CloneSnapshotRequest {
         }
         if let Some(val) = &self.tier {
             insert_field(&mut map, "tier", val);
+        }
+        if let Some(val) = &self.count {
+            insert_field(&mut map, "count", val);
         }
         if let Some(val) = &self.wait {
             insert_field(&mut map, "wait", val);
@@ -3412,6 +3633,7 @@ impl CloneSnapshotRequest {
             vcpus: decode_opt(obj, "vcpus")?,
             ram_mib: decode_opt(obj, "ram_mib")?,
             tier: decode_opt(obj, "tier")?,
+            count: decode_opt(obj, "count")?,
             wait: decode_opt(obj, "wait")?,
             wait_timeout_ms: decode_opt(obj, "wait_timeout_ms")?,
         })
@@ -3435,6 +3657,317 @@ impl WireEncode for CloneSnapshotRequest {
 }
 
 impl WireDecode for CloneSnapshotRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollbackJobRequest {
+    pub snapshot_id: String,
+}
+
+impl RollbackJobRequest {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "snapshot_id", &self.snapshot_id);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            snapshot_id: decode_req(obj, "snapshot_id")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for RollbackJobRequest {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for RollbackJobRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollbackJobResponse {
+    pub job_id: String,
+    pub snapshot_id: String,
+    pub sandbox_epoch: u64,
+    pub restored_gpu: bool,
+}
+
+impl RollbackJobResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "job_id", &self.job_id);
+        insert_field(&mut map, "snapshot_id", &self.snapshot_id);
+        insert_field(&mut map, "sandbox_epoch", &self.sandbox_epoch);
+        insert_field(&mut map, "restored_gpu", &self.restored_gpu);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            job_id: decode_req(obj, "job_id")?,
+            snapshot_id: decode_req(obj, "snapshot_id")?,
+            sandbox_epoch: decode_req(obj, "sandbox_epoch")?,
+            restored_gpu: decode_req(obj, "restored_gpu")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for RollbackJobResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for RollbackJobResponse {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportJobImageRequest {
+    pub name: String,
+    pub tag: Option<String>,
+}
+
+impl ExportJobImageRequest {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "name", &self.name);
+        if let Some(val) = &self.tag {
+            insert_field(&mut map, "tag", val);
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            name: decode_req(obj, "name")?,
+            tag: decode_opt(obj, "tag")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for ExportJobImageRequest {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for ExportJobImageRequest {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsDiffEntry {
+    pub path: String,
+    pub kind: FsDiffFileKind,
+    pub size: u64,
+    pub old_size: Option<u64>,
+    pub mode: u32,
+    pub delta_bytes: u64,
+}
+
+impl FsDiffEntry {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "path", &self.path);
+        insert_field(&mut map, "kind", &self.kind);
+        insert_field(&mut map, "size", &self.size);
+        if let Some(val) = &self.old_size {
+            insert_field(&mut map, "old_size", val);
+        }
+        insert_field(&mut map, "mode", &self.mode);
+        insert_field(&mut map, "delta_bytes", &self.delta_bytes);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            path: decode_req(obj, "path")?,
+            kind: decode_req(obj, "kind")?,
+            size: decode_req(obj, "size")?,
+            old_size: decode_opt(obj, "old_size")?,
+            mode: decode_req(obj, "mode")?,
+            delta_bytes: decode_req(obj, "delta_bytes")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for FsDiffEntry {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for FsDiffEntry {
+    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
+        if !val.is_object() {
+            return Err(WireDecodeError::Json(JsonError::WrongType {
+                field: field.to_owned(),
+                expected: "an object",
+            }));
+        }
+        Self::from_json_value(val)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobDiffResponse {
+    pub job_id: String,
+    pub added: Vec<FsDiffEntry>,
+    pub modified: Vec<FsDiffEntry>,
+    pub deleted: Vec<FsDiffEntry>,
+    pub total_delta_bytes: u64,
+    pub patch: Option<String>,
+    pub patch_truncated: bool,
+}
+
+impl JobDiffResponse {
+    pub fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        insert_field(&mut map, "job_id", &self.job_id);
+        insert_field(&mut map, "added", &self.added);
+        insert_field(&mut map, "modified", &self.modified);
+        insert_field(&mut map, "deleted", &self.deleted);
+        insert_field(&mut map, "total_delta_bytes", &self.total_delta_bytes);
+        if let Some(val) = &self.patch {
+            insert_field(&mut map, "patch", val);
+        }
+        insert_field(&mut map, "patch_truncated", &self.patch_truncated);
+        Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::to_string(&self.to_json_value())
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
+        let obj = json::as_object(val)?;
+        Ok(Self {
+            job_id: decode_req(obj, "job_id")?,
+            added: decode_req(obj, "added")?,
+            modified: decode_req(obj, "modified")?,
+            deleted: decode_req(obj, "deleted")?,
+            total_delta_bytes: decode_req(obj, "total_delta_bytes")?,
+            patch: decode_opt(obj, "patch")?,
+            patch_truncated: decode_req(obj, "patch_truncated")?,
+        })
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
+        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
+        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
+        Self::from_json_value(&val)
+    }
+}
+
+impl WireEncode for JobDiffResponse {
+    fn to_json_value(&self) -> Value {
+        Self::to_json_value(self)
+    }
+}
+
+impl WireDecode for JobDiffResponse {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -3505,16 +4038,16 @@ impl WireDecode for SandboxLogEntry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SandboxLogsResponse {
-    pub sandbox_id: String,
+pub struct LogsResponse {
+    pub job_id: String,
     pub entries: Vec<SandboxLogEntry>,
     pub truncated: Option<bool>,
 }
 
-impl SandboxLogsResponse {
+impl LogsResponse {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
-        insert_field(&mut map, "sandbox_id", &self.sandbox_id);
+        insert_field(&mut map, "job_id", &self.job_id);
         insert_field(&mut map, "entries", &self.entries);
         if let Some(val) = &self.truncated {
             insert_field(&mut map, "truncated", val);
@@ -3529,7 +4062,7 @@ impl SandboxLogsResponse {
     pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
         let obj = json::as_object(val)?;
         Ok(Self {
-            sandbox_id: decode_req(obj, "sandbox_id")?,
+            job_id: decode_req(obj, "job_id")?,
             entries: decode_req(obj, "entries")?,
             truncated: decode_opt(obj, "truncated")?,
         })
@@ -3546,13 +4079,13 @@ impl SandboxLogsResponse {
     }
 }
 
-impl WireEncode for SandboxLogsResponse {
+impl WireEncode for LogsResponse {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for SandboxLogsResponse {
+impl WireDecode for LogsResponse {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -3760,7 +4293,7 @@ impl WireDecode for PutTunnelRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tunnel {
     pub id: String,
-    pub sandbox_id: String,
+    pub job_id: String,
     pub port: u16,
     pub auth: TunnelAuth,
     pub url: String,
@@ -3773,7 +4306,7 @@ impl Tunnel {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "id", &self.id);
-        insert_field(&mut map, "sandbox_id", &self.sandbox_id);
+        insert_field(&mut map, "job_id", &self.job_id);
         insert_field(&mut map, "port", &self.port);
         insert_field(&mut map, "auth", &self.auth);
         insert_field(&mut map, "url", &self.url);
@@ -3793,7 +4326,7 @@ impl Tunnel {
         let obj = json::as_object(val)?;
         Ok(Self {
             id: decode_req(obj, "id")?,
-            sandbox_id: decode_req(obj, "sandbox_id")?,
+            job_id: decode_req(obj, "job_id")?,
             port: decode_req(obj, "port")?,
             auth: decode_req(obj, "auth")?,
             url: decode_req(obj, "url")?,
@@ -3899,6 +4432,8 @@ pub struct CreateFunctionRequest {
     pub init_snapshot: Option<bool>,
     pub init_snapshot_id: Option<String>,
     pub base_snapshot_id: Option<String>,
+    pub default_variant: Option<String>,
+    pub variant_rules: Option<Vec<VariantRule>>,
 }
 
 impl CreateFunctionRequest {
@@ -3939,6 +4474,12 @@ impl CreateFunctionRequest {
         if let Some(val) = &self.base_snapshot_id {
             insert_field(&mut map, "base_snapshot_id", val);
         }
+        if let Some(val) = &self.default_variant {
+            insert_field(&mut map, "default_variant", val);
+        }
+        if let Some(val) = &self.variant_rules {
+            insert_field(&mut map, "variant_rules", val);
+        }
         Value::Object(map)
     }
 
@@ -3962,6 +4503,8 @@ impl CreateFunctionRequest {
             init_snapshot: decode_opt(obj, "init_snapshot")?,
             init_snapshot_id: decode_opt(obj, "init_snapshot_id")?,
             base_snapshot_id: decode_opt(obj, "base_snapshot_id")?,
+            default_variant: decode_opt(obj, "default_variant")?,
+            variant_rules: decode_opt(obj, "variant_rules")?,
         })
     }
 
@@ -4008,6 +4551,8 @@ pub struct UpdateFunctionRequest {
     pub init_snapshot: Option<bool>,
     pub init_snapshot_id: Option<String>,
     pub base_snapshot_id: Option<String>,
+    pub default_variant: Option<String>,
+    pub variant_rules: Option<Vec<VariantRule>>,
 }
 
 impl UpdateFunctionRequest {
@@ -4049,6 +4594,12 @@ impl UpdateFunctionRequest {
         if let Some(val) = &self.base_snapshot_id {
             insert_field(&mut map, "base_snapshot_id", val);
         }
+        if let Some(val) = &self.default_variant {
+            insert_field(&mut map, "default_variant", val);
+        }
+        if let Some(val) = &self.variant_rules {
+            insert_field(&mut map, "variant_rules", val);
+        }
         Value::Object(map)
     }
 
@@ -4071,6 +4622,8 @@ impl UpdateFunctionRequest {
             init_snapshot: decode_opt(obj, "init_snapshot")?,
             init_snapshot_id: decode_opt(obj, "init_snapshot_id")?,
             base_snapshot_id: decode_opt(obj, "base_snapshot_id")?,
+            default_variant: decode_opt(obj, "default_variant")?,
+            variant_rules: decode_opt(obj, "variant_rules")?,
         })
     }
 
@@ -4240,6 +4793,9 @@ pub struct FunctionPool {
     pub init_snapshot: Option<bool>,
     pub init_snapshot_id: Option<String>,
     pub base_snapshot_id: Option<String>,
+    pub default_variant: Option<String>,
+    pub variant_rules: Option<Vec<VariantRule>>,
+    pub variants: Option<Vec<VariantPool>>,
     pub created_unix_ms: u64,
     pub updated_unix_ms: u64,
 }
@@ -4271,6 +4827,15 @@ impl FunctionPool {
         if let Some(val) = &self.base_snapshot_id {
             insert_field(&mut map, "base_snapshot_id", val);
         }
+        if let Some(val) = &self.default_variant {
+            insert_field(&mut map, "default_variant", val);
+        }
+        if let Some(val) = &self.variant_rules {
+            insert_field(&mut map, "variant_rules", val);
+        }
+        if let Some(val) = &self.variants {
+            insert_field(&mut map, "variants", val);
+        }
         insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
         insert_field(&mut map, "updated_unix_ms", &self.updated_unix_ms);
         Value::Object(map)
@@ -4297,6 +4862,9 @@ impl FunctionPool {
             init_snapshot: decode_opt(obj, "init_snapshot")?,
             init_snapshot_id: decode_opt(obj, "init_snapshot_id")?,
             base_snapshot_id: decode_opt(obj, "base_snapshot_id")?,
+            default_variant: decode_opt(obj, "default_variant")?,
+            variant_rules: decode_opt(obj, "variant_rules")?,
+            variants: decode_opt(obj, "variants")?,
             created_unix_ms: decode_req(obj, "created_unix_ms")?,
             updated_unix_ms: decode_req(obj, "updated_unix_ms")?,
         })
@@ -8029,7 +8597,7 @@ impl WireDecode for CloudBucketMount {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BillingUsageSummary {
-    pub tenant_id: String,
+    pub project_id: String,
     pub period_start_unix_ms: u64,
     pub period_end_unix_ms: u64,
     pub cpu_ms: u64,
@@ -8044,7 +8612,7 @@ pub struct BillingUsageSummary {
 impl BillingUsageSummary {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
-        insert_field(&mut map, "tenant_id", &self.tenant_id);
+        insert_field(&mut map, "project_id", &self.project_id);
         insert_field(&mut map, "period_start_unix_ms", &self.period_start_unix_ms);
         insert_field(&mut map, "period_end_unix_ms", &self.period_end_unix_ms);
         insert_field(&mut map, "cpu_ms", &self.cpu_ms);
@@ -8066,7 +8634,7 @@ impl BillingUsageSummary {
     pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
         let obj = json::as_object(val)?;
         Ok(Self {
-            tenant_id: decode_req(obj, "tenant_id")?,
+            project_id: decode_req(obj, "project_id")?,
             period_start_unix_ms: decode_req(obj, "period_start_unix_ms")?,
             period_end_unix_ms: decode_req(obj, "period_end_unix_ms")?,
             cpu_ms: decode_req(obj, "cpu_ms")?,
@@ -8732,7 +9300,7 @@ impl WireDecode for VariantRule {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VariantPool {
     pub variant: String,
-    pub template_name: String,
+    pub function_name: String,
     pub service_id: String,
     pub init_snapshot: bool,
     pub init_snapshot_id: Option<String>,
@@ -8747,7 +9315,7 @@ impl VariantPool {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "variant", &self.variant);
-        insert_field(&mut map, "template_name", &self.template_name);
+        insert_field(&mut map, "function_name", &self.function_name);
         insert_field(&mut map, "service_id", &self.service_id);
         insert_field(&mut map, "init_snapshot", &self.init_snapshot);
         if let Some(val) = &self.init_snapshot_id {
@@ -8771,7 +9339,7 @@ impl VariantPool {
         let obj = json::as_object(val)?;
         Ok(Self {
             variant: decode_req(obj, "variant")?,
-            template_name: decode_req(obj, "template_name")?,
+            function_name: decode_req(obj, "function_name")?,
             service_id: decode_req(obj, "service_id")?,
             init_snapshot: decode_req(obj, "init_snapshot")?,
             init_snapshot_id: decode_opt(obj, "init_snapshot_id")?,
@@ -8898,14 +9466,14 @@ impl WireDecode for UpsertVariantPoolRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VariantPoolListResponse {
-    pub template_name: String,
+    pub function_name: String,
     pub items: Vec<VariantPool>,
 }
 
 impl VariantPoolListResponse {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
-        insert_field(&mut map, "template_name", &self.template_name);
+        insert_field(&mut map, "function_name", &self.function_name);
         insert_field(&mut map, "items", &self.items);
         Value::Object(map)
     }
@@ -8917,7 +9485,7 @@ impl VariantPoolListResponse {
     pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
         let obj = json::as_object(val)?;
         Ok(Self {
-            template_name: decode_req(obj, "template_name")?,
+            function_name: decode_req(obj, "function_name")?,
             items: decode_req(obj, "items")?,
         })
     }
@@ -8940,232 +9508,6 @@ impl WireEncode for VariantPoolListResponse {
 }
 
 impl WireDecode for VariantPoolListResponse {
-    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
-        if !val.is_object() {
-            return Err(WireDecodeError::Json(JsonError::WrongType {
-                field: field.to_owned(),
-                expected: "an object",
-            }));
-        }
-        Self::from_json_value(val)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ServerTemplate {
-    pub name: String,
-    pub service_id: String,
-    pub base_image: Option<String>,
-    pub base_snapshot_id: Option<String>,
-    pub init_snapshot: bool,
-    pub default_variant: Option<String>,
-    pub variant_rules: Vec<VariantRule>,
-    pub pools: Vec<VariantPool>,
-    pub created_unix_ms: u64,
-    pub updated_unix_ms: u64,
-}
-
-impl ServerTemplate {
-    pub fn to_json_value(&self) -> Value {
-        let mut map = Map::new();
-        insert_field(&mut map, "name", &self.name);
-        insert_field(&mut map, "service_id", &self.service_id);
-        if let Some(val) = &self.base_image {
-            insert_field(&mut map, "base_image", val);
-        }
-        if let Some(val) = &self.base_snapshot_id {
-            insert_field(&mut map, "base_snapshot_id", val);
-        }
-        insert_field(&mut map, "init_snapshot", &self.init_snapshot);
-        if let Some(val) = &self.default_variant {
-            insert_field(&mut map, "default_variant", val);
-        }
-        insert_field(&mut map, "variant_rules", &self.variant_rules);
-        insert_field(&mut map, "pools", &self.pools);
-        insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
-        insert_field(&mut map, "updated_unix_ms", &self.updated_unix_ms);
-        Value::Object(map)
-    }
-
-    pub fn to_json(&self) -> String {
-        json::to_string(&self.to_json_value())
-    }
-
-    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
-        let obj = json::as_object(val)?;
-        Ok(Self {
-            name: decode_req(obj, "name")?,
-            service_id: decode_req(obj, "service_id")?,
-            base_image: decode_opt(obj, "base_image")?,
-            base_snapshot_id: decode_opt(obj, "base_snapshot_id")?,
-            init_snapshot: decode_req(obj, "init_snapshot")?,
-            default_variant: decode_opt(obj, "default_variant")?,
-            variant_rules: decode_req(obj, "variant_rules")?,
-            pools: decode_req(obj, "pools")?,
-            created_unix_ms: decode_req(obj, "created_unix_ms")?,
-            updated_unix_ms: decode_req(obj, "updated_unix_ms")?,
-        })
-    }
-
-    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
-        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-
-    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
-        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-}
-
-impl WireEncode for ServerTemplate {
-    fn to_json_value(&self) -> Value {
-        Self::to_json_value(self)
-    }
-}
-
-impl WireDecode for ServerTemplate {
-    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
-        if !val.is_object() {
-            return Err(WireDecodeError::Json(JsonError::WrongType {
-                field: field.to_owned(),
-                expected: "an object",
-            }));
-        }
-        Self::from_json_value(val)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpsertServerTemplateRequest {
-    pub name: Option<String>,
-    pub service_id: Option<String>,
-    pub base_image: Option<String>,
-    pub base_snapshot_id: Option<String>,
-    pub init_snapshot: Option<bool>,
-    pub default_variant: Option<String>,
-    pub variant_rules: Option<Vec<VariantRule>>,
-}
-
-impl UpsertServerTemplateRequest {
-    pub fn to_json_value(&self) -> Value {
-        let mut map = Map::new();
-        if let Some(val) = &self.name {
-            insert_field(&mut map, "name", val);
-        }
-        if let Some(val) = &self.service_id {
-            insert_field(&mut map, "service_id", val);
-        }
-        if let Some(val) = &self.base_image {
-            insert_field(&mut map, "base_image", val);
-        }
-        if let Some(val) = &self.base_snapshot_id {
-            insert_field(&mut map, "base_snapshot_id", val);
-        }
-        if let Some(val) = &self.init_snapshot {
-            insert_field(&mut map, "init_snapshot", val);
-        }
-        if let Some(val) = &self.default_variant {
-            insert_field(&mut map, "default_variant", val);
-        }
-        if let Some(val) = &self.variant_rules {
-            insert_field(&mut map, "variant_rules", val);
-        }
-        Value::Object(map)
-    }
-
-    pub fn to_json(&self) -> String {
-        json::to_string(&self.to_json_value())
-    }
-
-    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
-        let obj = json::as_object(val)?;
-        Ok(Self {
-            name: decode_opt(obj, "name")?,
-            service_id: decode_opt(obj, "service_id")?,
-            base_image: decode_opt(obj, "base_image")?,
-            base_snapshot_id: decode_opt(obj, "base_snapshot_id")?,
-            init_snapshot: decode_opt(obj, "init_snapshot")?,
-            default_variant: decode_opt(obj, "default_variant")?,
-            variant_rules: decode_opt(obj, "variant_rules")?,
-        })
-    }
-
-    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
-        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-
-    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
-        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-}
-
-impl WireEncode for UpsertServerTemplateRequest {
-    fn to_json_value(&self) -> Value {
-        Self::to_json_value(self)
-    }
-}
-
-impl WireDecode for UpsertServerTemplateRequest {
-    fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
-        if !val.is_object() {
-            return Err(WireDecodeError::Json(JsonError::WrongType {
-                field: field.to_owned(),
-                expected: "an object",
-            }));
-        }
-        Self::from_json_value(val)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ServerTemplateListResponse {
-    pub items: Vec<ServerTemplate>,
-    pub next_cursor: Option<String>,
-}
-
-impl ServerTemplateListResponse {
-    pub fn to_json_value(&self) -> Value {
-        let mut map = Map::new();
-        insert_field(&mut map, "items", &self.items);
-        if let Some(val) = &self.next_cursor {
-            insert_field(&mut map, "next_cursor", val);
-        }
-        Value::Object(map)
-    }
-
-    pub fn to_json(&self) -> String {
-        json::to_string(&self.to_json_value())
-    }
-
-    pub fn from_json_value(val: &Value) -> Result<Self, WireDecodeError> {
-        let obj = json::as_object(val)?;
-        Ok(Self {
-            items: decode_req(obj, "items")?,
-            next_cursor: decode_opt(obj, "next_cursor")?,
-        })
-    }
-
-    pub fn from_json_str(s: &str) -> Result<Self, WireDecodeError> {
-        let val = json::parse_str(s, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-
-    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, WireDecodeError> {
-        let val = json::parse_slice(bytes, MAX_WIRE_JSON_BYTES)?;
-        Self::from_json_value(&val)
-    }
-}
-
-impl WireEncode for ServerTemplateListResponse {
-    fn to_json_value(&self) -> Value {
-        Self::to_json_value(self)
-    }
-}
-
-impl WireDecode for ServerTemplateListResponse {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -9569,7 +9911,7 @@ impl WireDecode for CreateMeshRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub mesh_id: u64,
-    pub tenant_id: u64,
+    pub project_id: u64,
     pub name: String,
     pub created_unix_ms: u64,
 }
@@ -9578,7 +9920,7 @@ impl Mesh {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "mesh_id", &self.mesh_id);
-        insert_field(&mut map, "tenant_id", &self.tenant_id);
+        insert_field(&mut map, "project_id", &self.project_id);
         insert_field(&mut map, "name", &self.name);
         insert_field(&mut map, "created_unix_ms", &self.created_unix_ms);
         Value::Object(map)
@@ -9592,7 +9934,7 @@ impl Mesh {
         let obj = json::as_object(val)?;
         Ok(Self {
             mesh_id: decode_req(obj, "mesh_id")?,
-            tenant_id: decode_req(obj, "tenant_id")?,
+            project_id: decode_req(obj, "project_id")?,
             name: decode_req(obj, "name")?,
             created_unix_ms: decode_req(obj, "created_unix_ms")?,
         })
@@ -10464,14 +10806,14 @@ impl WireDecode for DataQueuePeekResponse {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SandboxMetricsPoint {
+pub struct JobMetricsPoint {
     pub t_unix_ms: u64,
     pub cpu_usec_total: u64,
     pub memory_bytes: u64,
     pub memory_peak_bytes: u64,
 }
 
-impl SandboxMetricsPoint {
+impl JobMetricsPoint {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "t_unix_ms", &self.t_unix_ms);
@@ -10506,13 +10848,13 @@ impl SandboxMetricsPoint {
     }
 }
 
-impl WireEncode for SandboxMetricsPoint {
+impl WireEncode for JobMetricsPoint {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for SandboxMetricsPoint {
+impl WireDecode for JobMetricsPoint {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -10525,18 +10867,18 @@ impl WireDecode for SandboxMetricsPoint {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SandboxMetricsResponse {
+pub struct JobMetricsResponse {
     pub job_id: String,
     pub attempt: u32,
-    pub status: SandboxMetricsStatus,
+    pub status: JobMetricsStatus,
     pub interval_ms: u64,
     pub peaks_sampled: bool,
     pub allocated_cpu_millis: u64,
     pub allocated_memory_mib: u64,
-    pub points: Vec<SandboxMetricsPoint>,
+    pub points: Vec<JobMetricsPoint>,
 }
 
-impl SandboxMetricsResponse {
+impl JobMetricsResponse {
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         insert_field(&mut map, "job_id", &self.job_id);
@@ -10579,13 +10921,13 @@ impl SandboxMetricsResponse {
     }
 }
 
-impl WireEncode for SandboxMetricsResponse {
+impl WireEncode for JobMetricsResponse {
     fn to_json_value(&self) -> Value {
         Self::to_json_value(self)
     }
 }
 
-impl WireDecode for SandboxMetricsResponse {
+impl WireDecode for JobMetricsResponse {
     fn from_json_value_at(val: &Value, field: &str) -> Result<Self, WireDecodeError> {
         if !val.is_object() {
             return Err(WireDecodeError::Json(JsonError::WrongType {
@@ -10646,73 +10988,109 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "get_sandbox",
+        name: "list_jobs",
         method: "GET",
-        path_template: "/v1/sandboxes/{id}",
-        tag: "sandboxes",
+        path_template: "/v1/jobs",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "delete_sandbox",
+        name: "get_job",
+        method: "GET",
+        path_template: "/v1/jobs/{job_id}",
+        tag: "jobs",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "delete_job",
         method: "DELETE",
-        path_template: "/v1/sandboxes/{id}",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "terminate_sandbox",
+        name: "terminate_job",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/terminate",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/terminate",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "resume_sandbox",
+        name: "resume_job",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/resume",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/resume",
+        tag: "jobs",
         idempotent: true,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "fork_sandbox",
+        name: "fork_job",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/fork",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/fork",
+        tag: "jobs",
         idempotent: true,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "snapshot_sandbox",
+        name: "snapshot_job",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/snapshot",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/snapshot",
+        tag: "jobs",
         idempotent: true,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "get_sandbox_logs",
+        name: "rollback_job",
+        method: "POST",
+        path_template: "/v1/jobs/{job_id}/rollback",
+        tag: "jobs",
+        idempotent: true,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "export_job_image",
+        method: "POST",
+        path_template: "/v1/jobs/{job_id}/image",
+        tag: "jobs",
+        idempotent: true,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "diff_job",
         method: "GET",
-        path_template: "/v1/sandboxes/{id}/logs",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/diff",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "exec_sandbox",
+        name: "get_job_logs",
+        method: "GET",
+        path_template: "/v1/jobs/{job_id}/logs",
+        tag: "jobs",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "exec_job",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/exec",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/exec",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
@@ -10765,7 +11143,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "put_tunnel",
         method: "PUT",
-        path_template: "/v1/sandboxes/{id}/tunnels/{port}",
+        path_template: "/v1/jobs/{job_id}/tunnels/{port}",
         tag: "tunnels",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -10774,7 +11152,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "list_tunnels",
         method: "GET",
-        path_template: "/v1/sandboxes/{id}/tunnels",
+        path_template: "/v1/jobs/{job_id}/tunnels",
         tag: "tunnels",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -10783,7 +11161,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "get_tunnel",
         method: "GET",
-        path_template: "/v1/sandboxes/{id}/tunnels/{port}",
+        path_template: "/v1/jobs/{job_id}/tunnels/{port}",
         tag: "tunnels",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -10792,7 +11170,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "delete_tunnel",
         method: "DELETE",
-        path_template: "/v1/sandboxes/{id}/tunnels/{port}",
+        path_template: "/v1/jobs/{job_id}/tunnels/{port}",
         tag: "tunnels",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -10801,7 +11179,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "rotate_tunnel",
         method: "POST",
-        path_template: "/v1/sandboxes/{id}/tunnels/{port}/rotate",
+        path_template: "/v1/jobs/{job_id}/tunnels/{port}/rotate",
         tag: "tunnels",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -10874,6 +11252,42 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         name: "set_function_init_snapshot",
         method: "POST",
         path_template: "/v1/functions/{name}/init-snapshot",
+        tag: "functions",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "list_function_variants",
+        method: "GET",
+        path_template: "/v1/functions/{name}/variants",
+        tag: "functions",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "get_function_variant",
+        method: "GET",
+        path_template: "/v1/functions/{name}/variants/{variant}",
+        tag: "functions",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "put_function_variant",
+        method: "PUT",
+        path_template: "/v1/functions/{name}/variants/{variant}",
+        tag: "functions",
+        idempotent: false,
+        request_format: BodyFormat::Json,
+        response_format: BodyFormat::Json,
+    },
+    EndpointSpec {
+        name: "delete_function_variant",
+        method: "DELETE",
+        path_template: "/v1/functions/{name}/variants/{variant}",
         tag: "functions",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11017,7 +11431,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "get_image_build",
         method: "GET",
-        path_template: "/v1/image-builds/{id}",
+        path_template: "/v1/image-builds/{job_id}",
         tag: "image-builds",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11170,7 +11584,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_stat",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/fs/stat",
+        path_template: "/v1/jobs/{job_id}/fs/stat",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11179,7 +11593,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_ls",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/fs/ls",
+        path_template: "/v1/jobs/{job_id}/fs/ls",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11188,7 +11602,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_mkdir",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/fs/mkdir",
+        path_template: "/v1/jobs/{job_id}/fs/mkdir",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11197,7 +11611,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_rm",
         method: "DELETE",
-        path_template: "/v1/sandboxes/{job_id}/fs",
+        path_template: "/v1/jobs/{job_id}/fs",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11206,7 +11620,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_mv",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/fs/mv",
+        path_template: "/v1/jobs/{job_id}/fs/mv",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11215,7 +11629,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_read_file",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/fs/file",
+        path_template: "/v1/jobs/{job_id}/fs/file",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11224,7 +11638,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_write_file",
         method: "PUT",
-        path_template: "/v1/sandboxes/{job_id}/fs/file",
+        path_template: "/v1/jobs/{job_id}/fs/file",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Bytes,
@@ -11233,7 +11647,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "fs_watch",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/fs/watch",
+        path_template: "/v1/jobs/{job_id}/fs/watch",
         tag: "fs",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11242,16 +11656,16 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "exec_start",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/exec/start",
+        path_template: "/v1/jobs/{job_id}/exec/start",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "exec_poll",
+        name: "exec_get",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}",
+        path_template: "/v1/jobs/{job_id}/exec/{exec_id}",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11260,7 +11674,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "exec_output",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/output",
+        path_template: "/v1/jobs/{job_id}/exec/{exec_id}/output",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11269,7 +11683,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "exec_kill",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/kill",
+        path_template: "/v1/jobs/{job_id}/exec/{exec_id}/kill",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11278,7 +11692,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "exec_stream",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/stream",
+        path_template: "/v1/jobs/{job_id}/exec/{exec_id}/stream",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11375,90 +11789,9 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "list_server_templates",
-        method: "GET",
-        path_template: "/v1/server-templates",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "create_server_template",
-        method: "POST",
-        path_template: "/v1/server-templates",
-        tag: "server-templates",
-        idempotent: true,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "get_server_template",
-        method: "GET",
-        path_template: "/v1/server-templates/{name}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "put_server_template",
-        method: "PUT",
-        path_template: "/v1/server-templates/{name}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "delete_server_template",
-        method: "DELETE",
-        path_template: "/v1/server-templates/{name}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "list_variant_pools",
-        method: "GET",
-        path_template: "/v1/server-templates/{name}/pools",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "get_variant_pool",
-        method: "GET",
-        path_template: "/v1/server-templates/{name}/pools/{variant}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "put_variant_pool",
-        method: "PUT",
-        path_template: "/v1/server-templates/{name}/pools/{variant}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
-        name: "delete_variant_pool",
-        method: "DELETE",
-        path_template: "/v1/server-templates/{name}/pools/{variant}",
-        tag: "server-templates",
-        idempotent: false,
-        request_format: BodyFormat::Json,
-        response_format: BodyFormat::Json,
-    },
-    EndpointSpec {
         name: "exec_stdin",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/exec/{exec_id}/stdin",
+        path_template: "/v1/jobs/{job_id}/exec/{exec_id}/stdin",
         tag: "exec",
         idempotent: false,
         request_format: BodyFormat::Json,
@@ -11467,8 +11800,8 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         name: "issue_data_grant",
         method: "POST",
-        path_template: "/v1/sandboxes/{job_id}/data-grants",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/data-grants",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
@@ -11564,10 +11897,10 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         response_format: BodyFormat::Json,
     },
     EndpointSpec {
-        name: "get_sandbox_metrics",
+        name: "get_job_metrics",
         method: "GET",
-        path_template: "/v1/sandboxes/{job_id}/metrics",
-        tag: "sandboxes",
+        path_template: "/v1/jobs/{job_id}/metrics",
+        tag: "jobs",
         idempotent: false,
         request_format: BodyFormat::Json,
         response_format: BodyFormat::Json,
@@ -11597,52 +11930,75 @@ pub mod endpoints {
         String::from("/v1/sandboxes")
     }
 
-    pub const GET_SANDBOX_METHOD: &str = "GET";
-    pub fn get_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}")
+    pub const LIST_JOBS_METHOD: &str = "GET";
+    pub fn list_jobs_path() -> String {
+        String::from("/v1/jobs")
     }
 
-    pub const DELETE_SANDBOX_METHOD: &str = "DELETE";
-    pub fn delete_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}")
+    pub const GET_JOB_METHOD: &str = "GET";
+    pub fn get_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}")
     }
 
-    pub const TERMINATE_SANDBOX_METHOD: &str = "POST";
-    pub fn terminate_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/terminate")
+    pub const DELETE_JOB_METHOD: &str = "DELETE";
+    pub fn delete_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}")
     }
 
-    pub const RESUME_SANDBOX_METHOD: &str = "POST";
-    pub fn resume_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/resume")
+    pub const TERMINATE_JOB_METHOD: &str = "POST";
+    pub fn terminate_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/terminate")
     }
 
-    pub const FORK_SANDBOX_METHOD: &str = "POST";
-    pub fn fork_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/fork")
+    pub const RESUME_JOB_METHOD: &str = "POST";
+    pub fn resume_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/resume")
     }
 
-    pub const SNAPSHOT_SANDBOX_METHOD: &str = "POST";
-    pub fn snapshot_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/snapshot")
+    pub const FORK_JOB_METHOD: &str = "POST";
+    pub fn fork_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/fork")
     }
 
-    pub const GET_SANDBOX_LOGS_METHOD: &str = "GET";
-    pub fn get_sandbox_logs_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/logs")
+    pub const SNAPSHOT_JOB_METHOD: &str = "POST";
+    pub fn snapshot_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/snapshot")
     }
 
-    pub const EXEC_SANDBOX_METHOD: &str = "POST";
-    pub fn exec_sandbox_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/exec")
+    pub const ROLLBACK_JOB_METHOD: &str = "POST";
+    pub fn rollback_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/rollback")
+    }
+
+    pub const EXPORT_JOB_IMAGE_METHOD: &str = "POST";
+    pub fn export_job_image_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/image")
+    }
+
+    pub const DIFF_JOB_METHOD: &str = "GET";
+    pub fn diff_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/diff")
+    }
+
+    pub const GET_JOB_LOGS_METHOD: &str = "GET";
+    pub fn get_job_logs_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/logs")
+    }
+
+    pub const EXEC_JOB_METHOD: &str = "POST";
+    pub fn exec_job_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/exec")
     }
 
     pub const LIST_NAMED_SNAPSHOTS_METHOD: &str = "GET";
@@ -11675,33 +12031,33 @@ pub mod endpoints {
     }
 
     pub const PUT_TUNNEL_METHOD: &str = "PUT";
-    pub fn put_tunnel_path(id: &str, port: u16) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/tunnels/{port}")
+    pub fn put_tunnel_path(job_id: &str, port: u16) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/tunnels/{port}")
     }
 
     pub const LIST_TUNNELS_METHOD: &str = "GET";
-    pub fn list_tunnels_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/tunnels")
+    pub fn list_tunnels_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/tunnels")
     }
 
     pub const GET_TUNNEL_METHOD: &str = "GET";
-    pub fn get_tunnel_path(id: &str, port: u16) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/tunnels/{port}")
+    pub fn get_tunnel_path(job_id: &str, port: u16) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/tunnels/{port}")
     }
 
     pub const DELETE_TUNNEL_METHOD: &str = "DELETE";
-    pub fn delete_tunnel_path(id: &str, port: u16) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/tunnels/{port}")
+    pub fn delete_tunnel_path(job_id: &str, port: u16) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/tunnels/{port}")
     }
 
     pub const ROTATE_TUNNEL_METHOD: &str = "POST";
-    pub fn rotate_tunnel_path(id: &str, port: u16) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/sandboxes/{id}/tunnels/{port}/rotate")
+    pub fn rotate_tunnel_path(job_id: &str, port: u16) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/jobs/{job_id}/tunnels/{port}/rotate")
     }
 
     pub const CREATE_FUNCTION_METHOD: &str = "POST";
@@ -11748,6 +12104,33 @@ pub mod endpoints {
     pub fn set_function_init_snapshot_path(name: &str) -> String {
         let name = percent_encode_segment(name);
         format!("/v1/functions/{name}/init-snapshot")
+    }
+
+    pub const LIST_FUNCTION_VARIANTS_METHOD: &str = "GET";
+    pub fn list_function_variants_path(name: &str) -> String {
+        let name = percent_encode_segment(name);
+        format!("/v1/functions/{name}/variants")
+    }
+
+    pub const GET_FUNCTION_VARIANT_METHOD: &str = "GET";
+    pub fn get_function_variant_path(name: &str, variant: &str) -> String {
+        let name = percent_encode_segment(name);
+        let variant = percent_encode_segment(variant);
+        format!("/v1/functions/{name}/variants/{variant}")
+    }
+
+    pub const PUT_FUNCTION_VARIANT_METHOD: &str = "PUT";
+    pub fn put_function_variant_path(name: &str, variant: &str) -> String {
+        let name = percent_encode_segment(name);
+        let variant = percent_encode_segment(variant);
+        format!("/v1/functions/{name}/variants/{variant}")
+    }
+
+    pub const DELETE_FUNCTION_VARIANT_METHOD: &str = "DELETE";
+    pub fn delete_function_variant_path(name: &str, variant: &str) -> String {
+        let name = percent_encode_segment(name);
+        let variant = percent_encode_segment(variant);
+        format!("/v1/functions/{name}/variants/{variant}")
     }
 
     pub const CREATE_WORKFLOW_METHOD: &str = "POST";
@@ -11836,9 +12219,9 @@ pub mod endpoints {
     }
 
     pub const GET_IMAGE_BUILD_METHOD: &str = "GET";
-    pub fn get_image_build_path(id: &str) -> String {
-        let id = percent_encode_segment(id);
-        format!("/v1/image-builds/{id}")
+    pub fn get_image_build_path(job_id: &str) -> String {
+        let job_id = percent_encode_segment(job_id);
+        format!("/v1/image-builds/{job_id}")
     }
 
     pub const LIST_ALIASES_METHOD: &str = "GET";
@@ -11932,83 +12315,83 @@ pub mod endpoints {
     pub const FS_STAT_METHOD: &str = "GET";
     pub fn fs_stat_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/stat")
+        format!("/v1/jobs/{job_id}/fs/stat")
     }
 
     pub const FS_LS_METHOD: &str = "GET";
     pub fn fs_ls_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/ls")
+        format!("/v1/jobs/{job_id}/fs/ls")
     }
 
     pub const FS_MKDIR_METHOD: &str = "POST";
     pub fn fs_mkdir_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/mkdir")
+        format!("/v1/jobs/{job_id}/fs/mkdir")
     }
 
     pub const FS_RM_METHOD: &str = "DELETE";
     pub fn fs_rm_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs")
+        format!("/v1/jobs/{job_id}/fs")
     }
 
     pub const FS_MV_METHOD: &str = "POST";
     pub fn fs_mv_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/mv")
+        format!("/v1/jobs/{job_id}/fs/mv")
     }
 
     pub const FS_READ_FILE_METHOD: &str = "GET";
     pub fn fs_read_file_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/file")
+        format!("/v1/jobs/{job_id}/fs/file")
     }
 
     pub const FS_WRITE_FILE_METHOD: &str = "PUT";
     pub fn fs_write_file_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/file")
+        format!("/v1/jobs/{job_id}/fs/file")
     }
 
     pub const FS_WATCH_METHOD: &str = "GET";
     pub fn fs_watch_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/fs/watch")
+        format!("/v1/jobs/{job_id}/fs/watch")
     }
 
     pub const EXEC_START_METHOD: &str = "POST";
     pub fn exec_start_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/exec/start")
+        format!("/v1/jobs/{job_id}/exec/start")
     }
 
-    pub const EXEC_POLL_METHOD: &str = "GET";
-    pub fn exec_poll_path(job_id: &str, exec_id: &str) -> String {
+    pub const EXEC_GET_METHOD: &str = "GET";
+    pub fn exec_get_path(job_id: &str, exec_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
         let exec_id = percent_encode_segment(exec_id);
-        format!("/v1/sandboxes/{job_id}/exec/{exec_id}")
+        format!("/v1/jobs/{job_id}/exec/{exec_id}")
     }
 
     pub const EXEC_OUTPUT_METHOD: &str = "GET";
     pub fn exec_output_path(job_id: &str, exec_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
         let exec_id = percent_encode_segment(exec_id);
-        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/output")
+        format!("/v1/jobs/{job_id}/exec/{exec_id}/output")
     }
 
     pub const EXEC_KILL_METHOD: &str = "POST";
     pub fn exec_kill_path(job_id: &str, exec_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
         let exec_id = percent_encode_segment(exec_id);
-        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/kill")
+        format!("/v1/jobs/{job_id}/exec/{exec_id}/kill")
     }
 
     pub const EXEC_STREAM_METHOD: &str = "GET";
     pub fn exec_stream_path(job_id: &str, exec_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
         let exec_id = percent_encode_segment(exec_id);
-        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/stream")
+        format!("/v1/jobs/{job_id}/exec/{exec_id}/stream")
     }
 
     pub const PUT_SECRET_METHOD: &str = "PUT";
@@ -12067,72 +12450,17 @@ pub mod endpoints {
         format!("/v1/images/{name}")
     }
 
-    pub const LIST_SERVER_TEMPLATES_METHOD: &str = "GET";
-    pub fn list_server_templates_path() -> String {
-        String::from("/v1/server-templates")
-    }
-
-    pub const CREATE_SERVER_TEMPLATE_METHOD: &str = "POST";
-    pub fn create_server_template_path() -> String {
-        String::from("/v1/server-templates")
-    }
-
-    pub const GET_SERVER_TEMPLATE_METHOD: &str = "GET";
-    pub fn get_server_template_path(name: &str) -> String {
-        let name = percent_encode_segment(name);
-        format!("/v1/server-templates/{name}")
-    }
-
-    pub const PUT_SERVER_TEMPLATE_METHOD: &str = "PUT";
-    pub fn put_server_template_path(name: &str) -> String {
-        let name = percent_encode_segment(name);
-        format!("/v1/server-templates/{name}")
-    }
-
-    pub const DELETE_SERVER_TEMPLATE_METHOD: &str = "DELETE";
-    pub fn delete_server_template_path(name: &str) -> String {
-        let name = percent_encode_segment(name);
-        format!("/v1/server-templates/{name}")
-    }
-
-    pub const LIST_VARIANT_POOLS_METHOD: &str = "GET";
-    pub fn list_variant_pools_path(name: &str) -> String {
-        let name = percent_encode_segment(name);
-        format!("/v1/server-templates/{name}/pools")
-    }
-
-    pub const GET_VARIANT_POOL_METHOD: &str = "GET";
-    pub fn get_variant_pool_path(name: &str, variant: &str) -> String {
-        let name = percent_encode_segment(name);
-        let variant = percent_encode_segment(variant);
-        format!("/v1/server-templates/{name}/pools/{variant}")
-    }
-
-    pub const PUT_VARIANT_POOL_METHOD: &str = "PUT";
-    pub fn put_variant_pool_path(name: &str, variant: &str) -> String {
-        let name = percent_encode_segment(name);
-        let variant = percent_encode_segment(variant);
-        format!("/v1/server-templates/{name}/pools/{variant}")
-    }
-
-    pub const DELETE_VARIANT_POOL_METHOD: &str = "DELETE";
-    pub fn delete_variant_pool_path(name: &str, variant: &str) -> String {
-        let name = percent_encode_segment(name);
-        let variant = percent_encode_segment(variant);
-        format!("/v1/server-templates/{name}/pools/{variant}")
-    }
-
     pub const EXEC_STDIN_METHOD: &str = "POST";
     pub fn exec_stdin_path(job_id: &str, exec_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
         let exec_id = percent_encode_segment(exec_id);
-        format!("/v1/sandboxes/{job_id}/exec/{exec_id}/stdin")
+        format!("/v1/jobs/{job_id}/exec/{exec_id}/stdin")
     }
 
     pub const ISSUE_DATA_GRANT_METHOD: &str = "POST";
     pub fn issue_data_grant_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/data-grants")
+        format!("/v1/jobs/{job_id}/data-grants")
     }
 
     pub const CREATE_MESH_METHOD: &str = "POST";
@@ -12194,9 +12522,9 @@ pub mod endpoints {
         format!("/v1/data/queues/{namespace}/{name}/peek")
     }
 
-    pub const GET_SANDBOX_METRICS_METHOD: &str = "GET";
-    pub fn get_sandbox_metrics_path(job_id: &str) -> String {
+    pub const GET_JOB_METRICS_METHOD: &str = "GET";
+    pub fn get_job_metrics_path(job_id: &str) -> String {
         let job_id = percent_encode_segment(job_id);
-        format!("/v1/sandboxes/{job_id}/metrics")
+        format!("/v1/jobs/{job_id}/metrics")
     }
 }
