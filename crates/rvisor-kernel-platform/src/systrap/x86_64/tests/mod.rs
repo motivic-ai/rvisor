@@ -12,8 +12,10 @@ use super::abi::{MAX_BPF_INSNS, MAX_SLOT0_VCPU_BPF_INSNS, stub_section_offsets};
 use super::bpf::{build_mm_bpf, build_standalone_vcpu_bpf};
 use super::platform::SeccompTrapPlatform;
 
+mod clean_fp;
 mod handover;
 mod pool;
+mod protect_batch;
 mod unit;
 mod usertrap;
 

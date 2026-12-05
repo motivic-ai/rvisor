@@ -6,6 +6,7 @@
 mod exec;
 mod harness;
 mod multithread;
+mod quiesce;
 mod reset_and_pool;
 mod security;
 mod signals_and_lifecycle;

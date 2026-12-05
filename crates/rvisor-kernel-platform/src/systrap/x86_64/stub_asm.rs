@@ -16,15 +16,16 @@ use super::super::common::{
 use super::abi::{
     ALTSTACK_ARRAY_SIZE, ALTSTACK_GUARD, ALTSTACK_OFFSET, ALTSTACK_SHIFT, ALTSTACK_STRIDE,
     AUDIT_ARCH_X86_64, BOOT_SIG, CMD_CLONE_VCPU, CMD_CLOSE, CMD_MMAP_FD, CMD_MMAP_INSTALL,
-    EXIT_SYSCALL_PATCHED, FP_RANGES, GUEST_BLOCKED_SIGMASK, KICK_SIG, KICK_SIG_MASK,
-    LINUX_TASK_SIZE_MAX, MAP_ANON_FIXED_NORESERVE, MAX_VCPU_THREADS, MM_REQ_OFFSET, MM_REQ_SIZE,
-    MmReqPage, PROC_SHM_OFFSET, ProcShm, RESET_SIG_SKIP_MASK, RW_SHM_SIZE, STUB_BASE_PROBES,
-    STUB_BASE_SLOT_MASK, STUB_BASE_STEP_SHIFT, STUB_CODE_OFFSET, STUB_CODE_SIZE,
-    STUB_MM_STACK_OFFSET, STUB_MM_STACK_SIZE, STUB_MM_STACK_TOP, STUB_REGION_SIZE, STUB_REPLY_FD,
-    STUB_RESERVED_START, STUB_SOCK_FD, SpawnRequest, UC_CSGSFS, UC_EFL, UC_ERR, UC_FPREGS, UC_R8,
-    UC_R9, UC_R10, UC_R11, UC_R12, UC_R13, UC_R14, UC_R15, UC_RAX, UC_RBP, UC_RBX, UC_RCX, UC_RDI,
-    UC_RDX, UC_RIP, UC_RSI, UC_RSP, UC_SIGMASK, UC_TRAPNO, UT_SHM_OFF_MASK, UT_STACK_TOP,
-    UT_TRAMP_OFFSET, UT_TRAMP_SIZE, VCPU_CLONE_FLAGS, VCPU_SHM_OFFSET, VcpuShm, X86_TRAP_PF,
+    EXIT_SYSCALL_PATCHED, FP_BUF_MAX, FP_RANGES, GUEST_BLOCKED_SIGMASK, KICK_SIG, KICK_SIG_MASK,
+    LINUX_TASK_SIZE_MAX, MAP_ANON_FIXED_NORESERVE, MAX_MPROTECT_BATCH, MAX_VCPU_THREADS,
+    MM_CMD_MPROTECT_BATCH, MM_REQ_OFFSET, MM_REQ_SIZE, MmReqPage, PROC_SHM_OFFSET, ProcShm,
+    RESET_SIG_SKIP_MASK, RW_SHM_SIZE, STUB_BASE_PROBES, STUB_BASE_SLOT_MASK, STUB_BASE_STEP_SHIFT,
+    STUB_CODE_OFFSET, STUB_CODE_SIZE, STUB_MM_STACK_OFFSET, STUB_MM_STACK_SIZE, STUB_MM_STACK_TOP,
+    STUB_REGION_SIZE, STUB_REPLY_FD, STUB_RESERVED_START, STUB_SOCK_FD, SpawnRequest, UC_CSGSFS,
+    UC_EFL, UC_ERR, UC_FPREGS, UC_R8, UC_R9, UC_R10, UC_R11, UC_R12, UC_R13, UC_R14, UC_R15,
+    UC_RAX, UC_RBP, UC_RBX, UC_RCX, UC_RDI, UC_RDX, UC_RIP, UC_RSI, UC_RSP, UC_SIGMASK, UC_TRAPNO,
+    UT_SHM_OFF_MASK, UT_STACK_TOP, UT_TRAMP_OFFSET, UT_TRAMP_SIZE, VCPU_CLONE_FLAGS,
+    VCPU_SHM_OFFSET, VcpuShm, X86_TRAP_PF,
 };
 
 unsafe extern "C" {
@@ -90,6 +91,34 @@ global_asm!(
     "mov edi, 0x1001",              // ARCH_SET_GS
     "xor esi, esi",
     "syscall",
+
+    // 1b. Reset hardware guest FP/vector registers (x87, SSE, AVX, AVX-512, APX) to the
+    //     architectural initial state (`FCW=0x037f`, `MXCSR=0x1f80`, all vector regs zero)
+    //     BEFORE cloning slot 0 so every freshly cloned vCPU thread (slot 0 and slots 1+)
+    //     inherits clean default FP state matching `HostXsave::init_image()`.
+    //     Reserve the full `FP_BUF_MAX` (3072 B, 64-byte aligned) on the 32 KiB MM stack:
+    //     hardware `xrstor64` (e.g. AMD Zen 4 AVX-512) validates page permissions across
+    //     the full RFBM extent even when `XSTATE_BV == 0`, so a 576-byte buffer at the
+    //     top of `STUB_MM_STACK` would fault on the upper guard page.
+    "sub rsp, {FP_BUF_MAX}",        // 64-byte aligned (3072 = 48 * 64) for xrstor64
+    "mov rdi, rsp",
+    "xor eax, eax",
+    "mov ecx, 72",                  // zero legacy + 64-byte XSAVE header (576 bytes)
+    "rep stosq",
+    "mov word ptr [rsp + 0], 0x037f",  // FCW = DEFAULT_FCW
+    "mov eax, 0x1f80",                 // MXCSR = DEFAULT_MXCSR
+    "and eax, dword ptr [r15 + {OFF_MM_MXCSR_MASK}]",
+    "mov dword ptr [rsp + 24], eax",
+    "cmp dword ptr [r15 + {OFF_MM_HAS_XSAVE}], 0",
+    "je .Lst_boot_fxrstor",
+    "mov eax, dword ptr [r15 + {OFF_MM_FP_GUEST_MASK}]",
+    "mov edx, dword ptr [r15 + {OFF_MM_FP_GUEST_MASK} + 4]",
+    "xrstor64 [rsp]",
+    "jmp .Lst_boot_fp_done",
+    ".Lst_boot_fxrstor:",
+    "fxrstor64 [rsp]",
+    ".Lst_boot_fp_done:",
+    "add rsp, {FP_BUF_MAX}",
 
     // 2. Block all maskable signals before unmapping parent VMAs.
     //    Thread 0 keeps ALL maskable signals blocked for its entire lifetime;
@@ -417,6 +446,8 @@ global_asm!(
     "je .Lst_mm_cmd_mmap_fd",
     "cmp eax, {CMD_CLOSE}",
     "je .Lst_mm_cmd_close",
+    "cmp eax, {MM_CMD_MPROTECT_BATCH}",
+    "je .Lst_mm_cmd_mprotect_batch",
     "mov rax, -22",                                 // -EINVAL
     "jmp .Lst_mm_err",
 
@@ -613,6 +644,33 @@ global_asm!(
     "mov rdx, qword ptr [r15 + {OFF_MM_ARG2}]",
     "syscall",
     "jmp .Lst_mm_done_zero",
+
+    // --- MM_CMD_MPROTECT_BATCH ---
+    // mm_arg0 = count (<= MAX_MPROTECT_BATCH); entries live in RO `MmReqPage::mprotect_batch`.
+    ".Lst_mm_cmd_mprotect_batch:",
+    "mov r13, qword ptr [r15 + {OFF_MM_ARG0}]",
+    "cmp r13, {MAX_MPROTECT_BATCH}",
+    "ja .Lst_mm_batch_inval",
+    "test r13, r13",
+    "jz .Lst_mm_batch_done",
+    "lea rbp, [r15 + {OFF_MM_MPROTECT_BATCH}]",
+    ".Lst_mm_batch_loop:",
+    "mov eax, 10",                                  // SYS_MPROTECT
+    "mov rdi, qword ptr [rbp + 0]",                 // addr
+    "mov rsi, qword ptr [rbp + 8]",                 // len
+    "mov rdx, qword ptr [rbp + 16]",                // prot
+    "syscall",
+    "test rax, rax",
+    "jnz .Lst_mm_err",
+    "add rbp, 24",
+    "dec r13",
+    "jnz .Lst_mm_batch_loop",
+    ".Lst_mm_batch_done:",
+    "xor eax, eax",
+    "jmp .Lst_mm_ok",
+    ".Lst_mm_batch_inval:",
+    "mov rax, -22",                                 // -EINVAL
+    "jmp .Lst_mm_err",
 
     // --- CMD_MUNMAP ---
     ".Lst_mm_cmd_munmap:",
@@ -1731,6 +1789,9 @@ global_asm!(
     CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
     CMD_MMAP_FD = const CMD_MMAP_FD,
     CMD_CLOSE = const CMD_CLOSE,
+    MM_CMD_MPROTECT_BATCH = const MM_CMD_MPROTECT_BATCH,
+    MAX_MPROTECT_BATCH = const MAX_MPROTECT_BATCH,
+    FP_BUF_MAX = const FP_BUF_MAX,
     CMD_GET_FP = const CMD_GET_FP,
     CMD_SET_FP = const CMD_SET_FP,
     CMD_DRAIN_KICK = const CMD_DRAIN_KICK,
@@ -1778,6 +1839,10 @@ global_asm!(
     OFF_MM_ARG5 = const offset_of!(MmReqPage, mm_arg5),
     OFF_BOOT_SIGMASK = const offset_of!(MmReqPage, boot_sigmask),
     OFF_CLONE_SS = const offset_of!(MmReqPage, clone_ss),
+    OFF_MM_HAS_XSAVE = const offset_of!(MmReqPage, has_xsave),
+    OFF_MM_MXCSR_MASK = const offset_of!(MmReqPage, mxcsr_mask),
+    OFF_MM_FP_GUEST_MASK = const offset_of!(MmReqPage, fp_guest_mask),
+    OFF_MM_MPROTECT_BATCH = const offset_of!(MmReqPage, mprotect_batch),
     MM_REQ_HAS_FSGSBASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_fsgsbase)),
     MM_REQ_SPIN_TSC = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, spin_tsc)),
     MM_REQ_VCPU_FPROG = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, vcpu_bpf_fprog)),

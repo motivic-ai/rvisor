@@ -19,9 +19,10 @@ use super::super::common::{
 };
 use super::abi::{
     ALTSTACK_OFFSET, ALTSTACK_STRIDE, EXIT_SYSCALL_PATCHED, KICK_SIG, LINUX_TASK_SIZE_MAX,
-    MAX_VCPU_THREADS, MM_REQ_OFFSET, PROC_SHM_OFFSET, STUB_CODE_OFFSET, STUB_CODE_SIZE, UT_MAX_NR,
-    VCPU_SHM_OFFSET, VCPU_SHM_STRIDE, decode_x86_fault_access, has_kernel_fsgsbase,
-    host_mxcsr_mask, host_xsave, stub_code_memfd, stub_section_offsets, tsc_ticks_per_ns_q16,
+    MAX_VCPU_THREADS, MM_REQ_OFFSET, MprotectBatchOp, PROC_SHM_OFFSET, STUB_CODE_OFFSET,
+    STUB_CODE_SIZE, UT_MAX_NR, VCPU_SHM_OFFSET, VCPU_SHM_STRIDE, decode_x86_fault_access,
+    default_fp_image, has_kernel_fsgsbase, host_mxcsr_mask, host_xsave, mm_range_pieces,
+    stub_code_memfd, stub_section_offsets, tsc_ticks_per_ns_q16,
 };
 use super::pool::StubPool;
 use super::spawner::global_spawner;
@@ -67,6 +68,8 @@ unsafe impl Send for VcpuKickState {}
 pub(super) struct VcpuInner {
     /// `host_xsave().size`-byte image.
     pub(super) fp: Vec<u8>,
+    /// True while `fp` equals `default_fp_image()`.
+    pub(super) fp_is_default: bool,
     fp_dirty_to_stub: bool,
     /// `(space, slot)` of the vCPU thread whose signal frame holds this vCPU's live FP state.
     pub(super) live: Option<(SpaceId, u32)>,
@@ -144,7 +147,8 @@ impl VcpuState {
             live_space: AtomicU64::new(0),
             live_slot: AtomicU32::new(0),
             inner: Mutex::new(VcpuInner {
-                fp: host_xsave().init_image(),
+                fp: default_fp_image().to_vec(),
+                fp_is_default: true,
                 fp_dirty_to_stub: false,
                 live: None,
             }),
@@ -293,6 +297,76 @@ impl SeccompTrapPlatform {
         Arc::clone(&self.registry)
     }
 
+    /// Apply a batch of guest protection changes to `space`, amortising warden <-> stub
+    /// MM-thread IPC across up to [`MAX_MPROTECT_BATCH`](super::abi::MAX_MPROTECT_BATCH)
+    /// ranges per RPC.
+    ///
+    /// Every `(range, prot)` is validated up front before any usertrap restoration or MM
+    /// RPC is issued, so invalid input fails cleanly with no partial mutation.
+    pub fn protect_batch(
+        &self,
+        space: SpaceId,
+        ops: &[(GuestRange, Prot)],
+    ) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Validate every range up front before mutating usertrap state or issuing any RPC.
+        for &(at, _prot) in ops {
+            validate_guest_range(&X86_64_LAYOUT, at)?;
+        }
+        let mut batch = Vec::with_capacity(ops.len());
+        for &(at, prot) in ops {
+            let linux_prot = prot_to_linux(prot) as u64;
+            for (addr, len) in mm_range_pieces(at.start, at.len) {
+                batch.push(MprotectBatchOp {
+                    addr,
+                    len,
+                    prot: linux_prot,
+                });
+            }
+        }
+        let Some(ut) = &stub.ut else {
+            return stub.rpc_mprotect_batch(&batch);
+        };
+        let mut u = lock_ut(ut);
+        // Patched pages go back to their backing first, whatever the new protection.
+        for &(at, _prot) in ops {
+            let end = at.start + at.len;
+            for page in u.changed(at.start, end) {
+                stub.ut_restore(&mut u, &self.registry, page)?;
+            }
+        }
+        let res = stub.rpc_mprotect_batch(&batch);
+        let mut written = Vec::new();
+        for &(at, prot) in ops {
+            let end = at.start + at.len;
+            for k in u.carve(at.start, end) {
+                let e = u.maps.get_mut(&k).expect("carved entry");
+                // On failure Linux may have applied part of the batch: keep the union.
+                e.prot = if res.is_ok() {
+                    prot
+                } else {
+                    e.prot.union(prot)
+                };
+                if prot.write()
+                    && let Some((r, o)) = e.src
+                {
+                    written.push((r, o, o + (e.end - k)));
+                }
+            }
+        }
+        drop(u);
+        for (r, lo, hi) in written {
+            self.ut_drop_aliases(r, lo, hi);
+        }
+        res
+    }
+
     /// Return the OS PID of the stub process backing `space`, if it is still alive.
     pub fn stub_pid(&self, space: SpaceId) -> Option<i32> {
         self.spaces.get(space, space.0 as usize).map(|s| s.pid)
@@ -343,6 +417,12 @@ impl SeccompTrapPlatform {
         if let Ok(stub) = self.get_space(space) {
             // SAFETY: `mm_req_ptr` stays mapped for the lifetime of `StubProcess`.
             unsafe { core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).mxcsr_mask, mask) };
+            // Changing the stub's clamp mask behind the platform's back invalidates clean-FP
+            // skipping so the next `set_fp_state` pushes through `CMD_SET_FP`.
+            for t in stub.created_threads() {
+                t.fp_dirty_from_guest.store(true, Ordering::Release);
+                t.fp_is_default.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -352,6 +432,17 @@ impl SeccompTrapPlatform {
         self.get_space(space)
             .map(|s| s.created_threads().map(|t| (t.slot, t.tid)).collect())
             .unwrap_or_default()
+    }
+
+    /// Return `(get_fp_rpcs, set_fp_rpcs)` sent to `space`'s stub.
+    #[cfg(test)]
+    pub(super) fn debug_fp_rpc_counts(&self, space: SpaceId) -> Option<(u64, u64)> {
+        self.get_space(space).ok().map(|s| {
+            (
+                s.fp_get_rpc_count.load(Ordering::Relaxed),
+                s.fp_set_rpc_count.load(Ordering::Relaxed),
+            )
+        })
     }
 
     #[inline]
@@ -394,6 +485,7 @@ impl SeccompTrapPlatform {
                 if let Some(fp) = fp
                     && !vi.fp_dirty_to_stub
                 {
+                    vi.fp_is_default = fp.as_slice() == default_fp_image();
                     vi.fp = fp;
                 }
                 vi.live = None;
@@ -478,9 +570,28 @@ impl Platform for SeccompTrapPlatform {
             .filter_map(|t| Some((t.slot, t.owner()?)))
             .collect();
         for (slot, owner) in owners {
-            let alive = !stub.proc_dead() && !stub.poll_stub_exited();
+            // Skip `CMD_GET_FP` when `owner` already has a pending `set_fp_state`, is no
+            // longer live on `(space, slot)`, or the thread has not run guest code since
+            // the last sync.
+            let needs_pull = self.get_vcpu(owner).is_ok_and(|v| {
+                !v.fp_dirty.load(Ordering::Acquire)
+                    && v.live_space.load(Ordering::Acquire) == space.0
+                    && v.live_slot.load(Ordering::Relaxed) == slot
+            });
+            let alive = needs_pull && !stub.proc_dead() && !stub.poll_stub_exited();
             let fp = match stub.lease_if_owner(slot, owner, false) {
-                Some(lease) if alive => stub.rpc_get_fp(lease.thread).ok(),
+                Some(lease)
+                    if alive && lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) =>
+                {
+                    let pulled = stub.rpc_get_fp(lease.thread).ok();
+                    if pulled.is_some() {
+                        lease
+                            .thread
+                            .fp_dirty_from_guest
+                            .store(false, Ordering::Release);
+                    }
+                    pulled
+                }
                 _ => None,
             };
             self.store_pulled_fp(owner, space, slot, fp);
@@ -665,6 +776,18 @@ impl Platform for SeccompTrapPlatform {
         res
     }
 
+    fn protect_batch(
+        &self,
+        space: SpaceId,
+        ops: &[(GuestRange, Prot)],
+    ) -> Result<(), PlatformError> {
+        SeccompTrapPlatform::protect_batch(self, space, ops)
+    }
+
+    fn quiesce(&self, space: SpaceId) -> Result<(), PlatformError> {
+        SeccompTrapPlatform::quiesce(self, space)
+    }
+
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
@@ -779,9 +902,25 @@ impl Platform for SeccompTrapPlatform {
                 if stub.is_fenced() {
                     return Err(PlatformError::Backend(Errno::EBUSY.raw()));
                 }
-                let live_fp = stub.rpc_get_fp(lease.thread)?;
-                out[..sz].copy_from_slice(&live_fp);
-                vcpu_state.lock_inner().fp = live_fp;
+                if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
+                    let live_fp = stub.rpc_get_fp(lease.thread)?;
+                    let is_default = live_fp.as_slice() == default_fp_image();
+                    lease
+                        .thread
+                        .fp_dirty_from_guest
+                        .store(false, Ordering::Release);
+                    if is_default {
+                        lease.thread.fp_is_default.store(true, Ordering::Release);
+                    }
+                    out[..sz].copy_from_slice(&live_fp);
+                    let mut vi = vcpu_state.lock_inner();
+                    if !vi.fp_dirty_to_stub {
+                        vi.fp_is_default = is_default;
+                        vi.fp = live_fp;
+                    }
+                } else {
+                    out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
+                }
             } else {
                 out[..sz].copy_from_slice(&vcpu_state.lock_inner().fp);
             }
@@ -797,10 +936,32 @@ impl Platform for SeccompTrapPlatform {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu_state = self.get_vcpu(vcpu)?;
+        let mut filtered = vec![0u8; xs.size];
+        xs.filter(data, xs.guest_mask, &mut filtered);
+        let is_default = filtered.as_slice() == default_fp_image();
+        let live_clean = match vcpu_state.live_space.load(Ordering::Acquire) {
+            0 => None,
+            ls => {
+                let slot = vcpu_state.live_slot.load(Ordering::Relaxed);
+                self.get_space(SpaceId(ls)).ok().and_then(|stub| {
+                    let t = stub.thread(slot)?;
+                    let clean = !vcpu_state.running.load(Ordering::Acquire)
+                        && t.owner() == Some(vcpu)
+                        && !t.fp_dirty_from_guest.load(Ordering::Acquire);
+                    clean.then_some((SpaceId(ls), slot))
+                })
+            }
+        };
         let mut vi = vcpu_state.lock_inner();
-        xs.filter(data, xs.guest_mask, &mut vi.fp);
-        vi.fp_dirty_to_stub = true;
-        vcpu_state.fp_dirty.store(true, Ordering::Release);
+        let already_synced = !vi.fp_dirty_to_stub
+            && vi.fp == filtered
+            && (vi.live.is_none() || vi.live == live_clean);
+        if !already_synced {
+            vi.fp = filtered;
+            vi.fp_is_default = is_default;
+            vi.fp_dirty_to_stub = true;
+            vcpu_state.fp_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1002,9 +1163,18 @@ impl SeccompTrapPlatform {
             if other_stub.is_fenced() {
                 return Err(PlatformError::Backend(Errno::EBUSY.raw()));
             }
-            let pulled = other_stub.rpc_get_fp(lease.thread)?;
+            let pulled = if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
+                let fp = other_stub.rpc_get_fp(lease.thread)?;
+                lease
+                    .thread
+                    .fp_dirty_from_guest
+                    .store(false, Ordering::Release);
+                Some(fp)
+            } else {
+                None
+            };
             // Store before releasing: until then the thread holds the only current copy.
-            self.store_pulled_fp(vcpu, other_space, slot, Some(pulled));
+            self.store_pulled_fp(vcpu, other_space, slot, pulled);
             #[cfg(test)]
             run_fp_handoff_hook();
             other_stub.set_fp_owner(lease.thread, None);
@@ -1043,6 +1213,10 @@ impl SeccompTrapPlatform {
         let mut active_guard = ActiveGuard::new(vcpu_state);
 
         let t = lease.thread;
+        // Guest execution (both SIGSYS and usertrap patched paths) may modify any FP/vector
+        // register; mark dirty before resuming so even error/kick exits stay conservative.
+        t.fp_is_default.store(false, Ordering::Release);
+        t.fp_dirty_from_guest.store(true, Ordering::Release);
         stub.write_resume_cmd(t, regs);
         stub.signal_cmd(t);
         let result = stub.wait_for_guest_exit(t).and_then(|()| {
@@ -1130,31 +1304,54 @@ impl SeccompTrapPlatform {
         lease: &ThreadLease<'_>,
     ) -> Result<(), PlatformError> {
         let current_owner = lease.thread.owner();
-        let fp_to_load = {
+        let (fp_to_load, vcpu_fp_is_default) = {
             let vi = vcpu_state.lock_inner();
             if current_owner == Some(vcpu) && !vi.fp_dirty_to_stub {
                 return Ok(());
             }
-            vi.fp.clone()
+            (vi.fp.clone(), vi.fp_is_default)
         };
 
-        // 1. If a DIFFERENT vCPU owns this thread's FPU, save its live FP state first.
+        // 1. If a DIFFERENT vCPU owns this thread's FPU, save its live FP state first
+        //    (skipping `CMD_GET_FP` if the thread has not run guest code since last sync).
         if let Some(other) = current_owner
             && other != vcpu
         {
-            let saved = stub.rpc_get_fp(lease.thread)?;
+            let saved = if lease.thread.fp_dirty_from_guest.load(Ordering::Acquire) {
+                let fp = stub.rpc_get_fp(lease.thread)?;
+                lease
+                    .thread
+                    .fp_dirty_from_guest
+                    .store(false, Ordering::Release);
+                Some(fp)
+            } else {
+                None
+            };
             // Store before releasing: `other` waits for this thread only while it owns it.
-            self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
+            self.store_pulled_fp(other, space, lease.thread.slot, saved);
             #[cfg(test)]
             run_fp_handoff_hook();
             stub.set_fp_owner(lease.thread, None);
         }
 
-        // 2. Push `vcpu`'s FP state into this thread.
-        stub.rpc_set_fp(lease.thread, &fp_to_load)?;
+        // 2. Push `vcpu`'s FP state into this thread, skipping `CMD_SET_FP` when both
+        //    the vCPU and the thread already hold the architectural initial FP state.
+        let skip_set = vcpu_fp_is_default && lease.thread.fp_is_default.load(Ordering::Acquire);
+        if !skip_set {
+            stub.rpc_set_fp(lease.thread, &fp_to_load)?;
+            lease
+                .thread
+                .fp_is_default
+                .store(vcpu_fp_is_default, Ordering::Release);
+        }
+        lease
+            .thread
+            .fp_dirty_from_guest
+            .store(false, Ordering::Release);
         stub.set_fp_owner(lease.thread, Some(vcpu));
         let mut vi = vcpu_state.lock_inner();
         vi.fp = fp_to_load;
+        vi.fp_is_default = vcpu_fp_is_default;
         vi.fp_dirty_to_stub = false;
         let now = (space, lease.thread.slot);
         let left = vi.live.replace(now).filter(|&old| old != now);

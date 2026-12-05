@@ -126,3 +126,7 @@ harness = false
 [[bench]]
 name = "hugepage_slabs"
 harness = false
+
+[[bench]]
+name = "systrap_batch_protect"
+harness = false

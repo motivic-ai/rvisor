@@ -20,11 +20,11 @@ use super::super::common::{
 use super::abi::{
     ALTSTACK_OFFSET, ALTSTACK_STRIDE, BOOT_SIG, CMD_CLONE_VCPU, CMD_CLOSE, CMD_MMAP_FD,
     CMD_MMAP_INSTALL, EXIT_SYSCALL_PATCHED, FD_CACHE_BASE, FD_CACHE_SLOTS, KICK_SIG,
-    MAX_VCPU_THREADS, MM_REPLY_SIZE, MM_REQ_OFFSET, MM_REQ_SIZE, MmReqPage, PROC_SHM_OFFSET,
-    PROC_SHM_SIZE, ProcShm, RW_SHM_SIZE, STUB_BASE_STEP, STUB_CODE_OFFSET, STUB_CODE_SIZE,
-    STUB_REGION_SIZE, STUB_REPLY_FD, STUB_SOCK_FD, UT_TRAMP_OFFSET, UT_TRAMP_SIZE, VCPU_SHM_OFFSET,
-    VCPU_SHM_STRIDE, VcpuShm, has_kernel_fsgsbase, host_mxcsr_mask, host_xsave, ns_to_tsc,
-    stub_section_offsets,
+    MAX_MPROTECT_BATCH, MAX_VCPU_THREADS, MM_CMD_MPROTECT_BATCH, MM_REPLY_SIZE, MM_REQ_OFFSET,
+    MM_REQ_SIZE, MmReqPage, PROC_SHM_OFFSET, PROC_SHM_SIZE, ProcShm, RW_SHM_SIZE, STUB_BASE_STEP,
+    STUB_CODE_OFFSET, STUB_CODE_SIZE, STUB_REGION_SIZE, STUB_REPLY_FD, STUB_SOCK_FD,
+    UT_TRAMP_OFFSET, UT_TRAMP_SIZE, VCPU_SHM_OFFSET, VCPU_SHM_STRIDE, VcpuShm, has_kernel_fsgsbase,
+    host_mxcsr_mask, host_xsave, ns_to_tsc, stub_section_offsets,
 };
 use super::bpf::{build_mm_bpf, build_standalone_vcpu_bpf, build_vcpu_bpf};
 use super::platform::{SeccompTrapPlatform, sharded_map_values};
@@ -317,6 +317,7 @@ pub fn stub_abi_digest() -> [u8; 32] {
             STUB_REPLY_FD as u64,
             FD_CACHE_BASE,
             FD_CACHE_SLOTS as u64,
+            MAX_MPROTECT_BATCH as u64,
             u64::from(has_fsgsbase),
             xs.size as u64,
             xs.user_mask,
@@ -343,6 +344,7 @@ pub fn stub_abi_digest() -> [u8; 32] {
             CMD_MMAP_INSTALL,
             CMD_MMAP_FD,
             CMD_CLOSE,
+            MM_CMD_MPROTECT_BATCH,
             EXIT_SYSCALL,
             EXIT_FAULT,
             EXIT_SIGNAL,
@@ -820,6 +822,10 @@ impl SeccompTrapPlatform {
                 busy: AtomicBool::new(false),
                 ready: AtomicBool::new(true),
                 fp_owner: AtomicU32::new(0),
+                // Conservative on live handover: Blue may have left arbitrary FP state in
+                // the adopted vCPU threads.
+                fp_is_default: AtomicBool::new(false),
+                fp_dirty_from_guest: AtomicBool::new(true),
                 sigsys_exits: AtomicU64::new(0),
                 patched_exits: AtomicU64::new(0),
                 ud_exits: AtomicU64::new(0),
@@ -881,6 +887,10 @@ impl SeccompTrapPlatform {
             _reply_fd: reply_fd,
             _mm_req_fd: mm_req_fd,
             _rw_shm_fd: rw_shm_fd,
+            #[cfg(test)]
+            fp_get_rpc_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fp_set_rpc_count: AtomicU64::new(0),
         };
 
         Ok(StagedLiveSpace { stub })
