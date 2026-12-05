@@ -7,6 +7,7 @@ use mio::Token;
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 
 use crate::dns::TcpDnsTable;
+use crate::egress_throttle::EgressBandwidthBucket;
 use crate::gso::GroTable;
 use crate::hold::{HeldItem, HoldKey, HoldQueue};
 use crate::location::{LocationCache, MeshNames, MeshSet};
@@ -50,6 +51,7 @@ pub(super) struct LocalSandbox {
     pub(super) policy_engine: SandboxPolicyEngine,
     pub(super) tx_limiter: SandboxRateLimiter,
     pub(super) rx_limiter: SandboxRateLimiter,
+    pub(super) egress_bandwidth: Arc<EgressBandwidthBucket>,
     pub(super) gro: GroTable,
     pub(super) tcp_dns: TcpDnsTable,
     pub(super) activity: Arc<SandboxActivityCounters>,

@@ -3481,3 +3481,67 @@ config: trials=3 spawn_n=200 req_n=200 scale_n=1000
   Option B (100 CAs + 200 AEAD + 700 no-ops):  total=   15.93 ms (min= 15.75, max= 16.04)  rss_delta_kib=0
   1,000-sandbox registration speedup: 9.83x (Option B vs Option A)
 ```
+
+
+---
+
+## Wave 4 (#3163): Per-Sandbox External Egress Bandwidth Token-Bucket Throttling (1,000 Sandboxes)
+
+### Environment & Reproduction
+
+- **Commit**: `062eabd7f`
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-worker-switch --bench egress_bandwidth_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (32 vCPUs), 78 GiB RAM
+- **Repetitions**: 3 consecutive trials inside the same invocation (`1,000,000` bucket ops/trial; `100,000`–`200,000` x `1,250 B` IPv4 UDP frames across `1,000` registered sandboxes/trial)
+
+### Summary (3 Trials, Median + Min–Max Spread)
+
+#### 1. Pure `EgressBandwidthBucket::try_consume` Across 1,000 Sandboxes
+
+| Mode | Median Latency (Min–Max) | Median Rate (Min–Max) |
+|---|---:|---:|
+| Uncapped (`EgressBandwidthLimit::UNLIMITED`) | **0.54 ns/op** (`0.54–0.56`) | **1,837.58 Mop/s** (`1,783.37–1,838.19`) |
+| Capped (`100 Mbps`, `64 KiB` burst) | **19.61 ns/op** (`19.52–19.66`) | **51.00 Mop/s** (`50.86–51.24`) |
+
+#### 2. Full `Switch` External Egress Dataplane Across 1,000 Sandboxes (`1,250 B` IPv4 UDP Frames)
+
+| Mode | Median Latency (Min–Max) | Median Throughput (Min–Max) | Delivered / Throttled | Accuracy / Delta |
+|---|---:|---:|---:|---|
+| Mode A: 1,000 uncapped (`UNLIMITED`) | **281.2 ns/f** (`278.9–301.8`) | **3,556.5 kpps** (`3,313.1–3,585.5`) | `100,000 / 0` (`35.56 Gbps` wall) | Baseline |
+| Mode B: 1,000 capped 100 Mbps (0 drops) | **295.1 ns/f** (`279.4–295.6`) | **3,388.9 kpps** (`3,382.7–3,578.6`) | `100,000 / 0` (`33.89 Gbps` wall) | **+13.9 ns/frame (+4.94%, 0.953x kpps)** |
+| Mode C: 1,000 capped 5 Mbps (active pacing) | **277.9 ns/f** (`265.3–278.0`) | **3,598.9 kpps** (`3,597.7–3,769.8`) | `104,000 / 96,000` (`18.71 Gbps` wall) | **99.52%** (`130.00 MB` vs `130.63 MB` theory) |
+| Mode D: Mixed MIG (700 uncapped + 300 capped `1/7` share) | **376.9 ns/f** (`279.0–416.2`) | **2,653.1 kpps** (`2,402.8–3,584.7`) | `171,200 / 28,800` (`22.71 Gbps` wall) | Uncapped: **140,000/140,000 (0 drops)**; Capped: **99.52%** |
+
+### Decision Guided by These Numbers
+
+1. **Lock-free millibit `EgressBandwidthBucket` with uncapped fast path:** Uncapped sandboxes execute a single relaxed atomic load (`0.54 ns/op`), preserving full uncapped switch throughput (`3,556.5 kpps` / `35.56 Gbps` across 1,000 sandboxes) with zero regression.
+2. **Negligible capped overhead & exact proportional MIG pacing:** Enforcing caps across all 1,000 sandboxes adds only **+13.9 ns/frame** (`+4.94%`, still `3.39 Mpps`), and actively pacing 1,000 sandboxes or a mixed 700/300 proportional MIG fleet achieves **99.52%** exact byte accuracy (`< 1` frame per-sandbox quantization) with **0 drops** on uncapped neighbors.
+
+### What Was Not Measured Here
+
+- Host kernel TCP/UDP socket stack backpressure and physical NIC transmission queues (measures `rvisor-worker-switch` userspace dataplane + `EgressBandwidthBucket` overhead directly).
+- arm64 Linux hardware (x86-64 WSL2 Linux only).
+
+### Raw Output
+
+```text
+=== Wave 4 Per-Sandbox Egress Bandwidth Throttling Benchmark (1,000 Sandboxes) ===
+--- Bench 1: Pure EgressBandwidthBucket::try_consume across 1000 sandboxes (3 trials x 1000000 ops) ---
+  uncapped (UNLIMITED):     0.54 ns/op [ 0.54.. 0.56] | 1837.58 Mop/s [1783.37..1838.19]
+  capped (100Mbps/64KiB):  19.61 ns/op [19.52..19.66] |  51.00 Mop/s [50.86..51.24] (passed=1000000, throttled=0)
+
+--- Bench 2: Full Switch External Egress across 1000 sandboxes (3 trials x 100000 x 1250 B frames) ---
+  Mode A: 1000 uncapped (UNLIMITED)      281.2 ns/f [ 278.9.. 301.8] |  3556.5 kpps [3313.1..3585.5] | delivered=100000 throttled=0 (35.56 Gbps wall)
+  Mode B: 1000 capped 100Mbps (0 drop)   295.1 ns/f [ 279.4.. 295.6] |  3388.9 kpps [3382.7..3578.6] | delivered=100000 throttled=0 (33.89 Gbps wall)
+    => capped hot-path overhead vs uncapped: +13.9 ns/frame (+4.94%, kpps ratio: 0.953x)
+  Mode C: 1000 capped 5Mbps (paced)      277.9 ns/f [ 265.3.. 278.0] |  3598.9 kpps [3597.7..3769.8] | delivered=104000 throttled=96000 (18.71 Gbps wall)
+    => Mode C pacing accuracy: delivered=104000 frames (130000000 B) vs theoretical 130625000 B (99.52%)
+  Mode D: Mixed MIG (700 uncap/300 cap)   376.9 ns/f [ 279.0.. 416.2] |  2653.1 kpps [2402.8..3584.7] | delivered=171200 throttled=28800 (22.71 Gbps wall)
+    => Mode D mixed fleet: 700 uncapped delivered=140000/140000 (100.00%, 0 drops) | 300 capped=39000000 B vs theoretical 39187500 B (99.52%)
+```

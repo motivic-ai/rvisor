@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 
 use crate::dns::TcpDnsTable;
+use crate::egress_throttle::{EgressBandwidthBucket, EgressBandwidthLimit};
 use crate::gso::{GroTable, segment_tcp_gso};
 use crate::location::{LocationEntry, MESH_ID_BIT, MeshMemberships, MeshNames};
 use crate::nic::{NicFrame, NicFrameFlags};
@@ -325,6 +326,10 @@ impl Switch {
             policy_engine,
             tx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
             rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            egress_bandwidth: Arc::new(EgressBandwidthBucket::new(
+                EgressBandwidthLimit::UNLIMITED,
+                now,
+            )),
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
             activity,
