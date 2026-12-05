@@ -259,20 +259,21 @@ impl FileLocks {
                             backend: Arc::clone(backend),
                         });
                 }
-            } else if req.range.start == 0 && req.range.end == LOCK_EOF {
-                if let Some(owners) = st.backend_holders.get_mut(&key) {
-                    if let Some(flags) = owners.get_mut(&req.owner) {
-                        flags.range = false;
-                        if flags.is_empty() {
-                            owners.remove(&req.owner);
-                            if let LockOwner::File(file) = req.owner {
-                                st.backend_ofds.remove(&file);
-                            }
+            } else if req.range.start == 0
+                && req.range.end == LOCK_EOF
+                && let Some(owners) = st.backend_holders.get_mut(&key)
+            {
+                if let Some(flags) = owners.get_mut(&req.owner) {
+                    flags.range = false;
+                    if flags.is_empty() {
+                        owners.remove(&req.owner);
+                        if let LockOwner::File(file) = req.owner {
+                            st.backend_ofds.remove(&file);
                         }
                     }
-                    if owners.is_empty() {
-                        st.backend_holders.remove(&key);
-                    }
+                }
+                if owners.is_empty() {
+                    st.backend_holders.remove(&key);
                 }
             }
         });

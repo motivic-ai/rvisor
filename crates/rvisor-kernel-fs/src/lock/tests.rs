@@ -410,16 +410,16 @@ fn ensure_test_host() {
     let _ = init_host(HOST.get_or_init(LockTestHost::default));
 }
 
-fn setup_backend_vfs(
-    backend: Arc<dyn FileLockBackend>,
-) -> (
+type BackendVfsFixture = (
     Arc<QuiescenceDomain>,
     Arc<TaskTables>,
     Arc<Vfs>,
     Arc<Filesystem>,
     Handle<rvisor_kernel_core::kind::FsContext>,
     u64,
-) {
+);
+
+fn setup_backend_vfs(backend: Arc<dyn FileLockBackend>) -> BackendVfsFixture {
     ensure_test_host();
     let q = QuiescenceDomain::new();
     let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
