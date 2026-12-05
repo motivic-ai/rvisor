@@ -11,6 +11,9 @@ use crate::routes::now_unix_ms;
 
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Thread-safe callback receiving accepted worker dataplane activity samples.
+pub type JobActivitySinkFn = Arc<dyn Fn(&[JobActivitySample]) + Send + Sync>;
+
 #[derive(Copy, Clone, Debug)]
 struct IdleEntry {
     tenant_id: TenantId,
@@ -155,7 +158,7 @@ impl IdleActivityTracker {
 
     /// Build a callback suitable for `SchedulerServer::set_job_activity_sink` that feeds
     /// accepted worker telemetry directly into this tracker.
-    pub fn as_activity_sink(self: &Arc<Self>) -> Arc<dyn Fn(&[JobActivitySample]) + Send + Sync> {
+    pub fn as_activity_sink(self: &Arc<Self>) -> JobActivitySinkFn {
         let tracker = Arc::clone(self);
         Arc::new(move |samples: &[JobActivitySample]| {
             let _ = tracker.observe_dataplane_activity_batch(samples);
