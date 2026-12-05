@@ -2,7 +2,7 @@
 
 use rvisor_protocol::{
     DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
-    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecStart,
+    MAX_EXEC_STDIN_BYTES, MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecStart,
 };
 
 use crate::http::HttpRequest;
@@ -85,11 +85,19 @@ pub(super) fn parse_start_request(body: &[u8]) -> Result<WardenExecStart, String
         },
     };
 
-    if let Some(v) = get_non_null(obj, "stdin")
-        && v.as_str().is_none()
-    {
-        return Err("stdin must be a string".into());
-    }
+    let stdin = match get_non_null(obj, "stdin") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or("stdin must be a string")?;
+            if s.len() > MAX_EXEC_STDIN_BYTES {
+                return Err(format!(
+                    "stdin length {} exceeds maximum {MAX_EXEC_STDIN_BYTES} bytes",
+                    s.len()
+                ));
+            }
+            Some(s.as_bytes().to_vec())
+        }
+    };
 
     let detached = get_non_null(obj, "detached")
         .map(|v| v.as_bool().ok_or("detached must be a boolean"))
@@ -123,6 +131,7 @@ pub(super) fn parse_start_request(body: &[u8]) -> Result<WardenExecStart, String
         detached,
         stream,
         max_output_buffer_bytes,
+        stdin,
     };
     start.validate().map_err(|e| e.to_string())?;
     Ok(start)

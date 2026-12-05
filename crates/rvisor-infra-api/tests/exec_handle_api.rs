@@ -6,8 +6,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ struct MockWorker {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     quiet_disconnected: Arc<AtomicBool>,
+    last_start_stdin: Arc<Mutex<Option<Vec<u8>>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -45,6 +46,8 @@ impl MockWorker {
         let stop_c = Arc::clone(&stop);
         let quiet_disconnected = Arc::new(AtomicBool::new(false));
         let quiet_c = Arc::clone(&quiet_disconnected);
+        let last_start_stdin = Arc::new(Mutex::new(None));
+        let stdin_c = Arc::clone(&last_start_stdin);
 
         let handle = thread::spawn(move || {
             let mut peers = Vec::new();
@@ -54,8 +57,9 @@ impl MockWorker {
                         let _ = stream.set_nonblocking(false);
                         let stop_peer = Arc::clone(&stop_c);
                         let quiet_peer = Arc::clone(&quiet_c);
+                        let stdin_peer = Arc::clone(&stdin_c);
                         peers.push(thread::spawn(move || {
-                            serve_peer(stream, &stop_peer, &quiet_peer)
+                            serve_peer(stream, &stop_peer, &quiet_peer, &stdin_peer)
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -73,6 +77,7 @@ impl MockWorker {
             addr,
             stop,
             quiet_disconnected,
+            last_start_stdin,
             handle: Some(handle),
         }
     }
@@ -105,7 +110,12 @@ fn write_worker_frame(stream: &mut TcpStream, corr: u64, msg: &WorkerMessage) ->
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
 }
 
-fn serve_peer(mut stream: TcpStream, stop: &AtomicBool, quiet_disconnected: &AtomicBool) {
+fn serve_peer(
+    mut stream: TcpStream,
+    stop: &AtomicBool,
+    quiet_disconnected: &AtomicBool,
+    last_start_stdin: &Mutex<Option<Vec<u8>>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let deadline = Instant::now() + WAIT;
     let frame = loop {
@@ -143,7 +153,8 @@ fn serve_peer(mut stream: TcpStream, stop: &AtomicBool, quiet_disconnected: &Ato
         WorkerMessage::ExecHandleRequest(req) => {
             assert_eq!(req.epoch, EPOCH);
             match req.op {
-                WorkerExecHandleOp::Start(_) => {
+                WorkerExecHandleOp::Start(start) => {
+                    *last_start_stdin.lock().unwrap() = start.stdin;
                     let reply = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
                         job_id: req.job_id,
                         result: WorkerExecHandleResult::Started {
@@ -737,5 +748,24 @@ fn exec_handle_stream_disconnect_closes_worker_stream_on_quiet_exec() {
     }
     panic!(
         "API relay_stream did not close worker stream promptly after quiet HTTP client disconnect"
+    );
+}
+
+#[test]
+fn exec_handle_start_forwards_stdin_to_worker() {
+    let stack = Stack::start(None);
+    let job_id = stack.create_ready_sandbox(None);
+
+    let resp = http_request(
+        stack.addr(),
+        "POST",
+        &format!("/v1/sandboxes/{job_id}/exec/start"),
+        &[],
+        br#"{"command":["/bin/cat"],"stdin":"hello from api\n","detached":false,"stream":false}"#,
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body_text());
+    assert_eq!(
+        *stack.worker.last_start_stdin.lock().unwrap(),
+        Some(b"hello from api\n".to_vec())
     );
 }

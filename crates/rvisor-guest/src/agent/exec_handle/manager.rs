@@ -1,7 +1,7 @@
 //! Managed guest exec sessions with bounded output rings, live streaming, and process-group cleanup.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -569,11 +569,16 @@ impl ManagedExecManager {
         env.entry("PATH".into())
             .or_insert_with(|| DEFAULT_PATH.into());
 
+        let stdin_bytes = req.stdin;
         let mut cmd = Command::new(&req.exec.argv[0]);
         cmd.args(&req.exec.argv[1..])
             .env_clear()
             .envs(&env)
-            .stdin(Stdio::null())
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -581,10 +586,17 @@ impl ManagedExecManager {
             cmd.current_dir(wd);
         }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => return Err((io_errno(&err), format!("sandbox exec: {err}"))),
         };
+        if let (Some(bytes), Some(mut child_stdin)) = (stdin_bytes, child.stdin.take()) {
+            let _ = thread::Builder::new()
+                .name("vivid-exec-stdin".into())
+                .spawn(move || {
+                    let _ = child_stdin.write_all(&bytes);
+                });
+        }
         let pid = child.id();
         let pgid = Pid::from_child(&child);
         let exec_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);

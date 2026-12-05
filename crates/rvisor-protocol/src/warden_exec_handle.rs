@@ -13,6 +13,9 @@ pub const MAX_EXEC_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
 /// Maximum UTF-8 byte length of an error message in [`WardenExecState::Failed`].
 pub const MAX_EXEC_ERROR_LEN: usize = 4096;
 
+/// Maximum byte length of optional initial stdin payload in [`WardenExecStart::stdin`].
+pub const MAX_EXEC_STDIN_BYTES: usize = 1024 * 1024;
+
 /// Output stream identifier for [`WardenExecStreamEvent`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -43,6 +46,9 @@ pub struct WardenExecStart {
     /// Per-stream output ring buffer limit in bytes; `0` selects the warden default.
     /// When non-zero, must not exceed [`MAX_EXEC_BUFFER_BYTES`].
     pub max_output_buffer_bytes: u32,
+    /// Optional initial stdin bytes written to the child process's stdin before closing EOF.
+    /// Must not exceed [`MAX_EXEC_STDIN_BYTES`].
+    pub stdin: Option<Vec<u8>>,
 }
 
 impl WardenExecStart {
@@ -54,6 +60,11 @@ impl WardenExecStart {
                 "exec_start.max_output_buffer_bytes",
             ));
         }
+        if let Some(ref stdin) = self.stdin
+            && stdin.len() > MAX_EXEC_STDIN_BYTES
+        {
+            return Err(WireError::InvalidField("exec_start.stdin"));
+        }
         Ok(())
     }
 
@@ -63,6 +74,16 @@ impl WardenExecStart {
         out.push(u8::from(self.detached));
         out.push(u8::from(self.stream));
         put_u32(out, self.max_output_buffer_bytes);
+        match &self.stdin {
+            None => out.push(0),
+            Some(bytes) => {
+                out.push(1);
+                let len = u32::try_from(bytes.len())
+                    .map_err(|_| WireError::InvalidField("exec_start.stdin"))?;
+                put_u32(out, len);
+                out.extend_from_slice(bytes);
+            }
+        }
         Ok(())
     }
 
@@ -71,11 +92,28 @@ impl WardenExecStart {
         let detached = cur.get_bool("exec_start.detached")?;
         let stream = cur.get_bool("exec_start.stream")?;
         let max_output_buffer_bytes = cur.get_u32()?;
+        let stdin = match cur.get_u8()? {
+            0 => None,
+            1 => {
+                let len = cur.get_u32()? as usize;
+                if len > MAX_EXEC_STDIN_BYTES {
+                    return Err(WireError::InvalidField("exec_start.stdin"));
+                }
+                Some(cur.get_slice(len)?.to_vec())
+            }
+            v => {
+                return Err(WireError::InvalidDiscriminant {
+                    field: "exec_start.stdin",
+                    value: u64::from(v),
+                });
+            }
+        };
         let req = Self {
             exec,
             detached,
             stream,
             max_output_buffer_bytes,
+            stdin,
         };
         req.validate()?;
         Ok(req)

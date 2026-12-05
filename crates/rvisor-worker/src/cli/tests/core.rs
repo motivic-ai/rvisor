@@ -166,6 +166,7 @@ fn parse_worker_full_cli_flags() {
             egress_proxy_admin_socket: None,
             egress_proxy_gateway_addr: None,
             secrets_seal_key_file: None,
+            bucket_credential_resolver: None,
         })
     );
 }
@@ -331,6 +332,7 @@ fn parse_worker_m5_scale_cli_flags() {
             egress_proxy_admin_socket: None,
             egress_proxy_gateway_addr: None,
             secrets_seal_key_file: None,
+            bucket_credential_resolver: None,
         })
     );
 }

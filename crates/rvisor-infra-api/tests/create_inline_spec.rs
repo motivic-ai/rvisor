@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, BlobTag, ColdBootSpec, HashAlgorithm,
-    LocalDirStore,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, BlobTag, BucketMountSpec, ColdBootSpec,
+    HashAlgorithm, LocalDirStore, SecretRefSpec, VolumeMountSpec,
 };
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, MAX_INLINE_SPEC_BYTES, SpecStore, TenantQuotaMode,
@@ -1044,4 +1044,104 @@ fn cli_blob_dir_and_image_alias() {
         .unwrap();
     assert_eq!(status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("--blob-dir"), "{stderr}");
+}
+
+#[test]
+fn create_sandbox_wires_cold_boot_options_without_plaintext_secrets() {
+    let stack = Stack::start(true);
+    let body = r#"{
+        "image": "ubuntu",
+        "command": ["/bin/sh", "-c", "id"],
+        "env": {"APP_ENV": "prod"},
+        "tty": false,
+        "cwd": "/workspace/app",
+        "user": "1000:1000",
+        "export_root": true,
+        "volume_mounts": [
+            {"volume_id": 42, "path": "/mnt/vol-rw", "read_only": false},
+            {"volume_id": 7, "path": "/mnt/vol-ro", "read_only": true}
+        ],
+        "secret_refs": [
+            {"name": "OPENAI_API_KEY", "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"]}
+        ],
+        "env_secrets": ["DB_PASSWORD"],
+        "bucket_mounts": [
+            {
+                "mount_path": "/data",
+                "uri": "s3://ml-weights/llama",
+                "secret_name": "aws-ro",
+                "read_only": true,
+                "region": "us-east-1"
+            }
+        ]
+    }"#;
+
+    let r = post(stack.addr(), body);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let job_id = r.field("job_id").expect("job_id");
+    let spec_digest = stack.recorded_spec(job_id);
+    assert_ne!(spec_digest, [0u8; 32]);
+
+    let spec_id = spec_id_bytes(spec_digest);
+    let raw_bytes = stack.store.get(&spec_id).expect("raw spec bytes");
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    assert!(!raw_text.contains("sk-plaintext"));
+
+    let decoded = stack
+        .store
+        .get_cold_boot_spec(&spec_id)
+        .expect("decode ColdBootSpec");
+    assert_eq!(decoded.image, stack.image);
+    assert_eq!(decoded.options.cwd.as_deref(), Some("/workspace/app"));
+    assert_eq!(decoded.options.user.as_deref(), Some("1000:1000"));
+    assert!(decoded.options.export_root);
+    assert_eq!(
+        decoded.options.volume_mounts,
+        vec![
+            VolumeMountSpec {
+                volume_id: 42,
+                path: "/mnt/vol-rw".into(),
+                read_only: false,
+            },
+            VolumeMountSpec {
+                volume_id: 7,
+                path: "/mnt/vol-ro".into(),
+                read_only: true,
+            },
+        ]
+    );
+    assert_eq!(
+        decoded.options.secret_refs,
+        vec![
+            SecretRefSpec {
+                name: "OPENAI_API_KEY".into(),
+                env_var: Some("OPENAI_API_KEY".into()),
+                allowed_hosts: vec!["api.openai.com".into()],
+            },
+            SecretRefSpec {
+                name: "DB_PASSWORD".into(),
+                env_var: Some("DB_PASSWORD".into()),
+                allowed_hosts: Vec::new(),
+            },
+        ]
+    );
+    assert_eq!(
+        decoded.options.bucket_mounts,
+        vec![BucketMountSpec {
+            mount_path: "/data".into(),
+            uri: "s3://ml-weights/llama".into(),
+            read_only: true,
+            secret_name: Some("aws-ro".into()),
+            endpoint: None,
+            region: Some("us-east-1".into()),
+        }]
+    );
+
+    // Inline plaintext secret values are strictly rejected with 400.
+    let bad_secret = post(
+        stack.addr(),
+        r#"{"image":"ubuntu","secret_refs":[{"name":"OPENAI_API_KEY","value":"sk-plaintext"}]}"#,
+    );
+    assert_eq!(bad_secret.status, 400, "{}", bad_secret.body);
+    assert_eq!(bad_secret.error(), Some("invalid_request"));
 }

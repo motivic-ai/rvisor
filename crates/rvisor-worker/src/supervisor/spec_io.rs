@@ -4,11 +4,14 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-use rvisor_blob::{BlobClass, ColdBootOptions, ColdBootSpec, format_key, hash_index};
+use rvisor_blob::{
+    BlobClass, BucketMountSpec, ColdBootOptions, ColdBootSpec, format_key, hash_index,
+};
 use rvisor_protocol::{BlobId, SpawnSource};
 
 use super::MAX_COLD_BOOT_SPEC_BYTES;
 
+#[derive(Debug)]
 pub(super) enum SpecReadError {
     Missing(String),
     Other(String),
@@ -119,6 +122,7 @@ pub(super) fn read_cold_boot_options(
 pub(super) struct JobSpecOptions {
     pub(super) net_policy: Option<Vec<u8>>,
     pub(super) volume_allowlist: Vec<u64>,
+    pub(super) bucket_mounts: Vec<BucketMountSpec>,
 }
 
 /// Extract the job's optional network policy bytes and unique sorted shared-volume
@@ -150,6 +154,7 @@ pub(super) fn load_job_spec_options(
             Ok(JobSpecOptions {
                 net_policy: options.net_policy,
                 volume_allowlist,
+                bucket_mounts: options.bucket_mounts,
             })
         }
         Err(SpecReadError::Missing(msg)) => {
@@ -160,5 +165,68 @@ pub(super) fn load_job_spec_options(
             }
         }
         Err(SpecReadError::Other(msg)) => Err(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_blob::{BlobStore, LocalDirStore, SecretRefSpec, VolumeMountSpec};
+
+    #[test]
+    fn read_cold_boot_options_decodes_all_fields_and_load_extracts_allowlist_and_buckets() {
+        let tmp = tempfile::Builder::new()
+            .prefix("rvisor-worker-spec-io-")
+            .tempdir()
+            .expect("tempdir");
+        let store = LocalDirStore::open(tmp.path()).expect("open LocalDirStore");
+        let (img_id, _) = store.put_data(b"\x7fELF-spec-io").expect("put image");
+        let spec = ColdBootSpec {
+            image: img_id,
+            argv: vec!["/bin/sh".into()],
+            env: vec!["K=V".into()],
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/workspace".into()),
+                user: Some("1000:1000".into()),
+                export_root: true,
+                net_policy: None,
+                volume_mounts: vec![
+                    VolumeMountSpec {
+                        volume_id: 42,
+                        path: "/mnt/a".into(),
+                        read_only: false,
+                    },
+                    VolumeMountSpec {
+                        volume_id: 7,
+                        path: "/mnt/b".into(),
+                        read_only: true,
+                    },
+                ],
+                secret_refs: vec![SecretRefSpec {
+                    name: "OPENAI_API_KEY".into(),
+                    env_var: Some("OPENAI_API_KEY".into()),
+                    allowed_hosts: vec!["api.openai.com".into()],
+                }],
+                bucket_mounts: vec![BucketMountSpec {
+                    mount_path: "/data".into(),
+                    uri: "s3://ml-weights/llama".into(),
+                    read_only: true,
+                    secret_name: Some("aws-ro".into()),
+                    endpoint: None,
+                    region: Some("us-east-1".into()),
+                }],
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("put spec");
+
+        let decoded = read_cold_boot_options(tmp.path(), spec_id).expect("decode options");
+        assert_eq!(decoded, spec.options);
+
+        let loaded =
+            load_job_spec_options(tmp.path(), SpawnSource::ColdBoot { spec: spec_id }, false)
+                .expect("load_job_spec_options");
+        assert_eq!(loaded.volume_allowlist, vec![7, 42]);
+        assert_eq!(loaded.bucket_mounts, spec.options.bucket_mounts);
     }
 }

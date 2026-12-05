@@ -463,6 +463,11 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
         r#"{"kind":"h100","count":1}"#,
         "runtime `vivid` does not support gpu requests",
     );
+    refuse_schema_field(
+        "volume_mounts",
+        r#"[{"volume_id":"vol-1","mount_path":"/data"}]"#,
+        "runtime `vivid` does not support volumes",
+    );
     for (field, value) in [
         ("arch", r#""aarch64""#),
         ("os", r#""linux""#),
@@ -502,7 +507,7 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
         ),
         ("mesh meshes mesh_ids mesh_memberships", "[1]"),
         ("gpus", r#"{"kind":"h100","count":1}"#),
-        ("volumes volume_mounts", r#"["data"]"#),
+        ("volumes", r#"["data"]"#),
     ] {
         for field in fields.split_whitespace() {
             refuse_unknown_field(field, value);

@@ -359,15 +359,28 @@ pub(crate) fn handle_resume(
     execute_create_sandbox(req, auth, state, parsed, "/v1/sandboxes/resume", None)
 }
 
-/// `POST /v1/snapshots/<snap_id>/clone`: explicitly create a new sandbox from an opaque `snap-*`
-/// snapshot ID, with optional create overrides and `Idempotency-Key` header.
+/// `POST /v1/snapshots/<snap_id_or_name>/clone`: explicitly create a new sandbox from an opaque
+/// `snap-*` snapshot ID or a tenant-scoped named snapshot in `state.named_registry`, with optional
+/// create overrides and `Idempotency-Key` header.
 pub(super) fn handle_clone_snapshot(
     snap_id: &str,
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    if let Err(err) = validate_opaque_id(ID_PREFIX_SNAP, snap_id) {
+    let is_opaque_snap = snap_id.starts_with(ID_PREFIX_SNAP);
+    if is_opaque_snap {
+        if let Err(err) = validate_opaque_id(ID_PREFIX_SNAP, snap_id) {
+            return HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_snapshot_id",
+                &format!("invalid snapshot_id: {err}"),
+            );
+        }
+    } else if let Err(err) = crate::named_registry::validate_named_object_name(snap_id, "snapshot")
+    {
         return HttpResponse::error(
             true,
             400,
@@ -412,7 +425,26 @@ pub(super) fn handle_clone_snapshot(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some(digest) = state.snapshots.resolve(tenant_id, snap_id) else {
+    let now_ms = state.now_unix_ms();
+    let digest = if is_opaque_snap {
+        state.snapshots.resolve(tenant_id, snap_id).or_else(|| {
+            state
+                .named_registry
+                .registry()
+                .list_named_snapshots(tenant_id)
+                .into_iter()
+                .find(|e| !e.is_expired(now_ms) && e.snapshot_id.as_deref() == Some(snap_id))
+                .map(|e| e.manifest.digest)
+        })
+    } else {
+        state
+            .named_registry
+            .registry()
+            .get_named_snapshot(tenant_id, snap_id)
+            .filter(|e| !e.is_expired(now_ms))
+            .map(|e| e.manifest.digest)
+    };
+    let Some(digest) = digest else {
         return HttpResponse::error(
             true,
             404,
@@ -654,6 +686,61 @@ fn execute_create_sandbox(
         _ => None,
     };
 
+    // Resolve tenant-scoped named images (`state.named_registry`) and explicit `image_id`
+    // references before deciding inline spec composition. Public/built-in aliases in
+    // `state.spec_store` are preserved when not shadowed by the tenant's own named image,
+    // and cross-tenant private named images return 404 fail-closed.
+    let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
+    let mut resolved_named_image: Option<rvisor_protocol::BlobId> = None;
+    if let Some(ref img_name) = parsed.inline.image {
+        let named_registry = state.named_registry.registry();
+        if let Some(entry) = named_registry.get_named_image(effective_tenant_id, img_name) {
+            resolved_named_image = Some(entry.image_blob);
+            if state.spec_store.is_some() {
+                parsed.inline_given = true;
+            }
+        } else if parsed.image_id_explicit {
+            let built = state
+                .image_builds
+                .resolve_built_image(effective_tenant_id, img_name)
+                .or_else(|| {
+                    raw_id_allowed
+                        .then(|| state.image_builds.resolve_built_image_any(img_name))
+                        .flatten()
+                });
+            if let Some(blob_id) = built {
+                resolved_named_image = Some(blob_id);
+                if state.spec_store.is_some() {
+                    parsed.inline_given = true;
+                }
+            } else {
+                return HttpResponse::error(
+                    wants_json,
+                    404,
+                    "Not Found",
+                    "image_not_found",
+                    &format!("image `{img_name}` not found"),
+                );
+            }
+        } else {
+            let is_public_alias = state
+                .spec_store
+                .as_ref()
+                .is_some_and(|s| s.resolve_alias(img_name).is_some());
+            if !is_public_alias
+                && named_registry.has_named_image_for_other_tenant(effective_tenant_id, img_name)
+            {
+                return HttpResponse::error(
+                    wants_json,
+                    404,
+                    "Not Found",
+                    "named_image_not_found",
+                    &format!("named image `{img_name}` not found"),
+                );
+            }
+        }
+    }
+
     let specs = match (parsed.inline_given, &state.spec_store) {
         (false, _) => None,
         (true, Some(specs)) => Some(specs),
@@ -864,7 +951,6 @@ fn execute_create_sandbox(
                     .map_err(|err| spec_store_unavailable(&err, wants_json))?;
             }
             if let Some(specs) = specs {
-                let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
                 let spec = specs
                     .compose(
                         std::mem::take(&mut parsed.inline),
@@ -875,9 +961,19 @@ fn execute_create_sandbox(
                                 .tenant_owns_built_image(effective_tenant_id, id)
                         },
                         |opaque| {
-                            state
-                                .image_builds
-                                .resolve_built_image(effective_tenant_id, opaque)
+                            resolved_named_image
+                                .or_else(|| {
+                                    state
+                                        .named_registry
+                                        .registry()
+                                        .get_named_image(effective_tenant_id, opaque)
+                                        .map(|e| e.image_blob)
+                                })
+                                .or_else(|| {
+                                    state
+                                        .image_builds
+                                        .resolve_built_image(effective_tenant_id, opaque)
+                                })
                                 .or_else(|| {
                                     raw_id_allowed
                                         .then(|| state.image_builds.resolve_built_image_any(opaque))

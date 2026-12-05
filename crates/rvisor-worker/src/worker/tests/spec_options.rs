@@ -629,3 +629,156 @@ fn warden_spawn_and_pool_pass_net_policy_enforced_only_with_net() {
         );
     }
 }
+
+#[test]
+fn cold_boot_bucket_mounts_stage_grants_on_pager_hook_and_fail_closed() {
+    use rvisor_blob::{
+        BlobStore, BucketMountSpec, ColdBootOptions, ColdBootSpec, LocalDirStore, MemoryStore,
+    };
+    use rvisor_protocol::SpawnMode;
+    use rvisor_worker_pager::{PagerConfig, PagerDaemon};
+
+    use crate::bucket_mounts::{
+        BucketCredentialResolver, CloudBucketCredentials, StaticBucketCredentialResolver,
+    };
+
+    let tmp = TestTempDir::new("rvisor-unit-spec-opt-buckets");
+    let cache_dir = tmp.0.join("pager-cache");
+    let admin_sock = tmp.0.join("pager-admin.sock");
+    let pid_file = tmp.0.join("warden.pid");
+    let warden_bin = write_spec_options_warden_launcher(&tmp.0, "bucket-warden", &pid_file);
+
+    let daemon = PagerDaemon::new(PagerConfig::new(&cache_dir), Arc::new(MemoryStore::new()))
+        .expect("start PagerDaemon");
+    daemon
+        .bind_admin_unix(&admin_sock)
+        .expect("bind pager admin socket");
+
+    let pager_hook = Arc::new(PagerLifecycleHook::new(&admin_sock));
+    let resolver = Arc::new(StaticBucketCredentialResolver::new().with_credentials(
+        1,
+        "aws-ro",
+        CloudBucketCredentials::new("AKIA_TEST_KEY", "SECRET_TEST_KEY"),
+    ));
+
+    let mut shared_inner = Arc::try_unwrap(make_test_shared(
+        &tmp,
+        test_worker_state(60_000, 5_000),
+        Arc::new(LocalSnapshotBackend),
+        None,
+    ))
+    .ok()
+    .expect("unique Arc");
+    shared_inner.warden_bin = warden_bin;
+    shared_inner.pager_hook = Some(Arc::clone(&pager_hook));
+    shared_inner.bucket_credential_resolver =
+        Some(Arc::clone(&resolver) as Arc<dyn BucketCredentialResolver>);
+    shared_inner.job_lifecycle_hooks = vec![Arc::clone(&pager_hook) as Arc<dyn JobLifecycleHook>];
+    let shared = Arc::new(shared_inner);
+
+    let store = LocalDirStore::open(&shared.blob_dir).unwrap();
+    let (elf_id, _) = store.put_data(b"\x7fELF-bucket-test").unwrap();
+
+    // 1. Valid authenticated + anonymous bucket mounts -> resolved, staged on PagerLifecycleHook,
+    //    registered with PagerDaemon before StartColdBoot, and cleared on exit.
+    let (spec_ok, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/app".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                bucket_mounts: vec![
+                    BucketMountSpec {
+                        mount_path: "/data".into(),
+                        uri: "s3://ml-weights/llama".into(),
+                        read_only: true,
+                        secret_name: Some("aws-ro".into()),
+                        endpoint: Some("http://127.0.0.1:9000".into()),
+                        region: Some("us-east-1".into()),
+                    },
+                    BucketMountSpec {
+                        mount_path: "/public".into(),
+                        uri: "gs://public-datasets/v1".into(),
+                        read_only: true,
+                        secret_name: None,
+                        endpoint: None,
+                        region: None,
+                    },
+                ],
+                ..ColdBootOptions::default()
+            },
+        })
+        .unwrap();
+
+    let job_ok = JobId::new(1, 301);
+    let (launch, control, mut cp) = make_spec_options_launch(
+        &shared,
+        job_ok,
+        SpawnSource::ColdBoot { spec: spec_ok },
+        SpawnMode::Clone,
+        None,
+    );
+    let handle = spawn_fresh_supervisor(Arc::clone(&shared), launch).unwrap();
+    let (_, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+    let WorkerMessage::SpawnReadyEvent(ev) = msg else {
+        panic!("expected SpawnReadyEvent, got {msg:?}");
+    };
+    assert!(
+        matches!(ev.outcome, ReadyOutcome::Ready { .. }),
+        "expected Ready, got {:?}",
+        ev.outcome
+    );
+    assert_eq!(pager_hook.tracked_count(), 1);
+    assert_eq!(pager_hook.staged_grant_count(job_ok), 0);
+
+    let _ = control.request_terminate(1_000);
+    handle.join().unwrap();
+    assert_eq!(pager_hook.tracked_count(), 0);
+    assert_eq!(pager_hook.staged_grant_count(job_ok), 0);
+
+    // 2. Missing secret in bucket_mounts -> fails closed before spawning warden or registering.
+    let (spec_missing_secret, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/app".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                bucket_mounts: vec![BucketMountSpec {
+                    mount_path: "/secret-data".into(),
+                    uri: "s3://private-bucket/prefix".into(),
+                    read_only: true,
+                    secret_name: Some("missing-secret".into()),
+                    endpoint: None,
+                    region: None,
+                }],
+                ..ColdBootOptions::default()
+            },
+        })
+        .unwrap();
+
+    let job_bad = JobId::new(1, 302);
+    let (launch_bad, _control_bad, mut cp_bad) = make_spec_options_launch(
+        &shared,
+        job_bad,
+        SpawnSource::ColdBoot {
+            spec: spec_missing_secret,
+        },
+        SpawnMode::Clone,
+        None,
+    );
+    let handle_bad = spawn_fresh_supervisor(Arc::clone(&shared), launch_bad).unwrap();
+    let (_, msg_bad) = read_worker_frame(&mut cp_bad).unwrap().unwrap();
+    let WorkerMessage::SpawnReadyEvent(ev_bad) = msg_bad else {
+        panic!("expected SpawnReadyEvent, got {msg_bad:?}");
+    };
+    assert!(
+        matches!(ev_bad.outcome, ReadyOutcome::Failed { .. }),
+        "expected Failed for missing bucket secret, got {:?}",
+        ev_bad.outcome
+    );
+    handle_bad.join().unwrap();
+    assert_eq!(pager_hook.tracked_count(), 0);
+    assert_eq!(pager_hook.staged_grant_count(job_bad), 0);
+}

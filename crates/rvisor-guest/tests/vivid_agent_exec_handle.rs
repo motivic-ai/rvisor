@@ -47,6 +47,7 @@ fn sh_start(script: &str, detached: bool, stream: bool, timeout_ms: u64) -> Ward
         detached,
         stream,
         max_output_buffer_bytes: 0,
+        stdin: None,
     }
 }
 

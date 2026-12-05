@@ -15,6 +15,7 @@ use rvisor_infra_registry::{ManifestRegistry, SystemClock};
 pub(crate) use handlers::{
     dispatch_named_images, dispatch_named_snapshots, handle_list_named_snapshots,
 };
+pub(crate) use json_codec::validate_named_object_name;
 pub(crate) use recipe_codec::{ParsedRecipe, compile_recipe_for_build, parse_recipe_json};
 
 /// Shared handle to the [`ManifestRegistry`] backing tenant-scoped named images and

@@ -216,6 +216,7 @@ fn run_broker_job(case: BrokerJob) {
         egress_proxy_admin_socket: None,
         egress_proxy_gateway_addr: None,
         secrets_seal_key_file: None,
+        bucket_credential_resolver: None,
     };
 
     let job_id = JobId::new(3, 42);

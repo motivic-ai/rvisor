@@ -750,9 +750,20 @@ pub(crate) fn manifest_allowed(
     if req.manifest_digest == [0u8; 32] {
         return Ok(true);
     }
-    state
+    if state
         .backend
-        .manifest_owned(req.tenant_id, req.manifest_digest)
+        .manifest_owned(req.tenant_id, req.manifest_digest)?
+    {
+        return Ok(true);
+    }
+    let now_ms = state.now_unix_ms();
+    let in_named_registry = state
+        .named_registry
+        .registry()
+        .list_named_snapshots(req.tenant_id)
+        .into_iter()
+        .any(|e| !e.is_expired(now_ms) && e.manifest.digest == req.manifest_digest);
+    Ok(in_named_registry)
 }
 
 pub(crate) fn manifest_not_found(manifest: &Digest) -> String {

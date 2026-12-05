@@ -30,6 +30,30 @@ pub const MAX_SPEC_NET_POLICY_BYTES: usize = 64 * 1024;
 /// Maximum number of volume mounts in [`ColdBootOptions::volume_mounts`].
 pub const MAX_SPEC_VOLUME_MOUNTS: usize = 16;
 
+/// Maximum number of credential-free secret references in [`ColdBootOptions::secret_refs`].
+pub const MAX_SPEC_SECRET_REFS: usize = 64;
+
+/// Maximum byte length of a secret name or target environment variable name in [`SecretRefSpec`].
+pub const MAX_SPEC_SECRET_NAME_BYTES: usize = 128;
+
+/// Maximum number of egress host patterns per [`SecretRefSpec`].
+pub const MAX_SPEC_SECRET_HOSTS: usize = 32;
+
+/// Maximum byte length of a single egress host pattern in [`SecretRefSpec`].
+pub const MAX_SPEC_SECRET_HOST_BYTES: usize = 256;
+
+/// Maximum number of credential-free cloud bucket mounts in [`ColdBootOptions::bucket_mounts`].
+pub const MAX_SPEC_BUCKET_MOUNTS: usize = 16;
+
+/// Maximum byte length of a cloud bucket URI in [`BucketMountSpec`].
+pub const MAX_SPEC_BUCKET_URI_BYTES: usize = 4096;
+
+/// Maximum byte length of an explicit S3-compatible endpoint URL in [`BucketMountSpec`].
+pub const MAX_SPEC_BUCKET_ENDPOINT_BYTES: usize = 512;
+
+/// Maximum byte length of an explicit SigV4 signing region in [`BucketMountSpec`].
+pub const MAX_SPEC_BUCKET_REGION_BYTES: usize = 64;
+
 const SPEC_FLAG_TTY: u32 = 1;
 const SPEC_FLAG_EXPORT_ROOT: u32 = 1 << 1;
 const SPEC_FLAGS_MASK: u32 = SPEC_FLAG_TTY | SPEC_FLAG_EXPORT_ROOT;
@@ -40,6 +64,8 @@ const SECTION_TAG_CWD: u16 = 1;
 const SECTION_TAG_USER: u16 = 2;
 const SECTION_TAG_NET_POLICY: u16 = 3;
 const SECTION_TAG_VOLUME_MOUNTS: u16 = 4;
+const SECTION_TAG_SECRET_REFS: u16 = 5;
+const SECTION_TAG_BUCKET_MOUNTS: u16 = 6;
 
 /// Index-blob kind encoded in an [`IndexEnvelope`] header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -252,6 +278,12 @@ pub struct ColdBootOptions {
     pub net_policy: Option<Vec<u8>>,
     /// Shared volumes to mount, in mount order.
     pub volume_mounts: Vec<VolumeMountSpec>,
+    /// Credential-free tenant secret references (names, target env vars, and egress host
+    /// patterns — never plaintext secret values).
+    pub secret_refs: Vec<SecretRefSpec>,
+    /// Credential-free cloud bucket mount descriptors (resolved to signed grants out-of-guest
+    /// by the worker before pager registration — never plaintext credentials).
+    pub bucket_mounts: Vec<BucketMountSpec>,
 }
 
 /// A shared volume mount attached to a cold-boot sandbox.
@@ -264,6 +296,40 @@ pub struct VolumeMountSpec {
     /// owns normalisation, uniqueness after normalisation, and refusing `/` as a mount point.
     pub path: String,
     pub read_only: bool,
+}
+
+/// Credential-free reference to a tenant secret attached to a cold-boot sandbox.
+///
+/// Never stores plaintext secret values — only the secret name, optional target environment
+/// variable name, and allowed egress host patterns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecretRefSpec {
+    /// Tenant secret name (e.g. `"OPENAI_API_KEY"`).
+    pub name: String,
+    /// Optional target environment variable name inside the guest.
+    pub env_var: Option<String>,
+    /// Allowed egress destination host patterns (empty for plain env secrets).
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Credential-free cloud bucket mount attached to a cold-boot sandbox.
+///
+/// Never stores plaintext signing credentials — only an optional tenant `secret_name`
+/// resolved out-of-guest by the worker before registering grants with `rvisor-worker-pager`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BucketMountSpec {
+    /// Absolute guest mount path (e.g. `"/data"`).
+    pub mount_path: String,
+    /// Canonical bucket URI (`s3://<bucket>[/<prefix>]`, `r2://...`, or `gs://...`).
+    pub uri: String,
+    /// `true` for read-only mount; `false` for read-write mount.
+    pub read_only: bool,
+    /// Optional tenant secret name referencing out-of-guest signing credentials.
+    pub secret_name: Option<String>,
+    /// Optional explicit HTTP/HTTPS S3-compatible endpoint URL.
+    pub endpoint: Option<String>,
+    /// Optional explicit SigV4 signing region.
+    pub region: Option<String>,
 }
 
 impl ColdBootOptions {
@@ -280,6 +346,8 @@ impl ColdBootOptions {
             export_root,
             net_policy,
             volume_mounts,
+            secret_refs,
+            bucket_mounts,
         } = self;
         [
             (cwd.is_some(), "cwd"),
@@ -287,6 +355,8 @@ impl ColdBootOptions {
             (*export_root, "export_root"),
             (net_policy.is_some(), "net_policy"),
             (!volume_mounts.is_empty(), "volume_mounts"),
+            (!secret_refs.is_empty(), "secret_refs"),
+            (!bucket_mounts.is_empty(), "bucket_mounts"),
         ]
         .into_iter()
         .filter_map(|(set, name)| set.then_some(name))
@@ -332,7 +402,9 @@ impl ColdBootSpec {
         let section_count = u16::from(options.cwd.is_some())
             + u16::from(options.user.is_some())
             + u16::from(options.net_policy.is_some())
-            + u16::from(!options.volume_mounts.is_empty());
+            + u16::from(!options.volume_mounts.is_empty())
+            + u16::from(!options.secret_refs.is_empty())
+            + u16::from(!options.bucket_mounts.is_empty());
 
         let mut payload = Vec::new();
         payload.extend_from_slice(&COLD_BOOT_SPEC_MAGIC);
@@ -355,6 +427,14 @@ impl ColdBootSpec {
         if !options.volume_mounts.is_empty() {
             let mounts_body = encode_volume_mounts(&options.volume_mounts)?;
             encode_section(&mut payload, SECTION_TAG_VOLUME_MOUNTS, &mounts_body)?;
+        }
+        if !options.secret_refs.is_empty() {
+            let refs_body = encode_secret_refs(&options.secret_refs)?;
+            encode_section(&mut payload, SECTION_TAG_SECRET_REFS, &refs_body)?;
+        }
+        if !options.bucket_mounts.is_empty() {
+            let buckets_body = encode_bucket_mounts(&options.bucket_mounts)?;
+            encode_section(&mut payload, SECTION_TAG_BUCKET_MOUNTS, &buckets_body)?;
         }
 
         Ok(IndexEnvelope::new(
@@ -504,6 +584,100 @@ fn validate_options(options: &ColdBootOptions) -> Result<(), BlobError> {
             )));
         }
     }
+    if options.secret_refs.len() > MAX_SPEC_SECRET_REFS {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec secret_refs count {} exceeds max {MAX_SPEC_SECRET_REFS}",
+            options.secret_refs.len()
+        )));
+    }
+    for sref in &options.secret_refs {
+        validate_bounded_text(&sref.name, MAX_SPEC_SECRET_NAME_BYTES, "secret_refs.name")?;
+        if let Some(env_var) = &sref.env_var {
+            validate_bounded_text(env_var, MAX_SPEC_SECRET_NAME_BYTES, "secret_refs.env_var")?;
+            if env_var.contains('=') {
+                return Err(BlobError::InvalidFormat(
+                    "cold_boot_spec secret_refs.env_var must not contain '='".into(),
+                ));
+            }
+        }
+        if sref.allowed_hosts.len() > MAX_SPEC_SECRET_HOSTS {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec secret_refs.allowed_hosts count {} exceeds max {MAX_SPEC_SECRET_HOSTS}",
+                sref.allowed_hosts.len()
+            )));
+        }
+        for host in &sref.allowed_hosts {
+            validate_bounded_text(
+                host,
+                MAX_SPEC_SECRET_HOST_BYTES,
+                "secret_refs.allowed_hosts",
+            )?;
+            if host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+                return Err(BlobError::InvalidFormat(
+                    "cold_boot_spec secret_refs.allowed_hosts must not contain whitespace or control chars".into(),
+                ));
+            }
+        }
+    }
+    if options.bucket_mounts.len() > MAX_SPEC_BUCKET_MOUNTS {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec bucket_mounts count {} exceeds max {MAX_SPEC_BUCKET_MOUNTS}",
+            options.bucket_mounts.len()
+        )));
+    }
+    for (i, mount) in options.bucket_mounts.iter().enumerate() {
+        validate_spec_path(&mount.mount_path, "bucket_mounts.mount_path")?;
+        if options.bucket_mounts[..i]
+            .iter()
+            .any(|prev| prev.mount_path == mount.mount_path)
+        {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec duplicate bucket mount path {:?}",
+                mount.mount_path
+            )));
+        }
+        validate_bounded_text(&mount.uri, MAX_SPEC_BUCKET_URI_BYTES, "bucket_mounts.uri")?;
+        crate::bucket_mount::BucketUri::parse(&mount.uri).map_err(|err| {
+            BlobError::InvalidFormat(format!("cold_boot_spec invalid bucket_mounts.uri: {err}"))
+        })?;
+        if let Some(secret_name) = &mount.secret_name {
+            validate_bounded_text(
+                secret_name,
+                MAX_SPEC_SECRET_NAME_BYTES,
+                "bucket_mounts.secret_name",
+            )?;
+        }
+        if let Some(endpoint) = &mount.endpoint {
+            validate_bounded_text(
+                endpoint,
+                MAX_SPEC_BUCKET_ENDPOINT_BYTES,
+                "bucket_mounts.endpoint",
+            )?;
+        }
+        if let Some(region) = &mount.region {
+            validate_bounded_text(region, MAX_SPEC_BUCKET_REGION_BYTES, "bucket_mounts.region")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bounded_text(s: &str, max_bytes: usize, field: &'static str) -> Result<(), BlobError> {
+    if s.is_empty() {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec {field} must not be empty"
+        )));
+    }
+    if s.len() > max_bytes {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec {field} length {} exceeds max {max_bytes}",
+            s.len()
+        )));
+    }
+    if s.as_bytes().contains(&0) {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec {field} must not contain NUL"
+        )));
+    }
     Ok(())
 }
 
@@ -641,6 +815,12 @@ fn decode_options(
             SECTION_TAG_VOLUME_MOUNTS => {
                 options.volume_mounts = decode_volume_mounts(body)?;
             }
+            SECTION_TAG_SECRET_REFS => {
+                options.secret_refs = decode_secret_refs(body)?;
+            }
+            SECTION_TAG_BUCKET_MOUNTS => {
+                options.bucket_mounts = decode_bucket_mounts(body)?;
+            }
             _ => {
                 return Err(BlobError::InvalidFormat(format!(
                     "unknown cold_boot_spec section tag {tag}"
@@ -701,6 +881,257 @@ fn decode_volume_mounts(body: &[u8]) -> Result<Vec<VolumeMountSpec>, BlobError> 
         )));
     }
     Ok(mounts)
+}
+
+fn encode_u16_str(out: &mut Vec<u8>, s: &str, field: &'static str) -> Result<(), BlobError> {
+    let len = u16::try_from(s.len()).map_err(|_| {
+        BlobError::InvalidFormat(format!("cold_boot_spec {field} exceeds u16 length"))
+    })?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn encode_opt_u16_str(
+    out: &mut Vec<u8>,
+    val: Option<&str>,
+    field: &'static str,
+) -> Result<(), BlobError> {
+    match val {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(s) => {
+            out.push(1);
+            encode_u16_str(out, s, field)
+        }
+    }
+}
+
+fn decode_u16_str(
+    body: &[u8],
+    cursor: &mut usize,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<String, BlobError> {
+    let len = read_u16(body, cursor)? as usize;
+    if len > max_bytes {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec {field} length {len} exceeds max {max_bytes}"
+        )));
+    }
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| BlobError::InvalidFormat(format!("{field} length overflow")))?;
+    if end > body.len() {
+        return Err(BlobError::BufferTooShort {
+            expected: end,
+            actual: body.len(),
+        });
+    }
+    let s = std::str::from_utf8(&body[*cursor..end])
+        .map_err(|_| BlobError::InvalidFormat(format!("invalid UTF-8 in {field}")))?
+        .to_owned();
+    *cursor = end;
+    Ok(s)
+}
+
+fn decode_opt_u16_str(
+    body: &[u8],
+    cursor: &mut usize,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<Option<String>, BlobError> {
+    let flag = read_u8(body, cursor)?;
+    match flag {
+        0 => Ok(None),
+        1 => decode_u16_str(body, cursor, max_bytes, field).map(Some),
+        other => Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec {field} presence flag {other} must be 0 or 1"
+        ))),
+    }
+}
+
+fn encode_secret_refs(refs: &[SecretRefSpec]) -> Result<Vec<u8>, BlobError> {
+    let count = u16::try_from(refs.len()).map_err(|_| {
+        BlobError::InvalidFormat("cold_boot_spec secret_refs count exceeds u16".into())
+    })?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&count.to_le_bytes());
+    for sref in refs {
+        encode_u16_str(&mut body, &sref.name, "secret_refs.name")?;
+        encode_opt_u16_str(&mut body, sref.env_var.as_deref(), "secret_refs.env_var")?;
+        let host_count = u16::try_from(sref.allowed_hosts.len()).map_err(|_| {
+            BlobError::InvalidFormat("cold_boot_spec secret_refs.allowed_hosts exceeds u16".into())
+        })?;
+        body.extend_from_slice(&host_count.to_le_bytes());
+        for host in &sref.allowed_hosts {
+            encode_u16_str(&mut body, host, "secret_refs.allowed_hosts")?;
+        }
+    }
+    Ok(body)
+}
+
+fn decode_secret_refs(body: &[u8]) -> Result<Vec<SecretRefSpec>, BlobError> {
+    let mut cursor = 0usize;
+    let count = read_u16(body, &mut cursor)? as usize;
+    if count == 0 || count > MAX_SPEC_SECRET_REFS {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec secret_refs count {count} out of range 1..={MAX_SPEC_SECRET_REFS}"
+        )));
+    }
+    let mut refs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = decode_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_SECRET_NAME_BYTES,
+            "secret_refs.name",
+        )?;
+        let env_var = decode_opt_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_SECRET_NAME_BYTES,
+            "secret_refs.env_var",
+        )?;
+        let host_count = read_u16(body, &mut cursor)? as usize;
+        if host_count > MAX_SPEC_SECRET_HOSTS {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec secret_refs.allowed_hosts count {host_count} exceeds max {MAX_SPEC_SECRET_HOSTS}"
+            )));
+        }
+        let mut allowed_hosts = Vec::with_capacity(host_count);
+        for _ in 0..host_count {
+            allowed_hosts.push(decode_u16_str(
+                body,
+                &mut cursor,
+                MAX_SPEC_SECRET_HOST_BYTES,
+                "secret_refs.allowed_hosts",
+            )?);
+        }
+        refs.push(SecretRefSpec {
+            name,
+            env_var,
+            allowed_hosts,
+        });
+    }
+    if cursor != body.len() {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec secret_refs section has {} trailing bytes",
+            body.len() - cursor
+        )));
+    }
+    Ok(refs)
+}
+
+fn encode_bucket_mounts(mounts: &[BucketMountSpec]) -> Result<Vec<u8>, BlobError> {
+    let count = u16::try_from(mounts.len()).map_err(|_| {
+        BlobError::InvalidFormat("cold_boot_spec bucket_mounts count exceeds u16".into())
+    })?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&count.to_le_bytes());
+    for mount in mounts {
+        let flags = if mount.read_only {
+            MOUNT_FLAG_READ_ONLY
+        } else {
+            0
+        };
+        body.extend_from_slice(&flags.to_le_bytes());
+        encode_u16_str(&mut body, &mount.mount_path, "bucket_mounts.mount_path")?;
+        encode_u16_str(&mut body, &mount.uri, "bucket_mounts.uri")?;
+        encode_opt_u16_str(
+            &mut body,
+            mount.secret_name.as_deref(),
+            "bucket_mounts.secret_name",
+        )?;
+        encode_opt_u16_str(
+            &mut body,
+            mount.endpoint.as_deref(),
+            "bucket_mounts.endpoint",
+        )?;
+        encode_opt_u16_str(&mut body, mount.region.as_deref(), "bucket_mounts.region")?;
+    }
+    Ok(body)
+}
+
+fn decode_bucket_mounts(body: &[u8]) -> Result<Vec<BucketMountSpec>, BlobError> {
+    let mut cursor = 0usize;
+    let count = read_u16(body, &mut cursor)? as usize;
+    if count == 0 || count > MAX_SPEC_BUCKET_MOUNTS {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec bucket_mounts count {count} out of range 1..={MAX_SPEC_BUCKET_MOUNTS}"
+        )));
+    }
+    let mut mounts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let flags = read_u32(body, &mut cursor)?;
+        if flags & !MOUNT_FLAG_READ_ONLY != 0 {
+            return Err(BlobError::InvalidFormat(format!(
+                "cold_boot_spec bucket mount has unknown flags {flags:#x}"
+            )));
+        }
+        let mount_path = decode_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_PATH_BYTES,
+            "bucket_mounts.mount_path",
+        )?;
+        let uri = decode_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_BUCKET_URI_BYTES,
+            "bucket_mounts.uri",
+        )?;
+        let secret_name = decode_opt_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_SECRET_NAME_BYTES,
+            "bucket_mounts.secret_name",
+        )?;
+        let endpoint = decode_opt_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_BUCKET_ENDPOINT_BYTES,
+            "bucket_mounts.endpoint",
+        )?;
+        let region = decode_opt_u16_str(
+            body,
+            &mut cursor,
+            MAX_SPEC_BUCKET_REGION_BYTES,
+            "bucket_mounts.region",
+        )?;
+        mounts.push(BucketMountSpec {
+            mount_path,
+            uri,
+            read_only: flags & MOUNT_FLAG_READ_ONLY != 0,
+            secret_name,
+            endpoint,
+            region,
+        });
+    }
+    if cursor != body.len() {
+        return Err(BlobError::InvalidFormat(format!(
+            "cold_boot_spec bucket_mounts section has {} trailing bytes",
+            body.len() - cursor
+        )));
+    }
+    Ok(mounts)
+}
+
+fn read_u8(payload: &[u8], cursor: &mut usize) -> Result<u8, BlobError> {
+    let end = cursor
+        .checked_add(1)
+        .ok_or_else(|| BlobError::InvalidFormat("cursor overflow".into()))?;
+    if end > payload.len() {
+        return Err(BlobError::BufferTooShort {
+            expected: end,
+            actual: payload.len(),
+        });
+    }
+    let val = payload[*cursor];
+    *cursor = end;
+    Ok(val)
 }
 
 fn encode_string_list(out: &mut Vec<u8>, items: &[String]) -> Result<(), BlobError> {

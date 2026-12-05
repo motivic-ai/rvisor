@@ -4,10 +4,10 @@
 //! boundary sizes, and truncation safety.
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobStore, COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec,
-    ENVELOPE_MAGIC, ENVELOPE_VERSION, IndexEnvelope, IndexKind, MAX_SPEC_NET_POLICY_BYTES,
-    MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS, MemoryStore, VolumeMountSpec,
-    hash_data, hash_index,
+    BlobClass, BlobError, BlobId, BlobStore, BucketMountSpec, COLD_BOOT_SPEC_VERSION,
+    ColdBootOptions, ColdBootSpec, ENVELOPE_MAGIC, ENVELOPE_VERSION, IndexEnvelope, IndexKind,
+    MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
+    MemoryStore, SecretRefSpec, VolumeMountSpec, hash_data, hash_index,
 };
 
 fn base_spec(tty: bool) -> ColdBootSpec {
@@ -45,6 +45,19 @@ fn full_options() -> ColdBootOptions {
                 read_only: false,
             },
         ],
+        secret_refs: vec![SecretRefSpec {
+            name: "OPENAI_API_KEY".into(),
+            env_var: Some("OPENAI_API_KEY".into()),
+            allowed_hosts: vec!["api.openai.com".into()],
+        }],
+        bucket_mounts: vec![BucketMountSpec {
+            mount_path: "/data".into(),
+            uri: "s3://ml-weights/llama".into(),
+            read_only: true,
+            secret_name: Some("aws-ro".into()),
+            endpoint: None,
+            region: Some("us-east-1".into()),
+        }],
     }
 }
 
@@ -188,7 +201,15 @@ fn round_trip_each_option_alone_and_all_together() {
     }
     assert_eq!(
         full_options().set_names(),
-        vec!["cwd", "user", "export_root", "net_policy", "volume_mounts"]
+        vec![
+            "cwd",
+            "user",
+            "export_root",
+            "net_policy",
+            "volume_mounts",
+            "secret_refs",
+            "bucket_mounts"
+        ]
     );
 }
 
@@ -353,8 +374,8 @@ fn encode_rejects_invalid_options() {
 
 #[test]
 fn decode_rejects_malformed_wire_payloads() {
-    // Unknown section tags (0 and 5).
-    for tag in [0u16, 5, 99] {
+    // Unknown section tags (0 and 7).
+    for tag in [0u16, 7, 99] {
         let env = raw_envelope(0, &[(tag, b"/ok")]);
         assert!(
             matches!(
@@ -596,6 +617,7 @@ fn exact_bounds_are_accepted() {
         export_root: true,
         net_policy: Some(exact_policy),
         volume_mounts: exact_mounts,
+        ..ColdBootOptions::default()
     };
     let spec = with(&base_spec(true), &opts);
     let encoded = spec.encode().unwrap();

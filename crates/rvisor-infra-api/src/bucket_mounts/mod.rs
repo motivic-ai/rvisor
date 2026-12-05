@@ -101,6 +101,19 @@ impl ApiCloudBucketMount {
         }
         JsonValue::Object(obj)
     }
+
+    /// Convert this validated, credential-free API descriptor into a [`rvisor_blob::BucketMountSpec`]
+    /// suitable for encoding into [`rvisor_blob::ColdBootOptions::bucket_mounts`].
+    pub fn to_spec(&self) -> rvisor_blob::BucketMountSpec {
+        rvisor_blob::BucketMountSpec {
+            mount_path: self.mount_path.clone(),
+            uri: self.uri.clone(),
+            read_only: self.read_only,
+            secret_name: self.secret_name.clone(),
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+        }
+    }
 }
 
 /// Lightweight in-memory registry mapping live `JobId`s to their validated

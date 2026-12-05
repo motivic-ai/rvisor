@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::BucketMountGrant;
 use rvisor_protocol::{JobRuntime, ReadyOutcome, SpawnReadyEvent, SpawnSource, WorkerMessage};
 use rvisor_warden_control::{
     WardenControlMessage, WardenStartColdBoot, WardenStartFromManifest, error_codes,
@@ -33,6 +34,7 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
     runtime: JobRuntime,
     net_policy: Option<&[u8]>,
     volume_allowlist: &[u64],
+    bucket_grants: &[BucketMountGrant],
     gpu_warden_args: &[String],
     data_warden_args: &[String],
     start_deadline: Instant,
@@ -247,8 +249,12 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
     if !volume_allowlist.is_empty() {
         shared.stage_job_volume_allowlist(spec.item.job_id, volume_allowlist.to_vec());
     }
+    if !bucket_grants.is_empty() {
+        shared.stage_job_bucket_grants(spec.item.job_id, bucket_grants.to_vec());
+    }
     if let Err(err) = shared.run_after_spawn_hooks(&spawn_ctx) {
         shared.clear_job_volume_allowlist(spec.item.job_id);
+        shared.clear_job_bucket_grants(spec.item.job_id);
         return LaunchAttemptOutcome::TerminalFailure {
             child: Some(child),
             code: -1,

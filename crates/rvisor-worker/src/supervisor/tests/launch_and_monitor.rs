@@ -210,6 +210,7 @@ fn split_error_and_ready_frames_across_create_deadline_fail_at_deadline() {
             &[],
             &[],
             &[],
+            &[],
             start_deadline,
             false,
         );
@@ -285,6 +286,7 @@ fn split_ready_decoded_after_create_deadline_is_rejected_by_post_decode_check() 
         &[],
         &[],
         &[],
+        &[],
         start_deadline,
         false,
     );
@@ -356,6 +358,7 @@ fn terminate_before_ready_with_split_frame_across_grace_fails_at_grace() {
             &mut spec,
             JobRuntime::Rvisor,
             None,
+            &[],
             &[],
             &[],
             &[],
@@ -682,6 +685,7 @@ fn guest_ready_recorded_when_wait_for_guest_ready_is_false() {
         &[],
         &[],
         &[],
+        &[],
         Instant::now() + Duration::from_secs(5),
         false,
     );
@@ -773,6 +777,7 @@ fn wait_for_guest_ready_holds_ready_until_guest_ready_arrives() {
             &[],
             &[],
             &[],
+            &[],
             Instant::now() + Duration::from_secs(5),
             false,
         )
@@ -861,6 +866,7 @@ fn wait_for_guest_ready_handles_guest_ready_before_ready() {
         &[],
         &[],
         &[],
+        &[],
         Instant::now() + Duration::from_secs(5),
         false,
     );
@@ -940,6 +946,7 @@ fn wait_for_guest_ready_fails_cleanly_if_exited_before_guest_ready() {
         &mut spec,
         JobRuntime::Rvisor,
         None,
+        &[],
         &[],
         &[],
         &[],

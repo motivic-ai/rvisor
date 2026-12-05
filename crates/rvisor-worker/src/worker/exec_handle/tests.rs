@@ -78,7 +78,11 @@ fn tcp_pair() -> (TcpStream, TcpStream) {
     (client, server)
 }
 
-fn run_mock_warden(sock_path: PathBuf, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn run_mock_warden(
+    sock_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    captured_stdin: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+) -> thread::JoinHandle<()> {
     let listener = UnixListener::bind(&sock_path).expect("bind mock warden socket");
     listener.set_nonblocking(true).unwrap();
     thread::spawn(move || {
@@ -117,7 +121,8 @@ fn run_mock_warden(sock_path: PathBuf, stop: Arc<AtomicBool>) -> thread::JoinHan
                 continue;
             };
             match req_msg {
-                WMsg::ExecStart(_) => {
+                WMsg::ExecStart(start) => {
+                    *captured_stdin.lock().unwrap() = start.stdin;
                     let _ = write_warden_frame_with_version(
                         &mut stream,
                         PROTOCOL_VERSION,
@@ -233,7 +238,12 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
     let dir = TempDir::new().expect("tempdir");
     let sock_path = dir.path().join("warden.sock");
     let stop = Arc::new(AtomicBool::new(false));
-    let warden = run_mock_warden(sock_path.clone(), Arc::clone(&stop));
+    let captured_stdin = Arc::new(std::sync::Mutex::new(None));
+    let warden = run_mock_warden(
+        sock_path.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&captured_stdin),
+    );
 
     let tmp = TestTempDir::new("rvisor-worker-exec-handle");
     let shared = make_test_shared(
@@ -288,6 +298,7 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
             detached: true,
             stream: true,
             max_output_buffer_bytes: 0,
+            stdin: Some(b"hello from worker\n".to_vec()),
         }),
         10,
     );
@@ -297,6 +308,10 @@ fn exec_handle_bridge_proxies_start_poll_output_kill_and_stream() {
             exec_id: 77,
             pid: 4242,
         }
+    );
+    assert_eq!(
+        *captured_stdin.lock().unwrap(),
+        Some(b"hello from worker\n".to_vec())
     );
 
     // 2. Poll
@@ -494,7 +509,12 @@ fn exec_handle_subscribe_exits_promptly_when_peer_disconnects_on_quiet_stream() 
     let dir = TempDir::new().expect("tempdir");
     let sock_path = dir.path().join("warden-quiet.sock");
     let stop = Arc::new(AtomicBool::new(false));
-    let warden = run_mock_warden(sock_path.clone(), Arc::clone(&stop));
+    let captured_stdin = Arc::new(std::sync::Mutex::new(None));
+    let warden = run_mock_warden(
+        sock_path.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&captured_stdin),
+    );
 
     let tmp = TestTempDir::new("rvisor-worker-exec-handle-quiet");
     let shared = make_test_shared(

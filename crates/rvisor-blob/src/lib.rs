@@ -34,9 +34,12 @@ pub use bucket_mount::{
     MultipartUploadConfig,
 };
 pub use envelope::{
-    COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope,
-    IndexKind, MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES,
-    MAX_SPEC_VOLUME_MOUNTS, VolumeMountSpec,
+    BucketMountSpec, COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec, ENVELOPE_HEADER_LEN,
+    IndexEnvelope, IndexKind, MAX_SPEC_BUCKET_ENDPOINT_BYTES, MAX_SPEC_BUCKET_MOUNTS,
+    MAX_SPEC_BUCKET_REGION_BYTES, MAX_SPEC_BUCKET_URI_BYTES, MAX_SPEC_NET_POLICY_BYTES,
+    MAX_SPEC_PATH_BYTES, MAX_SPEC_SECRET_HOST_BYTES, MAX_SPEC_SECRET_HOSTS,
+    MAX_SPEC_SECRET_NAME_BYTES, MAX_SPEC_SECRET_REFS, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
+    SecretRefSpec, VolumeMountSpec,
 };
 pub use error::BlobError;
 pub use external::{

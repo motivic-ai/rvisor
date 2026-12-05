@@ -657,6 +657,7 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        bucket_credential_resolver: None,
     };
     config.validate_gpu_broker()?;
     Ok(config)

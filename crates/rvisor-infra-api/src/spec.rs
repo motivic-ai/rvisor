@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobStore, BlobTag, ColdBootOptions, ColdBootSpec, HashAlgorithm,
-    hash_index,
+    BlobClass, BlobError, BlobId, BlobStore, BlobTag, BucketMountSpec, ColdBootOptions,
+    ColdBootSpec, HashAlgorithm, SecretRefSpec, VolumeMountSpec, hash_index,
 };
 use rvisor_protocol::Digest;
 
@@ -138,7 +138,13 @@ pub(crate) struct InlineSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) env: Vec<String>,
     pub(crate) tty: bool,
+    pub(crate) cwd: Option<String>,
+    pub(crate) user: Option<String>,
+    pub(crate) export_root: bool,
     pub(crate) net_policy: Option<Vec<u8>>,
+    pub(crate) volume_mounts: Vec<VolumeMountSpec>,
+    pub(crate) secret_refs: Vec<SecretRefSpec>,
+    pub(crate) bucket_mounts: Vec<BucketMountSpec>,
 }
 
 pub(crate) fn parse_argv_with(
@@ -271,8 +277,13 @@ impl SpecStore {
             env: inline.env,
             tty: inline.tty,
             options: ColdBootOptions {
+                cwd: inline.cwd,
+                user: inline.user,
+                export_root: inline.export_root,
                 net_policy: inline.net_policy,
-                ..Default::default()
+                volume_mounts: inline.volume_mounts,
+                secret_refs: inline.secret_refs,
+                bucket_mounts: inline.bucket_mounts,
             },
         }
         .encode()

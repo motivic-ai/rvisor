@@ -356,6 +356,7 @@ pub fn worker_config(
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        bucket_credential_resolver: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
         egress_proxy_admin_socket: None,

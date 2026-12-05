@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::bucket_mounts::BucketCredentialResolver;
 use crate::drain_control::DrainControl;
 use crate::gpu_broker::GpuBrokerManager;
 use crate::hooks::{GpuScrubAdapter, JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
@@ -186,6 +187,8 @@ pub struct WorkerConfig {
     /// rule that a slot is clean only once this run has scrubbed it holds for the adapter the
     /// worker opens itself and not for this one.
     pub gpu_scrub_adapter: Option<Arc<dyn GpuScrubAdapter>>,
+    /// Optional out-of-guest credential resolver for `ColdBootOptions::bucket_mounts` (`#2898`).
+    pub bucket_credential_resolver: Option<Arc<dyn BucketCredentialResolver>>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -252,6 +255,13 @@ impl fmt::Debug for WorkerConfig {
                 "gpu_scrub_adapter",
                 &self.gpu_scrub_adapter.as_ref().map(|_| CustomHookDebug),
             )
+            .field(
+                "bucket_credential_resolver",
+                &self
+                    .bucket_credential_resolver
+                    .as_ref()
+                    .map(|_| CustomHookDebug),
+            )
             .finish()
     }
 }
@@ -307,6 +317,10 @@ impl PartialEq for WorkerConfig {
             && vec_arc_ptr_eq(&self.job_lifecycle_hooks, &other.job_lifecycle_hooks)
             && opt_arc_ptr_eq(&self.gpu_broker_manager, &other.gpu_broker_manager)
             && opt_arc_ptr_eq(&self.gpu_scrub_adapter, &other.gpu_scrub_adapter)
+            && opt_arc_ptr_eq(
+                &self.bucket_credential_resolver,
+                &other.bucket_credential_resolver,
+            )
     }
 }
 
@@ -389,6 +403,16 @@ impl WorkerConfig {
     /// Inject a custom [`GpuScrubAdapter`] (e.g. a pre-opened [`crate::PersistedGpuScrubAdapter`]).
     pub fn with_gpu_scrub_adapter(mut self, adapter: Arc<dyn GpuScrubAdapter>) -> Self {
         self.gpu_scrub_adapter = Some(adapter);
+        self
+    }
+
+    /// Inject an out-of-guest [`BucketCredentialResolver`] for resolving `secret_name`
+    /// references in `ColdBootOptions::bucket_mounts` before pager registration (`#2898`).
+    pub fn with_bucket_credential_resolver(
+        mut self,
+        resolver: Arc<dyn BucketCredentialResolver>,
+    ) -> Self {
+        self.bucket_credential_resolver = Some(resolver);
         self
     }
 

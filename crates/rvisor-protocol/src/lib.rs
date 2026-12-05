@@ -73,9 +73,9 @@ pub use warden::{
     WardenTerminate,
 };
 pub use warden_exec_handle::{
-    MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExecOutputSlice,
-    WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-    WardenExecStreamKind,
+    MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STDIN_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES,
+    WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
+    WardenExecStreamEvent, WardenExecStreamKind,
 };
 pub use warden_fs::{
     MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES, WardenFsDirEntry,

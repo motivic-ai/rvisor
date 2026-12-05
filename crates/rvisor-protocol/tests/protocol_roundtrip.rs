@@ -3263,6 +3263,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
                 detached: true,
                 stream: true,
                 max_output_buffer_bytes: MAX_EXEC_BUFFER_BYTES,
+                stdin: Some(b"hello stdin\n".to_vec()),
             }),
         ),
         (

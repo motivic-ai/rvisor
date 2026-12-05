@@ -161,6 +161,7 @@ fn exec_handle_messages_roundtrip_and_peer_auth() {
                 detached: true,
                 stream: true,
                 max_output_buffer_bytes: 65_536,
+                stdin: Some(b"ping\n".to_vec()),
             }),
             auth,
         },

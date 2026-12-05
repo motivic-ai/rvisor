@@ -347,6 +347,8 @@ pub fn resolve_cold_boot_from_store(
         export_root,
         net_policy,
         volume_mounts,
+        secret_refs: _,
+        bucket_mounts: _,
     } = spec.options;
     let refused: Vec<&str> = [(!net_policy_enforced && net_policy.is_some(), "net_policy")]
         .into_iter()

@@ -1,8 +1,8 @@
 use crate::exec::{MAX_EXEC_OUTPUT_BYTES, WardenExec};
 use crate::warden_exec_handle::{
-    MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExecOutputSlice,
-    WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-    WardenExecStreamKind,
+    MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STDIN_BYTES, MAX_EXEC_STREAM_CHUNK_BYTES,
+    WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
+    WardenExecStreamEvent, WardenExecStreamKind,
 };
 use crate::worker::Cursor;
 use crate::{WardenControlMessage, WireError};
@@ -23,6 +23,7 @@ fn exec_start_roundtrip_and_bounds() {
         detached: true,
         stream: true,
         max_output_buffer_bytes: MAX_EXEC_BUFFER_BYTES,
+        stdin: Some(b"hello stdin\n".to_vec()),
     };
     let mut buf = Vec::new();
     valid.encode(&mut buf).unwrap();
@@ -30,9 +31,10 @@ fn exec_start_roundtrip_and_bounds() {
     assert_eq!(WardenExecStart::decode(&mut cur).unwrap(), valid);
     assert_eq!(cur.remaining(), 0);
 
-    // Zero means warden default and is valid.
+    // Zero means warden default and `stdin: None` is valid.
     let default_buf = WardenExecStart {
         max_output_buffer_bytes: 0,
+        stdin: None,
         ..valid.clone()
     };
     let mut buf = Vec::new();
@@ -40,6 +42,16 @@ fn exec_start_roundtrip_and_bounds() {
     assert_eq!(
         WardenExecStart::decode(&mut Cursor::new(&buf)).unwrap(),
         default_buf
+    );
+
+    // Oversized stdin is rejected on encode.
+    let oversized_stdin = WardenExecStart {
+        stdin: Some(vec![b'x'; MAX_EXEC_STDIN_BYTES + 1]),
+        ..valid.clone()
+    };
+    assert_eq!(
+        oversized_stdin.encode(&mut Vec::new()),
+        Err(WireError::InvalidField("exec_start.stdin"))
     );
 
     // Exceeding MAX_EXEC_BUFFER_BYTES is rejected on encode and decode.
@@ -54,7 +66,7 @@ fn exec_start_roundtrip_and_bounds() {
         ))
     );
     let len = buf.len();
-    buf[len - 4..].copy_from_slice(&(MAX_EXEC_BUFFER_BYTES + 1).to_le_bytes());
+    buf[len - 5..len - 1].copy_from_slice(&(MAX_EXEC_BUFFER_BYTES + 1).to_le_bytes());
     assert_eq!(
         WardenExecStart::decode(&mut Cursor::new(&buf)),
         Err(WireError::InvalidField(

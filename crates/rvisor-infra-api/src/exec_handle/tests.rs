@@ -21,16 +21,21 @@ fn parse_exec_id_accepts_positive_u64_and_rejects_invalid() {
 
 #[test]
 fn parse_start_request_validates_fields() {
-    let body = br#"{"command":["/bin/echo","hi"],"env":{"A":"1"},"workdir":"/tmp","timeout_ms":5000,"detached":true,"stream":true,"max_output_buffer_bytes":65536}"#;
+    let body = br#"{"command":["/bin/echo","hi"],"env":{"A":"1"},"workdir":"/tmp","timeout_ms":5000,"stdin":"hello\n","detached":true,"stream":true,"max_output_buffer_bytes":65536}"#;
     let parsed = parse_start_request(body).expect("valid start request");
     assert_eq!(parsed.exec.argv, vec!["/bin/echo", "hi"]);
     assert_eq!(parsed.exec.env, vec![("A".into(), "1".into())]);
     assert_eq!(parsed.exec.workdir.as_deref(), Some("/tmp"));
     assert_eq!(parsed.exec.timeout_ms, 5000);
+    assert_eq!(parsed.stdin.as_deref(), Some(&b"hello\n"[..]));
     assert!(parsed.detached);
     assert!(parsed.stream);
     assert_eq!(parsed.max_output_buffer_bytes, 65_536);
 
+    let no_stdin = parse_start_request(br#"{"command":["/bin/true"]}"#).expect("no stdin");
+    assert_eq!(no_stdin.stdin, None);
+
+    assert!(parse_start_request(br#"{"command":["/bin/true"],"stdin":123}"#).is_err());
     assert!(parse_start_request(br#"{"command":[],"detached":true}"#).is_err());
     assert!(parse_start_request(br#"{"command":["/bin/true"],"bogus":1}"#).is_err());
 }

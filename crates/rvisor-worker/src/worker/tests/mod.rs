@@ -205,6 +205,7 @@ pub(super) fn make_test_shared(
         pager_hook: None,
         egress_secret_hook: None,
         secrets_seal_key: None,
+        bucket_credential_resolver: None,
         job_series: JobSeriesStore::new(false),
         job_lifecycle_hooks: Vec::new(),
         gpu_broker: None,

@@ -66,7 +66,7 @@ impl WardenExec {
         Ok(())
     }
     pub(crate) fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
-        if c.remaining() > MAX_INPUT_BYTES + 64 {
+        if c.remaining() > MAX_INPUT_BYTES + crate::warden_exec_handle::MAX_EXEC_STDIN_BYTES + 128 {
             return Err(WireError::InvalidField("exec argument bytes"));
         }
         let argc = usize::from(c.get_u16()?);

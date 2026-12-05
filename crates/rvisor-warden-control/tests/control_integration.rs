@@ -2589,6 +2589,7 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
         detached: false,
         stream: true,
         max_output_buffer_bytes: 0,
+        stdin: None,
     };
     write_frame(
         &mut client,
@@ -2665,6 +2666,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
         detached: true,
         stream: true,
         max_output_buffer_bytes: 65_536,
+        stdin: None,
     };
     write_frame(
         &mut client,

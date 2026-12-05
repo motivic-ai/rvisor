@@ -449,6 +449,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
             detached: true,
             stream: false,
             max_output_buffer_bytes: 0,
+            stdin: None,
         }),
     );
     let (hdr, msg) = recv_msg(&mut conn);
@@ -588,6 +589,7 @@ fn control_socket_managed_exec_handle_lifecycle() {
             detached: true,
             stream: true,
             max_output_buffer_bytes: 0,
+            stdin: None,
         }),
     );
     let (hdr, msg) = recv_msg(&mut live_conn);

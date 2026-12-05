@@ -128,6 +128,7 @@ pub(crate) fn rollback_fresh_supervisor_spawn_failure(
 ) {
     control.mark_closed();
     shared.clear_job_volume_allowlist(job_id);
+    shared.clear_job_bucket_grants(job_id);
     shared.record_startup_failure(
         reply_writer,
         correlation_id,
@@ -275,6 +276,21 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         JobSpecOptions::default()
     };
 
+    // Resolve credential-free cloud bucket mounts into signed `BucketMountGrant`s out-of-guest
+    // before spawning/registering the sandbox, failing closed on missing or invalid mounts (#2898).
+    let bucket_grants = if runtime == JobRuntime::Rvisor && !spec_options.bucket_mounts.is_empty() {
+        match shared.resolve_job_bucket_grants(spec.item.tenant_id, &spec_options.bucket_mounts) {
+            Ok(grants) => grants,
+            Err(message) => {
+                drop(spec.prestarted.take());
+                fail_startup(&shared, &spec, None, SPEC_LOAD_FAILED, message);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     // For GPU sandboxes with a configured `GpuBrokerManager`, acquire clean GPU slot(s),
     // spawn the confined `gpuio` broker, propagate checkpointability and initial GPU
     // exposure, and prepare the exact warden CLI GPU flags.
@@ -333,6 +349,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             runtime,
             spec_options.net_policy.as_deref(),
             &spec_options.volume_allowlist,
+            &bucket_grants,
             &gpu_warden_args,
             &data_warden_args,
             start_deadline,
@@ -504,6 +521,7 @@ fn fail_startup(
     if let Some(hook) = shared.egress_secret_hook() {
         hook.teardown_sandbox(spec.item.job_id, spec.item.attempt.0, spec.item.epoch);
     }
+    shared.clear_job_bucket_grants(spec.item.job_id);
     shared.record_startup_failure(
         &spec.reply_writer,
         spec.correlation_id,

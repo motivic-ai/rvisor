@@ -315,6 +315,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
             detached: false,
             stream: true,
             max_output_buffer_bytes: 0,
+            stdin: None,
         }),
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
@@ -356,6 +357,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
             detached: true,
             stream: false,
             max_output_buffer_bytes: 0,
+            stdin: None,
         }),
     );
     let (id, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);

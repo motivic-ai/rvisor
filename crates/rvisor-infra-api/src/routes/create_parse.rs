@@ -1,5 +1,10 @@
 use std::collections::BTreeSet;
 
+use rvisor_blob::{
+    MAX_SPEC_PATH_BYTES, MAX_SPEC_SECRET_HOST_BYTES, MAX_SPEC_SECRET_HOSTS,
+    MAX_SPEC_SECRET_NAME_BYTES, MAX_SPEC_SECRET_REFS, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
+    SecretRefSpec, VolumeMountSpec,
+};
 use rvisor_infra_log::{MAX_BATCH_WITHIN_MS, MIN_BATCH_WITHIN_MS};
 use rvisor_protocol::constraints::{JobSchedulingConstraints, fields as constraint_fields};
 use rvisor_protocol::{CreateMode, Digest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome};
@@ -34,8 +39,11 @@ pub(super) struct ParsedCreate {
     /// `image` is always kept; it names what to run when `inline_given` (for `rvisor` when
     /// `command`, `env` or `tty` is present; for `vivid` whenever `image` is present).
     pub(super) inline: InlineSpec,
-    /// Inline spec composition is requested (`command`/`env`/`tty` on `rvisor`, or `image` on `vivid`).
+    /// Inline spec composition is requested (`command`/`env`/`tty`/`cwd`/`user`/`export_root`/
+    /// `volume_mounts`/`secret_refs`/`bucket_mounts` with `image` on `rvisor`, or `image` on `vivid`).
     pub(super) inline_given: bool,
+    /// `true` when the caller supplied `image_id` explicitly (must resolve or return 404).
+    pub(super) image_id_explicit: bool,
     pub(super) tier: JobTier,
     pub(super) within_ms: Option<Result<u64, String>>,
     pub(super) preemption_outcome: PreemptionOutcome,
@@ -68,6 +76,7 @@ impl Default for ParsedCreate {
             manifest_digest: [0u8; 32],
             inline: InlineSpec::default(),
             inline_given: false,
+            image_id_explicit: false,
             tier: JobTier::OnDemand,
             within_ms: None,
             preemption_outcome: PreemptionOutcome::Move,
@@ -370,9 +379,17 @@ fn is_allowed_create_field(key: &str, runtime: JobRuntime) -> bool {
             | "kind"
             | "tenant_id"
             | "image"
+            | "image_id"
             | "command"
             | "env"
             | "tty"
+            | "cwd"
+            | "user"
+            | "export_root"
+            | "volume_mounts"
+            | "secret_refs"
+            | "egress_secrets"
+            | "env_secrets"
             | "tier"
             | "within_ms"
             | "preemption_outcome"
@@ -484,6 +501,24 @@ pub(super) fn parse_create_json(
             out.inline_given = true;
         }
     }
+    if let Some(v) = get_non_null(obj, "image_id") {
+        if out.inline.image.is_some() {
+            return Err("cannot specify both `image` and `image_id`"
+                .to_owned()
+                .into());
+        }
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`image_id` must be a string".to_owned())?;
+        if s.is_empty() {
+            return Err("`image_id` must not be empty".to_owned().into());
+        }
+        out.inline.image = Some(s.to_owned());
+        out.image_id_explicit = true;
+        if out.runtime == JobRuntime::Vivid {
+            out.inline_given = true;
+        }
+    }
     if let Some(v) = get_non_null(obj, "command") {
         out.inline.argv = parse_argv(v)?;
         out.inline_given = true;
@@ -497,6 +532,52 @@ pub(super) fn parse_create_json(
             .as_bool()
             .ok_or_else(|| "`tty` must be a boolean".to_owned())?;
         out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "cwd") {
+        let cwd = parse_spec_path_field(v, "cwd", false)?;
+        out.inline.cwd = Some(cwd);
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "user") {
+        let user = parse_spec_user_field(v)?;
+        out.inline.user = Some(user);
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "export_root") {
+        out.inline.export_root = v
+            .as_bool()
+            .ok_or_else(|| "`export_root` must be a boolean".to_owned())?;
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "volume_mounts") {
+        let mounts = parse_volume_mounts_field(v)?;
+        if !mounts.is_empty() {
+            out.inline.volume_mounts = mounts;
+            out.inline_given = true;
+        }
+    }
+    let mut secret_refs = Vec::new();
+    if let Some(v) = get_non_null(obj, "secret_refs") {
+        secret_refs.extend(parse_secret_refs_field(v)?);
+    }
+    if let Some(v) = get_non_null(obj, "egress_secrets") {
+        secret_refs.extend(parse_egress_secrets_field(v)?);
+    }
+    if let Some(v) = get_non_null(obj, "env_secrets") {
+        secret_refs.extend(parse_env_secrets_field(v)?);
+    }
+    if secret_refs.len() > MAX_SPEC_SECRET_REFS {
+        return Err(format!(
+            "total secret references {} exceeds maximum {MAX_SPEC_SECRET_REFS}",
+            secret_refs.len()
+        )
+        .into());
+    }
+    if !secret_refs.is_empty() {
+        out.inline.secret_refs = secret_refs;
+        if out.inline.image.is_some() {
+            out.inline_given = true;
+        }
     }
     if let Some(v) = get_non_null(obj, "tier") {
         let s = v
@@ -576,7 +657,291 @@ pub(super) fn parse_create_json(
     }
     out.bucket_mounts = parse_bucket_mounts_from_create(obj)?;
     validate_bucket_mounts(&out.bucket_mounts, out.runtime)?;
+    if !out.bucket_mounts.is_empty() {
+        out.inline.bucket_mounts = out
+            .bucket_mounts
+            .iter()
+            .map(ApiCloudBucketMount::to_spec)
+            .collect();
+        if out.inline.image.is_some() {
+            out.inline_given = true;
+        }
+    }
     Ok(())
+}
+
+fn parse_spec_path_field(
+    val: &JsonValue,
+    field: &str,
+    reject_root: bool,
+) -> Result<String, String> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| format!("`{field}` must be a string"))?;
+    if s.is_empty() {
+        return Err(format!("`{field}` must not be empty"));
+    }
+    if !s.starts_with('/') {
+        return Err(format!(
+            "`{field}` must be an absolute path starting with `/`"
+        ));
+    }
+    if reject_root && s == "/" {
+        return Err(format!("`{field}` must not be `/`"));
+    }
+    if s.len() > MAX_SPEC_PATH_BYTES {
+        return Err(format!(
+            "`{field}` length {} exceeds maximum {MAX_SPEC_PATH_BYTES} bytes",
+            s.len()
+        ));
+    }
+    if s.contains('\0') {
+        return Err(format!("`{field}` must not contain NUL bytes"));
+    }
+    Ok(s.to_owned())
+}
+
+fn parse_spec_user_field(val: &JsonValue) -> Result<String, String> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| "`user` must be a string".to_owned())?;
+    if s.is_empty() {
+        return Err("`user` must not be empty".to_owned());
+    }
+    if s.len() > MAX_SPEC_USER_BYTES {
+        return Err(format!(
+            "`user` length {} exceeds maximum {MAX_SPEC_USER_BYTES} bytes",
+            s.len()
+        ));
+    }
+    if s.contains('\0') {
+        return Err("`user` must not contain NUL bytes".to_owned());
+    }
+    Ok(s.to_owned())
+}
+
+fn parse_volume_mounts_field(val: &JsonValue) -> Result<Vec<VolumeMountSpec>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| "`volume_mounts` must be a JSON array".to_owned())?;
+    if items.len() > MAX_SPEC_VOLUME_MOUNTS {
+        return Err(format!(
+            "`volume_mounts` has {} entries, exceeding maximum {MAX_SPEC_VOLUME_MOUNTS}",
+            items.len()
+        ));
+    }
+    let mut seen_paths = BTreeSet::new();
+    let mut mounts = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`volume_mounts[{idx}]` must be a JSON object"))?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "volume_id" | "path" | "read_only") {
+                return Err(format!("unknown field `{key}` in `volume_mounts[{idx}]`"));
+            }
+        }
+        let volume_id = get_non_null(obj, "volume_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                format!("`volume_mounts[{idx}].volume_id` must be an unsigned integer")
+            })?;
+        let path_val = get_non_null(obj, "path")
+            .ok_or_else(|| format!("`volume_mounts[{idx}].path` is required"))?;
+        let path = parse_spec_path_field(path_val, &format!("volume_mounts[{idx}].path"), true)?;
+        if !seen_paths.insert(path.clone()) {
+            return Err(format!("duplicate volume mount path `{path}`"));
+        }
+        let read_only = match get_non_null(obj, "read_only") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("`volume_mounts[{idx}].read_only` must be a boolean"))?,
+        };
+        mounts.push(VolumeMountSpec {
+            volume_id,
+            path,
+            read_only,
+        });
+    }
+    Ok(mounts)
+}
+
+fn validate_secret_ref_name(raw: &str, field: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_SPEC_SECRET_NAME_BYTES || raw.contains('\0') {
+        return Err(format!(
+            "`{field}` must be 1..={MAX_SPEC_SECRET_NAME_BYTES} bytes without NUL"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_secret_ref_env_var(raw: &str, field: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_SPEC_SECRET_NAME_BYTES || raw.contains(['=', '\0']) {
+        return Err(format!(
+            "`{field}` must be 1..={MAX_SPEC_SECRET_NAME_BYTES} bytes without `=` or NUL"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_allowed_hosts_list(val: &JsonValue, field: &str) -> Result<Vec<String>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
+    if items.len() > MAX_SPEC_SECRET_HOSTS {
+        return Err(format!(
+            "`{field}` has {} entries, exceeding maximum {MAX_SPEC_SECRET_HOSTS}",
+            items.len()
+        ));
+    }
+    let mut hosts = Vec::with_capacity(items.len());
+    for item in items {
+        let host = item
+            .as_str()
+            .ok_or_else(|| format!("`{field}` must contain only strings"))?;
+        if host.is_empty()
+            || host.len() > MAX_SPEC_SECRET_HOST_BYTES
+            || host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        {
+            return Err(format!("invalid host pattern `{host}` in `{field}`"));
+        }
+        hosts.push(host.to_owned());
+    }
+    Ok(hosts)
+}
+
+fn parse_secret_refs_field(val: &JsonValue) -> Result<Vec<SecretRefSpec>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| "`secret_refs` must be a JSON array".to_owned())?;
+    if items.len() > MAX_SPEC_SECRET_REFS {
+        return Err(format!(
+            "`secret_refs` has {} entries, exceeding maximum {MAX_SPEC_SECRET_REFS}",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`secret_refs[{idx}]` must be a JSON object"))?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "name" | "env_var" | "allowed_hosts") {
+                return Err(format!(
+                    "unknown or forbidden field `{key}` in `secret_refs[{idx}]` (secret values must never be passed inline)"
+                ));
+            }
+        }
+        let name = get_non_null(obj, "name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("`secret_refs[{idx}].name` must be a string"))?;
+        let name = validate_secret_ref_name(name, &format!("secret_refs[{idx}].name"))?;
+        let env_var = match get_non_null(obj, "env_var") {
+            None => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("`secret_refs[{idx}].env_var` must be a string"))?;
+                Some(validate_secret_ref_env_var(
+                    s,
+                    &format!("secret_refs[{idx}].env_var"),
+                )?)
+            }
+        };
+        let allowed_hosts = match get_non_null(obj, "allowed_hosts") {
+            None => Vec::new(),
+            Some(v) => parse_allowed_hosts_list(v, &format!("secret_refs[{idx}].allowed_hosts"))?,
+        };
+        out.push(SecretRefSpec {
+            name,
+            env_var,
+            allowed_hosts,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_egress_secrets_field(val: &JsonValue) -> Result<Vec<SecretRefSpec>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| "`egress_secrets` must be a JSON array".to_owned())?;
+    if items.len() > MAX_SPEC_SECRET_REFS {
+        return Err(format!(
+            "`egress_secrets` has {} entries, exceeding maximum {MAX_SPEC_SECRET_REFS}",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`egress_secrets[{idx}]` must be a JSON object"))?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name" | "mode" | "allowed_hosts" | "placeholder" | "scope" | "env_var"
+            ) {
+                return Err(format!(
+                    "unknown or forbidden field `{key}` in `egress_secrets[{idx}]`"
+                ));
+            }
+        }
+        let name = get_non_null(obj, "name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("`egress_secrets[{idx}].name` must be a string"))?;
+        let name = validate_secret_ref_name(name, &format!("egress_secrets[{idx}].name"))?;
+        let env_var = match get_non_null(obj, "env_var") {
+            None => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("`egress_secrets[{idx}].env_var` must be a string"))?;
+                Some(validate_secret_ref_env_var(
+                    s,
+                    &format!("egress_secrets[{idx}].env_var"),
+                )?)
+            }
+        };
+        let allowed_hosts = match get_non_null(obj, "allowed_hosts") {
+            None => Vec::new(),
+            Some(v) => {
+                parse_allowed_hosts_list(v, &format!("egress_secrets[{idx}].allowed_hosts"))?
+            }
+        };
+        out.push(SecretRefSpec {
+            name,
+            env_var,
+            allowed_hosts,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_env_secrets_field(val: &JsonValue) -> Result<Vec<SecretRefSpec>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| "`env_secrets` must be an array of secret name strings".to_owned())?;
+    if items.len() > MAX_SPEC_SECRET_REFS {
+        return Err(format!(
+            "`env_secrets` has {} entries, exceeding maximum {MAX_SPEC_SECRET_REFS}",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let name = item
+            .as_str()
+            .ok_or_else(|| format!("`env_secrets[{idx}]` must be a string"))?;
+        let name = validate_secret_ref_name(name, &format!("env_secrets[{idx}]"))?;
+        let env_var = validate_secret_ref_env_var(&name, &format!("env_secrets[{idx}]"))?;
+        out.push(SecretRefSpec {
+            name,
+            env_var: Some(env_var),
+            allowed_hosts: Vec::new(),
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn get_non_null<'a>(obj: &'a JsonObject, key: &str) -> Option<&'a JsonValue> {

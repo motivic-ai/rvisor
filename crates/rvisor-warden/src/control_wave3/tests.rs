@@ -78,6 +78,7 @@ fn exec_start_options_maps_detached_timeout_and_default_buffer() {
         detached: false,
         stream: true,
         max_output_buffer_bytes: 0,
+        stdin: None,
     });
     assert!(!attached.detached);
     assert_eq!(attached.timeout, Some(Duration::from_millis(4_500)));
@@ -91,6 +92,7 @@ fn exec_start_options_maps_detached_timeout_and_default_buffer() {
         detached: true,
         stream: false,
         max_output_buffer_bytes: 65_536,
+        stdin: None,
     });
     assert!(detached.detached);
     assert_eq!(detached.timeout, None);

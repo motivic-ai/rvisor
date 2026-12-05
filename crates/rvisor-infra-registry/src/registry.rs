@@ -582,6 +582,16 @@ impl ManifestRegistry {
             .cloned()
     }
 
+    /// Returns `true` if any tenant other than `tenant_id` owns a named image with `name`.
+    pub fn has_named_image_for_other_tenant(&self, tenant_id: TenantId, name: &str) -> bool {
+        let inner = self.lock_inner();
+        inner
+            .state
+            .named_images
+            .keys()
+            .any(|(tid, img_name)| *tid != tenant_id && img_name == name)
+    }
+
     /// Delete a tenant-scoped named image entry. Returns `true` if it existed.
     pub fn delete_named_image(
         &self,

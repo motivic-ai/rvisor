@@ -827,6 +827,7 @@ pub(super) fn compose_inline_spec(
         env: parsed_env,
         tty: false,
         net_policy: None,
+        ..InlineSpec::default()
     };
     let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
     let spec = specs

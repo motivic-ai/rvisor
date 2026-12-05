@@ -415,6 +415,7 @@ fn run_session(
         pager_hook,
         egress_secret_hook,
         secrets_seal_key,
+        bucket_credential_resolver: config.bucket_credential_resolver,
         job_lifecycle_hooks,
         gpu_broker,
         hooks,

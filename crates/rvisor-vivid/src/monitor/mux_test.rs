@@ -787,6 +787,7 @@ fn exec_handle_streaming_subscribe_poll_output_and_kill() {
                 detached: false,
                 stream: true,
                 max_output_buffer_bytes: 0,
+                stdin: None,
             }),
             &answers,
         );

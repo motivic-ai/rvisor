@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use rvisor_blob::{BucketMountGrant, BucketMountSpec};
 use rvisor_infra_svid::{SEALED_SECRETS_KEY_LEN, SvidRoleKind};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, HashAlgorithm, JobId, JobRuntime,
@@ -19,6 +20,10 @@ use rvisor_protocol::{
 };
 
 use crate::bare;
+use crate::bucket_mounts::{
+    BucketCredentialResolver, CloudBucketMountSpec, StaticBucketCredentialResolver,
+    resolve_bucket_grants,
+};
 use crate::cgroup::{CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN};
 use crate::console::{Console, ConsoleHub};
 use crate::drain_control::DrainControl;
@@ -68,6 +73,7 @@ pub struct WorkerShared {
     pub(super) pager_hook: Option<Arc<PagerLifecycleHook>>,
     pub(super) egress_secret_hook: Option<Arc<EgressSecretProxyHook>>,
     pub(super) secrets_seal_key: Option<[u8; SEALED_SECRETS_KEY_LEN]>,
+    pub(super) bucket_credential_resolver: Option<Arc<dyn BucketCredentialResolver>>,
     pub(super) job_series: JobSeriesStore,
     pub(super) job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     pub(super) gpu_broker: Option<Arc<GpuBrokerManager>>,
@@ -173,6 +179,50 @@ impl WorkerShared {
         if let Some(ref hook) = self.pager_hook {
             hook.clear_job_volume_allowlist(job_id);
         }
+    }
+
+    pub(crate) fn stage_job_bucket_grants(&self, job_id: JobId, grants: Vec<BucketMountGrant>) {
+        if let Some(ref hook) = self.pager_hook {
+            hook.set_job_bucket_grants(job_id, grants);
+        }
+    }
+
+    pub(crate) fn clear_job_bucket_grants(&self, job_id: JobId) {
+        if let Some(ref hook) = self.pager_hook {
+            hook.clear_job_bucket_grants(job_id);
+        }
+    }
+
+    pub(crate) fn resolve_job_bucket_grants(
+        &self,
+        tenant_id: TenantId,
+        mounts: &[BucketMountSpec],
+    ) -> Result<Vec<BucketMountGrant>, String> {
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let specs: Vec<CloudBucketMountSpec> = mounts
+            .iter()
+            .map(|m| CloudBucketMountSpec {
+                mount_path: m.mount_path.clone(),
+                uri: m.uri.clone(),
+                read_only: m.read_only,
+                secret_name: m.secret_name.clone(),
+                endpoint: m.endpoint.clone(),
+                region: m.region.clone(),
+                max_object_bytes: None,
+            })
+            .collect();
+        let fallback;
+        let resolver: &dyn BucketCredentialResolver = match &self.bucket_credential_resolver {
+            Some(r) => r.as_ref(),
+            None => {
+                fallback = StaticBucketCredentialResolver::new();
+                &fallback
+            }
+        };
+        resolve_bucket_grants(tenant_id, &specs, resolver)
+            .map_err(|err| format!("failed to resolve bucket mounts: {err}"))
     }
 
     pub(crate) fn run_after_spawn_hooks(&self, ctx: &JobSpawnContext) -> io::Result<()> {

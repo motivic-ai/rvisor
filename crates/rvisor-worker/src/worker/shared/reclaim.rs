@@ -202,6 +202,7 @@ impl WorkerShared {
             egress_secret_hook: None,
             secrets_seal_key: None,
             pager_hook: None,
+            bucket_credential_resolver: None,
             pager_sock: None,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),

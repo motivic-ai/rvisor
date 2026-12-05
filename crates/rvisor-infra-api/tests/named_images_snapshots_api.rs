@@ -360,7 +360,8 @@ fn named_snapshots_crud_ttl_expiry_isolation_and_clone_routing() {
     );
     assert_eq!(del_b.status, 404, "{}", del_b.body);
 
-    // Confirm 3-segment /v1/snapshots/<snap_id>/clone still routes to clone handler.
+    // Confirm 3-segment /v1/snapshots/<snap_id>/clone resolves the named snapshot and creates a job,
+    // while an unknown snapshot ID still returns 404 snapshot_not_found.
     let clone_resp = send_http(
         h.addr(),
         "POST",
@@ -368,8 +369,16 @@ fn named_snapshots_crud_ttl_expiry_isolation_and_clone_routing() {
         Some(&h.key_a),
         "{}",
     );
-    assert_eq!(clone_resp.status, 404, "{}", clone_resp.body);
-    assert_eq!(clone_resp.error(), Some("snapshot_not_found"));
+    assert_eq!(clone_resp.status, 201, "{}", clone_resp.body);
+    let unknown_clone = send_http(
+        h.addr(),
+        "POST",
+        "/v1/snapshots/snap-00000000000000000000/clone",
+        Some(&h.key_a),
+        "{}",
+    );
+    assert_eq!(unknown_clone.status, 404, "{}", unknown_clone.body);
+    assert_eq!(unknown_clone.error(), Some("snapshot_not_found"));
 
     // Advance past 10s TTL: GET returns 404 and list filters it out.
     h.advance_ms(10_000);
@@ -490,4 +499,125 @@ fn image_build_with_multistage_recipe_resolves_named_image_and_isolates_tenants(
     );
     assert_eq!(build_b.status, 404, "{}", build_b.body);
     assert_eq!(build_b.error(), Some("named_image_not_found"));
+}
+
+#[test]
+fn sandbox_create_and_clone_resolve_named_registry_and_deny_cross_tenant() {
+    let h = TestHarness::start("create-clone-named");
+    let img_a = h.store_dummy_index(b"tenant-a-private-image-v1");
+    let img_a_hex = format_blob_id_hex(&img_a);
+    let snap_a = h.store_dummy_index(b"tenant-a-named-snapshot-v1");
+    let snap_a_hex = format_blob_id_hex(&snap_a);
+
+    // Admin registers Tenant A's private named image `my-app-v1` and named snapshot `base-snap-v1`.
+    let put_img = send_http(
+        h.addr(),
+        "PUT",
+        "/v1/images/my-app-v1",
+        Some(&h.admin_key),
+        &format!(r#"{{"tenant_id":1,"image_blob":"{img_a_hex}"}}"#),
+    );
+    assert_eq!(put_img.status, 200, "{}", put_img.body);
+
+    let put_snap = send_http(
+        h.addr(),
+        "PUT",
+        "/v1/snapshots/base-snap-v1",
+        Some(&h.admin_key),
+        &format!(r#"{{"tenant_id":1,"manifest_blob":"{snap_a_hex}"}}"#),
+    );
+    assert_eq!(put_snap.status, 200, "{}", put_snap.body);
+
+    // Tenant A creates a sandbox referencing `my-app-v1` -> resolves via named_registry into ColdBootSpec.
+    let created_a = send_http(
+        h.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&h.key_a),
+        r#"{"image":"my-app-v1"}"#,
+    );
+    assert_eq!(created_a.status, 201, "{}", created_a.body);
+    let job_a: rvisor_protocol::JobId = created_a
+        .field("job_id")
+        .expect("job_id")
+        .parse()
+        .expect("parse job_id");
+    let create_req_a = h.log.query_job(job_a).create_request.expect("create_req");
+    assert_ne!(create_req_a.spec_digest, [0u8; 32]);
+    let spec_id_a = BlobId::new(create_req_a.blob_tag, create_req_a.spec_digest);
+    let decoded_a = h
+        .blob_store
+        .get_cold_boot_spec(&spec_id_a)
+        .expect("decode ColdBootSpec");
+    assert_eq!(decoded_a.image, img_a);
+
+    // Tenant B referencing Tenant A's private named image fails closed with 404.
+    let denied_b = send_http(
+        h.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&h.key_b),
+        r#"{"image":"my-app-v1"}"#,
+    );
+    assert_eq!(denied_b.status, 404, "{}", denied_b.body);
+    assert_eq!(denied_b.error(), Some("named_image_not_found"));
+
+    // Tenant B referencing an unknown explicit `image_id` fails closed with 404.
+    let denied_img_id = send_http(
+        h.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&h.key_b),
+        r#"{"image_id":"image-nonexistent"}"#,
+    );
+    assert_eq!(denied_img_id.status, 404, "{}", denied_img_id.body);
+    assert_eq!(denied_img_id.error(), Some("image_not_found"));
+
+    // Public/built-in raw image label not in `named_registry` is preserved.
+    let public_b = send_http(
+        h.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&h.key_b),
+        r#"{"image":"alpine:3.20"}"#,
+    );
+    assert_eq!(public_b.status, 201, "{}", public_b.body);
+
+    // Tenant A clones its named snapshot `base-snap-v1` with its named image `my-app-v1`.
+    let cloned_a = send_http(
+        h.addr(),
+        "POST",
+        "/v1/snapshots/base-snap-v1/clone",
+        Some(&h.key_a),
+        r#"{"image":"my-app-v1"}"#,
+    );
+    assert_eq!(cloned_a.status, 201, "{}", cloned_a.body);
+    let clone_job_a: rvisor_protocol::JobId = cloned_a
+        .field("job_id")
+        .expect("clone job_id")
+        .parse()
+        .expect("parse clone job_id");
+    let clone_req_a = h
+        .log
+        .query_job(clone_job_a)
+        .create_request
+        .expect("clone create_req");
+    assert_eq!(clone_req_a.manifest_digest, snap_a.digest);
+    assert_ne!(clone_req_a.spec_digest, [0u8; 32]);
+    let clone_spec_a = h
+        .blob_store
+        .get_cold_boot_spec(&BlobId::new(clone_req_a.blob_tag, clone_req_a.spec_digest))
+        .expect("decode cloned ColdBootSpec");
+    assert_eq!(clone_spec_a.image, img_a);
+
+    // Tenant B cloning Tenant A's named snapshot fails closed with 404.
+    let denied_clone_b = send_http(
+        h.addr(),
+        "POST",
+        "/v1/snapshots/base-snap-v1/clone",
+        Some(&h.key_b),
+        "{}",
+    );
+    assert_eq!(denied_clone_b.status, 404, "{}", denied_clone_b.body);
+    assert_eq!(denied_clone_b.error(), Some("snapshot_not_found"));
 }
