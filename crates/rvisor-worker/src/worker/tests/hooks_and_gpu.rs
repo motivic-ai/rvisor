@@ -213,6 +213,7 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
         warden_bin: stub_bin,
         job_dir: Some(bare_job_dir),
         inherit_warden_stdout: false,
+        pager_sock: None,
         blob_dir: tmp.0.join("blobs"),
         correlation_id: 1,
         reply_writer,

@@ -91,6 +91,7 @@ fn main() {
         socket_dir: pool_dir.clone(),
         inherit_stdout: false,
         nic_socket: false,
+        pager_sock: None,
     })
     .expect("start WardenPool");
     assert!(

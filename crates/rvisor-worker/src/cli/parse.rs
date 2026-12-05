@@ -107,7 +107,11 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     let mut inherit_warden_stdout = false;
     let mut peer_key_file: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
-    let mut pager_admin_sock: Option<PathBuf> = None;
+    let mut pager_admin_sock: Option<PathBuf> = toml_cfg
+        .as_ref()
+        .and_then(|t| t.worker.pager_admin_sock.clone());
+    let mut pager_sock: Option<PathBuf> =
+        toml_cfg.as_ref().and_then(|t| t.worker.pager_sock.clone());
     let mut data_socket: Option<PathBuf> = None;
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace_prefix: Option<String> = None;
@@ -306,6 +310,13 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
             }
             "--pager-admin-socket" | "--pager-admin-sock" => {
                 pager_admin_sock = Some(PathBuf::from(next_val(flag)?));
+            }
+            "--pager-socket" | "--pager-sock" => {
+                let raw = next_val(flag)?;
+                if raw.is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                pager_sock = Some(PathBuf::from(raw));
             }
             "--data-socket" => {
                 let raw = next_val("--data-socket")?;
@@ -587,6 +598,7 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         peer_key_file,
         cgroup_root,
         pager_admin_sock,
+        pager_sock,
         data_socket,
         data_worker_socket,
         data_namespace_prefix,

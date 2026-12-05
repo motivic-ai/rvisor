@@ -329,6 +329,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             socket_dir: pool_socks.clone(),
             inherit_stdout: false,
             nic_socket: false,
+            pager_sock: None,
         })
         .unwrap();
 

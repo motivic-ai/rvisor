@@ -25,7 +25,7 @@ use crate::worker::WorkerShared;
 
 use super::control::SandboxControl;
 use super::recovery::ReattachedWarden;
-use super::spec_io::load_job_net_policy;
+use super::spec_io::{JobSpecOptions, load_job_spec_options};
 use super::{
     CHILD_EXIT_GRACE_AFTER_MSG, SPEC_LOAD_FAILED, kill_supervised, monitor_warden_until_exit,
     process_start_ticks, wait_child_with_grace,
@@ -53,6 +53,9 @@ pub struct FreshLaunchSpec {
     pub job_dir: Option<PathBuf>,
     pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
+    /// Optional pager sandbox Unix socket forwarded via `--pager-socket <path>` to
+    /// `JobRuntime::Rvisor` wardens.
+    pub pager_sock: Option<PathBuf>,
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
     pub control: Arc<SandboxControl>,
@@ -120,6 +123,7 @@ pub(crate) fn rollback_fresh_supervisor_spawn_failure(
     message: String,
 ) {
     control.mark_closed();
+    shared.clear_job_volume_allowlist(job_id);
     shared.record_startup_failure(
         reply_writer,
         correlation_id,
@@ -235,13 +239,13 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
 
     // Read cold-boot options once per launch attempt sequence for `rvisor` jobs, before
     // spawning or attaching a NIC. Bare jobs leave spec reading to their own supervisor.
-    let net_policy = if runtime == JobRuntime::Rvisor {
-        match load_job_net_policy(
+    let spec_options = if runtime == JobRuntime::Rvisor {
+        match load_job_spec_options(
             &spec.blob_dir,
             spec.item.source,
             job_net(&shared, &spec).is_some(),
         ) {
-            Ok(policy) => policy,
+            Ok(options) => options,
             Err(message) => {
                 drop(spec.prestarted.take());
                 fail_startup(&shared, &spec, None, SPEC_LOAD_FAILED, message);
@@ -249,7 +253,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             }
         }
     } else {
-        None
+        JobSpecOptions::default()
     };
 
     // For GPU sandboxes with a configured `GpuBrokerManager`, acquire clean GPU slot(s),
@@ -308,7 +312,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             &shared,
             &mut spec,
             runtime,
-            net_policy.as_deref(),
+            spec_options.net_policy.as_deref(),
+            &spec_options.volume_allowlist,
             &gpu_warden_args,
             &data_warden_args,
             start_deadline,
@@ -476,6 +481,7 @@ fn fail_startup(
         crate::worker::remove_job_dir(dir);
     }
 
+    shared.clear_job_volume_allowlist(spec.item.job_id);
     shared.record_startup_failure(
         &spec.reply_writer,
         spec.correlation_id,

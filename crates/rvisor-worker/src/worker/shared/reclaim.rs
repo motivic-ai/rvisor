@@ -198,6 +198,8 @@ impl WorkerShared {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            pager_hook: None,
+            pager_sock: None,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             drain_control: Arc::new(crate::drain_control::DrainControl::new()),

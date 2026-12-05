@@ -37,7 +37,9 @@ use super::exec;
 use super::exit_outbox::run_exit_outbox_flusher;
 use super::inbound::{Peer, run_connection_loop, run_inbound_listener};
 use super::lifecycle::run_warden_renew_loop;
-use super::loops::{run_imds_poller, run_lease_monitor, run_pass_scheduler, run_telemetry_loop};
+use super::loops::{
+    run_imds_poller, run_lease_monitor, run_pager_monitor, run_pass_scheduler, run_telemetry_loop,
+};
 use super::runtime_io;
 use super::shared::WorkerShared;
 use super::state::{LeaseWake, TelemetryWake, WardenRenewQueue, WorkerState};
@@ -212,7 +214,7 @@ fn run_session(
     // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
     let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
-    let (job_lifecycle_hooks, cgroup_hook) = init_job_lifecycle_hooks(&mut config)?;
+    let (job_lifecycle_hooks, cgroup_hook, pager_hook) = init_job_lifecycle_hooks(&mut config)?;
     fs::create_dir_all(&config.blob_dir)?;
     let loaded = journal.load()?;
     let recovered = recover_journal_state(loaded, &config);
@@ -339,6 +341,7 @@ fn run_session(
                 socket_dir: journal.dir().to_path_buf(),
                 inherit_stdout: config.inherit_warden_stdout,
                 nic_socket: net.is_some(),
+                pager_sock: config.pager_sock.clone(),
             },
             consoles.clone(),
         )?
@@ -387,6 +390,7 @@ fn run_session(
     let shared = Arc::new(WorkerShared {
         blob_dir: config.blob_dir,
         warden_bin,
+        pager_sock: config.pager_sock,
         inherit_warden_stdout: config.inherit_warden_stdout,
         consoles,
         peer_key,
@@ -402,6 +406,7 @@ fn run_session(
         snapshot_committed_hook,
         job_series: JobSeriesStore::new(cgroup_hook.is_some()),
         cgroup_hook,
+        pager_hook,
         job_lifecycle_hooks,
         gpu_broker,
         hooks,
@@ -461,6 +466,14 @@ fn run_session(
     for reattached in recovered.reattached_wardens {
         let handle = spawn_reattached_supervisor(Arc::clone(&shared), reattached)?;
         shared.track_session_thread(handle);
+    }
+
+    // Signal initial READY (and resync any tracked registrations) to the pager daemon
+    // after re-attaching surviving wardens so `--hold-sandbox-socket` unblocks promptly.
+    if let Some(ref pager_hook) = shared.pager_hook
+        && let Err(err) = pager_hook.resync_after_restart()
+    {
+        eprintln!("rvisor-worker: initial pager resync/READY deferred: {err}");
     }
 
     if initially_expired && had_reattached {
@@ -610,6 +623,20 @@ fn run_session(
         if let Ok(h) = thread::Builder::new()
             .name("pass-scheduler".into())
             .spawn(move || run_pass_scheduler(pass_shared, interval))
+        {
+            bg_threads.push(h);
+        }
+    }
+
+    // Spawn lightweight shutdown-aware pager reconnect monitor so a restarted
+    // `--hold-sandbox-socket` pager receives live registration replay + READY promptly
+    // even when no new sandbox spawns.
+    if let Some(ref pager_hook) = shared.pager_hook {
+        let pager_shared = Arc::clone(&shared);
+        let pager_hook = Arc::clone(pager_hook);
+        if let Ok(h) = thread::Builder::new()
+            .name("pager-monitor".into())
+            .spawn(move || run_pager_monitor(pager_shared, pager_hook))
         {
             bg_threads.push(h);
         }

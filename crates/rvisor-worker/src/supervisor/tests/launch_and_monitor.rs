@@ -89,6 +89,7 @@ fn make_test_launch_spec(
         socket_path,
         exit_journal_path,
         blob_dir: tmp.join("blobs"),
+        pager_sock: None,
         runtime: JobRuntime::Rvisor,
         warden_bin: PathBuf::from("/nonexistent/warden"),
         inherit_warden_stdout: false,
@@ -206,6 +207,7 @@ fn split_error_and_ready_frames_across_create_deadline_fail_at_deadline() {
             None,
             &[],
             &[],
+            &[],
             start_deadline,
             false,
         );
@@ -280,6 +282,7 @@ fn split_ready_decoded_after_create_deadline_is_rejected_by_post_decode_check() 
         None,
         &[],
         &[],
+        &[],
         start_deadline,
         false,
     );
@@ -351,6 +354,7 @@ fn terminate_before_ready_with_split_frame_across_grace_fails_at_grace() {
             &mut spec,
             JobRuntime::Rvisor,
             None,
+            &[],
             &[],
             &[],
             start_deadline,

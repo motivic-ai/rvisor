@@ -45,7 +45,11 @@ pub(super) struct RecoveredJournalState {
     pub(super) journal_dirty: bool,
 }
 
-pub(super) type LifecycleHooksBundle = (Vec<Arc<dyn JobLifecycleHook>>, Option<Arc<CgroupV2Hook>>);
+pub(super) type LifecycleHooksBundle = (
+    Vec<Arc<dyn JobLifecycleHook>>,
+    Option<Arc<CgroupV2Hook>>,
+    Option<Arc<PagerLifecycleHook>>,
+);
 
 pub(super) fn init_job_lifecycle_hooks(
     config: &mut WorkerConfig,
@@ -75,10 +79,13 @@ pub(super) fn init_job_lifecycle_hooks(
              (no --cgroup-root configured and no delegated cgroup v2 subtree detected)"
         );
     }
+    let mut pager_hook: Option<Arc<PagerLifecycleHook>> = None;
     if let Some(ref admin_sock) = config.pager_admin_sock {
-        job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
+        let hook = Arc::new(PagerLifecycleHook::new(admin_sock.clone()));
+        job_lifecycle_hooks.push(Arc::clone(&hook) as Arc<dyn JobLifecycleHook>);
+        pager_hook = Some(hook);
     }
-    Ok((job_lifecycle_hooks, cgroup_hook))
+    Ok((job_lifecycle_hooks, cgroup_hook, pager_hook))
 }
 
 pub(super) fn recover_journal_state(

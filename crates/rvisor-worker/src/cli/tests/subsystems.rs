@@ -49,6 +49,73 @@ fn parse_worker_pager_admin_sock_flag() {
 }
 
 #[test]
+fn parse_worker_pager_sock_flag() {
+    let base = [
+        "--control-plane=127.0.0.1:7000",
+        "--listen=127.0.0.1:0",
+        "--blob-dir=/tmp/b",
+        "--journal-dir=/tmp/j",
+    ];
+
+    let CliAction::RunWorker(cfg_space) = parse_args(
+        "rvisor-worker",
+        base.iter()
+            .chain(&["--pager-socket", "/run/rvisor/pager.sock"]),
+    )
+    .expect("parse --pager-socket <path>") else {
+        panic!("expected RunWorker");
+    };
+    assert_eq!(
+        cfg_space.pager_sock,
+        Some(PathBuf::from("/run/rvisor/pager.sock"))
+    );
+
+    let CliAction::RunWorker(cfg_eq) = parse_args(
+        "rvisor-worker",
+        base.iter()
+            .chain(&["--pager-socket=/run/rvisor/pager2.sock"]),
+    )
+    .expect("parse --pager-socket=<path>") else {
+        panic!("expected RunWorker");
+    };
+    assert_eq!(
+        cfg_eq.pager_sock,
+        Some(PathBuf::from("/run/rvisor/pager2.sock"))
+    );
+
+    let CliAction::RunWorker(cfg_alias) = parse_args(
+        "rvisor-worker",
+        base.iter()
+            .chain(&["--pager-sock", "/run/rvisor/pager3.sock"]),
+    )
+    .expect("parse --pager-sock <path>") else {
+        panic!("expected RunWorker");
+    };
+    assert_eq!(
+        cfg_alias.pager_sock,
+        Some(PathBuf::from("/run/rvisor/pager3.sock"))
+    );
+
+    let built = cfg_eq.with_pager_sock("/run/rvisor/override-pager.sock");
+    assert_eq!(
+        built.pager_sock,
+        Some(PathBuf::from("/run/rvisor/override-pager.sock"))
+    );
+
+    for bad in [
+        vec!["--pager-socket"],
+        vec!["--pager-socket="],
+        vec!["--pager-sock"],
+        vec!["--pager-sock="],
+    ] {
+        assert!(
+            parse_args("rvisor-worker", base.iter().copied().chain(bad.clone())).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn parse_worker_vivid_monitor_flags() {
     let base = [
         "--control-plane=127.0.0.1:7000",
