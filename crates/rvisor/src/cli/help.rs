@@ -20,6 +20,7 @@ pub(crate) fn print_root_help() {
          \x20 snapshot   Manage snapshots (create|rm)\n\
          \x20 tunnel     Manage port tunnels (create|ls|rm|rotate)\n\
          \x20 function   Manage serverless function pools (create|ls|get|update|status|rollback|retire|rm)\n\
+         \x20 group      Manage gang-scheduled job groups (create|get|ls|delete)\n\
          \x20 workflow   Manage durable workflows and runs (create|ls|get|update|rm|run|runs|run-get|cancel|step)\n\
          \x20 cron       Manage cron triggers (create|ls|get|update|rm)\n\
          \x20 domain     Manage custom ingress domains (create|get|verify|revoke)\n\
@@ -89,6 +90,8 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \x20 --gpu <SPEC>                 GPU requirement (e.g. h100:1)\n\
              \x20 --dedicated                  Require a dedicated host\n\
              \x20 --region <REGION>            Preferred logical region (repeatable)\n\
+             \x20 --regions <R1,R2,...>        Ordered multi-region preference list\n\
+             \x20 --region-fallback            Allow automatic placement fallback across --regions\n\
              \x20 --require-region <REGION>    Required logical region (repeatable)\n\
              \x20 --arch <arm64|x86_64>        Required guest architecture\n\
              \x20 --os <linux>                 Required guest OS\n\
@@ -204,6 +207,26 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \x20 rvisor function rm <name> [--tenant-id <N>] [--json]\n\
              \n\
              NOTE: `--json` prints fields known to this CLI."
+        ),
+        "group" => println!(
+            "USAGE:\n\
+             \x20 rvisor group create <name> --world-size <N> --image <REF> [OPTIONS] [-- CMD [ARGS...]]\n\
+             \x20 rvisor group get <group_id> [--json]\n\
+             \x20 rvisor group ls [--limit <N>] [--cursor <CURSOR>] [--json]\n\
+             \x20 rvisor group delete <group_id> [--json]\n\
+             \n\
+             CREATE OPTIONS:\n\
+             \x20 --placement <gang|independent>\n\
+             \x20 --locality <none|same_host|same_az|spread>\n\
+             \x20 --anti-affinity-host\n\
+             \x20 --fate-sharing <independent|terminate_group|checkpoint_restart>\n\
+             \x20 --gpu <SPEC>                 GPU requirement (e.g. h100:4)\n\
+             \x20 --gpu-interconnect <none|pcie|nvlink|nvswitch|nvlink_fabric>\n\
+             \x20 --regions <R1,R2,...>        Ordered multi-region preference list\n\
+             \x20 --region-fallback            Allow automatic placement fallback across --regions\n\
+             \x20 --tier <on-demand|spot|batch>\n\
+             \x20 --vcpus <N>                  vCPUs per member\n\
+             \x20 --ram-mib <N>                RAM MiB per member"
         ),
         "workflow" => println!(
             "USAGE:\n\

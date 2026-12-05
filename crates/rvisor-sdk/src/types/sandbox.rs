@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rvisor_protocol::constraints::{
     GpuRequirement, GuestArch, GuestOs, JobSchedulingConstraints, ResourceRange,
-    fields as constraint_fields, from_f32_score, vcpus_f32_to_millis,
+    fields as constraint_fields, from_f32_score, validate_region_name, vcpus_f32_to_millis,
 };
 use rvisor_protocol::{
     Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
@@ -17,6 +17,42 @@ use crate::types::ids::{
     parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
     preemption_outcome_str, validate_snapshot_id, worker_id_from_json,
 };
+
+/// Maximum number of ordered preference regions allowed in a multi-region fallback list (`#2902`).
+pub const MAX_FALLBACK_REGIONS: usize = 16;
+
+/// Validate an ordered multi-region preference list (`#2902`).
+///
+/// Enforces at most [`MAX_FALLBACK_REGIONS`] entries, no duplicates, and valid non-empty
+/// region names without whitespace or control characters.
+pub fn validate_regions(regions: &[String]) -> Result<()> {
+    if regions.len() > MAX_FALLBACK_REGIONS {
+        return Err(Error::InvalidInput(format!(
+            "`regions` may contain at most {MAX_FALLBACK_REGIONS} entries, got {}",
+            regions.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for region in regions {
+        if region.is_empty()
+            || region
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(Error::InvalidInput(format!(
+                "invalid region `{region}`: must be non-empty without whitespace or control characters"
+            )));
+        }
+        validate_region_name(region)
+            .map_err(|e| Error::InvalidInput(format!("invalid region `{region}`: {e}")))?;
+        if !seen.insert(region.as_str()) {
+            return Err(Error::InvalidInput(format!(
+                "duplicate region `{region}` in `regions`"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Request payload for `POST /v1/sandboxes` (cold create) and `POST /v1/snapshots/<snap_id>/clone`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -43,6 +79,10 @@ pub struct CreateSandboxRequest {
     pub wait_timeout_ms: Option<u64>,
     /// Canonical `#794` scheduling constraints and resource bounds (`vcpus`, `ram_mib`, etc.).
     pub constraints: Option<JobSchedulingConstraints>,
+    /// Ordered multi-region placement preference list (`#2902`).
+    pub regions: Vec<String>,
+    /// When `true`, allow automatic placement fallback across `regions` (`#2902`).
+    pub region_fallback: Option<bool>,
 }
 
 impl CreateSandboxRequest {
@@ -191,6 +231,22 @@ impl CreateSandboxRequest {
         self
     }
 
+    /// Set ordered multi-region placement preferences (`#2902`).
+    pub fn with_regions<I, S>(mut self, regions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.regions = regions.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enable or disable multi-region placement fallback (`#2902`).
+    pub fn with_region_fallback(mut self, fallback: bool) -> Self {
+        self.region_fallback = Some(fallback);
+        self
+    }
+
     pub fn with_vcpus(mut self, vcpus: f32) -> Self {
         let millis = vcpus_f32_to_millis(vcpus).unwrap_or(0);
         let c = self
@@ -269,6 +325,9 @@ impl CreateSandboxRequest {
         if let Some(ref c) = self.constraints {
             c.validate()
                 .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        }
+        if !self.regions.is_empty() {
+            validate_regions(&self.regions)?;
         }
         Ok(())
     }
@@ -412,6 +471,20 @@ impl CreateSandboxRequest {
             if c.sensitive {
                 obj.insert(constraint_fields::SENSITIVE.into(), JsonValue::from(true));
             }
+        }
+        if !self.regions.is_empty() {
+            obj.insert(
+                "regions".into(),
+                JsonValue::Array(
+                    self.regions
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(fallback) = self.region_fallback {
+            obj.insert("region_fallback".into(), JsonValue::from(fallback));
         }
         Ok(JsonValue::Object(obj))
     }
@@ -752,6 +825,8 @@ pub struct SandboxInfo {
     pub preemption_outcome: Option<PreemptionOutcome>,
     pub image: Option<String>,
     pub region: Option<String>,
+    /// Region where the sandbox was actually placed after multi-region fallback (`#2902`).
+    pub placed_region: Option<String>,
     pub spec_digest: Option<Digest>,
     /// Latest opaque `snap-*` snapshot ID recorded for this sandbox, if any.
     pub last_snapshot_id: Option<String>,
@@ -841,6 +916,12 @@ impl SandboxInfo {
         if let Some(ref region) = self.region {
             obj.insert("region".into(), JsonValue::from(region.as_str()));
         }
+        if let Some(ref placed_region) = self.placed_region {
+            obj.insert(
+                "placed_region".into(),
+                JsonValue::from(placed_region.as_str()),
+            );
+        }
         if let Some(d) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
@@ -923,6 +1004,10 @@ impl SandboxInfo {
             .get("region")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let placed_region = obj
+            .get("placed_region")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let spec_digest = match obj.get("spec_digest").and_then(JsonValue::as_str) {
             Some(s) if !s.is_empty() => {
                 Some(parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?)
@@ -959,6 +1044,7 @@ impl SandboxInfo {
             preemption_outcome,
             image,
             region,
+            placed_region,
             spec_digest,
             last_snapshot_id,
             exit,

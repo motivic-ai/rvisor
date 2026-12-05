@@ -20,6 +20,7 @@ pub mod exec_handle;
 pub mod fs;
 pub mod functions;
 pub mod generated;
+pub mod groups;
 mod http;
 pub mod ingress_certs;
 pub(crate) mod json;
@@ -61,6 +62,12 @@ pub use functions::{
     MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse, ScaleFunctionRequest,
     ScaleFunctionResponse, UpdateFunctionPoolRequest, validate_function_name,
 };
+pub use groups::{
+    CreateJobGroupRequest, DEFAULT_GROUP_MASTER_PORT, DeleteJobGroupResponse, GpuAffinitySpec,
+    GpuInterconnectTier, GroupFateSharing, GroupLocality, GroupPlacementMode, JobGroupInfo,
+    JobGroupListResponse, JobGroupMember, MAX_GROUP_WORLD_SIZE, group_master_addr,
+    group_member_alias, group_rendezvous_env, is_valid_group_name, validate_group_id,
+};
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
 };
@@ -88,16 +95,17 @@ pub use types::{
     DeleteResponse, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_INTERNAL_URL, ENV_RPC_CA_CERT,
     ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ExecResult, ForkRequest,
     HealthResponse, HealthStatus, IngressLookupResponse, IngressRouteRecord, IssuedApiKey,
-    IssuedServiceToken, ListSandboxesQuery, PublicQuotasResponse, PublicTierQuotaUsage,
-    ResumeSandboxRequest, RevokedServiceToken, SandboxExit, SandboxInfo, SandboxListResponse,
-    SandboxesSummary, SchedulingConstraints, ServiceAuthMode, ServiceTokenList,
-    ServiceTokenMetadata, ServiceTokenScope, ShardQuotaUsage, Snapshot, SnapshotMode,
-    SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord, TerminateOutcome,
-    TerminateResponse, TierQuotaConfig, TierQuotaUsage, UpsertIngressRouteRequest, VersionInfo,
-    WaitOptions, WorkerInfo, decode_hex, encode_hex, exit_reason_str, generate_request_id,
-    job_runtime_str, job_tier_str, parse_digest, parse_exit_reason, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str, validate_path_segment, validate_snapshot_id,
+    IssuedServiceToken, ListSandboxesQuery, MAX_FALLBACK_REGIONS, PublicQuotasResponse,
+    PublicTierQuotaUsage, ResumeSandboxRequest, RevokedServiceToken, SandboxExit, SandboxInfo,
+    SandboxListResponse, SandboxesSummary, SchedulingConstraints, ServiceAuthMode,
+    ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, ShardQuotaUsage, Snapshot,
+    SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
+    TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
+    UpsertIngressRouteRequest, VersionInfo, WaitOptions, WorkerInfo, decode_hex, encode_hex,
+    exit_reason_str, generate_request_id, job_runtime_str, job_tier_str, parse_digest,
+    parse_exit_reason, parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
+    parse_request_id, preemption_outcome_str, validate_path_segment, validate_regions,
+    validate_snapshot_id,
 };
 pub use workflows::{
     ClaimWorkflowRunnerRequest, CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES,

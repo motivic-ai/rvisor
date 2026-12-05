@@ -34,6 +34,17 @@ from .exec_handle import (
     build_exec_start_payload,
 )
 from .fs import SandboxFs
+from .groups import (
+    DeleteJobGroupResponse,
+    GpuAffinitySpec,
+    GroupFateSharing,
+    GroupLocality,
+    GroupPlacementMode,
+    JobGroupInfo,
+    JobGroupListResponse,
+    build_create_job_group_payload,
+    validate_group_id,
+)
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
 from .transport import HttpTransport, RawHttpResponse, StreamHttpResponse
 from .types import (
@@ -113,6 +124,7 @@ from .types import (
     validate_ingress_segment,
     validate_job_id,
     validate_path_segment,
+    validate_regions,
     validate_request_id,
     validate_snapshot_id,
     validate_tunnel_id,
@@ -667,6 +679,8 @@ class Client(WorkflowsMixin):
         cpu_class: str | None = None,
         gpu: GpuConstraint | None = None,
         region: str | None = None,
+        regions: Sequence[str] | None = None,
+        region_fallback: bool | None = None,
         vcpus: float | None = None,
         vcpus_limit: float | None = None,
         ram_mib: int | None = None,
@@ -764,6 +778,10 @@ class Client(WorkflowsMixin):
         if effective_constraints is not None:
             constraint_payload = effective_constraints.to_payload_fields()
 
+        validated_regions: list[str] | None = None
+        if regions is not None:
+            validated_regions = validate_regions(regions)
+
         # RVRP CreateSandbox path (only when no HTTP-only options are set).
         if (
             self._rpc is not None
@@ -774,6 +792,8 @@ class Client(WorkflowsMixin):
             and within_ms is None
             and effective_constraints is None
             and wait_timeout_ms is None
+            and not validated_regions
+            and region_fallback is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
         ):
             rpc_cpu_millis = round(float(vcpus) * 1000) if vcpus is not None else None
@@ -824,6 +844,10 @@ class Client(WorkflowsMixin):
                 payload["vcpus"] = float(vcpus)
             if ram_mib is not None:
                 payload["ram_mib"] = self._validate_u32(ram_mib, "ram_mib", non_zero=True)
+        if validated_regions:
+            payload["regions"] = validated_regions
+        if region_fallback is not None:
+            payload["region_fallback"] = bool(region_fallback)
 
         path = "/v1/sandboxes?wait=false" if wait is False else "/v1/sandboxes"
         resp = self._request(
@@ -2026,6 +2050,110 @@ class Client(WorkflowsMixin):
     def exec_handle(self, job_id: str, exec_id: str) -> ExecHandle:
         """Attach an `ExecHandle` to an existing `exec_id` on `job_id`."""
         return ExecHandle(self, job_id, exec_id)
+
+    # ------------------------------------------------------------------
+    # JobGroup gang scheduling (`/v1/job-groups`, `#2901`)
+    # ------------------------------------------------------------------
+
+    def create_job_group(
+        self,
+        name: str,
+        world_size: int,
+        *,
+        image: str,
+        placement: str | GroupPlacementMode = GroupPlacementMode.GANG,
+        locality: str | GroupLocality = GroupLocality.NONE,
+        anti_affinity_host: bool = False,
+        fate_sharing: str | GroupFateSharing = GroupFateSharing.INDEPENDENT,
+        gpu: GpuConstraint | str | None = None,
+        gpu_affinity: GpuAffinitySpec | Mapping[str, Any] | None = None,
+        master_port: int | None = None,
+        regions: Sequence[str] | None = None,
+        region_fallback: bool | None = None,
+        command: Sequence[str] | None = None,
+        vcpus: float | None = None,
+        ram_mib: int | None = None,
+        tier: str | JobTier = JobTier.ON_DEMAND,
+        runtime: str | JobRuntime | None = None,
+        env: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        wait: bool | None = None,
+        wait_timeout_ms: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> JobGroupInfo:
+        """Create a `JobGroup` (`POST /v1/job-groups`)."""
+        idem_key = idempotency_key if idempotency_key is not None else generate_request_id()
+        payload = build_create_job_group_payload(
+            name=name,
+            world_size=world_size,
+            image=image,
+            placement=placement,
+            locality=locality,
+            anti_affinity_host=anti_affinity_host,
+            fate_sharing=fate_sharing,
+            gpu=gpu,
+            gpu_affinity=gpu_affinity,
+            master_port=master_port,
+            regions=regions,
+            region_fallback=region_fallback,
+            command=command,
+            vcpus=vcpus,
+            ram_mib=ram_mib,
+            tier=tier,
+            runtime=runtime,
+            env=env,
+            labels=labels,
+            wait=wait,
+            wait_timeout_ms=wait_timeout_ms,
+        )
+        resp = self._request(
+            "POST",
+            "/v1/job-groups",
+            json_body=payload,
+            extra_headers={"Idempotency-Key": idem_key},
+            idempotent=True,
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/job-groups")
+        return JobGroupInfo.from_dict(parsed)
+
+    def get_job_group(self, group_id: str) -> JobGroupInfo:
+        """Inspect one `JobGroup` (`GET /v1/job-groups/<group_id>`)."""
+        gid = validate_group_id(group_id)
+        resp = self._request("GET", f"/v1/job-groups/{gid}", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/job-groups/<group_id>")
+        return JobGroupInfo.from_dict(parsed)
+
+    def list_job_groups(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> JobGroupListResponse:
+        """List `JobGroup` records (`GET /v1/job-groups`)."""
+        params: list[str] = []
+        if limit is not None:
+            params.append(f"limit={self._validate_u32(limit, 'limit', non_zero=True)}")
+        if cursor is not None:
+            params.append(f"cursor={validate_path_segment(cursor, 'cursor')}")
+        path = "/v1/job-groups" if not params else f"/v1/job-groups?{'&'.join(params)}"
+        resp = self._request("GET", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/job-groups")
+        return JobGroupListResponse.from_dict(parsed)
+
+    def delete_job_group(self, group_id: str) -> DeleteJobGroupResponse:
+        """Delete a `JobGroup` (`DELETE /v1/job-groups/<group_id>`)."""
+        gid = validate_group_id(group_id)
+        resp = self._request("DELETE", f"/v1/job-groups/{gid}", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/job-groups/<group_id>")
+        return DeleteJobGroupResponse.from_dict(parsed)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

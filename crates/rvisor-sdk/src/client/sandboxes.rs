@@ -520,6 +520,8 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.env.is_none()
         && req.tty.is_none()
         && req.constraints.is_none()
+        && req.regions.is_empty()
+        && req.region_fallback.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {

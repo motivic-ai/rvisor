@@ -773,6 +773,8 @@ class Sandbox:
         cpu_class: str | None = None,
         gpu: GpuConstraint | None = None,
         region: str | None = None,
+        regions: Sequence[str] | None = None,
+        region_fallback: bool | None = None,
         vcpus: float | None = None,
         vcpus_limit: float | None = None,
         ram_mib: int | None = None,
@@ -844,6 +846,8 @@ class Sandbox:
                     cpu_class=cpu_class,
                     gpu=gpu,
                     region=region,
+                    regions=regions,
+                    region_fallback=region_fallback,
                     vcpus=vcpus,
                     vcpus_limit=vcpus_limit,
                     ram_mib=ram_mib,
@@ -881,6 +885,8 @@ class Sandbox:
         cpu_class: str | None = None,
         gpu: GpuConstraint | None = None,
         region: str | None = None,
+        regions: Sequence[str] | None = None,
+        region_fallback: bool | None = None,
         vcpus: float | None = None,
         vcpus_limit: float | None = None,
         ram_mib: int | None = None,
@@ -914,6 +920,8 @@ class Sandbox:
             cpu_class=cpu_class,
             gpu=gpu,
             region=region,
+            regions=regions,
+            region_fallback=region_fallback,
             vcpus=vcpus,
             vcpus_limit=vcpus_limit,
             ram_mib=ram_mib,
@@ -1057,6 +1065,11 @@ class Sandbox:
     def fs(self) -> SandboxFs:
         """Direct sandbox filesystem handle (`sb.fs.*`)."""
         return self._client.fs(self._info.job_id)
+
+    @property
+    def placed_region(self) -> str | None:
+        """Region where the sandbox was actually placed after multi-region fallback (`#2902`)."""
+        return self._info.placed_region
 
     def status(self) -> SandboxInfo:
         """Refresh and return the latest `SandboxInfo` from the server."""

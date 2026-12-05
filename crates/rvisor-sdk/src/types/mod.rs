@@ -23,9 +23,9 @@ pub use quotas::{
 };
 pub use sandbox::{
     CreateSandboxRequest, DeleteResponse, ExecRequest, ExecResponse, ExecResult, ForkRequest,
-    ListSandboxesQuery, ResumeSandboxRequest, SandboxExit, SandboxInfo, SandboxListResponse,
-    SandboxesSummary, Snapshot, SnapshotMode, SnapshotRequest, SnapshotResponse, TerminateOutcome,
-    TerminateResponse, WaitOptions,
+    ListSandboxesQuery, MAX_FALLBACK_REGIONS, ResumeSandboxRequest, SandboxExit, SandboxInfo,
+    SandboxListResponse, SandboxesSummary, Snapshot, SnapshotMode, SnapshotRequest,
+    SnapshotResponse, TerminateOutcome, TerminateResponse, WaitOptions, validate_regions,
 };
 pub use system::{
     ApiVersionInfo, HealthResponse, HealthStatus, SchedulingConstraints, VersionInfo, WorkerInfo,

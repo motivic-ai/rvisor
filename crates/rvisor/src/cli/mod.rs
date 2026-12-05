@@ -7,6 +7,7 @@ mod exec_handle;
 mod fleet;
 mod fs;
 mod function;
+mod group;
 mod help;
 mod local_cmd;
 mod sandbox;
@@ -110,6 +111,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "snapshot" => snapshot::cmd_snapshot_noun(&mut global, rest),
         "tunnel" => tunnels::cmd_tunnel_noun(&mut global, rest),
         "function" => function::cmd_function(&mut global, rest),
+        "group" => group::cmd_group(&mut global, rest),
         "workflow" => workflow::cmd_workflow(&mut global, rest),
         "cron" => cron::cmd_cron(&mut global, rest),
         "domain" => admin::cmd_domain(&mut global, rest),
