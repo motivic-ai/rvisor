@@ -7,17 +7,17 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{TenantId, WorkerId};
+use rvisor_protocol::{JobId, TenantId, WorkerId};
 use rvisor_worker_switch::{
     AliasDirectory, AliasFetch, AliasResolverConfig, ApiAliasClientConfig, ApiAliasFetch,
-    ApiLocationClientConfig, ApiLocationFetch, DnsError, EgressBlock, HostSocketUplink,
-    HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationFetch,
-    LocationLookup, LocationResolverConfig, MonotonicClock, ResolvingAliasDirectory,
-    ResolvingLocationDirectory, Switch, SwitchConfig, SystemUpstreamResolver, UpstreamResolver,
-    derive_subkey, intra_region_mac_key,
+    ApiLocationClientConfig, ApiLocationFetch, DnsError, EgressBlock, EgressReturn,
+    HostSocketUplink, HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
+    LocationFetch, LocationLookup, LocationResolverConfig, MonotonicClock, NicFrame,
+    ResolvingAliasDirectory, ResolvingLocationDirectory, ReturnError, Switch, SwitchConfig,
+    SystemUpstreamResolver, UpstreamResolver, derive_subkey, intra_region_mac_key,
 };
 
 /// Maximum size of `--net-api-key-file` (8 KiB).
@@ -364,6 +364,59 @@ pub(super) fn build_switch_config(
         config.special_egress_allow = cfg.egress_uplink_allow.clone();
     }
     config
+}
+
+/// Deferred [`EgressReturn`] bridge allowing a standby [`HostSocketUplink`] to be
+/// spawned and validated during Phase 1 (`prepare_from_peer`, before `HandoverAck::Accepted`)
+/// and bound to the committed [`Switch`] infallibly in Phase 2 (`commit_from_peer`).
+pub(super) struct DeferredEgressReturn {
+    target: OnceLock<Weak<Switch>>,
+}
+
+impl DeferredEgressReturn {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            target: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn bind(&self, switch: &Arc<Switch>) {
+        let _ = self.target.set(Arc::downgrade(switch));
+    }
+}
+
+impl EgressReturn for DeferredEgressReturn {
+    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
+        match self.target.get().and_then(Weak::upgrade) {
+            Some(switch) => switch.deliver_egress_return(job_id, frame),
+            None => Err(ReturnError::Gone),
+        }
+    }
+}
+
+/// Pre-spawn the configured egress uplink during Phase 1 standby preparation, parked behind
+/// a [`DeferredEgressReturn`] so Phase 2 commit binds it to the committed [`Switch`] without
+/// any fallible thread or `mio::Poll` allocation after `HandoverAck::Accepted`.
+pub(super) fn prepare_uplink_if_configured(
+    egress_uplink: EgressUplinkMode,
+    allow: &[IpCidr],
+    deny: &[IpCidr],
+) -> io::Result<Option<(Arc<HostSocketUplink>, Arc<DeferredEgressReturn>)>> {
+    match egress_uplink {
+        EgressUplinkMode::None => Ok(None),
+        EgressUplinkMode::Host => {
+            let uplink_cfg = HostUplinkConfig {
+                allow: allow.to_vec(),
+                deny: deny.to_vec(),
+                ..HostUplinkConfig::default()
+            };
+            let ret = DeferredEgressReturn::new();
+            let ret_dyn: Arc<dyn EgressReturn> = Arc::clone(&ret) as Arc<dyn EgressReturn>;
+            let uplink = HostSocketUplink::spawn(uplink_cfg, Arc::downgrade(&ret_dyn))
+                .map_err(|e| io::Error::other(format!("prepare host egress uplink: {e}")))?;
+            Ok(Some((uplink, ret)))
+        }
+    }
 }
 
 pub(super) fn attach_uplink_if_configured(

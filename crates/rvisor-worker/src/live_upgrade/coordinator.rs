@@ -9,20 +9,26 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 use rvisor_protocol::JobId;
 #[cfg(unix)]
 use rvisor_protocol::WorkerId;
 use rvisor_warden_gpu::scrub::GpuSlotKey;
+#[cfg(unix)]
+use rvisor_worker_switch::LeftOutJob;
 use rvisor_worker_switch::{UpgradeCommitSummary, UpgradePrepareSummary};
 
 use crate::gpu_broker::{BrokerAdoptionReport, GpuBrokerManager};
 use crate::hooks::GpuCleanupHook;
 #[cfg(unix)]
-use crate::net::{NetConfig, StandbyWorkerNet, WorkerNet};
+use crate::net::{NetConfig, StandbyNetPrepareFault, StandbyWorkerNet, WorkerNet};
 
 use super::UpgradeError;
+#[cfg(unix)]
+use super::reconcile::{HandoverReconciliation, reconcile_committed_handover};
 #[cfg(unix)]
 use super::transport::{
     recv_handover, recv_handover_ack, send_handover, send_handover_ack, send_handover_request,
@@ -431,6 +437,9 @@ pub struct CommittedWorkerHandover {
     pub listen_fds: Vec<OwnedFd>,
     pub job_fds: Vec<OwnedFd>,
     pub net: Option<WorkerNet>,
+    /// Jobs whose virtual switch NIC could not be imported during Phase 2 commit and must be
+    /// detached/reported rather than adopted as live.
+    pub left_out: Vec<LeftOutJob>,
 }
 
 #[cfg(unix)]
@@ -445,6 +454,12 @@ impl CommittedWorkerHandover {
     ) -> GpuHandoverAdoptionSummary {
         adopt_handover_gpu_state(&self.envelope, gpu_broker, gpu_cleanup, job_gpu_slots)
     }
+
+    /// Reconcile adopted jobs, left-out switch NICs, mid-handover dead jobs, and stale on-disk
+    /// job run directories under `run_root`.
+    pub fn reconcile(self, run_root: Option<&Path>) -> io::Result<HandoverReconciliation> {
+        reconcile_committed_handover(self, run_root)
+    }
 }
 
 #[cfg(unix)]
@@ -458,10 +473,21 @@ fn propagate_socket_timeouts(from: &UnixStream, to: &UnixStream) -> io::Result<(
 impl StandbyHandoverSession {
     /// Receive the handover envelope + FDs on `handover_sock` and, if the active worker transferred
     /// a standby switch socket (`standby_switch_fd_count == 1`), run Phase 1 switch prepare in
-    /// lockstep with the active worker (zero SHM writes).
+    /// lockstep with the active worker (zero SHM writes), including pre-preparing the egress
+    /// uplink and pre-spawning the parked `worker-switch` dataplane thread.
     pub fn prepare(
         handover_sock: &UnixStream,
         net_cfg: Option<(&NetConfig, WorkerId, u16, [u8; 32])>,
+    ) -> Result<Self, UpgradeError> {
+        Self::prepare_with_fault(handover_sock, net_cfg, StandbyNetPrepareFault::None)
+    }
+
+    /// Like [`Self::prepare`], with an optional Phase 1 network fault-injection hook for
+    /// deterministic rollback testing without `unsafe`.
+    pub fn prepare_with_fault(
+        handover_sock: &UnixStream,
+        net_cfg: Option<(&NetConfig, WorkerId, u16, [u8; 32])>,
+        net_fault: StandbyNetPrepareFault,
     ) -> Result<Self, UpgradeError> {
         let received = recv_worker_handover(handover_sock)?;
         let (standby_switch_sock, standby_net) = match received.standby_switch_sock {
@@ -473,12 +499,13 @@ impl StandbyHandoverSession {
                     )
                 })?;
                 propagate_socket_timeouts(handover_sock, &switch_sock)?;
-                let standby_net = StandbyWorkerNet::prepare_from_peer(
+                let standby_net = StandbyWorkerNet::prepare_from_peer_with_fault(
                     cfg,
                     worker_id,
                     region_id,
                     tunnel_key,
                     &switch_sock,
+                    net_fault,
                 )?;
                 (Some(switch_sock), Some(standby_net))
             }
@@ -491,6 +518,39 @@ impl StandbyHandoverSession {
             standby_switch_sock,
             standby_net,
         })
+    }
+
+    /// Run [`Self::prepare`] and, if Phase 1 fails for any reason after peer authentication
+    /// (uplink preparation failure, switch thread spawn failure, home-network mismatch, etc.),
+    /// abort with zero SHM writes and send [`HandoverAck::Rejected`] back to the active worker
+    /// so it atomically rolls back to [`WorkerUpgradeState::Active`].
+    pub fn prepare_or_reject(
+        handover_sock: &UnixStream,
+        net_cfg: Option<(&NetConfig, WorkerId, u16, [u8; 32])>,
+    ) -> Result<Self, UpgradeError> {
+        Self::prepare_or_reject_with_fault(handover_sock, net_cfg, StandbyNetPrepareFault::None)
+    }
+
+    /// Like [`Self::prepare_or_reject`], with an optional Phase 1 network fault-injection hook.
+    pub fn prepare_or_reject_with_fault(
+        handover_sock: &UnixStream,
+        net_cfg: Option<(&NetConfig, WorkerId, u16, [u8; 32])>,
+        net_fault: StandbyNetPrepareFault,
+    ) -> Result<Self, UpgradeError> {
+        match Self::prepare_with_fault(handover_sock, net_cfg, net_fault) {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                if !matches!(err, UpgradeError::PeerAuthFailed { .. }) {
+                    let _ = send_handover_ack(
+                        handover_sock,
+                        &HandoverAck::Rejected {
+                            reason: err.to_string(),
+                        },
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Borrow the prepared [`StandbyWorkerNet`], if the active worker transferred one.
@@ -518,20 +578,20 @@ impl StandbyHandoverSession {
                 standby_version,
             },
         )?;
-        let net = match (standby_net, self.standby_switch_sock) {
+        let (net, left_out) = match (standby_net, self.standby_switch_sock) {
             (Some((standby_net, anchor)), Some(switch_sock)) => {
                 propagate_socket_timeouts(handover_sock, &switch_sock)?;
-                // Control will stop and report jobs whose NIC was left out in #2522.
-                let (net, _left_out) = standby_net.commit_from_peer(&switch_sock, anchor)?;
-                Some(net)
+                let (net, left_out) = standby_net.commit_from_peer(&switch_sock, anchor)?;
+                (Some(net), left_out)
             }
-            _ => None,
+            _ => (None, Vec::new()),
         };
         Ok(CommittedWorkerHandover {
             envelope: self.envelope,
             listen_fds: self.listen_fds,
             job_fds: self.job_fds,
             net,
+            left_out,
         })
     }
 

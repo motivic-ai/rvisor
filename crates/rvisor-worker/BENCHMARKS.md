@@ -347,3 +347,20 @@ attempts   sample_p50(ms)   append_p50(us)    halve_all(us)  read719_p50(us)    
 - Real Linux cgroupfs (`/sys/fs/cgroup`) virtual file read and `cpu.stat` rstat flush latency at 5,000 concurrent cgroups (fake regular files on `ext4` are a lower bound for real cgroupfs).
 - Concurrent multi-reader contention against the sampler thread under live dashboard traffic.
 
+---
+
+# Two-Phase Live Worker Handover Latency (`#2586`)
+
+Committed benchmark measuring real end-to-end two-phase active <-> standby handover latency (`WorkerUpgradeCoordinator::execute_handover_with_net` + `StandbyHandoverSession::{prepare, accept_and_commit}` + live `WorkerNet` / `StandbyWorkerNet` with `SharedMemNicPort` rings) across **0, 4, 16, and 64 live sandboxes**.
+
+## Command
+
+```sh
+cargo bench -p rvisor-worker --bench live_upgrade_handover
+```
+
+Benchmark source: [`benches/live_upgrade_handover.rs`](benches/live_upgrade_handover.rs) (`harness = false`, `#![forbid(unsafe_code)]`, `warmup = 5`, `iters = 30` per sandbox count).
+
+> **Pending measurement:** Linux `x86_64` raw measurements will be recorded here upon running the command above on the Linux verification host.
+
+

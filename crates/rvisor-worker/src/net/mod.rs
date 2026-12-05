@@ -9,7 +9,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,15 +17,16 @@ use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, Wor
 use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
     ApiAliasClientConfig, ApiLocationClientConfig, DedicatedIngressIp, EgressBlock, EgressPolicy,
-    HostSocketUplink, ImportAnchor, ImportedSwitch, IpCidr, LeftOutJob, MeshSet, MonotonicClock,
-    NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch, Switch, SwitchError,
-    SwitchUpgradeError, TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary,
-    UpgradePrepareSummary, decode_and_compile,
+    EgressUplink, HostSocketUplink, ImportAnchor, ImportedSwitch, IpCidr, LeftOutJob, MeshSet,
+    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
+    Switch, SwitchError, SwitchUpgradeError, TunnelTransport, UdpTunnelTransport,
+    UpgradeCommitSummary, UpgradePrepareSummary, decode_and_compile,
 };
 
 use setup::{
-    ApiResolvers, SwitchDirectories, WorkerClock, attach_uplink_if_configured, build_directories,
-    build_egress_blocks, build_switch_config, build_upstream_dns, load_net_api_configs,
+    ApiResolvers, DeferredEgressReturn, SwitchDirectories, WorkerClock,
+    attach_uplink_if_configured, build_directories, build_egress_blocks, build_switch_config,
+    build_upstream_dns, load_net_api_configs, prepare_uplink_if_configured,
 };
 pub use setup::{EgressUplinkMode, NetConfig, nic_socket_path, warden_nic_args};
 
@@ -104,6 +105,7 @@ impl BoundWorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
+            uplink_return: Mutex::new(None),
             api_resolvers,
             clock,
             region_id,
@@ -121,6 +123,7 @@ pub struct WorkerNet {
     switch: Arc<Switch>,
     switch_thread: Mutex<Option<JoinHandle<()>>>,
     uplink: Mutex<Option<Arc<HostSocketUplink>>>,
+    uplink_return: Mutex<Option<Arc<DeferredEgressReturn>>>,
     api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
@@ -374,7 +377,14 @@ impl WorkerNet {
         {
             let _ = t.join();
         }
-        let _ = self.uplink.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(uplink) = self.uplink.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            uplink.stop();
+        }
+        let _ = self
+            .uplink_return
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     fn take_block(&self) -> Result<Option<EgressBlock>, String> {
@@ -406,21 +416,38 @@ impl Drop for WorkerNet {
     }
 }
 
+/// Fault-injection mode for [`StandbyWorkerNet::prepare_from_peer_with_fault`] to exercise
+/// Phase 1 rollback paths cleanly without `unsafe`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum StandbyNetPrepareFault {
+    /// Normal preparation (no injected fault).
+    #[default]
+    None,
+    /// Fail Phase 1 egress uplink preparation before `HandoverAck::Accepted`.
+    FailUplinkPrepare,
+    /// Fail Phase 1 `worker-switch` dataplane thread pre-spawn before `HandoverAck::Accepted`.
+    FailSwitchThreadSpawn,
+}
+
 /// Standby worker-side virtual switch prepared to take over all live sandboxes from an active
 /// [`WorkerNet`] during live self-upgrade (`U5`).
 ///
-/// Dropping or calling [`Self::abort`] before [`Self::commit_from_peer`] releases all cloned
-/// descriptors with **zero shared-memory writes**, leaving the active worker's switch and
-/// every running warden completely untouched.
+/// All fallible runtime resources (egress uplink gateway and `worker-switch` dataplane thread)
+/// are pre-allocated and parked during Phase 1 (`prepare_from_peer`) BEFORE
+/// `HandoverAck::Accepted` is sent. Dropping or calling [`Self::abort`] before
+/// [`Self::commit_from_peer`] joins all parked threads, stops any pre-spawned uplink, and
+/// releases all cloned descriptors with **zero shared-memory writes**, leaving the active
+/// worker's switch and every running warden completely untouched.
 pub struct StandbyWorkerNet {
-    standby: StandbySwitch,
+    standby: Option<StandbySwitch>,
+    prepared_switch_thread: Option<(mpsc::SyncSender<Option<Arc<Switch>>>, JoinHandle<()>)>,
+    prepared_uplink: Option<(Arc<HostSocketUplink>, Arc<DeferredEgressReturn>)>,
     api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
     tenant_id: TenantId,
     egress_uplink: EgressUplinkMode,
     egress_uplink_allow: Vec<IpCidr>,
-    egress_uplink_deny: Vec<IpCidr>,
     configured_blocks: Vec<EgressBlock>,
     pool_configured: bool,
 }
@@ -428,7 +455,9 @@ pub struct StandbyWorkerNet {
 impl StandbyWorkerNet {
     /// **Phase 1 (standby receiver):** Authenticate the active worker via `SO_PEERCRED` and
     /// HMAC-SHA256 (derived from `tunnel_key`), receive the prepare bundle over `switch_sock`,
-    /// and attach every sandbox's `SharedMemNicPort` in read-only standby mode (zero SHM writes).
+    /// attach every sandbox's `SharedMemNicPort` in read-only standby mode (zero SHM writes),
+    /// pre-prepare any configured egress uplink, and pre-spawn the parked `worker-switch`
+    /// dataplane thread.
     ///
     /// Inherits the active worker's UDP tunnel socket; `cfg.tunnel_bind` is not used on this path.
     pub fn prepare_from_peer(
@@ -437,6 +466,26 @@ impl StandbyWorkerNet {
         region_id: u16,
         tunnel_key: [u8; 32],
         switch_sock: &UnixStream,
+    ) -> Result<Self, SwitchUpgradeError> {
+        Self::prepare_from_peer_with_fault(
+            cfg,
+            worker_id,
+            region_id,
+            tunnel_key,
+            switch_sock,
+            StandbyNetPrepareFault::None,
+        )
+    }
+
+    /// Like [`Self::prepare_from_peer`], with an optional Phase 1 fault injection hook for
+    /// deterministic rollback testing without `unsafe`.
+    pub fn prepare_from_peer_with_fault(
+        cfg: &NetConfig,
+        worker_id: WorkerId,
+        region_id: u16,
+        tunnel_key: [u8; 32],
+        switch_sock: &UnixStream,
+        fault: StandbyNetPrepareFault,
     ) -> Result<Self, SwitchUpgradeError> {
         let api_configs = load_net_api_configs(cfg)
             .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
@@ -463,15 +512,59 @@ impl StandbyWorkerNet {
                 return Err(SwitchUpgradeError::HomeNetworkMismatch { job_id, network_id });
             }
         }
+
+        if fault == StandbyNetPrepareFault::FailUplinkPrepare {
+            return Err(SwitchUpgradeError::Switch(SwitchError::Io(
+                io::Error::other("injected Phase 1 egress uplink preparation failure"),
+            )));
+        }
+        let prepared_uplink = prepare_uplink_if_configured(
+            cfg.egress_uplink,
+            &cfg.egress_uplink_allow,
+            &cfg.egress_uplink_deny,
+        )
+        .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
+
+        if fault == StandbyNetPrepareFault::FailSwitchThreadSpawn {
+            if let Some((uplink, ret)) = prepared_uplink {
+                uplink.stop();
+                drop(uplink);
+                drop(ret);
+            }
+            return Err(SwitchUpgradeError::Switch(SwitchError::Io(
+                io::Error::other("injected Phase 1 worker-switch thread spawn failure"),
+            )));
+        }
+        let (switch_tx, switch_rx) = mpsc::sync_channel::<Option<Arc<Switch>>>(1);
+        let switch_thread =
+            match thread::Builder::new()
+                .name("worker-switch".into())
+                .spawn(move || {
+                    if let Ok(Some(sw)) = switch_rx.recv() {
+                        sw.run();
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    if let Some((uplink, ret)) = prepared_uplink {
+                        uplink.stop();
+                        drop(uplink);
+                        drop(ret);
+                    }
+                    return Err(SwitchUpgradeError::Switch(SwitchError::Io(err)));
+                }
+            };
+
         Ok(Self {
-            standby,
+            standby: Some(standby),
+            prepared_switch_thread: Some((switch_tx, switch_thread)),
+            prepared_uplink,
             api_resolvers,
             clock,
             region_id,
             tenant_id: cfg.tenant_id,
             egress_uplink: cfg.egress_uplink,
             egress_uplink_allow: cfg.egress_uplink_allow.clone(),
-            egress_uplink_deny: cfg.egress_uplink_deny.clone(),
             configured_blocks: build_egress_blocks(cfg, region_id),
             pool_configured: !cfg.egress_blocks.is_empty(),
         })
@@ -479,38 +572,66 @@ impl StandbyWorkerNet {
 
     /// Number of sandboxes prepared for takeover.
     pub fn sandbox_count(&self) -> usize {
-        self.standby.sandbox_count()
+        self.standby
+            .as_ref()
+            .map_or(0, StandbySwitch::sandbox_count)
     }
 
     /// Number of shared-memory NIC ports attached in read-only standby mode.
     pub fn shm_port_count(&self) -> usize {
-        self.standby.shm_port_count()
+        self.standby
+            .as_ref()
+            .map_or(0, StandbySwitch::shm_port_count)
     }
 
-    /// Abort the prepared switch upgrade and release all standby mappings with zero SHM writes.
-    pub fn abort(self) {
+    fn cleanup(&mut self) {
         if let Some(ref resolvers) = self.api_resolvers {
             resolvers.stop();
         }
-        self.standby.abort();
+        if let Some((tx, handle)) = self.prepared_switch_thread.take() {
+            let _ = tx.send(None);
+            drop(tx);
+            let _ = handle.join();
+        }
+        if let Some((uplink, ret)) = self.prepared_uplink.take() {
+            uplink.stop();
+            drop(uplink);
+            drop(ret);
+        }
+        if let Some(standby) = self.standby.take() {
+            standby.abort();
+        }
+    }
+
+    /// Abort the prepared switch upgrade, join all pre-spawned threads, and release all standby
+    /// mappings with zero SHM writes.
+    pub fn abort(mut self) {
+        self.cleanup();
     }
 
     /// Sample the standby clock before acknowledging the handover.
     pub fn import_anchor(&self) -> ImportAnchor {
-        self.standby.import_anchor()
+        self.standby
+            .as_ref()
+            .expect("StandbyWorkerNet already consumed")
+            .import_anchor()
     }
 
     /// **Phase 2 (standby commit):** Commit the prepared [`StandbySwitch`] into a live
-    /// [`Switch`] using the active worker's commit delta on `switch_sock`, start its
-    /// `worker-switch` dataplane thread, reconstruct attached-sandbox tracking and the
-    /// remaining free egress port-block pool, and return the live [`WorkerNet`] and omitted jobs.
+    /// [`Switch`] using the active worker's commit delta on `switch_sock`, hand the committed
+    /// switch to the pre-spawned `worker-switch` dataplane thread and pre-prepared egress uplink,
+    /// reconstruct attached-sandbox tracking and the remaining free egress port-block pool, and
+    /// return the live [`WorkerNet`] and omitted jobs.
     pub fn commit_from_peer(
-        self,
+        mut self,
         switch_sock: &UnixStream,
         anchor: ImportAnchor,
     ) -> Result<(WorkerNet, Vec<LeftOutJob>), SwitchUpgradeError> {
-        let ImportedSwitch { switch, left_out } =
-            self.standby.commit_from_peer(switch_sock, anchor)?;
+        let standby = self
+            .standby
+            .take()
+            .expect("StandbyWorkerNet already consumed");
+        let ImportedSwitch { switch, left_out } = standby.commit_from_peer(switch_sock, anchor)?;
         let metadata = switch.attached_sandbox_metadata();
         let mut attached = HashMap::with_capacity(metadata.len());
         let mut used_blocks = HashSet::new();
@@ -520,44 +641,55 @@ impl StandbyWorkerNet {
             }
             attached.insert(job_id, Attached { egress_blocks });
         }
-        let free_blocks: Vec<EgressBlock> = self
-            .configured_blocks
+        let free_blocks: Vec<EgressBlock> = std::mem::take(&mut self.configured_blocks)
             .into_iter()
             .filter(|blk| !used_blocks.contains(blk))
             .collect();
 
         let switch = Arc::new(switch);
-        if let Some(ref resolvers) = self.api_resolvers {
+        let api_resolvers = self.api_resolvers.take();
+        if let Some(ref resolvers) = api_resolvers {
             resolvers.install_wake_hooks(&switch);
         }
-        let uplink = attach_uplink_if_configured(
-            &switch,
-            self.egress_uplink,
-            &self.egress_uplink_allow,
-            &self.egress_uplink_deny,
-        )
-        .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
-        let sw = Arc::clone(&switch);
-        let switch_thread = thread::Builder::new()
-            .name("worker-switch".into())
-            .spawn(move || sw.run())
-            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
+        let (uplink, uplink_return) = match self.prepared_uplink.take() {
+            Some((uplink, ret)) => {
+                ret.bind(&switch);
+                switch
+                    .set_egress_uplink(Arc::clone(&uplink) as Arc<dyn EgressUplink>)
+                    .map_err(SwitchUpgradeError::Switch)?;
+                (Some(uplink), Some(ret))
+            }
+            None => (None, None),
+        };
+        let (switch_tx, switch_thread) = self
+            .prepared_switch_thread
+            .take()
+            .expect("StandbyWorkerNet missing pre-spawned switch thread");
+        let _ = switch_tx.send(Some(Arc::clone(&switch)));
+        drop(switch_tx);
 
         let net = WorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
-            api_resolvers: self.api_resolvers,
-            clock: self.clock,
+            uplink_return: Mutex::new(uplink_return),
+            api_resolvers,
+            clock: Arc::clone(&self.clock),
             region_id: self.region_id,
             tenant_id: self.tenant_id,
             egress_uplink: self.egress_uplink,
-            egress_uplink_allow: self.egress_uplink_allow,
+            egress_uplink_allow: std::mem::take(&mut self.egress_uplink_allow),
             free_blocks: Mutex::new(free_blocks),
             pool_configured: self.pool_configured,
             attached: Mutex::new(attached),
         };
         Ok((net, left_out))
+    }
+}
+
+impl Drop for StandbyWorkerNet {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 

@@ -101,19 +101,22 @@ pub use job_series::{
 };
 #[cfg(unix)]
 pub use live_upgrade::{
-    CommittedWorkerHandover, ReceivedWorkerHandover, StandbyHandoverSession, recv_handover,
-    recv_handover_ack, recv_worker_handover, send_handover, send_handover_ack,
-    send_handover_request,
+    AdoptedHandoverJob, CommittedWorkerHandover, HandoverReconciliation, ReceivedWorkerHandover,
+    StandbyHandoverSession, reconcile_committed_handover, recv_handover, recv_handover_ack,
+    recv_worker_handover, send_handover, send_handover_ack, send_handover_request,
 };
 pub use live_upgrade::{
-    GpuHandoverAdoptionSummary, HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC,
-    HANDOVER_FORMAT_VERSION, HandoverAck, HandoverEnvelope, HandoverJobRecord, JobRunLayout,
-    MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS, MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver,
-    WorkerNetHandoverOutcome, WorkerUpgradeCoordinator, WorkerUpgradeState,
-    adopt_handover_gpu_state, format_job_dir_name, handover_job_ids, parse_job_dir_name,
-    scan_job_run_dirs,
+    DeadHandoverJob, DeadHandoverJobReason, GpuHandoverAdoptionSummary, HANDOVER_ACK_MAGIC,
+    HANDOVER_ENVELOPE_MAGIC, HANDOVER_FORMAT_VERSION, HandoverAck, HandoverEnvelope,
+    HandoverJobRecord, JobRunLayout, MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS, MAX_HANDOVER_JOBS,
+    UpgradeError, WardenBinaryResolver, WorkerNetHandoverOutcome, WorkerUpgradeCoordinator,
+    WorkerUpgradeState, adopt_handover_gpu_state, format_job_dir_name, handover_job_ids,
+    parse_job_dir_name, scan_job_run_dirs,
 };
-pub use net::{BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use net::{
+    BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyNetPrepareFault, StandbyWorkerNet,
+    WorkerNet,
+};
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{
