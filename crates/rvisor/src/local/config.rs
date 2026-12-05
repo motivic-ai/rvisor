@@ -202,6 +202,10 @@ pub struct LocalUpOptions {
     /// Run a local `rvisor-worker --personality data` relay in front of `rvisor-infra-data` and
     /// wire real workers with `--data-worker-socket` instead of `--data-socket`.
     pub data_relay: bool,
+    /// Run a local `rvisor-worker --personality pager` daemon and wire real workers with
+    /// `--pager-socket` and `--pager-admin-socket` (default: `true` for `--worker real`;
+    /// ignored for `--worker null` and `--mode sim`).
+    pub pager: bool,
     /// Enable Vivid VM runtime on spawned real workers (auto-discovers `rvisor-vivid-monitor`
     /// and `target/fixtures/<arch>-vivid/`).
     pub vivid: bool,
@@ -247,6 +251,7 @@ impl Default for LocalUpOptions {
             net_tenant: None,
             net_egress_blocks: Vec::new(),
             data_relay: false,
+            pager: true,
             vivid: false,
             vivid_fixture: None,
             vivid_monitor_bin: None,

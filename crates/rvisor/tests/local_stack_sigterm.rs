@@ -153,10 +153,16 @@ pid_dir = {pid_dir_str:?}
 with open(os.path.join(pid_dir, "api.pid"), "w") as f:
     f.write(str(os.getpid()))
 addr_file = None
+internal_addr_file = None
+enroll_addr_file = None
 args = sys.argv[1:]
 for idx, a in enumerate(args):
     if a == "--addr-file" and idx + 1 < len(args):
         addr_file = args[idx + 1]
+    elif a == "--internal-addr-file" and idx + 1 < len(args):
+        internal_addr_file = args[idx + 1]
+    elif a == "--enroll-addr-file" and idx + 1 < len(args):
+        enroll_addr_file = args[idx + 1]
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = b'{{"status":"ok"}}\n'
@@ -169,10 +175,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
 host, port = srv.server_address
-if addr_file:
-    with open(addr_file, "w") as f:
-        f.write(f"{{host}}:{{port}}\n")
+for path in (addr_file, internal_addr_file, enroll_addr_file):
+    if path:
+        with open(path, "w") as f:
+            f.write(f"{{host}}:{{port}}\n")
 print(f"listening={{host}}:{{port}}", flush=True)
+print(f"enroll_listen={{host}}:{{port}}", flush=True)
 srv.serve_forever()
 "#
         );

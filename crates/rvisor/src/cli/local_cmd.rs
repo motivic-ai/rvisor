@@ -47,6 +47,8 @@ pub(crate) fn parse_local_opts(
     }
     let mut explicit_net = false;
     let mut explicit_no_net = false;
+    let mut explicit_pager = false;
+    let mut explicit_no_pager = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -188,6 +190,14 @@ pub(crate) fn parse_local_opts(
             "--data-relay" => {
                 opts.data_relay = true;
             }
+            "--pager" => {
+                explicit_pager = true;
+                opts.pager = true;
+            }
+            "--no-pager" => {
+                explicit_no_pager = true;
+                opts.pager = false;
+            }
             "--vivid" if subcommand_name == "local up" => {
                 opts.vivid = true;
             }
@@ -314,9 +324,19 @@ pub(crate) fn parse_local_opts(
     if explicit_net && explicit_no_net {
         return Err(CliExit::usage("pass only one of `--net` and `--no-net`"));
     }
+    if explicit_pager && explicit_no_pager {
+        return Err(CliExit::usage(
+            "pass only one of `--pager` and `--no-pager`",
+        ));
+    }
     if explicit_net && (opts.mode == LocalMode::Sim || opts.worker == WorkerKind::Null) {
         return Err(CliExit::usage(
             "worker networking flags (`--net`, `--egress-uplink*`, `--net-tenant`, `--net-egress-block`) require `--worker real` and are not supported with `--worker null` or `--mode sim`",
+        ));
+    }
+    if explicit_pager && (opts.mode == LocalMode::Sim || opts.worker == WorkerKind::Null) {
+        return Err(CliExit::usage(
+            "`--pager` requires `--worker real` and real mode (`--mode real` or `--mode auto`); it is not supported with `--mode sim` or `--worker null`",
         ));
     }
     opts.validate().map_err(CliExit::usage)?;

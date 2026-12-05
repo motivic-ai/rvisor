@@ -164,9 +164,41 @@ fn local_opts_parses_human_startup_timeout_and_rejects_strict_g1() {
         .unwrap()
         .unwrap();
     assert_eq!(opts.startup_timeout, Duration::from_secs(45));
+    assert!(opts.pager);
 
     let mut g2 = GlobalOpts::default();
     assert!(parse_local_opts(&mut g2, &args(&["--strict-g1"]), "local up").is_err());
+}
+
+#[test]
+fn local_opts_parses_pager_flags_and_rejects_conflicts() {
+    let mut g = GlobalOpts::default();
+    let opts = parse_local_opts(&mut g, &args(&["--no-pager"]), "local up")
+        .unwrap()
+        .unwrap();
+    assert!(!opts.pager);
+
+    let mut g2 = GlobalOpts::default();
+    let opts2 = parse_local_opts(
+        &mut g2,
+        &args(&["--mode", "real", "--worker", "real", "--pager"]),
+        "local up",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(opts2.pager);
+
+    for bad in [
+        &["--pager", "--no-pager"][..],
+        &["--mode", "sim", "--pager"][..],
+        &["--worker", "null", "--pager"][..],
+    ] {
+        let mut gx = GlobalOpts::default();
+        assert!(
+            parse_local_opts(&mut gx, &args(bad), "local up").is_err(),
+            "expected error for {bad:?}"
+        );
+    }
 }
 
 #[test]

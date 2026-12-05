@@ -24,6 +24,7 @@ pub(super) fn build_scheduler_command(
     sched_state: &Path,
     sched_addr_file: &Path,
     tunnel_key: Option<&Path>,
+    data_addr: Option<SocketAddr>,
 ) -> Command {
     let mut cmd = Command::new(sched_bin);
     cmd.arg("--listen")
@@ -35,11 +36,17 @@ pub(super) fn build_scheduler_command(
     if let Some(key) = tunnel_key {
         cmd.arg("--tunnel-key-file").arg(key);
     }
+    if let Some(addr) = data_addr {
+        cmd.arg("--data-addr").arg(addr.to_string());
+    }
     cmd
 }
 
 /// Build the `rvisor-infra-api` command for `--mode real`.
 ///
+/// When `data_addr` is `Some`, passes `--data-addr` for durable `ControlStore` and function
+/// pools. When `enroll_addr_file` is `Some`, binds a loopback enrollment listener via
+/// `--enroll-listen 127.0.0.1:0 --enroll-addr-file <path> --enroll-scheduler-addr <sched_addr>`.
 /// When a real worker blob store is initialized, passes `--blob-dir` so inline-spec creates
 /// (`rvisor shell --image <alias|id>`) work out of the box, and when `--shell` seeded the
 /// Ubuntu rootfs, registers `--image-alias ubuntu=<image_id>`.
@@ -50,6 +57,8 @@ pub(super) fn build_api_command(
     api_state: &Path,
     api_addr_file: &Path,
     api_internal_addr_file: &Path,
+    enroll_addr_file: Option<&Path>,
+    data_addr: Option<SocketAddr>,
     peer_key_file: Option<&Path>,
     blob_dir: Option<&Path>,
     shell_guest: Option<&LocalShellGuest>,
@@ -72,6 +81,18 @@ pub(super) fn build_api_command(
         .arg("--rpc-listen")
         .arg(SocketAddr::new(opts.bind_host, 0).to_string());
     api_cmd.env_remove("RVISOR_API_KEY");
+    if let Some(addr) = data_addr {
+        api_cmd.arg("--data-addr").arg(addr.to_string());
+    }
+    if let Some(enroll_file) = enroll_addr_file {
+        api_cmd
+            .arg("--enroll-listen")
+            .arg("127.0.0.1:0")
+            .arg("--enroll-addr-file")
+            .arg(enroll_file)
+            .arg("--enroll-scheduler-addr")
+            .arg(sched_addr.to_string());
+    }
     if let Some(peer_key) = peer_key_file {
         api_cmd.arg("--peer-key-file").arg(peer_key);
     }
@@ -120,13 +141,44 @@ pub fn build_data_relay_command(
     cmd
 }
 
+/// Pager Unix socket paths passed to `rvisor-worker` (`--pager-socket` and `--pager-admin-socket`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WorkerPagerSockets<'a> {
+    pub socket: &'a Path,
+    pub admin_socket: &'a Path,
+}
+
+/// Build the `rvisor-worker --personality pager` daemon command backed by `store_dir`.
+pub fn build_pager_command(
+    worker_bin: &Path,
+    cache_dir: &Path,
+    store_dir: &Path,
+    socket_path: &Path,
+    admin_socket_path: &Path,
+) -> Command {
+    let mut cmd = Command::new(worker_bin);
+    cmd.arg("--personality")
+        .arg("pager")
+        .arg("--cache-dir")
+        .arg(cache_dir)
+        .arg("--store-dir")
+        .arg(store_dir)
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("--admin-socket")
+        .arg(admin_socket_path);
+    cmd
+}
+
 /// Build the `rvisor-worker` command for `--worker real` (`WorkerKind::Warden`).
 ///
 /// By default (`opts.net == true`), passes `--net` and `--egress-uplink host` (or `none` if
 /// overridden), plus any `--net-tenant`, `--net-egress-block`, `--egress-uplink-allow`, and
 /// `--egress-uplink-deny` flags. When `data_socket` is `Some`, passes either `--data-socket <path>`
 /// (`WorkerDataSocket::Direct`) or `--data-worker-socket <path>` (`WorkerDataSocket::Relay`)
-/// so spawned sandboxes receive `/run/rvisor/data`.
+/// so spawned sandboxes receive `/run/rvisor/data`. When `secrets_seal_key_file` is `Some`,
+/// passes `--secrets-seal-key-file <path>`, and when `pager_sockets` is `Some`, passes
+/// `--pager-socket <path> --pager-admin-socket <admin_path>`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_worker_command(
     worker_bin: &Path,
@@ -135,6 +187,8 @@ pub fn build_worker_command(
     blob_dir: &Path,
     journal_dir: &Path,
     peer_key_file: Option<&Path>,
+    secrets_seal_key_file: Option<&Path>,
+    pager_sockets: Option<WorkerPagerSockets<'_>>,
     data_socket: Option<WorkerDataSocket<'_>>,
     vivid: Option<&VividWorkerWiring>,
     identity: Option<&str>,
@@ -156,6 +210,15 @@ pub fn build_worker_command(
     }
     if let Some(peer_key) = peer_key_file {
         cmd.arg("--peer-key-file").arg(peer_key);
+    }
+    if let Some(seal_key) = secrets_seal_key_file {
+        cmd.arg("--secrets-seal-key-file").arg(seal_key);
+    }
+    if let Some(pager) = pager_sockets {
+        cmd.arg("--pager-socket")
+            .arg(pager.socket)
+            .arg("--pager-admin-socket")
+            .arg(pager.admin_socket);
     }
     match data_socket {
         Some(WorkerDataSocket::Direct(sock)) => {

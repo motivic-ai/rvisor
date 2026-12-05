@@ -20,7 +20,8 @@ use super::fixtures::{
 };
 use super::health::{
     client_addr_for_bind, find_binary, find_workspace_root, wait_for_addr_or_stdout,
-    wait_for_health, wait_for_rpc_listen, wait_for_unix_socket, write_file_atomic,
+    wait_for_enroll_listen, wait_for_health, wait_for_rpc_listen, wait_for_unix_socket,
+    write_file_atomic,
 };
 use super::process::{
     ChildGuard, DataUnixBridge, DockerCidGuard, PidFileGuard, TempDirGuard, UnixSocketPathGuard,
@@ -28,9 +29,10 @@ use super::process::{
     write_env_file,
 };
 use super::spawn::{
-    LocalEdge, WorkerBins, WorkerDataSocket, add_worker_edge, build_api_command,
-    build_data_relay_command, build_scheduler_command, build_worker_command, check_edge_capability,
-    start_data_service, start_edge, try_start_data_service,
+    LocalEdge, WorkerBins, WorkerDataSocket, WorkerPagerSockets, add_worker_edge,
+    build_api_command, build_data_relay_command, build_pager_command, build_scheduler_command,
+    build_worker_command, check_edge_capability, start_data_service, start_edge,
+    try_start_data_service,
 };
 
 pub struct LocalStack {
@@ -41,10 +43,12 @@ pub struct LocalStack {
     pub(super) internal_api_url: Option<String>,
     rpc_addr: Option<SocketAddr>,
     pub(super) rpc_url: Option<String>,
+    enroll_addr: Option<SocketAddr>,
     data_addr: Option<SocketAddr>,
     pub(super) data_url: Option<String>,
     data_socket: Option<PathBuf>,
     pub(super) data_worker_socket: Option<PathBuf>,
+    pub(super) pager_socket: Option<PathBuf>,
     pub(super) guest: Option<LocalGuest>,
     pub(super) shell_guest: Option<LocalShellGuest>,
     pub(super) vivid: Option<VividWorkerWiring>,
@@ -54,13 +58,15 @@ pub struct LocalStack {
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
-    // Drop order is declaration order: stop worker/data-relay/api/scheduler/data children
-    // before closing the data Unix socket bridge / unlinking the data-worker socket and
-    // removing temp dirs.
+    // Drop order is declaration order: stop worker/pager/data-relay/edge/api/scheduler/data
+    // children before closing the data Unix socket bridge / unlinking sockets and removing
+    // temp dirs.
     pub(super) children: Vec<ChildGuard>,
     _pid_file_guard: Option<PidFileGuard>,
     _data_bridge: Option<DataUnixBridge>,
     _data_worker_socket_guard: Option<UnixSocketPathGuard>,
+    _pager_socket_guard: Option<UnixSocketPathGuard>,
+    _pager_admin_socket_guard: Option<UnixSocketPathGuard>,
     _docker_cid: Option<DockerCidGuard>,
     sim: Option<SimServer>,
     _owned_temp_dir: Option<TempDirGuard>,
@@ -158,10 +164,12 @@ impl LocalStack {
                         internal_api_url,
                         rpc_addr: real_parts.rpc_addr,
                         rpc_url,
+                        enroll_addr: real_parts.enroll_addr,
                         data_addr: real_parts.data_addr,
                         data_url,
                         data_socket: real_parts.data_socket,
                         data_worker_socket: real_parts.data_worker_socket,
+                        pager_socket: real_parts.pager_socket,
                         guest: real_parts.guest,
                         shell_guest: real_parts.shell_guest,
                         vivid: real_parts.vivid,
@@ -174,6 +182,8 @@ impl LocalStack {
                         _pid_file_guard: None,
                         _data_bridge: real_parts.data_bridge,
                         _data_worker_socket_guard: real_parts.data_worker_socket_guard,
+                        _pager_socket_guard: real_parts.pager_socket_guard,
+                        _pager_admin_socket_guard: real_parts.pager_admin_socket_guard,
                         _docker_cid: real_parts.docker_cid,
                         sim: None,
                         _owned_temp_dir: owned_temp_dir,
@@ -265,7 +275,8 @@ impl LocalStack {
             );
         }
 
-        // Reverse child order so drop terminates worker -> api -> scheduler cleanly.
+        // Reverse child order so drop terminates workers -> pager / data-relay -> edge -> api ->
+        // scheduler -> data cleanly.
         stack.children.reverse();
         Ok(stack)
     }
@@ -291,6 +302,15 @@ impl LocalStack {
         self.rpc_url.as_deref()
     }
 
+    pub fn enroll_addr(&self) -> Option<SocketAddr> {
+        self.enroll_addr
+    }
+
+    /// Worker enrollment HTTP endpoint of `rvisor-infra-api --enroll-listen` (real direct mode).
+    pub fn enroll_url(&self) -> Option<String> {
+        self.enroll_addr.map(|a| format!("http://{a}"))
+    }
+
     pub fn data_addr(&self) -> Option<SocketAddr> {
         self.data_addr
     }
@@ -309,6 +329,12 @@ impl LocalStack {
     /// passed to real `rvisor-worker` processes via `--data-worker-socket`.
     pub fn data_worker_socket(&self) -> Option<&Path> {
         self.data_worker_socket.as_deref()
+    }
+
+    /// Host Unix domain socket served by `rvisor-worker --personality pager` (`--pager`) and
+    /// passed to real `rvisor-worker` processes via `--pager-socket`.
+    pub fn pager_socket(&self) -> Option<&Path> {
+        self.pager_socket.as_deref()
     }
 
     pub fn backend(&self) -> EffectiveBackend {
@@ -362,6 +388,9 @@ impl LocalStack {
         if let Some(ref rpc_url) = self.rpc_url {
             eprintln!("[rvisor local] RVRP v2 sandbox lifecycle endpoint at {rpc_url}");
         }
+        if let Some(enroll_url) = self.enroll_url() {
+            eprintln!("[rvisor local] worker enrollment endpoint at {enroll_url}");
+        }
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v2) at {data_url}");
         }
@@ -375,6 +404,12 @@ impl LocalStack {
             eprintln!(
                 "[rvisor local] in-sandbox /run/rvisor/data relay socket at {}",
                 data_worker_socket.display()
+            );
+        }
+        if let Some(ref pager_socket) = self.pager_socket {
+            eprintln!(
+                "[rvisor local] pager daemon socket at {}",
+                pager_socket.display()
             );
         }
         if let Some(edge) = &self.edge {
@@ -398,6 +433,9 @@ impl LocalStack {
         if let Some(ref rpc_url) = self.rpc_url {
             lines.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
         }
+        if let Some(enroll_url) = self.enroll_url() {
+            lines.push_str(&format!("RVISOR_ENROLL_URL={enroll_url}\n"));
+        }
         if let Some(ref path) = self.api_key_file {
             lines.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
         }
@@ -409,6 +447,9 @@ impl LocalStack {
                 "RVISOR_DATA_WORKER_SOCKET={}\n",
                 data_worker_socket.display()
             ));
+        }
+        if let Some(ref pager_socket) = self.pager_socket {
+            lines.push_str(&format!("RVISOR_PAGER_SOCKET={}\n", pager_socket.display()));
         }
         if let Some(ref guest) = self.guest {
             lines.push_str(&guest.env_lines());
@@ -517,6 +558,8 @@ impl LocalStack {
         self._pid_file_guard = None;
         self._data_bridge = None;
         self._data_worker_socket_guard = None;
+        self._pager_socket_guard = None;
+        self._pager_admin_socket_guard = None;
         self._docker_cid = None;
         if let Some(mut sim) = self.sim.take() {
             sim.shutdown();
@@ -552,10 +595,12 @@ impl LocalStack {
             internal_api_url: Some(api_url),
             rpc_addr: None,
             rpc_url: None,
+            enroll_addr: None,
             data_addr: None,
             data_url: None,
             data_socket: None,
             data_worker_socket: None,
+            pager_socket: None,
             guest: None,
             shell_guest: None,
             vivid: None,
@@ -568,6 +613,8 @@ impl LocalStack {
             _pid_file_guard: None,
             _data_bridge: None,
             _data_worker_socket_guard: None,
+            _pager_socket_guard: None,
+            _pager_admin_socket_guard: None,
             _docker_cid: None,
             sim: Some(sim),
             _owned_temp_dir: owned_temp_dir,
@@ -592,10 +639,12 @@ impl LocalStack {
             internal_api_url,
             rpc_addr: parts.rpc_addr,
             rpc_url,
+            enroll_addr: parts.enroll_addr,
             data_addr: parts.data_addr,
             data_url,
             data_socket: parts.data_socket,
             data_worker_socket: parts.data_worker_socket,
+            pager_socket: parts.pager_socket,
             guest: parts.guest,
             shell_guest: parts.shell_guest,
             vivid: parts.vivid,
@@ -608,6 +657,8 @@ impl LocalStack {
             _pid_file_guard: None,
             _data_bridge: parts.data_bridge,
             _data_worker_socket_guard: parts.data_worker_socket_guard,
+            _pager_socket_guard: parts.pager_socket_guard,
+            _pager_admin_socket_guard: parts.pager_admin_socket_guard,
             _docker_cid: parts.docker_cid,
             sim: None,
             _owned_temp_dir: owned_temp_dir,
@@ -633,11 +684,15 @@ pub(super) struct RealParts {
     pub(super) api_addr: SocketAddr,
     pub(super) internal_api_addr: Option<SocketAddr>,
     pub(super) rpc_addr: Option<SocketAddr>,
+    pub(super) enroll_addr: Option<SocketAddr>,
     pub(super) data_addr: Option<SocketAddr>,
     pub(super) data_socket: Option<PathBuf>,
     pub(super) data_worker_socket: Option<PathBuf>,
+    pub(super) pager_socket: Option<PathBuf>,
     pub(super) data_bridge: Option<DataUnixBridge>,
     pub(super) data_worker_socket_guard: Option<UnixSocketPathGuard>,
+    pub(super) pager_socket_guard: Option<UnixSocketPathGuard>,
+    pub(super) pager_admin_socket_guard: Option<UnixSocketPathGuard>,
     pub(super) backend: EffectiveBackend,
     pub(super) children: Vec<ChildGuard>,
     pub(super) docker_cid: Option<DockerCidGuard>,
@@ -704,6 +759,9 @@ pub(super) fn start_real_components(
             if opts.data_relay {
                 spec.args.push("--data-relay".to_owned());
             }
+            if !opts.pager {
+                spec.args.push("--no-pager".to_owned());
+            }
         }
         let mut cmd = Command::new(&spec.program);
         cmd.current_dir(&workspace_root).args(&spec.args);
@@ -728,11 +786,15 @@ pub(super) fn start_real_components(
             api_addr: spec.api_addr,
             internal_api_addr: None,
             rpc_addr: None,
+            enroll_addr: None,
             data_addr: None,
             data_socket: None,
             data_worker_socket: None,
+            pager_socket: None,
             data_bridge: None,
             data_worker_socket_guard: None,
+            pager_socket_guard: None,
+            pager_admin_socket_guard: None,
             backend: EffectiveBackend::RealMacosDocker,
             children,
             docker_cid: Some(docker_cid),
@@ -750,6 +812,7 @@ pub(super) fn start_real_components(
         && !want_shell
         && !opts.has_custom_net_config()
         && !opts.data_relay
+        && opts.pager
         && !opts.edge
         && !want_vivid
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
@@ -786,11 +849,15 @@ pub(super) fn start_real_components(
             api_addr,
             internal_api_addr: None,
             rpc_addr: None,
+            enroll_addr: None,
             data_addr: None,
             data_socket: None,
             data_worker_socket: None,
+            pager_socket: None,
             data_bridge: None,
             data_worker_socket_guard: None,
+            pager_socket_guard: None,
+            pager_admin_socket_guard: None,
             backend: EffectiveBackend::RealLocalStack,
             children,
             docker_cid: None,
@@ -855,23 +922,44 @@ pub(super) fn start_real_components(
         WorkerBins::Null { .. } => (None, None, None),
     };
 
-    let peer_key_file = if matches!(worker_bins, WorkerBins::Warden { .. }) {
-        let path = state_dir.join("peer.key");
-        write_ephemeral_key_file(&path)?;
-        Some(path)
+    let (peer_key_file, secrets_seal_key_file) = if matches!(worker_bins, WorkerBins::Warden { .. })
+    {
+        let peer_path = state_dir.join("peer.key");
+        write_ephemeral_key_file(&peer_path)?;
+        let seal_path = state_dir.join("secrets-seal.key");
+        write_ephemeral_key_file(&seal_path)?;
+        (Some(peer_path), Some(seal_path))
     } else {
-        None
+        (None, None)
     };
 
     let sched_addr_file = state_dir.join("sched.addr");
     let api_addr_file = state_dir.join("api.addr");
     let api_internal_addr_file = state_dir.join("api-internal.addr");
-    for path in [&sched_addr_file, &api_addr_file, &api_internal_addr_file] {
+    let api_enroll_addr_file = state_dir.join("api-enroll.addr");
+    for path in [
+        &sched_addr_file,
+        &api_addr_file,
+        &api_internal_addr_file,
+        &api_enroll_addr_file,
+    ] {
         if let Err(e) = fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(format!("failed to remove stale `{}`: {e}", path.display()));
         }
+    }
+
+    // Start `rvisor-infra-data` FIRST so both `rvisor-infra-scheduler` (live billing) and
+    // `rvisor-infra-api` (durable ControlStore / function pools) can wire `--data-addr`, and so
+    // reverse-order shutdown tears down workers -> pager / data-relay -> edge -> api -> scheduler
+    // -> data cleanly.
+    let mut children = Vec::with_capacity(6 + opts.workers);
+    let require_data = opts.data_relay && matches!(worker_bins, WorkerBins::Warden { .. });
+    let mut data_addr = None;
+    if let Some((addr, data_child)) = start_data_service(opts, state_dir, shutdown, require_data)? {
+        data_addr = Some(addr);
+        children.push(data_child);
     }
 
     let edge_secrets = if opts.edge {
@@ -891,6 +979,7 @@ pub(super) fn start_real_components(
         &sched_state,
         &sched_addr_file,
         tunnel_key.as_deref(),
+        data_addr,
     );
     let mut sched_child = ChildGuard::spawn(
         &mut sched_cmd,
@@ -904,6 +993,7 @@ pub(super) fn start_real_components(
         opts.startup_timeout,
         shutdown,
     )?;
+    children.push(sched_child);
 
     let api_blob_dir =
         matches!(worker_bins, WorkerBins::Warden { .. }).then_some(blob_dir.as_path());
@@ -913,6 +1003,8 @@ pub(super) fn start_real_components(
         &api_state,
         &api_addr_file,
         &api_internal_addr_file,
+        Some(&api_enroll_addr_file),
+        data_addr,
         peer_key_file.as_deref(),
         api_blob_dir,
         shell_guest.as_ref(),
@@ -938,10 +1030,15 @@ pub(super) fn start_real_components(
     let internal_api_addr = client_addr_for_bind(bound_internal_addr);
     let rpc_addr = wait_for_rpc_listen(&mut api_child, opts.startup_timeout, shutdown)?
         .map(client_addr_for_bind);
-
-    let mut children = Vec::with_capacity(4 + opts.workers);
-    children.push(sched_child);
+    let enroll_addr = wait_for_enroll_listen(
+        &api_enroll_addr_file,
+        &mut api_child,
+        opts.startup_timeout,
+        shutdown,
+    )?
+    .map(client_addr_for_bind);
     children.push(api_child);
+
     let edge = if let Some(secrets) = &edge_secrets {
         let (edge, child) = start_edge(
             opts,
@@ -957,72 +1054,121 @@ pub(super) fn start_real_components(
         None
     };
 
-    // Start `rvisor-infra-data` before spawning workers so `--worker real` can wire either:
+    // Wire in-sandbox `/run/rvisor/data` for `--worker real` using either:
     // - `--data-relay`: `rvisor-worker --personality data` relay (`--data-worker-socket`), or
     // - default: in-process Unix->TCP `DataUnixBridge` (`--data-socket`).
-    // Shutdown reverses `children` to tear down workers -> data relay -> `rvisor-infra-data`.
-    let require_data = opts.data_relay && matches!(worker_bins, WorkerBins::Warden { .. });
-    let mut data_addr = None;
     let mut data_socket = None;
     let mut data_worker_socket = None;
     let mut data_bridge = None;
     let mut data_worker_socket_guard = None;
-    if let Some((addr, data_child)) = start_data_service(opts, state_dir, shutdown, require_data)? {
-        data_addr = Some(addr);
-        children.push(data_child);
-        if let WorkerBins::Warden { worker_bin, .. } = &worker_bins {
-            if opts.data_relay {
-                let guard = UnixSocketPathGuard::allocate(
-                    state_dir,
-                    "data-worker.sock",
-                    "rv-dw",
-                    "dw.sock",
-                )?;
-                let sock_path = guard.path().to_path_buf();
-                if let Err(e) = fs::remove_file(&sock_path)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(format!(
-                        "failed to remove stale data relay socket `{}`: {e}",
-                        sock_path.display()
-                    ));
+    if let Some(addr) = data_addr
+        && let WorkerBins::Warden { worker_bin, .. } = &worker_bins
+    {
+        if opts.data_relay {
+            let guard =
+                UnixSocketPathGuard::allocate(state_dir, "data-worker.sock", "rv-dw", "dw.sock")?;
+            let sock_path = guard.path().to_path_buf();
+            if let Err(e) = fs::remove_file(&sock_path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "failed to remove stale data relay socket `{}`: {e}",
+                    sock_path.display()
+                ));
+            }
+            let mut relay_cmd = build_data_relay_command(worker_bin, &sock_path, addr);
+            let mut relay_child = ChildGuard::spawn_with_stdin(
+                &mut relay_cmd,
+                "rvisor-worker-data",
+                opts.log_dir.as_deref(),
+            )?;
+            wait_for_unix_socket(
+                &sock_path,
+                &mut relay_child,
+                "rvisor-worker-data",
+                opts.startup_timeout,
+                shutdown,
+            )?;
+            children.push(relay_child);
+            data_worker_socket = Some(sock_path);
+            data_worker_socket_guard = Some(guard);
+        } else {
+            match DataUnixBridge::start(state_dir, addr) {
+                Ok(bridge) => {
+                    data_socket = Some(bridge.socket_path().to_path_buf());
+                    data_bridge = Some(bridge);
                 }
-                let mut relay_cmd = build_data_relay_command(worker_bin, &sock_path, addr);
-                let mut relay_child = ChildGuard::spawn_with_stdin(
-                    &mut relay_cmd,
-                    "rvisor-worker-data",
-                    opts.log_dir.as_deref(),
-                )?;
-                wait_for_unix_socket(
-                    &sock_path,
-                    &mut relay_child,
-                    "rvisor-worker-data",
-                    opts.startup_timeout,
-                    shutdown,
-                )?;
-                children.push(relay_child);
-                data_worker_socket = Some(sock_path);
-                data_worker_socket_guard = Some(guard);
-            } else {
-                match DataUnixBridge::start(state_dir, addr) {
-                    Ok(bridge) => {
-                        data_socket = Some(bridge.socket_path().to_path_buf());
-                        data_bridge = Some(bridge);
-                    }
-                    Err(reason) => {
-                        eprintln!(
-                            "[rvisor local] failed to start data Unix socket bridge ({reason}); continuing without in-sandbox /run/rvisor/data."
-                        );
-                    }
+                Err(reason) => {
+                    eprintln!(
+                        "[rvisor local] failed to start data Unix socket bridge ({reason}); continuing without in-sandbox /run/rvisor/data."
+                    );
                 }
             }
         }
+    }
+
+    // Start local `rvisor-worker --personality pager` before spawning real workers so each worker
+    // receives `--pager-socket` and `--pager-admin-socket`.
+    let mut pager_socket = None;
+    let mut pager_admin_socket = None;
+    let mut pager_socket_guard = None;
+    let mut pager_admin_socket_guard = None;
+    if opts.pager
+        && let WorkerBins::Warden { worker_bin, .. } = &worker_bins
+    {
+        let pager_cache_dir = state_dir.join("pager-cache");
+        fs::create_dir_all(&pager_cache_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", pager_cache_dir.display()))?;
+        let sock_guard = UnixSocketPathGuard::allocate(state_dir, "pager.sock", "rv-pg", "p.sock")?;
+        let admin_guard =
+            UnixSocketPathGuard::allocate(state_dir, "pager-admin.sock", "rv-pa", "pa.sock")?;
+        for sock in [sock_guard.path(), admin_guard.path()] {
+            if let Err(e) = fs::remove_file(sock)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "failed to remove stale pager socket `{}`: {e}",
+                    sock.display()
+                ));
+            }
+        }
+        let mut pager_cmd = build_pager_command(
+            worker_bin,
+            &pager_cache_dir,
+            &blob_dir,
+            sock_guard.path(),
+            admin_guard.path(),
+        );
+        let mut pager_child = ChildGuard::spawn(
+            &mut pager_cmd,
+            "rvisor-worker-pager",
+            opts.log_dir.as_deref(),
+        )?;
+        wait_for_unix_socket(
+            sock_guard.path(),
+            &mut pager_child,
+            "rvisor-worker-pager",
+            opts.startup_timeout,
+            shutdown,
+        )?;
+        children.push(pager_child);
+        pager_socket = Some(sock_guard.path().to_path_buf());
+        pager_admin_socket = Some(admin_guard.path().to_path_buf());
+        pager_socket_guard = Some(sock_guard);
+        pager_admin_socket_guard = Some(admin_guard);
     }
 
     let worker_data_socket = if let Some(ref sock) = data_worker_socket {
         Some(WorkerDataSocket::Relay(sock.as_path()))
     } else {
         data_socket.as_deref().map(WorkerDataSocket::Direct)
+    };
+    let worker_pager_sockets = match (pager_socket.as_deref(), pager_admin_socket.as_deref()) {
+        (Some(socket), Some(admin_socket)) => Some(WorkerPagerSockets {
+            socket,
+            admin_socket,
+        }),
+        _ => None,
     };
 
     for idx in 0..opts.workers {
@@ -1046,6 +1192,8 @@ pub(super) fn start_real_components(
                     &blob_dir,
                     &journal_dir,
                     peer_key_file.as_deref(),
+                    secrets_seal_key_file.as_deref(),
+                    worker_pager_sockets,
                     worker_data_socket,
                     vivid.as_ref(),
                     identity.as_deref(),
@@ -1114,11 +1262,15 @@ pub(super) fn start_real_components(
         api_addr,
         internal_api_addr: Some(internal_api_addr),
         rpc_addr,
+        enroll_addr,
         data_addr,
         data_socket,
         data_worker_socket,
+        pager_socket,
         data_bridge,
         data_worker_socket_guard,
+        pager_socket_guard,
+        pager_admin_socket_guard,
         backend: EffectiveBackend::RealDirect,
         children,
         docker_cid: None,

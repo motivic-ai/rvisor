@@ -266,8 +266,8 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         "local-up" => println!(
             "USAGE:\n\
              \x20 rvisor local up [--mode auto|real|sim] [--workers <N>] [--worker-kind warden|vivid]\n\
-             \x20   [--listen <HOST:PORT>] [--startup-timeout <DUR>] [--edge] [--pid-file <PATH>]\n\
-             \x20   [--env-file <PATH>] [--log-dir <DIR>] [--state-dir <DIR>] [--json]"
+             \x20   [--listen <HOST:PORT>] [--startup-timeout <DUR>] [--edge] [--pager|--no-pager]\n\
+             \x20   [--pid-file <PATH>] [--env-file <PATH>] [--log-dir <DIR>] [--state-dir <DIR>] [--json]"
         ),
         "local-smoke" => println!(
             "USAGE:\n\

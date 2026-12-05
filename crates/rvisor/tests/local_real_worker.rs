@@ -389,7 +389,7 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
         let rvisor_pid = guard.0.as_ref().unwrap().id();
         create_running_guest(&env);
 
-        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        let workers = find_main_worker_cmdlines(rvisor_pid);
         assert!(
             !workers.is_empty(),
             "expected a live rvisor-worker descendant"
@@ -424,7 +424,7 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
         let rvisor_pid = guard.0.as_ref().unwrap().id();
         create_running_guest(&env);
 
-        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        let workers = find_main_worker_cmdlines(rvisor_pid);
         assert!(
             !workers.is_empty(),
             "expected a live rvisor-worker descendant"
@@ -452,6 +452,13 @@ fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_n
             "expected rvisor-warden to omit `--nic-socket` with `--no-net`, got {wardens:?}"
         );
     }
+}
+
+fn find_main_worker_cmdlines(root: u32) -> Vec<Vec<String>> {
+    find_descendant_cmdlines(root, "rvisor-worker")
+        .into_iter()
+        .filter(|cmdline| !cmdline.iter().any(|a| a == "--personality"))
+        .collect()
 }
 
 fn flag_value<'a>(cmdline: &'a [String], flag: &str) -> Option<&'a str> {
@@ -491,7 +498,7 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
 
         create_running_guest(&env);
 
-        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        let workers = find_main_worker_cmdlines(rvisor_pid);
         assert!(
             !workers.is_empty(),
             "expected a live rvisor-worker descendant"

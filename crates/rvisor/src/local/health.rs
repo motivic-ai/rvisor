@@ -155,6 +155,53 @@ pub(super) fn wait_for_rpc_listen(
     }
 }
 
+/// Wait for `rvisor-infra-api` to report its enrollment listener address via
+/// `--enroll-addr-file` or `enroll_listen=<addr>` on stdout.
+///
+/// Never falls back to `listening=<addr>` so the public API port is never mistaken for the
+/// enrollment port. If the API reports `listening=` without enrollment within a short grace
+/// window (e.g., a minimal mock binary in tests), returns `Ok(None)`.
+pub(super) fn wait_for_enroll_listen(
+    addr_file: &Path,
+    child: &mut ChildGuard,
+    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<SocketAddr>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut grace = None;
+    loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal while starting `rvisor-infra-api`".into());
+        }
+        if let Ok(content) = fs::read_to_string(addr_file)
+            && let Some(addr) = parse_addr_hint(&content)
+        {
+            return Ok(Some(addr));
+        }
+        let stdout = child.stdout_snapshot();
+        if let Some(addr) = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("enroll_listen=")?.parse().ok())
+        {
+            return Ok(Some(addr));
+        }
+        let now = Instant::now();
+        if grace.is_none() && stdout.contains("listening=") {
+            grace = Some(now + Duration::from_millis(500));
+        }
+        if grace.is_some_and(|g| now >= g)
+            || now >= deadline
+            || matches!(child.try_wait(), Ok(Some(_)))
+        {
+            eprintln!(
+                "[rvisor local] `rvisor-infra-api` did not report `enroll_listen=`; enrollment URL unavailable."
+            );
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Extract a bound `SocketAddr` from an addr-file or stdout line such as
 /// `127.0.0.1:42100`, `listening=127.0.0.1:42100`, or `RVISOR_API_URL=http://127.0.0.1:42100`.
 pub fn parse_addr_hint(text: &str) -> Option<SocketAddr> {
