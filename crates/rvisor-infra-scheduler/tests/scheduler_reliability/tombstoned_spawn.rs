@@ -44,13 +44,17 @@ fn recv_spawn_from_either(
     while Instant::now() < deadline {
         if let Some(msg) = try_read_frame(w1, Duration::from_millis(10)) {
             match msg {
-                WorkerMessage::SpawnBatch(b) if !b.items.is_empty() => return (0, b.items[0]),
+                WorkerMessage::SpawnBatch(b) if !b.items.is_empty() => {
+                    return (0, b.items[0].clone());
+                }
                 other => panic!("expected SpawnBatch on w1, got {other:?}"),
             }
         }
         if let Some(msg) = try_read_frame(w2, Duration::from_millis(10)) {
             match msg {
-                WorkerMessage::SpawnBatch(b) if !b.items.is_empty() => return (1, b.items[0]),
+                WorkerMessage::SpawnBatch(b) if !b.items.is_empty() => {
+                    return (1, b.items[0].clone());
+                }
                 other => panic!("expected SpawnBatch on w2, got {other:?}"),
             }
         }

@@ -36,7 +36,7 @@ fn issue_520_restarted_scheduler_reloads_placed_job_and_sweeps_on_worker_departu
         .expect("create")
         .job_id;
     let item = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -99,7 +99,7 @@ fn issue_520_restarted_scheduler_reloads_placed_job_and_sweeps_on_worker_departu
         .expect("create disk job")
         .job_id;
     let ditem = match read_frame(&mut dw) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -152,7 +152,7 @@ fn issue_520_worker_rejoin_with_lost_journal_reconciles_stranded_placement() {
         .expect("create job_lost")
         .job_id;
     let item1 = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -222,7 +222,7 @@ fn issue_520_worker_rejoin_with_lost_journal_reconciles_stranded_placement() {
         .expect("create job_keep")
         .job_id;
     let item_keep = match read_frame(&mut w2) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch for job_keep, got {other:?}"),
     };
     send_frame(
@@ -245,7 +245,7 @@ fn issue_520_worker_rejoin_with_lost_journal_reconciles_stranded_placement() {
         .expect("create job_missing")
         .job_id;
     let item_missing = match read_frame(&mut w2) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch for job_missing, got {other:?}"),
     };
     send_frame(

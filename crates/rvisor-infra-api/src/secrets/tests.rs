@@ -1,3 +1,4 @@
+use super::SecretStoreHandle;
 use rvisor_common::id::{ID_PREFIX_SECRET, validate_opaque_id};
 use rvisor_infra_data::SecretRecord;
 

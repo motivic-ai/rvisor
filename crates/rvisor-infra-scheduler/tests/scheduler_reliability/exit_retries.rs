@@ -151,7 +151,7 @@ fn issue_523_transiently_failing_append_exit_is_retried_and_cleans_up_state() {
         .job_id;
 
     let item = match read_frame(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     // Single live worker refusing with InvalidSpec triggers scheduler-written `fail_placement`.
@@ -208,7 +208,7 @@ fn issue_523_stale_leader_term_on_departed_worker_exit_retries_after_term_refres
         .expect("create")
         .job_id;
     let item = match read_frame(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(

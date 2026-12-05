@@ -40,7 +40,7 @@ fn issue_521_single_worker_nocapacity_clears_on_telemetry_and_places() {
         .expect("create")
         .job_id;
     let first = match read_frame(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected first SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -86,7 +86,7 @@ fn issue_521_single_worker_nocapacity_clears_on_telemetry_and_places() {
     assert!(matches!(outcome, TelemetryReconcileOutcome::Applied { .. }));
 
     let second = match read_frame(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected re-placed SpawnBatch, got {other:?}"),
     };
     assert_eq!(second.job_id, job_id);
@@ -231,7 +231,7 @@ fn issue_521_invalid_spec_is_not_cleared_by_capacity_telemetry() {
 
     // Deterministic spread picks worker 1 first; worker 1 refuses with InvalidSpec.
     let first = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected first SpawnBatch on w1, got {other:?}"),
     };
     send_frame(
@@ -248,7 +248,7 @@ fn issue_521_invalid_spec_is_not_cleared_by_capacity_telemetry() {
     // Job moves to worker 2; before worker 2 replies, worker 1 reports ample free capacity.
     // Capacity telemetry must NEVER clear worker 1's InvalidSpec exclusion.
     let second = match read_frame(&mut w2) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected second SpawnBatch on w2, got {other:?}"),
     };
     let outcome = sched.apply_telemetry(WorkerTelemetryBatch {

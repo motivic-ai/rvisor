@@ -346,7 +346,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.lease_term, reclaim_join.lease_term);
             assert_eq!(batch.items.len(), 1);
-            let item = batch.items[0];
+            let item = batch.items[0].clone();
             assert_eq!(item.job_id, spot_job_id);
             assert!(matches!(item.source, SpawnSource::ColdBoot { .. }));
             item
@@ -405,7 +405,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
             assert_eq!(batch.lease_term, worker_a_join.lease_term);
             assert_eq!(batch.items.len(), 1);
             assert_eq!(batch.items[0].job_id, on_demand_job_id);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected immediate SpawnBatch on steady Worker A, got {other:?}"),
     };
@@ -496,7 +496,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.items.len(), 1);
             assert_eq!(batch.items[0].job_id, retry_job_id);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected first SpawnBatch on Worker A, got {other:?}"),
     };
@@ -518,7 +518,7 @@ fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() 
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.lease_term, worker_b_join.lease_term);
             assert_eq!(batch.items.len(), 1);
-            let item = batch.items[0];
+            let item = batch.items[0].clone();
             assert_eq!(item.job_id, retry_job_id);
             assert!(
                 item.epoch > first_attempt.epoch,
