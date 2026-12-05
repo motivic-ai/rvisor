@@ -1,9 +1,13 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "paths": {
+      "@rvisor/sdk": ["../sdk/ts/src/index.ts"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noUnusedLocals": true,
