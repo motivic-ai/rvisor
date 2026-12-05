@@ -1319,13 +1319,9 @@ fn handle_in_place_rollback(
     }
     drop(installed_gpus);
 
-    // 3. Quiesce and tear down Wave 3 streams/watches, in-flight execs/snapshots,
-    //    and the prior guest while preserving `--nic-socket` switch connectivity.
-    wave3_state.reset_for_rollback();
-    snapshots.join();
-    for exec in execs.drain(..) {
-        let _ = exec.join();
-    }
+    // 3. Quiesce and tear down Wave 3 streams/watches, in-flight snapshots, and
+    //    the prior guest (preserving `--nic-socket` switch connectivity), then join
+    //    in-flight `Exec` threads once SIGKILL has woken/terminated their guest tasks.
     let Some(old_sandbox) = sandbox_opt.take() else {
         snapshots.busy.store(false, Ordering::Release);
         pending.respond(Err((
@@ -1334,11 +1330,33 @@ fn handle_in_place_rollback(
         )));
         return None;
     };
+    wave3_state.reset_for_rollback();
+    snapshots.join();
     let teardown = old_sandbox.teardown_for_rollback();
+    for exec in execs.drain(..) {
+        let _ = exec.join();
+    }
     if let Some(h) = cleanup.guest_bridge.take() {
         let _ = h.join();
     }
     wake.clear_for_rollback();
+
+    if args.nic_socket.is_some() && teardown.preserved_nic.is_none() {
+        snapshots.busy.store(false, Ordering::Release);
+        pending.respond(Err((
+            error_codes::INTERNAL_ERROR,
+            "cannot complete in-place rollback: prior guest exited before switch NIC could be preserved".into(),
+        )));
+        return Some(SandboxCompletion {
+            result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                rvisor_kernel_core::PlatformError::Backend(-1),
+            )),
+            stats: None,
+            live_frames_after_teardown: teardown.live_frames_after_teardown,
+            root_export: None,
+            volume_sync_error: None,
+        });
+    }
 
     // 4. Restore the target snapshot under the exact same job_id, control socket, and NIC.
     let cancelled = || {
