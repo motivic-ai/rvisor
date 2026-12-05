@@ -28,12 +28,14 @@ use rvisor_worker_switch::egress_proxy::{
 };
 
 struct LiveSwitchAdmin {
-    _tmp: tempfile::TempDir,
-    _proxy: Arc<EgressProxyServer>,
+    // Drop order matters: `_admin` must shut down (connecting to its Unix socket
+    // to wake `accept()`) BEFORE `_proxy` and `_tmp` removes the socket directory.
     _admin: EgressProxyAdminServer,
+    _proxy: Arc<EgressProxyServer>,
     client: EgressProxyAdminClient,
     gateway_addr: SocketAddr,
     ca_stage_root: PathBuf,
+    _tmp: tempfile::TempDir,
 }
 
 impl LiveSwitchAdmin {
