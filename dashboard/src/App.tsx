@@ -8,7 +8,6 @@ import type {
   NamedSnapshot,
   SandboxRecord,
   SecretMetadata,
-  ServerTemplate,
   UsageQueryResponse,
 } from '@rvisor/sdk';
 import { createDashboardApi } from './api/client';
@@ -59,7 +58,6 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
 
   const [sandboxes, setSandboxes] = useState<SandboxRecord[]>([]);
   const [functions, setFunctions] = useState<FunctionPool[]>([]);
-  const [templates, setTemplates] = useState<ServerTemplate[]>([]);
   const [images, setImages] = useState<NamedImage[]>([]);
   const [snapshots, setSnapshots] = useState<NamedSnapshot[]>([]);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
@@ -89,7 +87,6 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
     const [
       sbRes,
       fnRes,
-      tplRes,
       imgRes,
       snapRes,
       volRes,
@@ -101,7 +98,6 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
     ] = await Promise.all([
       api.listSandboxes().catch(() => ({ items: [], summary: { total: 0, pending: 0, running: 0, stopped: 0, exited: 0 } })),
       api.listFunctions().catch(() => ({ items: [] })),
-      api.listServerTemplates().catch(() => ({ items: [] })),
       api.listNamedImages().catch(() => ({ items: [] })),
       api.listNamedSnapshots().catch(() => ({ items: [] })),
       api.listVolumes().catch(() => []),
@@ -117,7 +113,6 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
       prev && sbRes.items.some((s) => s.id === prev) ? prev : sbRes.items[0]?.id ?? null,
     );
     setFunctions(fnRes.items);
-    setTemplates(tplRes.items);
     setImages(imgRes.items);
     setSnapshots(snapRes.items);
     setVolumes(volRes);
@@ -307,7 +302,7 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
         apiHealthy={apiHealthy}
         counts={{
           sandboxes: sandboxes.length,
-          apps: functions.length + templates.length,
+          apps: functions.length,
           assets: images.length + snapshots.length + volumes.length + secrets.length,
           workers: fleet.workers.length,
         }}
@@ -340,7 +335,6 @@ export function App({ initialMode = 'live', apiOverride }: AppProps) {
           <AppsView
             api={api}
             functions={functions}
-            templates={templates}
             onRefresh={() => void refreshAll()}
           />
         )}

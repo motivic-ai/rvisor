@@ -16,6 +16,7 @@ import type {
   ExecStartRequest,
   ExecStartedResponse,
   ExecStdinResponse,
+  ExportJobImageRequest,
   FsDirEntry,
   FsLsResponse,
   FsOpResponse,
@@ -23,25 +24,26 @@ import type {
   FunctionListResponse,
   FunctionPool,
   HealthResponse,
+  JobDiffResponse,
+  JobMetricsPoint,
+  LogsResponse,
   NamedImage,
   NamedImageListResponse,
   NamedSnapshot,
   NamedSnapshotListResponse,
   PutSecretRequest,
+  RollbackJobResponse,
   SandboxRecord,
   SandboxListResponse,
   SandboxLogEntry,
-  SandboxLogsResponse,
-  SandboxMetricsPoint,
   SecretListResponse,
   SecretMetadata,
-  ServerTemplate,
-  ServerTemplateListResponse,
   Snapshot,
   TerminateSandboxResponse,
   Tunnel,
   TunnelListResponse,
   UsageQueryResponse,
+  VariantPoolListResponse,
 } from '@rvisor/sdk';
 import { isReservedNamespace } from '../utils/format';
 import type {
@@ -126,7 +128,7 @@ function makeSeedMetrics(jobId: string): MetricsOverlay {
     };
   }
 
-  const points: SandboxMetricsPoint[] = [];
+  const points: JobMetricsPoint[] = [];
   const gpuUtilByTs: Record<number, number> = {};
   const netMbpsByTs: Record<number, number> = {};
   let cpuUsec = 2_400_000;
@@ -177,7 +179,6 @@ export class DemoDashboardApi implements DashboardApi {
   private execsByJob: Record<string, Record<string, DemoExecRecord>>;
   private lineageByJob: Record<string, LineageNode[]>;
   private functions: FunctionPool[];
-  private templates: ServerTemplate[];
   private images: NamedImage[];
   private snapshots: NamedSnapshot[];
   private volumes: VolumeRecord[];
@@ -196,7 +197,7 @@ export class DemoDashboardApi implements DashboardApi {
         vcpus: 8,
         ram_mib: 32768,
         tier: 'on-demand',
-        runtime: 'rvisor',
+        runtime: 'warden',
         preemption: 'move',
         placed_region: 'us-east-1',
         last_snapshot_id: 'snap-01j9k1-warm',
@@ -213,7 +214,7 @@ export class DemoDashboardApi implements DashboardApi {
         vcpus: 4,
         ram_mib: 4096,
         tier: 'spot',
-        runtime: 'rvisor',
+        runtime: 'warden',
         preemption: 'stop',
         placed_region: 'us-west-2',
         last_snapshot_id: 'snap-01j9k2-base',
@@ -230,7 +231,7 @@ export class DemoDashboardApi implements DashboardApi {
         vcpus: 2,
         ram_mib: 2048,
         tier: 'spot',
-        runtime: 'rvisor',
+        runtime: 'warden',
         preemption: 'stop',
         placed_region: 'eu-central-1',
         last_snapshot_id: 'snap-01j9k3-idle',
@@ -261,7 +262,7 @@ export class DemoDashboardApi implements DashboardApi {
         vcpus: 2,
         ram_mib: 4096,
         tier: 'batch',
-        runtime: 'rvisor',
+        runtime: 'warden',
         preemption: 'stop',
         created_unix_ms: BASE_TS - 35_000,
         updated_unix_ms: BASE_TS - 5_000,
@@ -288,7 +289,7 @@ export class DemoDashboardApi implements DashboardApi {
       'job-01j9k1-infer-h100': [
         {
           id: 'tun-vnc-01',
-          sandbox_id: 'job-01j9k1-infer-h100',
+          job_id: 'job-01j9k1-infer-h100',
           port: 6080,
           auth: 'token',
           url: 'https://tun-vnc-01.edge.rvisor.local',
@@ -300,7 +301,7 @@ export class DemoDashboardApi implements DashboardApi {
       'job-01j9k2-agent-code': [
         {
           id: 'tun-vnc-02',
-          sandbox_id: 'job-01j9k2-agent-code',
+          job_id: 'job-01j9k2-agent-code',
           port: 6080,
           auth: 'token',
           url: 'https://tun-vnc-02.edge.rvisor.local',
@@ -322,7 +323,22 @@ export class DemoDashboardApi implements DashboardApi {
       'job-01j9k1-infer-h100': [
         { id: 'img-vllm-2.4', kind: 'image', label: 'vllm-cuda:2.4', createdUnixMs: BASE_TS - 86_400_000 },
         { id: 'job-01j9k1-infer-h100', kind: 'sandbox', label: 'vllm-qwen-72b', parentId: 'img-vllm-2.4', createdUnixMs: BASE_TS - 420_000, state: 'running' },
-        { id: 'snap-01j9k1-warm', kind: 'snapshot', label: 'warm-kv-ready', parentId: 'job-01j9k1-infer-h100', createdUnixMs: BASE_TS - 220_000, gpu: true, sizeBytes: 4_820_000_000 },
+        {
+          id: 'snap-01j9k1-warm',
+          kind: 'snapshot',
+          label: 'warm-kv-ready',
+          parentId: 'job-01j9k1-infer-h100',
+          createdUnixMs: BASE_TS - 220_000,
+          gpu: true,
+          gpuMeta: {
+            vendor: 'nvidia',
+            gpu_class: 'H100-SXM5-80GB',
+            driver_version: '560.35.03',
+            compute_capability: '9.0',
+            runtime_version: 'cuda-12.6',
+          },
+          sizeBytes: 4_820_000_000,
+        },
         { id: 'job-01j9k1-clone-a', kind: 'clone', label: 'canary-replica-a', parentId: 'snap-01j9k1-warm', createdUnixMs: BASE_TS - 95_000, state: 'running' },
       ],
     };
@@ -358,24 +374,27 @@ export class DemoDashboardApi implements DashboardApi {
         created_unix_ms: BASE_TS - 259_200_000,
         updated_unix_ms: BASE_TS - 600_000,
       },
-    ];
-
-    this.templates = [
       {
         name: 'chat-gateway',
-        service_id: 'svc-chat-gw',
-        base_image: 'ghcr.io/rvisor/vllm-cuda:2.4',
-        base_snapshot_id: 'snap-01j9k1-warm',
+        revision: 9,
+        image: 'ghcr.io/rvisor/vllm-cuda:2.4',
+        vcpus: 8,
+        ram_mib: 32768,
+        min_replicas: 2,
+        max_replicas: 16,
+        concurrency: 32,
+        active_replicas: 4,
         init_snapshot: true,
+        base_snapshot_id: 'snap-01j9k1-warm',
         default_variant: 'stable',
         variant_rules: [
           { kind: 'header_exact', header_name: 'x-rvisor-track', value: 'canary', variant: 'canary' },
           { kind: 'path_prefix', prefix: '/v2/', strip_prefix: false, variant: 'fast-fp8' },
         ],
-        pools: [
+        variants: [
           {
             variant: 'stable',
-            template_name: 'chat-gateway',
+            function_name: 'chat-gateway',
             service_id: 'svc-chat-gw',
             init_snapshot: true,
             init_snapshot_id: 'snap-chat-stable',
@@ -387,7 +406,7 @@ export class DemoDashboardApi implements DashboardApi {
           },
           {
             variant: 'canary',
-            template_name: 'chat-gateway',
+            function_name: 'chat-gateway',
             service_id: 'svc-chat-gw',
             init_snapshot: true,
             init_snapshot_id: 'snap-chat-canary',
@@ -399,7 +418,7 @@ export class DemoDashboardApi implements DashboardApi {
           },
           {
             variant: 'fast-fp8',
-            template_name: 'chat-gateway',
+            function_name: 'chat-gateway',
             service_id: 'svc-chat-gw',
             init_snapshot: false,
             env: { MODEL: 'qwen-32b-fp8' },
@@ -632,8 +651,8 @@ export class DemoDashboardApi implements DashboardApi {
           preview_b64: encodeB64('{"remaining":118,"ttl_s":42}'),
         },
         {
-          key: 'tenant:routing:canary',
-          key_b64: encodeB64('tenant:routing:canary'),
+          key: 'project:routing:canary',
+          key_b64: encodeB64('project:routing:canary'),
           version: 4,
           value_len: 22,
           preview_utf8: '{"weight_pct":15.0}',
@@ -746,7 +765,7 @@ export class DemoDashboardApi implements DashboardApi {
       vcpus: req.vcpus ?? 2,
       ram_mib: req.ram_mib ?? 2048,
       tier: req.tier ?? 'on-demand',
-      runtime: req.runtime ?? 'rvisor',
+      runtime: req.runtime ?? 'warden',
       preemption: req.preemption ?? 'stop',
       placed_region: req.regions?.[0] ?? 'us-east-1',
       created_unix_ms: now,
@@ -763,7 +782,7 @@ export class DemoDashboardApi implements DashboardApi {
     return sb;
   }
 
-  async terminateSandbox(jobId: string): Promise<TerminateSandboxResponse> {
+  async terminateJob(jobId: string): Promise<TerminateSandboxResponse> {
     const sb = this.sandboxes.find((s) => s.id === jobId);
     if (sb) {
       sb.state = 'exited';
@@ -774,8 +793,8 @@ export class DemoDashboardApi implements DashboardApi {
     return { id: jobId, state: 'exited', exit_code: 0 };
   }
 
-  async pauseSandbox(jobId: string): Promise<Snapshot> {
-    const snap = await this.snapshotSandbox(jobId, { mode: 'stop', name: `pause-${this.seq + 1}` });
+  async pauseJob(jobId: string): Promise<Snapshot> {
+    const snap = await this.snapshotJob(jobId, { mode: 'stop', name: `pause-${this.seq + 1}` });
     const sb = this.sandboxes.find((s) => s.id === jobId);
     if (sb) {
       sb.state = 'stopped';
@@ -785,7 +804,7 @@ export class DemoDashboardApi implements DashboardApi {
     return snap;
   }
 
-  async resumeSandbox(jobId: string, snapshotId?: string): Promise<SandboxRecord> {
+  async resumeJob(jobId: string, snapshotId?: string): Promise<SandboxRecord> {
     const sb = this.sandboxes.find((s) => s.id === jobId);
     if (!sb) throw new Error(`Sandbox not found: ${jobId}`);
     sb.state = 'running';
@@ -794,14 +813,25 @@ export class DemoDashboardApi implements DashboardApi {
     return { ...sb };
   }
 
-  async snapshotSandbox(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot> {
+  async snapshotJob(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot> {
     this.seq += 1;
     const now = Date.now();
     const id = `snap-01j9s${this.seq}`;
+    const gpuMeta = opts.gpu
+      ? {
+          vendor: 'nvidia',
+          gpu_class: 'H100-SXM5-80GB',
+          driver_version: '560.35.03',
+          compute_capability: '9.0',
+          runtime_version: 'cuda-12.6',
+        }
+      : undefined;
     const snap: Snapshot = {
       id,
-      sandbox_id: jobId,
+      job_id: jobId,
       mode: opts.mode,
+      gpu: Boolean(opts.gpu),
+      gpu_meta: gpuMeta,
       size_bytes: opts.gpu ? 4_200_000_000 : 380_000_000,
       created_unix_ms: now,
       name: opts.name || `ckpt-${this.seq}`,
@@ -835,6 +865,7 @@ export class DemoDashboardApi implements DashboardApi {
         parentId: jobId,
         createdUnixMs: now,
         gpu: Boolean(opts.gpu),
+        gpuMeta,
         sizeBytes: snap.size_bytes,
       },
     ];
@@ -853,7 +884,7 @@ export class DemoDashboardApi implements DashboardApi {
       vcpus: req?.vcpus ?? 4,
       ram_mib: req?.ram_mib ?? 4096,
       tier: req?.tier ?? 'spot',
-      runtime: 'rvisor',
+      runtime: 'warden',
       preemption: 'stop',
       placed_region: 'us-east-1',
       last_snapshot_id: snapshotId,
@@ -872,32 +903,69 @@ export class DemoDashboardApi implements DashboardApi {
     return sb;
   }
 
-  async rollbackSandbox(jobId: string, snapshotId: string): Promise<SandboxRecord> {
-    const sb = await this.resumeSandbox(jobId, snapshotId);
+  async rollbackJob(jobId: string, snapshotId: string): Promise<RollbackJobResponse> {
+    await this.resumeJob(jobId, snapshotId);
+    const snapNode = (this.lineageByJob[jobId] ?? []).find((n) => n.id === snapshotId);
+    const restoredGpu = Boolean(snapNode?.gpu);
     const logs = this.logsByJob[jobId] ?? [];
     logs.push({
       timestamp_unix_ms: Date.now(),
       stream: 'stdout',
-      line: `\u001b[35m[rollback]\u001b[0m rolled back ${jobId} to ${snapshotId}`,
+      line: `\u001b[35m[rollback]\u001b[0m rolled back ${jobId} to ${snapshotId} (gpu=${restoredGpu})`,
     });
     this.logsByJob[jobId] = logs;
-    return sb;
+    return {
+      job_id: jobId,
+      snapshot_id: snapshotId,
+      sandbox_epoch: this.seq + 1,
+      restored_gpu: restoredGpu,
+    };
+  }
+
+  async exportJobImage(jobId: string, req: ExportJobImageRequest): Promise<NamedImage> {
+    this.seq += 1;
+    const now = Date.now();
+    const img: NamedImage = {
+      name: req.tag ? `${req.name}:${req.tag}` : req.name,
+      image_id: `img-exp-${this.seq}`,
+      description: `Exported from ${jobId}`,
+      labels: { source_job_id: jobId },
+      created_unix_ms: now,
+      updated_unix_ms: now,
+    };
+    this.images = [img, ...this.images];
+    return img;
+  }
+
+  async diffJob(jobId: string): Promise<JobDiffResponse> {
+    return {
+      job_id: jobId,
+      added: [
+        { path: '/workspace/artifacts/eval.json', kind: 'regular', size: 2048, mode: 0o644, delta_bytes: 2048 },
+      ],
+      modified: [
+        { path: '/workspace/config.toml', kind: 'regular', size: 128, old_size: 96, mode: 0o644, delta_bytes: 32 },
+      ],
+      deleted: [],
+      total_delta_bytes: 2080,
+      patch_truncated: false,
+    };
   }
 
   async listTunnels(jobId: string): Promise<TunnelListResponse> {
     return { items: this.tunnelsByJob[jobId] ?? [] };
   }
 
-  async getSandboxLogs(jobId: string): Promise<SandboxLogsResponse> {
+  async getJobLogs(jobId: string): Promise<LogsResponse> {
     return {
-      sandbox_id: jobId,
+      job_id: jobId,
       entries: this.logsByJob[jobId] ?? [
         { timestamp_unix_ms: BASE_TS - 10_000, stream: 'stdout', line: `\u001b[36m[warden]\u001b[0m sandbox ${jobId} initialized` },
       ],
     };
   }
 
-  async getSandboxMetrics(jobId: string): Promise<MetricsOverlay> {
+  async getJobMetrics(jobId: string): Promise<MetricsOverlay> {
     return makeSeedMetrics(jobId);
   }
 
@@ -911,7 +979,7 @@ export class DemoDashboardApi implements DashboardApi {
     );
   }
 
-  async execSandbox(_jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse> {
+  async execJob(_jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse> {
     const cmdStr = req.command.join(' ');
     return {
       exit_code: 0,
@@ -973,7 +1041,7 @@ export class DemoDashboardApi implements DashboardApi {
   }
 
   getAttachWebSocketUrl(jobId: string): string {
-    return `ws://127.0.0.1:8080/v1/sandboxes/${encodeURIComponent(jobId)}/attach`;
+    return `ws://127.0.0.1:8080/v1/jobs/${encodeURIComponent(jobId)}/attach`;
   }
 
   async fsLs(jobId: string, path: string): Promise<FsLsResponse> {
@@ -1062,8 +1130,9 @@ export class DemoDashboardApi implements DashboardApi {
     return { ...fn };
   }
 
-  async listServerTemplates(): Promise<ServerTemplateListResponse> {
-    return { items: this.templates };
+  async listFunctionVariants(name: string): Promise<VariantPoolListResponse> {
+    const fn = this.functions.find((f) => f.name === name);
+    return { function_name: name, items: fn?.variants ?? [] };
   }
 
   async listDataObjects(namespace: string, prefix?: string): Promise<DataObjectsListResponse> {
@@ -1199,7 +1268,7 @@ export class DemoDashboardApi implements DashboardApi {
 
   async getBillingUsage(): Promise<BillingUsageSummary> {
     return {
-      tenant_id: 'ten-01j9-opal',
+      project_id: 'proj-01j9-opal',
       period_start_unix_ms: BASE_TS - 86_400_000 * 7,
       period_end_unix_ms: BASE_TS,
       cpu_ms: 48_240_000,

@@ -24,7 +24,7 @@ export function LogsTab({ api, jobId }: LogsTabProps) {
     setLoading(true);
     setError(null);
     api
-      .getSandboxLogs(jobId, 500)
+      .getJobLogs(jobId, 500)
       .then((res) => {
         if (!cancelled) {
           setEntries(res.entries);

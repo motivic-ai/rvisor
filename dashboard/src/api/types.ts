@@ -14,27 +14,32 @@ import type {
   ExecStartRequest,
   ExecStartedResponse,
   ExecStdinResponse,
+  ExportJobImageRequest,
   FsLsResponse,
   FsOpResponse,
   FsStat,
   FunctionListResponse,
   FunctionPool,
   HealthResponse,
+  JobDiffResponse,
+  JobMetricsResponse,
+  LogsResponse,
+  NamedImage,
   NamedImageListResponse,
   NamedSnapshotListResponse,
   PutSecretRequest,
+  RollbackJobResponse,
   SandboxRecord,
   SandboxListResponse,
-  SandboxLogsResponse,
-  SandboxMetricsResponse,
   SecretListResponse,
   SecretMetadata,
-  ServerTemplateListResponse,
   Snapshot,
+  SnapshotGpuMeta,
   SnapshotMode,
   TerminateSandboxResponse,
   TunnelListResponse,
   UsageQueryResponse,
+  VariantPoolListResponse,
 } from '@rvisor/sdk';
 
 export type ConsoleMode = 'live' | 'demo';
@@ -121,6 +126,7 @@ export interface LineageNode {
   parentId?: string;
   createdUnixMs: number;
   gpu?: boolean;
+  gpuMeta?: SnapshotGpuMeta;
   sizeBytes?: number;
   state?: string;
 }
@@ -142,7 +148,7 @@ export interface SnapshotCreateOptions {
 }
 
 export interface MetricsOverlay {
-  response: SandboxMetricsResponse;
+  response: JobMetricsResponse;
   gpuUtilByTs?: Record<number, number>;
   netMbpsByTs?: Record<number, number>;
 }
@@ -152,17 +158,19 @@ export interface DashboardApi {
   healthz(): Promise<HealthResponse>;
   listSandboxes(): Promise<SandboxListResponse>;
   createSandbox(req: CreateSandboxRequest): Promise<SandboxRecord>;
-  terminateSandbox(jobId: string): Promise<TerminateSandboxResponse>;
-  pauseSandbox(jobId: string): Promise<Snapshot>;
-  resumeSandbox(jobId: string, snapshotId?: string): Promise<SandboxRecord>;
-  snapshotSandbox(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot>;
+  terminateJob(jobId: string): Promise<TerminateSandboxResponse>;
+  pauseJob(jobId: string): Promise<Snapshot>;
+  resumeJob(jobId: string, snapshotId?: string): Promise<SandboxRecord>;
+  snapshotJob(jobId: string, opts: SnapshotCreateOptions): Promise<Snapshot>;
   cloneSnapshot(snapshotId: string, req?: CloneSnapshotRequest): Promise<SandboxRecord>;
-  rollbackSandbox(jobId: string, snapshotId: string): Promise<SandboxRecord>;
+  rollbackJob(jobId: string, snapshotId: string): Promise<RollbackJobResponse>;
+  exportJobImage(jobId: string, req: ExportJobImageRequest): Promise<NamedImage>;
+  diffJob(jobId: string, opts?: { since?: string; includePatch?: boolean }): Promise<JobDiffResponse>;
   listTunnels(jobId: string): Promise<TunnelListResponse>;
-  getSandboxLogs(jobId: string, tail?: number): Promise<SandboxLogsResponse>;
-  getSandboxMetrics(jobId: string): Promise<MetricsOverlay>;
+  getJobLogs(jobId: string, tail?: number): Promise<LogsResponse>;
+  getJobMetrics(jobId: string): Promise<MetricsOverlay>;
   getLineage(jobId: string): Promise<LineageNode[]>;
-  execSandbox(jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse>;
+  execJob(jobId: string, req: ExecSandboxRequest): Promise<ExecSandboxResponse>;
   execStart(jobId: string, req: ExecStartRequest): Promise<ExecStartedResponse>;
   execOutput(jobId: string, execId: string): Promise<ExecOutputResponse>;
   execStdin(jobId: string, execId: string, input: string, eof?: boolean): Promise<ExecStdinResponse>;
@@ -176,7 +184,7 @@ export interface DashboardApi {
   fsRm(jobId: string, path: string, recursive?: boolean): Promise<DeleteResponse>;
   listFunctions(): Promise<FunctionListResponse>;
   scaleFunction(name: string, minReplicas: number, maxReplicas: number): Promise<FunctionPool>;
-  listServerTemplates(): Promise<ServerTemplateListResponse>;
+  listFunctionVariants(name: string): Promise<VariantPoolListResponse>;
   listDataObjects(namespace: string, prefix?: string): Promise<DataObjectsListResponse>;
   scanDataDict(namespace: string, name: string, opts?: { prefix?: string; after?: string; limit?: number }): Promise<DataDictScanResponse>;
   peekDataQueue(namespace: string, name: string, opts?: { afterSeq?: number; limit?: number }): Promise<DataQueuePeekResponse>;

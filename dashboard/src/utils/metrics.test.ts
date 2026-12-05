@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { SandboxMetricsResponse } from '@rvisor/sdk';
+import type { JobMetricsResponse } from '@rvisor/sdk';
 import {
   METRICS_EMPTY_MESSAGES,
   buildGapSegments,
@@ -9,7 +9,7 @@ import {
 
 describe('#1543 sandbox metrics derivation & gap handling', () => {
   it('computes CPU rate in millicores and memory in MiB', () => {
-    const resp: SandboxMetricsResponse = {
+    const resp: JobMetricsResponse = {
       job_id: 'job-1',
       attempt: 1,
       status: 'points',
@@ -34,7 +34,7 @@ describe('#1543 sandbox metrics derivation & gap handling', () => {
   });
 
   it('breaks polyline segments across missed intervals instead of fabricating zeros', () => {
-    const resp: SandboxMetricsResponse = {
+    const resp: JobMetricsResponse = {
       job_id: 'job-gap',
       attempt: 1,
       status: 'points',

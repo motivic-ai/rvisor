@@ -1,6 +1,6 @@
 # rvisor Console (`dashboard/`)
 
-High-density Obsidian & Opal engineering console for managing rvisor sandboxes, warm function pools, server templates, data primitives, write-only secrets, multi-locale worker fleets, and billing.
+High-density Obsidian & Opal engineering console for managing rvisor sandboxes, warm function pools and variants, data primitives, write-only secrets, multi-locale worker fleets, and billing.
 
 ## Architecture
 
@@ -11,13 +11,13 @@ High-density Obsidian & Opal engineering console for managing rvisor sandboxes, 
 ## Feature Surfaces
 
 - **Sandbox Workbench (`src/features/workbench/`):**
-  - **Terminal & Exec:** `@xterm/xterm` + `@xterm/addon-fit` WebSocket PTY attach (`/v1/sandboxes/{job_id}/attach`) plus interactive Exec Runner (`execStart`, `execOutput`, `execStdin`, `execKill`).
+  - **Terminal & Exec:** `@xterm/xterm` + `@xterm/addon-fit` WebSocket PTY attach (`/v1/jobs/{job_id}/attach`) plus interactive Exec Runner (`execStart`, `execOutput`, `execStdin`, `execKill`).
   - **Logs:** `@tanstack/react-virtual` streaming ANSI SGR log viewer with safe regex filtering, stream selector, and auto-follow.
   - **Metrics (`#1543`):** Gap-preserving SVG charts for CPU rate, memory current/peak, GPU, and network throughput with explicit `peaks_sampled` badges and non-`points` empty states (`never_sampled`, `expired`, `runtime_has_no_cgroup`, `not_placed`).
   - **Filesystem:** `sb.fs.*` directory explorer, breadcrumbs, inline file reader/editor, mkdir, and delete.
   - **Desktop (noVNC):** Embedded sandboxed iframe for port-6080 VNC tunnels with resolution selector, reconnect, and open-in-new-tab.
   - **Lineage & Snapshots:** SVG DAG showing `image -> sandbox -> snapshot -> clone` with one-click Snapshot (opt-in GPU checkbox, default `false`), Clone, and Rollback.
-- **Apps & Pools (`src/features/apps/`):** Function warm pools with inline scaling and `ServerTemplate` variant routing split bars.
+- **Apps & Pools (`src/features/apps/`):** Function warm pools with inline scaling and `FunctionPool` variant routing split bars (`/v1/functions/{name}/variants`).
 - **Data Inspector (`src/features/data/`):** `#1580` namespace browser, dict prefix scan (`dict_version`, `live_len`, UTF-8/base64), queue peek (`queued`/`in_flight`), and refusal of reserved `rvisor.*` namespaces.
 - **Assets & Write-Only Secrets (`src/features/assets/`):** Named images, named snapshots, volumes, and write-only secrets manager (`PUT /v1/secrets/{name}` with MITM `allowed_hosts` chips; values are never displayed or retained).
 - **Fleet & Workers (`src/features/fleet/`):** Region-grouped workers, CPU/Vivid tags, GPU/MIG slice occupancy blocks, rolling upgrade progress, and Drain/Uncordon actions.

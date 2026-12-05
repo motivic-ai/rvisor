@@ -1,4 +1,4 @@
-import type { SandboxMetricsPoint, SandboxMetricsResponse, SandboxMetricsStatus } from '@rvisor/sdk';
+import type { JobMetricsPoint, JobMetricsResponse, JobMetricsStatus } from '@rvisor/sdk';
 
 export interface DerivedMetricsPoint {
   tUnixMs: number;
@@ -13,7 +13,7 @@ export interface ChartSegment {
   points: Array<{ x: number; y: number }>;
 }
 
-export const METRICS_EMPTY_MESSAGES: Record<Exclude<SandboxMetricsStatus, 'points'>, { title: string; detail: string }> = {
+export const METRICS_EMPTY_MESSAGES: Record<Exclude<JobMetricsStatus, 'points'>, { title: string; detail: string }> = {
   never_sampled: {
     title: 'Never sampled',
     detail: 'The worker has not emitted a cgroup metrics sample for this sandbox yet.',
@@ -40,7 +40,7 @@ const MIB = 1024 * 1024;
  * polyline segments instead of fabricating zeros.
  */
 export function deriveMetricsSeries(
-  response: SandboxMetricsResponse,
+  response: JobMetricsResponse,
   extras?: { gpuUtilByTs?: Record<number, number>; netMbpsByTs?: Record<number, number> },
 ): DerivedMetricsPoint[] {
   const pts = response.points;
@@ -50,7 +50,7 @@ export function deriveMetricsSeries(
   const out: DerivedMetricsPoint[] = [];
 
   for (let i = 0; i < pts.length; i++) {
-    const cur: SandboxMetricsPoint = pts[i];
+    const cur: JobMetricsPoint = pts[i];
     let cpuMillis: number | null = null;
     if (i > 0) {
       const prev = pts[i - 1];

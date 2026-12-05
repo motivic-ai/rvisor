@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { JobDiffResponse } from '@rvisor/sdk';
 import type { DashboardApi, LineageNode } from '../../api/types';
 import { formatBytes } from '../../utils/format';
 
@@ -20,6 +21,7 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
   const [nodes, setNodes] = useState<LineageNode[]>([]);
   const [snapName, setSnapName] = useState('');
   const [includeGpu, setIncludeGpu] = useState(false);
+  const [diffResult, setDiffResult] = useState<JobDiffResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +38,7 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
   useEffect(() => {
     setMessage(null);
     setError(null);
+    setDiffResult(null);
     void loadLineage();
   }, [jobId, loadLineage]);
 
@@ -43,13 +46,14 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
     setBusy(true);
     setError(null);
     try {
-      const snap = await api.snapshotSandbox(jobId, {
+      const snap = await api.snapshotJob(jobId, {
         mode: 'fork',
         name: snapName.trim() || undefined,
         gpu: includeGpu,
       });
       setSnapName('');
-      setMessage(`Created snapshot ${snap.id} (gpu=${includeGpu ? 'true' : 'false'})`);
+      const gpuDetail = snap.gpu_meta ? ` (${snap.gpu_meta.gpu_class})` : '';
+      setMessage(`Created snapshot ${snap.id} (gpu=${snap.gpu ? 'true' : 'false'}${gpuDetail})`);
       await loadLineage();
       onRefreshSandboxes();
     } catch (err) {
@@ -79,11 +83,43 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
     setBusy(true);
     setError(null);
     try {
-      await api.rollbackSandbox(jobId, snapshotId);
-      setMessage(`Rolled back ${jobId} to ${snapshotId}`);
+      const rb = await api.rollbackJob(jobId, snapshotId);
+      setMessage(`Rolled back ${rb.job_id} to ${rb.snapshot_id} (epoch ${rb.sandbox_epoch}, gpu=${rb.restored_gpu})`);
       onRefreshSandboxes();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rollback failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportImage = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const img = await api.exportJobImage(jobId, {
+        name: snapName.trim() || `export-${jobId.slice(-6)}`,
+      });
+      setMessage(`Exported image ${img.name} (${img.image_id})`);
+      onRefreshSandboxes();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export image failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiff = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const diff = await api.diffJob(jobId);
+      setDiffResult(diff);
+      setMessage(
+        `Diff: +${diff.added.length} ~${diff.modified.length} -${diff.deleted.length} (${formatBytes(diff.total_delta_bytes)})`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Diff failed');
     } finally {
       setBusy(false);
     }
@@ -129,13 +165,28 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
               <span>GPU checkpoint (opt-in)</span>
             </label>
           </div>
-          <button type="button" className="btn btn-primary" onClick={handleSnapshot} disabled={busy}>
-            Create Snapshot
-          </button>
+          <div className="row-actions">
+            <button type="button" className="btn" onClick={() => void handleDiff()} disabled={busy}>
+              Diff FS
+            </button>
+            <button type="button" className="btn" onClick={() => void handleExportImage()} disabled={busy}>
+              Export Image
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleSnapshot} disabled={busy}>
+              Create Snapshot
+            </button>
+          </div>
         </div>
 
         {error && <div className="notice-bar error">{error}</div>}
         {message && !error && <div className="notice-bar">{message}</div>}
+        {diffResult && (
+          <div className="mono text-secondary" style={{ fontSize: 11, padding: '6px 8px', background: '#040406', borderRadius: 4 }}>
+            {diffResult.added.map((e) => <div key={`a-${e.path}`}>+ {e.path} ({formatBytes(e.delta_bytes)})</div>)}
+            {diffResult.modified.map((e) => <div key={`m-${e.path}`}>~ {e.path} ({formatBytes(e.delta_bytes)})</div>)}
+            {diffResult.deleted.map((e) => <div key={`d-${e.path}`}>- {e.path}</div>)}
+          </div>
+        )}
 
         <svg
           viewBox={`0 0 720 ${svgHeight}`}
@@ -174,7 +225,8 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
                   strokeWidth="1"
                 />
                 <text x="10" y="17" fill={accent} fontSize="10" fontFamily="monospace">
-                  {node.kind.toUpperCase()}{node.gpu ? ' · GPU' : ''}
+                  {node.kind.toUpperCase()}
+                  {node.gpu ? ` · GPU${node.gpuMeta ? ` (${node.gpuMeta.gpu_class.slice(0, 8)})` : ''}` : ''}
                 </text>
                 <text x="10" y="33" fill="#FAFAFC" fontSize="11" fontFamily="monospace">
                   {node.label.slice(0, 18)}
@@ -206,7 +258,15 @@ export function LineageTab({ api, jobId, onRefreshSandboxes, onSelectSandbox }: 
                 <tr key={snap.id}>
                   <td className="mono">{snap.id}</td>
                   <td>{snap.label}</td>
-                  <td className="mono">{snap.gpu ? 'true' : 'false'}</td>
+                  <td className="mono">
+                    {snap.gpu ? (
+                      snap.gpuMeta
+                        ? `${snap.gpuMeta.gpu_class} (${snap.gpuMeta.runtime_version})`
+                        : 'true'
+                    ) : (
+                      'false'
+                    )}
+                  </td>
                   <td className="mono text-secondary">{snap.sizeBytes ? formatBytes(snap.sizeBytes) : '—'}</td>
                   <td>
                     <div className="row-actions">

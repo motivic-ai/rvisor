@@ -19,6 +19,7 @@ import type {
   FunctionAdmissionResponse,
   FunctionListResponse,
   FunctionPool,
+  GetJobMetricsQuery,
   HealthResponse,
   ImageBuild,
   ImageBuildContext,
@@ -27,25 +28,31 @@ import type {
   IngressRoute,
   IngressRouteListResponse,
   IssuedServiceToken,
+  JobMetricsResponse,
   ListCronTriggersQuery,
   ListFunctionsQuery,
+  ListJobsQuery,
   ListSandboxesQuery,
   ListWorkflowRunsQuery,
   ListWorkflowsQuery,
+  ProjectQuotaSnapshot,
   PutAliasRequest,
   PutIngressRouteRequest,
   PutTunnelRequest,
-  QuotasResponse,
   RequestOptions,
   RollbackFunctionRequest,
   SandboxListResponse,
   ServiceTokenListResponse,
+  SetInitSnapshotRequest,
   StartWorkflowRunRequest,
   Tunnel,
   TunnelListResponse,
   UpdateCronTriggerRequest,
   UpdateFunctionRequest,
   UpdateWorkflowRequest,
+  UpsertVariantPoolRequest,
+  VariantPool,
+  VariantPoolListResponse,
   Workflow,
   WorkflowListResponse,
   WorkflowRun,
@@ -79,7 +86,7 @@ export class RvisorClient {
     return this.api.healthz(options);
   }
 
-  async quotas(options?: RequestOptions): Promise<QuotasResponse> {
+  async quotas(options?: RequestOptions): Promise<ProjectQuotaSnapshot> {
     return this.api.getQuotas(options);
   }
 
@@ -97,11 +104,33 @@ export class RvisorClient {
     return this.api.listSandboxes(query, options);
   }
 
+  async listJobs(
+    query?: ListJobsQuery,
+    options?: RequestOptions,
+  ): Promise<SandboxListResponse> {
+    return this.api.listJobs(query, options);
+  }
+
+  async getJob(
+    id: string,
+    options?: SandboxFromIdOptions,
+  ): Promise<Sandbox> {
+    return Sandbox.fromId(this, id, options);
+  }
+
   async getSandbox(
     id: string,
     options?: SandboxFromIdOptions,
   ): Promise<Sandbox> {
     return Sandbox.fromId(this, id, options);
+  }
+
+  async getJobMetrics(
+    jobId: string,
+    query?: GetJobMetricsQuery,
+    options?: RequestOptions,
+  ): Promise<JobMetricsResponse> {
+    return this.api.getJobMetrics(jobId, query, options);
   }
 
   async cloneSnapshot(
@@ -118,6 +147,38 @@ export class RvisorClient {
     options?: RequestOptions,
   ): Promise<DeleteResponse> {
     return this.api.deleteSnapshot(snapshotId, options);
+  }
+
+  async listFunctionVariants(
+    name: string,
+    options?: RequestOptions,
+  ): Promise<VariantPoolListResponse> {
+    return this.api.listFunctionVariants(name, options);
+  }
+
+  async getFunctionVariant(
+    name: string,
+    variant: string,
+    options?: RequestOptions,
+  ): Promise<VariantPool> {
+    return this.api.getFunctionVariant(name, variant, options);
+  }
+
+  async putFunctionVariant(
+    name: string,
+    variant: string,
+    req?: UpsertVariantPoolRequest,
+    options?: RequestOptions,
+  ): Promise<VariantPool> {
+    return this.api.putFunctionVariant(name, variant, req, options);
+  }
+
+  async deleteFunctionVariant(
+    name: string,
+    variant: string,
+    options?: RequestOptions,
+  ): Promise<DeleteResponse> {
+    return this.api.deleteFunctionVariant(name, variant, options);
   }
 
   get functions() {
@@ -152,6 +213,36 @@ export class RvisorClient {
         options?: RequestOptions,
       ): Promise<FunctionAdmissionResponse> =>
         this.api.admitFunction(name, req, options),
+      setInitSnapshot: (
+        name: string,
+        req: SetInitSnapshotRequest,
+        options?: RequestOptions,
+      ): Promise<FunctionPool> =>
+        this.api.setFunctionInitSnapshot(name, req, options),
+      listVariants: (
+        name: string,
+        options?: RequestOptions,
+      ): Promise<VariantPoolListResponse> =>
+        this.api.listFunctionVariants(name, options),
+      getVariant: (
+        name: string,
+        variant: string,
+        options?: RequestOptions,
+      ): Promise<VariantPool> =>
+        this.api.getFunctionVariant(name, variant, options),
+      putVariant: (
+        name: string,
+        variant: string,
+        req?: UpsertVariantPoolRequest,
+        options?: RequestOptions,
+      ): Promise<VariantPool> =>
+        this.api.putFunctionVariant(name, variant, req, options),
+      deleteVariant: (
+        name: string,
+        variant: string,
+        options?: RequestOptions,
+      ): Promise<DeleteResponse> =>
+        this.api.deleteFunctionVariant(name, variant, options),
     };
   }
 
@@ -237,31 +328,31 @@ export class RvisorClient {
   get tunnels() {
     return {
       put: (
-        sandboxId: string,
+        jobId: string,
         port: number,
         req: PutTunnelRequest,
         options?: RequestOptions,
-      ): Promise<Tunnel> => this.api.putTunnel(sandboxId, port, req, options),
+      ): Promise<Tunnel> => this.api.putTunnel(jobId, port, req, options),
       list: (
-        sandboxId: string,
+        jobId: string,
         options?: RequestOptions,
-      ): Promise<TunnelListResponse> => this.api.listTunnels(sandboxId, options),
+      ): Promise<TunnelListResponse> => this.api.listTunnels(jobId, options),
       get: (
-        sandboxId: string,
+        jobId: string,
         port: number,
         options?: RequestOptions,
-      ): Promise<Tunnel> => this.api.getTunnel(sandboxId, port, options),
+      ): Promise<Tunnel> => this.api.getTunnel(jobId, port, options),
       delete: (
-        sandboxId: string,
+        jobId: string,
         port: number,
         options?: RequestOptions,
       ): Promise<DeleteResponse> =>
-        this.api.deleteTunnel(sandboxId, port, options),
+        this.api.deleteTunnel(jobId, port, options),
       rotate: (
-        sandboxId: string,
+        jobId: string,
         port: number,
         options?: RequestOptions,
-      ): Promise<Tunnel> => this.api.rotateTunnel(sandboxId, port, options),
+      ): Promise<Tunnel> => this.api.rotateTunnel(jobId, port, options),
     };
   }
 

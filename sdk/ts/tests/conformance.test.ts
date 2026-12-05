@@ -74,26 +74,36 @@ function invokeOperation(
       return api.createSandbox(body, opts);
     case "list_sandboxes":
       return api.listSandboxes(q, opts);
-    case "get_sandbox":
-      return api.getSandbox(String(p["id"]), opts);
-    case "delete_sandbox":
-      return api.deleteSandbox(String(p["id"]), opts);
-    case "resume_sandbox":
-      return api.resumeSandbox(String(p["id"]), body, opts);
-    case "snapshot_sandbox":
-      return api.snapshotSandbox(String(p["id"]), body, opts);
+    case "list_jobs":
+      return api.listJobs(q, opts);
+    case "get_job":
+      return api.getJob(String(p["job_id"]), opts);
+    case "delete_job":
+      return api.deleteJob(String(p["job_id"]), opts);
+    case "terminate_job":
+      return api.terminateJob(String(p["job_id"]), body, opts);
+    case "resume_job":
+      return api.resumeJob(String(p["job_id"]), body, opts);
+    case "snapshot_job":
+      return api.snapshotJob(String(p["job_id"]), body, opts);
+    case "rollback_job":
+      return api.rollbackJob(String(p["job_id"]), body, opts);
+    case "export_job_image":
+      return api.exportJobImage(String(p["job_id"]), body, opts);
+    case "diff_job":
+      return api.diffJob(String(p["job_id"]), q, opts);
     case "clone_snapshot":
       return api.cloneSnapshot(String(p["snapshot_id"]), body, opts);
-    case "fork_sandbox":
-      return api.forkSandbox(String(p["id"]), body, opts);
-    case "get_sandbox_logs":
-      return api.getSandboxLogs(String(p["id"]), q, opts);
-    case "exec_sandbox":
-      return api.execSandbox(String(p["id"]), body, opts);
+    case "fork_job":
+      return api.forkJob(String(p["job_id"]), body, opts);
+    case "get_job_logs":
+      return api.getJobLogs(String(p["job_id"]), q, opts);
+    case "exec_job":
+      return api.execJob(String(p["job_id"]), body, opts);
     case "put_tunnel":
-      return api.putTunnel(String(p["id"]), Number(p["port"]), body, opts);
+      return api.putTunnel(String(p["job_id"]), Number(p["port"]), body, opts);
     case "rotate_tunnel":
-      return api.rotateTunnel(String(p["id"]), Number(p["port"]), opts);
+      return api.rotateTunnel(String(p["job_id"]), Number(p["port"]), opts);
     case "get_quotas":
       return api.getQuotas(opts);
     case "create_function":
@@ -122,8 +132,8 @@ function invokeOperation(
       return api.getBillingUsage(q, opts);
     case "put_named_image":
       return api.putNamedImage(String(p["name"]), body, opts);
-    case "create_server_template":
-      return api.createServerTemplate(body, opts);
+    case "put_function_variant":
+      return api.putFunctionVariant(String(p["name"]), String(p["variant"]), body, opts);
     case "set_function_init_snapshot":
       return api.setFunctionInitSnapshot(String(p["name"]), body, opts);
     case "fs_read_file":
@@ -144,8 +154,8 @@ function invokeOperation(
       return api.scanDataDict(String(p["namespace"]), String(p["name"]), q, opts);
     case "peek_data_queue":
       return api.peekDataQueue(String(p["namespace"]), String(p["name"]), q, opts);
-    case "get_sandbox_metrics":
-      return api.getSandboxMetrics(String(p["job_id"]), q, opts);
+    case "get_job_metrics":
+      return api.getJobMetrics(String(p["job_id"]), q, opts);
     default:
       throw new Error(`Unhandled conformance operation: ${c.operation}`);
   }
@@ -274,7 +284,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
             vcpus: 1,
             ram_mib: 512,
             tier: "on-demand",
-            runtime: "rvisor",
+            runtime: "warden",
             preemption: "terminate",
             created_unix_ms: 1733340000000,
             updated_unix_ms: 1733340000000,
@@ -284,7 +294,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
       }
       if (
         req.method === "GET" &&
-        url.pathname === "/v1/sandboxes/sbx-01JHANDLE000000000001/logs"
+        url.pathname === "/v1/jobs/sbx-01JHANDLE000000000001/logs"
       ) {
         res.writeHead(200, { "content-type": "application/x-ndjson" });
         res.write(
@@ -297,7 +307,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
       }
       if (
         req.method === "DELETE" &&
-        url.pathname === "/v1/sandboxes/sbx-01JHANDLE000000000001"
+        url.pathname === "/v1/jobs/sbx-01JHANDLE000000000001"
       ) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -322,8 +332,8 @@ describe("TypeScript SDK cross-SDK conformance", () => {
     await sbx[Symbol.asyncDispose]();
     assert.deepEqual(seen, [
       "POST /v1/sandboxes",
-      "GET /v1/sandboxes/sbx-01JHANDLE000000000001/logs",
-      "DELETE /v1/sandboxes/sbx-01JHANDLE000000000001",
+      "GET /v1/jobs/sbx-01JHANDLE000000000001/logs",
+      "DELETE /v1/jobs/sbx-01JHANDLE000000000001",
     ]);
   });
 
@@ -362,9 +372,14 @@ describe("TypeScript SDK cross-SDK conformance", () => {
     const sbx = new Sandbox(client, {
       id: "job-0000000000000001",
       state: "running",
-      runtime: "rvisor",
+      image: "alpine:3.20",
+      vcpus: 1,
+      ram_mib: 512,
+      runtime: "warden",
       tier: "on-demand",
-      preemption_outcome: "move",
+      preemption: "move",
+      created_unix_ms: 1733340000000,
+      updated_unix_ms: 1733340000000,
     });
     // Early break should cancel reader and close underlying connection.
     const seenEarly: string[] = [];
@@ -392,7 +407,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
   });
 
   test("generated schema metadata includes HTTP endpoints and RVRP constants", () => {
-    assert.equal(HTTP_ENDPOINTS.length, 107);
+    assert.equal(HTTP_ENDPOINTS.length, 106);
     assert.equal(RVRP_PROTOCOL_VERSION, 2);
     assert.equal(RVRP_METHODS.CreateSandbox, 1);
     assert.equal(RVRP_METHODS.SnapshotSandbox, 7);
