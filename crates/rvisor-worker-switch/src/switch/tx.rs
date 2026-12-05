@@ -786,7 +786,35 @@ impl Switch {
                 .policy_engine
                 .evaluate_egress(parsed, frame.payload.clone(), now);
             match decision {
-                EgressDecision::Allow(pkts) => {
+                EgressDecision::Allow(mut pkts) => {
+                    // Enforce per-sandbox external egress bandwidth cap only after source
+                    // validation and egress policy allow the packets (so spoofed or policy-denied
+                    // packets never burn bandwidth tokens, and released split-SNI packets are
+                    // accounted accurately). Fast path when uncapped is a single relaxed atomic
+                    // load with zero allocations.
+                    if sb.egress_bandwidth.is_capped() {
+                        let bucket = &sb.egress_bandwidth;
+                        let mut dropped_frames = 0u64;
+                        let mut dropped_bytes = 0u64;
+                        pkts.retain(|pkt| {
+                            let len = pkt.len() as u64;
+                            if bucket.try_consume(len, now) {
+                                true
+                            } else {
+                                dropped_frames += 1;
+                                dropped_bytes += len;
+                                false
+                            }
+                        });
+                        if dropped_frames > 0 {
+                            st.stats.egress_bandwidth_throttled_drops += dropped_frames;
+                            st.stats.egress_bandwidth_throttled_bytes += dropped_bytes;
+                        }
+                        if pkts.is_empty() {
+                            return;
+                        }
+                    }
+
                     if let Some(uplink) = self.egress_uplink.get() {
                         if !uplink.is_running() {
                             st.stats.egress_uplink_down_drops += pkts.len() as u64;

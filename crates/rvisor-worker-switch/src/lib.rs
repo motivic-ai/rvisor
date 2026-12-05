@@ -14,6 +14,7 @@ pub mod cli;
 pub mod crypto;
 pub mod dns;
 pub mod egress_proxy;
+pub mod egress_throttle;
 pub mod gso;
 mod hold;
 pub mod location;
@@ -75,6 +76,9 @@ pub use egress_proxy::{
     MIN_PLACEHOLDER_SUFFIX_LEN, MintedLeafCert, PLACEHOLDER_PREFIX, PROXY_AUTH_USERNAME,
     SandboxProxyHandle, SecretInjectionScope, SubstitutionError, egress_proxy_uplink_redirect,
     generate_placeholder, sandbox_proxy_gateway_addr, substitute_body, substitute_headers,
+};
+pub use egress_throttle::{
+    EgressBandwidthBucket, EgressBandwidthHandle, EgressBandwidthLimit, EgressBandwidthStats,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,

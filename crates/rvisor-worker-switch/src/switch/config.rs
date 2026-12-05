@@ -473,6 +473,10 @@ pub struct SwitchStats {
     pub stale_epoch_drops: u64,
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
+    /// External egress frames dropped by per-sandbox egress bandwidth throttling.
+    pub egress_bandwidth_throttled_drops: u64,
+    /// Total bytes of external egress frames dropped by per-sandbox egress bandwidth throttling.
+    pub egress_bandwidth_throttled_bytes: u64,
     pub crypto_auth_drops: u64,
     /// Tunnel socket receive errors other than would-block.
     pub tunnel_recv_errors: u64,

@@ -7,6 +7,7 @@ use mio::{Interest, Token};
 use rvisor_protocol::{JobId, WorkerId};
 
 use crate::dns::TcpDnsTable;
+use crate::egress_throttle::{EgressBandwidthBucket, EgressBandwidthHandle, EgressBandwidthLimit};
 use crate::gso::GroTable;
 use crate::location::{MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet};
 use crate::nic::NicPort;
@@ -90,6 +91,10 @@ impl Switch {
             policy_engine,
             tx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
             rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            egress_bandwidth: Arc::new(EgressBandwidthBucket::new(
+                EgressBandwidthLimit::UNLIMITED,
+                now,
+            )),
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
             activity: Arc::new(SandboxActivityCounters::new(now)),
@@ -174,6 +179,45 @@ impl Switch {
             .sandboxes
             .get(&job_id)
             .map(|sb| sb.mesh_names.as_slice(sb.mesh_ids.len()).to_vec())
+    }
+
+    /// Dynamically set or update the external egress bandwidth cap for a registered sandbox.
+    ///
+    /// Enforced lock-free on the external egress dataplane (`handle_external_egress`); internal
+    /// sandbox-to-sandbox / mesh traffic and edge-ingress replies are unaffected.
+    pub fn set_egress_bandwidth_limit(
+        &self,
+        job_id: JobId,
+        limit: EgressBandwidthLimit,
+    ) -> Result<(), SwitchError> {
+        let now = self.clock.now_ms();
+        let st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        sb.egress_bandwidth.set_limit(limit, now);
+        Ok(())
+    }
+
+    /// Read a registered sandbox's current external egress bandwidth limit.
+    pub fn egress_bandwidth_limit(&self, job_id: JobId) -> Option<EgressBandwidthLimit> {
+        self.state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get(&job_id)
+            .map(|sb| sb.egress_bandwidth.limit())
+    }
+
+    /// Obtain a lock-free [`EgressBandwidthHandle`] for a currently registered local sandbox.
+    pub fn egress_bandwidth_handle(&self, job_id: JobId) -> Option<EgressBandwidthHandle> {
+        let st = self.state.lock().unwrap();
+        let sb = st.sandboxes.get(&job_id)?;
+        Some(EgressBandwidthHandle::new(
+            job_id,
+            Arc::clone(&sb.egress_bandwidth),
+        ))
     }
 
     pub(super) fn register_tx_wake_fd(
