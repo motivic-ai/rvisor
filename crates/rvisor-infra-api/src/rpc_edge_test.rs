@@ -29,6 +29,7 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         workflows: crate::workflows::WorkflowStore::new(),
         secrets: crate::secrets::SecretStoreHandle::in_memory(),
         billing: crate::billing::BillingStoreHandle::in_memory(),
+        variant_pools: crate::variant_pools::VariantPoolRegistry::new(),
         image_builds: crate::image_builds::ImageBuildStore::new(),
         context_upload_limits: crate::image_build_contexts::ContextUploadLimits::default(),
         context_upload_slots: crate::image_build_contexts::ContextUploadSlots::new(1),

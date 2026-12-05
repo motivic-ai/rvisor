@@ -350,6 +350,17 @@ pub(super) fn apply_update_to_entry(
     if let Some(v) = patch.max_queued {
         candidate.max_queued = v;
     }
+    if let Some(v) = patch.init_snapshot {
+        candidate.init_snapshot = v;
+    }
+    if let Some(ref snap_id) = patch.init_snapshot_id {
+        candidate.init_snapshot_id = snap_id.clone();
+        normalize_optional_string(&mut candidate.init_snapshot_id);
+    }
+    if let Some(ref base_snap_id) = patch.base_snapshot_id {
+        candidate.base_snapshot_id = base_snap_id.clone();
+        normalize_optional_string(&mut candidate.base_snapshot_id);
+    }
 
     candidate.validate()?;
 
@@ -404,6 +415,11 @@ pub(super) fn apply_update_to_entry(
         let now = now_unix_ms().max(existing.updated_at_unix_ms);
         candidate.revision = next_revision;
         candidate.queue_object_id = queue_object_id;
+        // A new image/spec revision invalidates the previous revision's captured init snapshot
+        // unless the patch explicitly supplied one for the new revision.
+        if patch.init_snapshot_id.is_none() {
+            candidate.init_snapshot_id = None;
+        }
         candidate.updated_at_unix_ms = now;
         updated.highest_revision = next_revision;
         updated.revisions.insert(
@@ -412,6 +428,7 @@ pub(super) fn apply_update_to_entry(
                 revision: next_revision,
                 image: candidate.image.clone(),
                 spec_digest: candidate.spec_digest.clone(),
+                init_snapshot_id: candidate.init_snapshot_id.clone(),
                 queue_object_id: candidate.queue_object_id,
                 created_at_unix_ms: now,
             }),
@@ -419,6 +436,9 @@ pub(super) fn apply_update_to_entry(
         updated.current = candidate;
     } else {
         candidate.updated_at_unix_ms = now_unix_ms().max(existing.updated_at_unix_ms);
+        if let Some(cur_rev) = updated.revisions.get_mut(&candidate.revision) {
+            cur_rev.meta.init_snapshot_id = candidate.init_snapshot_id.clone();
+        }
         updated.current = candidate;
     }
 
@@ -448,6 +468,7 @@ pub(super) fn apply_rollback_to_entry(
     updated.current.revision = target.revision;
     updated.current.image = target.image;
     updated.current.spec_digest = target.spec_digest;
+    updated.current.init_snapshot_id = target.init_snapshot_id;
     updated.current.queue_object_id = target.queue_object_id;
     updated.current.updated_at_unix_ms = now_unix_ms().max(updated.current.updated_at_unix_ms);
     Ok(updated)

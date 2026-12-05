@@ -9,7 +9,6 @@ use crate::directory::{
     ReplicaAddress, private_network_id,
 };
 use crate::http::{HttpRequest, HttpResponse};
-use crate::idle_pause::IdleActivityTracker;
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::tenancy::AuthIdentity;
@@ -1006,11 +1005,7 @@ fn handle_ingress_lookup_inner(
             {
                 rec.cert_id = active_cid;
             }
-            HttpResponse::json(
-                200,
-                "OK",
-                &ingress_lookup_to_json(&rec, &dir_epoch, &state.idle_tracker),
-            )
+            HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec, &dir_epoch, state))
         }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
             let mut obj = JsonObject::new();
@@ -1346,7 +1341,7 @@ fn ingress_route_to_json(rec: &IngressRouteRecord, include_internal_fields: bool
 fn ingress_lookup_to_json(
     rec: &IngressLookupRecord,
     directory_epoch: &str,
-    idle_tracker: &IdleActivityTracker,
+    state: &ApiState,
 ) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("routable".into(), JsonValue::from(true));
@@ -1375,7 +1370,8 @@ fn ingress_lookup_to_json(
         }
         if matches!(rec.target, IngressTarget::ReplicaPool { .. })
             && let Some(owner_job_id) = rec.owner_job_id
-            && idle_tracker
+            && state
+                .idle_tracker
                 .policy_for(owner_job_id)
                 .is_some_and(|p| p.auto_resume)
         {
@@ -1384,6 +1380,58 @@ fn ingress_lookup_to_json(
                 JsonValue::from(owner_job_id.to_string()),
             );
             t.insert("auto_resume".into(), JsonValue::from(true));
+        }
+        if let IngressTarget::ReplicaPool {
+            service_id,
+            tenant_id,
+            balancing_policy,
+            scale_from_zero,
+            drain_timeout_ms,
+            hold_timeout_ms,
+            max_held,
+            auth_mode,
+            ..
+        } = &rec.target
+            && let Some(resolved) = state
+                .variant_pools
+                .lookup_routing_for_service(*tenant_id, service_id)
+        {
+            t.insert(
+                "variant_rules".into(),
+                crate::variant_pools::variant_rules_to_json(&resolved.variant_rules),
+            );
+            if let Some(ref def) = resolved.default_variant {
+                t.insert("default_variant".into(), JsonValue::from(def.as_str()));
+            }
+            let variant_entries: Vec<JsonValue> = resolved
+                .variants
+                .iter()
+                .map(|vp| {
+                    let variant_target =
+                        match state.ingress.service_pool(*tenant_id, &vp.service_id).0 {
+                            Some(live @ IngressTarget::ReplicaPool { .. }) => live,
+                            _ => IngressTarget::ReplicaPool {
+                                service_id: vp.service_id.clone(),
+                                tenant_id: *tenant_id,
+                                balancing_policy: balancing_policy.clone(),
+                                scale_from_zero: *scale_from_zero,
+                                drain_timeout_ms: *drain_timeout_ms,
+                                hold_timeout_ms: *hold_timeout_ms,
+                                max_held: *max_held,
+                                replicas: Vec::new(),
+                                auth_mode: *auth_mode,
+                            },
+                        };
+                    let mut entry = JsonObject::new();
+                    entry.insert("variant".into(), JsonValue::from(vp.variant.as_str()));
+                    entry.insert(
+                        "target".into(),
+                        ingress_target_to_json(&variant_target, true),
+                    );
+                    JsonValue::Object(entry)
+                })
+                .collect();
+            t.insert("variants".into(), JsonValue::Array(variant_entries));
         }
     }
     obj.insert("target".into(), target);

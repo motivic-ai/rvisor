@@ -65,6 +65,7 @@ pub struct FunctionRevision {
     pub revision: u64,
     pub image: Option<String>,
     pub spec_digest: Option<String>,
+    pub init_snapshot_id: Option<String>,
     pub queue_object_id: u64,
     pub created_at_unix_ms: u64,
 }
@@ -93,6 +94,9 @@ pub struct FunctionPoolRecord {
     pub stale_after_ms: u64,
     pub queue_age_target_ms: Option<u64>,
     pub max_queued: Option<u64>,
+    pub init_snapshot: bool,
+    pub init_snapshot_id: Option<String>,
+    pub base_snapshot_id: Option<String>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -123,6 +127,9 @@ impl FunctionPoolRecord {
             stale_after_ms: DEFAULT_STALE_AFTER_MS,
             queue_age_target_ms: None,
             max_queued: None,
+            init_snapshot: false,
+            init_snapshot_id: None,
+            base_snapshot_id: None,
             created_at_unix_ms: 0,
             updated_at_unix_ms: 0,
         }
@@ -224,6 +231,18 @@ impl FunctionPoolRecord {
                 "`max_queued` must be in 1..={MAX_FUNCTION_MAX_QUEUED} when set"
             )));
         }
+        if self.runtime == JobRuntime::Bare
+            && (self.init_snapshot
+                || self.init_snapshot_id.is_some()
+                || self.base_snapshot_id.is_some())
+        {
+            return Err(FunctionPoolError::InvalidInput(
+                "`init_snapshot`, `init_snapshot_id`, and `base_snapshot_id` are not supported on runtime `bare`"
+                    .to_owned(),
+            ));
+        }
+        validate_optional_snapshot_id(&self.init_snapshot_id, "init_snapshot_id")?;
+        validate_optional_snapshot_id(&self.base_snapshot_id, "base_snapshot_id")?;
         Ok(())
     }
 }
@@ -248,6 +267,9 @@ pub struct FunctionPoolUpdate {
     pub stale_after_ms: Option<u64>,
     pub queue_age_target_ms: Option<Option<u64>>,
     pub max_queued: Option<Option<u64>>,
+    pub init_snapshot: Option<bool>,
+    pub init_snapshot_id: Option<Option<String>>,
+    pub base_snapshot_id: Option<Option<String>>,
 }
 
 /// Errors returned by [`FunctionPoolStore`].
@@ -537,6 +559,18 @@ pub(super) fn validate_optional_non_empty(
                 "`{field}` must be a non-empty string without control characters"
             )));
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_optional_snapshot_id(
+    opt: &Option<String>,
+    field: &str,
+) -> Result<(), FunctionPoolError> {
+    if let Some(s) = opt {
+        let trimmed = s.trim();
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_SNAP, trimmed)
+            .map_err(|err| FunctionPoolError::InvalidInput(format!("invalid `{field}`: {err}")))?;
     }
     Ok(())
 }

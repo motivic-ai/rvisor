@@ -4,7 +4,7 @@
 //! compare-and-set one over raw bytes) with an in-memory default ([`MemoryFunctionBacking`])
 //! and typed errors for store unavailability and lost compare-and-set races.
 //!
-//! ## Binary Entry Layout (version 2)
+//! ## Binary Entry Layout (version 3)
 //!
 //! Every stored value in the `functions` dict encodes one `FunctionPoolEntry` in canonical
 //! little-endian binary format with explicit lengths, bounded counts, and no trailing bytes.
@@ -38,7 +38,7 @@
 //! Offset / Field                  Type / Format
 //! ------------------------------------------------------------------------
 //! magic                           [u8; 4] = b"RVFN"
-//! version                         u16 LE  = 2
+//! version                         u16 LE  = 3
 //! generation                      u64 LE  (>= 1)
 //! slot_seed                       [u8; 16]
 //! highest_revision                u64 LE  (>= 1)
@@ -65,6 +65,9 @@
 //! stale_after_ms                  u64 LE  (> 0)
 //! queue_age_target_ms             u8 tag (0=None, 1=Some) [+ u64 LE (> 0)]
 //! max_queued                      u8 tag (0=None, 1=Some) [+ u64 LE (1..=MAX_FUNCTION_MAX_QUEUED)]
+//! init_snapshot                   u8      (0=false, 1=true)
+//! init_snapshot_id                opt_str (opaque `snap-*` ID)
+//! base_snapshot_id                opt_str (opaque `snap-*` ID)
 //! created_at_unix_ms              u64 LE
 //! updated_at_unix_ms              u64 LE
 //!
@@ -74,6 +77,7 @@
 //!   revision                      u64 LE  (1..=highest_revision, strictly increasing)
 //!   image                         opt_str
 //!   spec_digest                   opt_str
+//!   init_snapshot_id              opt_str (opaque `snap-*` ID)
 //!   queue_object_id               u64 LE  (> 0)
 //!   created_at_unix_ms            u64 LE
 //!   desired_replicas              u32 LE
@@ -136,7 +140,7 @@ const DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD: usize = 1 + 8 + 4;
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
 /// Current (and only accepted) binary encoding version.
-pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 2;
+pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 3;
 /// Maximum byte length of an encoded optional string (`image` or `spec_digest`).
 pub(crate) const MAX_ENCODED_STRING_LEN: usize = 4096;
 /// Maximum number of tracked replicas (and pending slots) encoded per retained revision.
@@ -152,6 +156,8 @@ const ENCODED_REPLICA_BYTES: usize = 2 + 8 + 1;
 const ENCODED_PENDING_SLOT_BYTES: usize = 8;
 
 const ENCODED_OPT_STR_MAX_BYTES: usize = 1 + 4 + MAX_ENCODED_STRING_LEN;
+const ENCODED_OPT_SNAP_ID_MAX_BYTES: usize =
+    1 + 4 + rvisor_common::id::ID_PREFIX_SNAP.len() + rvisor_common::id::OPAQUE_ID_BODY_LEN;
 const ENCODED_RECORD_MAX_BYTES: usize = 8
     + (2 + MAX_FUNCTION_NAME_LEN)
     + 8
@@ -162,9 +168,12 @@ const ENCODED_RECORD_MAX_BYTES: usize = 8
     + 4 * 5
     + 8 * 3
     + (1 + 8) * 2
+    + 1
+    + ENCODED_OPT_SNAP_ID_MAX_BYTES * 2
     + 8 * 2;
 const ENCODED_REVISION_MAX_BYTES: usize = 8
     + ENCODED_OPT_STR_MAX_BYTES * 2
+    + ENCODED_OPT_SNAP_ID_MAX_BYTES
     + 8
     + 8
     + 4
@@ -342,6 +351,9 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
             out.extend_from_slice(&mq.to_le_bytes());
         }
     }
+    out.push(u8::from(cur.init_snapshot));
+    write_opt_str(&mut out, &cur.init_snapshot_id, "current.init_snapshot_id")?;
+    write_opt_str(&mut out, &cur.base_snapshot_id, "current.base_snapshot_id")?;
     out.extend_from_slice(&cur.created_at_unix_ms.to_le_bytes());
     out.extend_from_slice(&cur.updated_at_unix_ms.to_le_bytes());
 
@@ -370,6 +382,11 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         out.extend_from_slice(&rev.meta.revision.to_le_bytes());
         write_opt_str(&mut out, &rev.meta.image, "revision.image")?;
         write_opt_str(&mut out, &rev.meta.spec_digest, "revision.spec_digest")?;
+        write_opt_str(
+            &mut out,
+            &rev.meta.init_snapshot_id,
+            "revision.init_snapshot_id",
+        )?;
         out.extend_from_slice(&rev.meta.queue_object_id.to_le_bytes());
         out.extend_from_slice(&rev.meta.created_at_unix_ms.to_le_bytes());
         out.extend_from_slice(&rev.desired_replicas.to_le_bytes());
@@ -577,6 +594,17 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
             )));
         }
     };
+    let init_snapshot = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(EntryCodecError(format!(
+                "invalid bool tag {other} for `init_snapshot`"
+            )));
+        }
+    };
+    let init_snapshot_id = r.read_opt_str("current.init_snapshot_id")?;
+    let base_snapshot_id = r.read_opt_str("current.base_snapshot_id")?;
     let created_at_unix_ms = r.read_u64()?;
     let updated_at_unix_ms = r.read_u64()?;
 
@@ -602,6 +630,9 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         stale_after_ms,
         queue_age_target_ms,
         max_queued,
+        init_snapshot,
+        init_snapshot_id,
+        base_snapshot_id,
         created_at_unix_ms,
         updated_at_unix_ms,
     };
@@ -646,6 +677,12 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                 "revision {rev_num} has neither `image` nor `spec_digest`"
             )));
         }
+        let rev_init_snapshot_id = r.read_opt_str("revision.init_snapshot_id")?;
+        crate::functions::validate_optional_snapshot_id(
+            &rev_init_snapshot_id,
+            "revision.init_snapshot_id",
+        )
+        .map_err(|err| EntryCodecError(format!("revision {rev_num}: {err}")))?;
         let rev_queue_id = r.read_u64()?;
         if rev_queue_id == 0 {
             return Err(EntryCodecError(format!(
@@ -735,6 +772,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                     revision: rev_num,
                     image: rev_image,
                     spec_digest: rev_spec_digest,
+                    init_snapshot_id: rev_init_snapshot_id,
                     queue_object_id: rev_queue_id,
                     created_at_unix_ms: rev_created_at,
                 },
@@ -762,6 +800,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
     };
     if cur_rev.meta.image != current.image
         || cur_rev.meta.spec_digest != current.spec_digest
+        || cur_rev.meta.init_snapshot_id != current.init_snapshot_id
         || cur_rev.meta.queue_object_id != current.queue_object_id
     {
         return Err(EntryCodecError(format!(

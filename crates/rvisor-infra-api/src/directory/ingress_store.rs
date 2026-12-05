@@ -155,6 +155,13 @@ impl IngressDirectory {
             .get()
     }
 
+    /// Advance `directory_version` by 1 and wake long-poll waiters (used when
+    /// control-plane routing metadata such as server-template variants changes).
+    pub fn bump_directory_version(&self) -> u64 {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.directory_version.bump(&self.version_signal)
+    }
+
     /// Wait until `directory_version` exceeds `after`, `stop` is signaled, or `timeout` elapses.
     ///
     /// Returns `(current_version, stopped)`.

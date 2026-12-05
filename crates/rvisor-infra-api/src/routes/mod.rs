@@ -147,6 +147,7 @@ pub(crate) struct ApiState {
     pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) secrets: crate::secrets::SecretStoreHandle,
     pub(crate) billing: crate::billing::BillingStoreHandle,
+    pub(crate) variant_pools: crate::variant_pools::VariantPoolRegistry,
     pub(crate) image_builds: crate::image_builds::ImageBuildStore,
     pub(crate) named_registry: crate::named_registry::NamedRegistryHandle,
     pub(crate) context_upload_limits: crate::image_build_contexts::ContextUploadLimits,
@@ -253,6 +254,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     }
     if req.path == "/v1/functions" || req.path.starts_with("/v1/functions/") {
         return functions::dispatch_functions(req, auth, state);
+    }
+
+    if req.path == "/v1/server-templates" || req.path.starts_with("/v1/server-templates/") {
+        return crate::variant_pools::dispatch_server_templates(req, auth, state);
     }
 
     if req.path == "/v1/workflows" || req.path.starts_with("/v1/workflows/") {
