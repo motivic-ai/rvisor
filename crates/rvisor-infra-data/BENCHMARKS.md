@@ -413,3 +413,47 @@ wal-fdatasync  |       8 |    64 |        843 |         53926 |     9303 |    10
 
 - **Takeaway:** Batching worker heartbeat tenant debits (`B=64`) into one `Opcode::DictDebit` (`0x030B`) RPC scales durable `fdatasync` throughput from `887` to **`47,880–53,926 debits/s`** (`54×–61×` per `fdatasync`), while `wal-buffered` reaches **`791,724 debits/s`** and `in-memory` reaches **`937,533 debits/s`**.
 - **Not measured:** 3-node multi-host Raft quorum `fdatasync` latency, bare-metal NVMe, and arm64.
+
+---
+
+## Cross-Region `DataGrant` Forwarding (`benches/cross_region_grant.rs`, #2116, #1606)
+
+- **Command:** `cargo bench -p rvisor-infra-data --bench cross_region_grant`
+- **Commit:** `d790773d1` (`rustc 1.100.0`, `bench` profile, `opt-level = 3`, 20 rotating rounds over loopback mTLS).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, WSL2 Linux `6.18.58.1-microsoft-standard-WSL2`).
+
+```text
+cross_region_grant: 20 rounds; each row is median [min to max] over loopback mTLS
+(a) non-durable CounterAdd & DictPut over loopback mTLS (1000 ops/round, durable=false)
+  -- CounterAdd --
+  local ungranted (api -> home)                       93.0 us  [23.3 to 109.7]  +0.0% vs row 1
+  local granted (worker -> home)                      91.3 us  [25.6 to 97.5]  -1.9% vs row 1
+  cross-region ungranted (api -> proxy -> home)      195.1 us  [150.3 to 212.8]  +109.7% vs row 1
+  cross-region granted cached                        199.4 us  [182.1 to 236.8]  +114.3% vs row 1
+  cross-region granted raw/uncached                  332.5 us  [301.6 to 482.6]  +257.4% vs row 1
+  -- DictPut (64B value) --
+  local ungranted (api -> home)                       92.9 us  [39.6 to 102.0]  +0.0% vs row 1
+  local granted (worker -> home)                      94.0 us  [33.0 to 109.0]  +1.2% vs row 1
+  cross-region ungranted (api -> proxy -> home)      192.6 us  [181.4 to 566.1]  +107.3% vs row 1
+  cross-region granted cached                        195.7 us  [101.5 to 266.6]  +110.7% vs row 1
+  cross-region granted raw/uncached                  320.9 us  [306.8 to 413.5]  +245.5% vs row 1
+(b) durable CounterAdd & DictPut (synced local WAL) over loopback mTLS (50 ops/round, durable=true)
+  -- CounterAdd --
+  local ungranted (api -> home)                     1329.7 us  [1201.3 to 2004.7]  +0.0% vs row 1
+  local granted (worker -> home)                    1364.5 us  [1191.9 to 1956.3]  +2.6% vs row 1
+  cross-region ungranted (api -> proxy -> home)     1438.2 us  [1372.6 to 7368.7]  +8.2% vs row 1
+  cross-region granted cached                       1443.2 us  [1272.5 to 1931.1]  +8.5% vs row 1
+  cross-region granted raw/uncached                 1576.9 us  [1429.3 to 1828.8]  +18.6% vs row 1
+  -- DictPut (64B value) --
+  local ungranted (api -> home)                     1610.7 us  [1192.8 to 5124.3]  +0.0% vs row 1
+  local granted (worker -> home)                    1811.0 us  [1183.1 to 4393.7]  +12.4% vs row 1
+  cross-region ungranted (api -> proxy -> home)     1683.1 us  [1330.0 to 28419.9]  +4.5% vs row 1
+  cross-region granted cached                       1861.1 us  [1340.6 to 4743.3]  +15.5% vs row 1
+  cross-region granted raw/uncached                 1920.3 us  [1456.9 to 6454.4]  +19.2% vs row 1
+(c) first-presentation cost across regions (synced local WAL on home, 30 ops/round)
+  steady-state cached forwarded durable CounterAdd    1564.5 us  [1284.5 to 3907.2]  +0.0% vs row 1
+  first-present + home fence raise + durable CounterAdd    3073.8 us  [2573.3 to 8286.7]  +96.5% vs row 1
+```
+
+- **Decision:** Keep per-connection cached handle forwarding via `Opcode::GrantPresentForwarded` (`0x000F`) + 4-byte `FLAG_GRANT` trailer on `PersistentRpcConn`. In steady state, cached cross-region grant forwarding adds only **3.1–4.3 µs (+1.6–2.2%)** on non-durable mutations and **5.0 µs (+0.3%)** on durable `CounterAdd` over ungranted cross-region forwarding (within loopback mTLS jitter), while saving **125–134 µs per request** (~40% total loopback RTT) compared to re-presenting and re-verifying raw signed grant bytes on every forwarded RPC. First presentation per job placement pays one additional home WAL `fdatasync` for `WAL_CMD_FENCE_RAISE` (`3.07 ms` vs `1.56 ms`).
+- **Not measured:** Real WAN inter-region RTT, 3-node multi-host Raft quorum `fdatasync` latency, bare-metal NVMe, and arm64.
