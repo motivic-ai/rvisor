@@ -141,6 +141,14 @@ impl<P: Platform> MmManager<P> {
             && defer_rmap_downgrade
             && let Some(_map_r) = self.mapping_lock.read(&self.as_table, as_handle)
         {
+            // Barrier against any in-flight `mprotect` that already lock-coupled
+            // `map_w -> active_w` and is still running `Platform::protect`. Lock order
+            // stays strictly `AddressSpaceMapping (40) -> AddressSpaceActive (100)`,
+            // drop `100`, then `40 -> FileContent (50)`.
+            let Some(active_r) = self.active_lock.read(&self.as_table, as_handle) else {
+                return Ok(());
+            };
+            drop(active_r);
             // Re-scan every file-backed VMA currently overlapping `[start, end)` so any
             // VMA split while `Platform::protect` was in flight also clears `Prot::EXEC`,
             // while skipping VMAs concurrently re-upgraded to `Prot::EXEC`.
