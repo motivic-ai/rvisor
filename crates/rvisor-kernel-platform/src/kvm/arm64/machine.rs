@@ -400,6 +400,18 @@ impl MachineArch for Arm64 {
     fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         super::machine_state::restore(m, state)
     }
+
+    fn prepare_rollback(
+        m: &Machine<Self>,
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        super::rollback::prepare_rollback(m, view, state)
+    }
+
+    fn rollback_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        super::rollback::rollback_state(m, state)
+    }
 }
 
 #[cfg(test)]
