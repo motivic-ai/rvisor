@@ -220,6 +220,17 @@ fn platform_is_object_safe_and_uses_region_ids() {
 
     let mut regs = Regs::default();
     assert_eq!(dyn_plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+    dyn_plat.quiesce(space).unwrap();
+    dyn_plat
+        .protect_batch(
+            space,
+            &[
+                (GuestRange::new(0x1_0000, 4096), Prot::READ),
+                (GuestRange::new(0x2_0000, 4096), Prot::NONE),
+            ],
+        )
+        .unwrap();
+    dyn_plat.protect_batch(space, &[]).unwrap();
 
     let mut fp_buf = vec![0xaa; caps.fp_state.size as usize];
     dyn_plat.get_fp_state(vcpu, &mut fp_buf).unwrap();

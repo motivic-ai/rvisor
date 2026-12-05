@@ -25,7 +25,8 @@ use super::abi::{
 };
 use super::stub_asm::{
     __rvisor_arm64_stub_code_end, __rvisor_arm64_stub_code_start, __rvisor_arm64_stub_entry,
-    __rvisor_arm64_stub_mm_start, __rvisor_arm64_stub_vcpu_start,
+    __rvisor_arm64_stub_mm_start, __rvisor_arm64_stub_vcpu_futex_ret,
+    __rvisor_arm64_stub_vcpu_start,
 };
 use crate::host::OwnedFd;
 use crate::sys;
@@ -176,6 +177,17 @@ pub(super) fn stub_section_offsets() -> (u64, u64, u64, u64) {
         (vcpu_start - start) as u64,
         (end - start) as u64,
     )
+}
+
+/// Byte offset from `stub_base` to the instruction immediately following the vCPU
+/// command-loop `FUTEX_WAIT` `svc #0` (`__rvisor_arm64_stub_vcpu_futex_ret`).
+pub(super) fn stub_vcpu_futex_ret_offset() -> u64 {
+    let start = (&raw const __rvisor_arm64_stub_code_start) as usize;
+    let vcpu_start = (&raw const __rvisor_arm64_stub_vcpu_start) as usize;
+    let futex_ret = (&raw const __rvisor_arm64_stub_vcpu_futex_ret) as usize;
+    let end = (&raw const __rvisor_arm64_stub_code_end) as usize;
+    assert!(futex_ret > vcpu_start && futex_ret < end);
+    (futex_ret - start) as u64
 }
 
 /// Build the vCPU-thread classic BPF seccomp program for `[base + vcpu_start_off .. base + vcpu_end_off)`.

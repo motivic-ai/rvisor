@@ -234,13 +234,21 @@ impl std::error::Error for PlatformError {}
 ///
 /// Invariants:
 /// - [`Self::layout`] MUST match the architecture's fixed Rule H2 layout.
-/// - [`Self::protect`] and [`Self::unmap`] return only once no vCPU can observe
-///   the previous mapping.
+/// - [`Self::protect`], [`Self::protect_batch`], and [`Self::unmap`] return only
+///   once no vCPU can observe the previous mapping.
 /// - [`Self::map`] accepts only shareable backing regions (never private regions
 ///   from [`crate::Host::alloc_region`]), returning [`PlatformError::InvalidArgument`]
 ///   otherwise.
 /// - [`Self::run`] transfers general registers only; FP/SIMD/XSAVE state is
 ///   transferred separately via [`Self::get_fp_state`] / [`Self::set_fp_state`].
+/// - [`Self::run`] returning reports what the vCPU thread wrote to shared state
+///   and does **not** prove the thread is stopped unless the backend enforces it
+///   (for example `ptrace` stops and KVM vCPU ioctl returns are kernel-enforced,
+///   whereas userspace shared-memory backends such as `seccomp-trap` cannot trust
+///   a guest-writable state word alone). Callers that require guest memory to be
+///   quiescent before reading or copying it (such as stop-the-world snapshot
+///   capture) MUST call [`Self::quiesce`] for each address space after every
+///   `run()` on that space has returned.
 /// - Whenever [`Self::run`] returns `Ok(Exit::Syscall)`, `Arch::syscall_nr(&regs)`
 ///   MUST already hold the guest's syscall number (on x86-64, `regs.orig_rax`,
 ///   populated natively by `ptrace` or via `UserRegs::save_orig_rax()` by KVM /
@@ -290,9 +298,49 @@ pub trait Platform: Send + Sync {
 
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError>;
 
+    /// Update guest page protections for every `(range, prot)` entry in `ops`,
+    /// returning only once no vCPU in `space` can observe any previous mapping.
+    ///
+    /// Semantics match calling [`Self::protect`] on each entry in order, except
+    /// backends with out-of-process MM threads (such as `seccomp-trap`) may
+    /// amortize IPC round-trips by applying multiple `mprotect` syscalls per
+    /// RPC. An empty `ops` slice is a no-op on a valid space. If an entry fails
+    /// validation or `mprotect`, an error is returned; earlier entries in `ops`
+    /// may already have taken effect.
+    fn protect_batch(
+        &self,
+        space: SpaceId,
+        ops: &[(GuestRange, Prot)],
+    ) -> Result<(), PlatformError> {
+        for &(at, prot) in ops {
+            self.protect(space, at, prot)?;
+        }
+        Ok(())
+    }
+
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError>;
 
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError>;
+
+    /// Prove that no guest vCPU thread in `space` is executing guest code (and
+    /// that none can resume executing until the caller next invokes
+    /// [`Self::run`]).
+    ///
+    /// The caller guarantees that no thread is inside [`Self::run`] for any
+    /// vCPU in `space` when calling this method and that none will enter
+    /// `run()` until the quiescent window ends.
+    ///
+    /// Backends whose [`Self::run`] return is already kernel-enforced (such as
+    /// `ptrace` and KVM) inherit the default no-op implementation. Backends
+    /// that exchange exit status over guest-writable memory (such as
+    /// `seccomp-trap`) verify via kernel-maintained thread state that every
+    /// live vCPU thread in `space` is parked in the stub's wait state and tear
+    /// down the space fail-closed if a hostile guest forged an exit while
+    /// continuing to execute.
+    fn quiesce(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let _ = space;
+        Ok(())
+    }
 
     /// Copy the vCPU's live FP/SIMD/XSAVE state into `out`.
     ///

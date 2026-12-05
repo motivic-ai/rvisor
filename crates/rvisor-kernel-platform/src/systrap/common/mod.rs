@@ -58,6 +58,8 @@ pub(crate) const CMD_MMAP_INSTALL: u32 = 8;
 pub(crate) const CMD_MMAP_FD: u32 = 9;
 /// Close cache fd `mm_arg5`.
 pub(crate) const CMD_CLOSE: u32 = 10;
+/// Apply a batch of `mprotect` entries stored in stub-RO `MmReqPage::protect_batch`.
+pub(crate) const CMD_MPROTECT_BATCH: u32 = 11;
 
 pub(crate) const EXIT_SYSCALL: u32 = 1;
 pub(crate) const EXIT_FAULT: u32 = 2;

@@ -120,5 +120,9 @@ name = "hugepage_eval"
 harness = false
 
 [[bench]]
+name = "protect_batch"
+harness = false
+
+[[bench]]
 name = "hugepage_slabs"
 harness = false

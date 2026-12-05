@@ -9,8 +9,8 @@ use rvisor_kernel_arch::Regs;
 
 use super::super::common::{
     CMD_CLOSE, CMD_DRAIN_KICK, CMD_GET_FP, CMD_MMAP, CMD_MMAP_FD, CMD_MMAP_INSTALL, CMD_MPROTECT,
-    CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, EXIT_FAULT, EXIT_KICKED, EXIT_SIGNAL, EXIT_SYSCALL,
-    MAP_ANON_FIXED, MAP_SHARED_FIXED, MSG_PEEK_DONTWAIT, PROT_R, PROT_RW, PROT_RX,
+    CMD_MPROTECT_BATCH, CMD_MUNMAP, CMD_RESUME, CMD_SET_FP, EXIT_FAULT, EXIT_KICKED, EXIT_SIGNAL,
+    EXIT_SYSCALL, MAP_ANON_FIXED, MAP_SHARED_FIXED, MSG_PEEK_DONTWAIT, PROT_R, PROT_RW, PROT_RX,
     SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_SET_MODE_FILTER, SI_CODE_SYS_SECCOMP,
     STATE_STUB_DEAD, STATE_STUB_EXIT, STATE_STUB_READY, STATE_STUB_RUNNING, STATE_WARDEN_CMD,
     SockFilter, SockFprog,
@@ -18,12 +18,12 @@ use super::super::common::{
 use super::abi::{
     ALTSTACK_GUARD, ALTSTACK_SHIFT, ALTSTACK_SIZE, ALTSTACK_STRIDE, ALTSTACKS_OFFSET,
     EXIT_NOTIF_SYSCALL, FAKE_SIGFRAME_SIZE, GUEST_MASK_H0, GUEST_MASK_H1, GUEST_MASK_H2,
-    GUEST_MASK_H3, KICK_SIG, MAX_VCPU_SLOTS, MM_REQ_OFFSET, MmReqPage, RO_SIZE, SHM_OFFSET,
-    SHM_SIZE, SLOT_RO_OFFSET, SLOT_RO_SHIFT, SLOT_SHM_OFFSET, SLOT_SHM_SHIFT, STUB_BASE_PROBES,
-    STUB_BASE_SLOT_MASK, STUB_BASE_STEP_SHIFT, STUB_CODE_SIZE, STUB_MM_STACK_OFFSET,
-    STUB_MM_STACK_SIZE, STUB_MM_STACK_TOP, STUB_REGION_SIZE, STUB_REPLY_FD, STUB_SOCK_FD,
-    STUB_SPAWNER_STACK_OFFSET, STUB_SPAWNER_STACK_SIZE, STUB_SPAWNER_STACK_TOP, ShmControl,
-    ShmHeader, SlotRo, SpawnRequest, UC_REGS, UC_RESERVED, UC_SIGMASK, VcpuShm,
+    GUEST_MASK_H3, KICK_SIG, MAX_VCPU_SLOTS, MM_REQ_OFFSET, MmReqPage, PROTECT_BATCH_MAX, RO_SIZE,
+    SHM_OFFSET, SHM_SIZE, SLOT_RO_OFFSET, SLOT_RO_SHIFT, SLOT_SHM_OFFSET, SLOT_SHM_SHIFT,
+    STUB_BASE_PROBES, STUB_BASE_SLOT_MASK, STUB_BASE_STEP_SHIFT, STUB_CODE_SIZE,
+    STUB_MM_STACK_OFFSET, STUB_MM_STACK_SIZE, STUB_MM_STACK_TOP, STUB_REGION_SIZE, STUB_REPLY_FD,
+    STUB_SOCK_FD, STUB_SPAWNER_STACK_OFFSET, STUB_SPAWNER_STACK_SIZE, STUB_SPAWNER_STACK_TOP,
+    ShmControl, ShmHeader, SlotRo, SpawnRequest, UC_REGS, UC_RESERVED, UC_SIGMASK, VcpuShm,
 };
 
 unsafe extern "C" {
@@ -31,6 +31,7 @@ unsafe extern "C" {
     pub(super) static __rvisor_arm64_stub_entry: u8;
     pub(super) static __rvisor_arm64_stub_mm_start: u8;
     pub(super) static __rvisor_arm64_stub_vcpu_start: u8;
+    pub(super) static __rvisor_arm64_stub_vcpu_futex_ret: u8;
     pub(super) static __rvisor_arm64_stub_code_end: u8;
     pub(super) fn __rvisor_arm64_systrap_spawner_loop() -> !;
 }
@@ -462,6 +463,8 @@ global_asm!(
     "b.eq .Lst_arm64_mm_cmd_mmap",
     "cmp w9, #{CMD_MPROTECT}",
     "b.eq .Lst_arm64_mm_cmd_mprotect",
+    "cmp w9, #{CMD_MPROTECT_BATCH}",
+    "b.eq .Lst_arm64_mm_cmd_mprotect_batch",
     "cmp w9, #{CMD_MUNMAP}",
     "b.eq .Lst_arm64_mm_cmd_munmap",
     "cmp w9, #{CMD_MMAP_FD}",
@@ -571,6 +574,29 @@ global_asm!(
     "ldr x2, [x21, #{OFF_MM_ARG2}]",
     "mov x8, #226",                         // SYS_MPROTECT
     "svc #0",
+    "b .Lst_arm64_mm_reply_ret",
+
+    // --- CMD_MPROTECT_BATCH ---
+    // `mm_arg0` = entry count (0..=PROTECT_BATCH_MAX) in stub-RO `MmReqPage::protect_batch`.
+    ".Lst_arm64_mm_cmd_mprotect_batch:",
+    "ldr x24, [x21, #{OFF_MM_ARG0}]",
+    "cbz x24, .Lst_arm64_mm_reply_ok",
+    "cmp x24, #{PROTECT_BATCH_MAX}",
+    "b.hi .Lst_arm64_mm_batch_einval",
+    "add x25, x21, #{OFF_MM_PROTECT_BATCH}",
+    ".Lst_arm64_mm_mprotect_batch_loop:",
+    "ldr x0, [x25, #0]",                    // addr
+    "ldr x1, [x25, #8]",                    // len
+    "ldr x2, [x25, #16]",                   // prot
+    "mov x8, #226",                         // SYS_MPROTECT
+    "svc #0",
+    "cbnz x0, .Lst_arm64_mm_reply_ret",
+    "add x25, x25, #24",
+    "subs x24, x24, #1",
+    "b.ne .Lst_arm64_mm_mprotect_batch_loop",
+    "b .Lst_arm64_mm_reply_ok",
+    ".Lst_arm64_mm_batch_einval:",
+    "mov x0, #-22",                         // -EINVAL
     "b .Lst_arm64_mm_reply_ret",
 
     // --- CMD_MUNMAP ---
@@ -1038,6 +1064,10 @@ global_asm!(
     "b.eq .Lst_arm64_cmd_dispatch",
     "subs w13, w13, #1",
     "b.ne .Lst_arm64_cmd_spin_inner",
+    // Re-check stub-RO `spin_hint` each outer iteration so `Platform::quiesce`
+    // clearing `spin_hint = 0` drops spinning vCPU threads into `FUTEX_WAIT` promptly.
+    "ldr w13, [x21, #{OFF_SLOT_SPIN_HINT}]",
+    "cbz w13, .Lst_arm64_cmd_futex_loop",
     "mrs x11, cntvct_el0",
     "sub x11, x11, x10",
     "cmp x11, x12",
@@ -1063,6 +1093,9 @@ global_asm!(
     "mov x5, #0",
     "mov x8, #98",                          // SYS_FUTEX
     "svc #0",
+    ".globl __rvisor_arm64_stub_vcpu_futex_ret",
+    ".hidden __rvisor_arm64_stub_vcpu_futex_ret",
+    "__rvisor_arm64_stub_vcpu_futex_ret:",
     "add x11, x20, #{OFF_STUB_SLEEPING}",
     "stlr wzr, [x11]",
     "b .Lst_arm64_cmd_futex_loop",
@@ -1621,6 +1654,7 @@ global_asm!(
     CMD_RESUME = const CMD_RESUME,
     CMD_MMAP = const CMD_MMAP,
     CMD_MPROTECT = const CMD_MPROTECT,
+    CMD_MPROTECT_BATCH = const CMD_MPROTECT_BATCH,
     CMD_MUNMAP = const CMD_MUNMAP,
     CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
     CMD_MMAP_FD = const CMD_MMAP_FD,
@@ -1653,6 +1687,8 @@ global_asm!(
     OFF_MM_SPAWN_SLOT = const offset_of!(MmReqPage, spawn_slot),
     OFF_MM_STUB_PID = const offset_of!(MmReqPage, stub_pid),
     OFF_MM_NOCLONE_FPROG = const offset_of!(MmReqPage, noclone_fprog),
+    OFF_MM_PROTECT_BATCH = const offset_of!(MmReqPage, protect_batch),
+    PROTECT_BATCH_MAX = const PROTECT_BATCH_MAX,
     OFF_SLOT_RUN_GEN = const offset_of!(SlotRo, run_gen),
     OFF_SLOT_NOTIF_GEN = const offset_of!(SlotRo, notif_gen),
     OFF_SLOT_SPIN_HINT = const offset_of!(SlotRo, spin_hint),

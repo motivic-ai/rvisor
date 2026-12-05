@@ -270,6 +270,23 @@ pub(super) const HANDOVER_COMMITTED: u8 = 4;
 pub(super) const HANDOVER_STAGED: u8 = 5;
 pub(super) const HANDOVER_DESTROYING: u8 = 6;
 
+/// Maximum `mprotect` entries executed per `CMD_MPROTECT_BATCH` MM RPC.
+/// `64 * 24 = 1,536` bytes (`0x0600`), fitting inside the 4 KiB stub-RO [`MmReqPage`]
+/// starting at offset `0x200`. Capping at 64 entries keeps each batch (~22 µs on arm64)
+/// well below the default 50 µs `spin_ns` adaptive spin budget so the warden catches the
+/// reply without triggering a `futex_wait` / `SpinBackoff::miss()` penalty (benchmarked
+/// ~1.94x speedup at 128–256 ranges vs ~1.18x with 128 entries).
+pub(super) const PROTECT_BATCH_MAX: usize = 64;
+
+/// One `(addr, len, prot)` operation inside [`MmReqPage::protect_batch`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct ProtectBatchEntry {
+    pub(super) addr: u64,
+    pub(super) len: u64,
+    pub(super) prot: u64,
+}
+
 /// Warden-writable, stub-read-only page (`MM_REQ_SIZE = 4 KiB`) mapped
 /// `MAP_SHARED | PROT_READ` (via an `O_RDONLY` fd so `VM_MAYWRITE` is cleared)
 /// in the stub process at `stub_base + MM_REQ_OFFSET`, followed in the same memfd
@@ -311,7 +328,11 @@ pub(super) struct MmReqPage {
     // 0x100..0x190: no-clone filter every spawned vCPU thread installs on itself
     pub(super) noclone_fprog: SockFprog,
     pub(super) noclone_filters: [SockFilter; NOCLONE_BPF_INSNS],
-    pub(super) _pad_tail: [u8; MM_REQ_SIZE - 0x190],
+    pub(super) _pad_before_batch: [u8; 0x200 - 0x190],
+
+    // 0x200..0x800: `CMD_MPROTECT_BATCH` entries (64 * 24 = 1,536 bytes)
+    pub(super) protect_batch: [ProtectBatchEntry; PROTECT_BATCH_MAX],
+    pub(super) _pad_tail: [u8; MM_REQ_SIZE - (0x200 + PROTECT_BATCH_MAX * 24)],
 }
 
 /// Per-slot stub-RO `USER_NOTIF` handoff and `spin_hint` (warden + `NotifWatcher` RW).
@@ -452,6 +473,11 @@ const _: () = {
     assert!(offset_of!(MmReqPage, stub_pid) == 0x088);
     assert!(offset_of!(MmReqPage, noclone_fprog) == 0x100);
     assert!(offset_of!(MmReqPage, noclone_filters) == 0x110);
+    assert!(core::mem::size_of::<ProtectBatchEntry>() == 24);
+    assert!(offset_of!(ProtectBatchEntry, addr) == 0);
+    assert!(offset_of!(ProtectBatchEntry, len) == 8);
+    assert!(offset_of!(ProtectBatchEntry, prot) == 16);
+    assert!(offset_of!(MmReqPage, protect_batch) == 0x200);
     assert!(offset_of!(SlotRo, run_gen) == 0x00);
     assert!(offset_of!(SlotRo, notif_gen) == 0x08);
     assert!(offset_of!(SlotRo, notif_x0) == 0x10);
