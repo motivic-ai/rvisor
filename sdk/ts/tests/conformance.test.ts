@@ -26,6 +26,7 @@ interface ConformanceCase {
   query: Record<string, string | number | boolean>;
   idempotency_key?: string;
   request_body: unknown;
+  response_format?: "json" | "bytes" | "ndjson";
   expect_method: string;
   expect_path: string;
   expect_query: Record<string, string>;
@@ -119,6 +120,14 @@ function invokeOperation(
       return api.putSecret(String(p["name"]), body, opts);
     case "get_billing_usage":
       return api.getBillingUsage(q, opts);
+    case "put_named_image":
+      return api.putNamedImage(String(p["name"]), body, opts);
+    case "create_server_template":
+      return api.createServerTemplate(body, opts);
+    case "set_function_init_snapshot":
+      return api.setFunctionInitSnapshot(String(p["name"]), body, opts);
+    case "fs_read_file":
+      return api.fsReadFile(String(p["job_id"]), q, opts);
     default:
       throw new Error(`Unhandled conformance operation: ${c.operation}`);
   }
@@ -174,8 +183,15 @@ describe("TypeScript SDK cross-SDK conformance", () => {
           headers: req.headers,
           rawBody,
         };
-        res.writeHead(c.mock_status, { "content-type": "application/json" });
-        res.end(JSON.stringify(c.mock_response));
+        if (c.response_format === "bytes") {
+          res.writeHead(c.mock_status, {
+            "content-type": "application/octet-stream",
+          });
+          res.end(Buffer.from(String(c.mock_response), "utf8"));
+        } else {
+          res.writeHead(c.mock_status, { "content-type": "application/json" });
+          res.end(JSON.stringify(c.mock_response));
+        }
       };
 
       const client = new RvisorClient({
@@ -201,7 +217,12 @@ describe("TypeScript SDK cross-SDK conformance", () => {
         );
       } else {
         const result = await invokeOperation(client.api, c);
-        assert.deepEqual(result, c.mock_response);
+        if (c.response_format === "bytes") {
+          assert.ok(result instanceof Uint8Array);
+          assert.equal(new TextDecoder().decode(result), String(c.mock_response));
+        } else {
+          assert.deepEqual(result, c.mock_response);
+        }
       }
 
       assert.ok(captured !== undefined, "mock server should receive request");
@@ -353,7 +374,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
   });
 
   test("generated schema metadata includes HTTP endpoints and RVRP constants", () => {
-    assert.equal(HTTP_ENDPOINTS.length, 73);
+    assert.equal(HTTP_ENDPOINTS.length, 94);
     assert.equal(RVRP_PROTOCOL_VERSION, 2);
     assert.equal(RVRP_METHODS.CreateSandbox, 1);
     assert.equal(RVRP_METHODS.SnapshotSandbox, 7);

@@ -872,6 +872,124 @@
         "total_cost_micros": 42000,
         "credit_balance_micros": 958000
       }
+    },
+    {
+      "id": "named_image_put",
+      "operation": "put_named_image",
+      "path_params": {
+        "name": "python-ml"
+      },
+      "query": {},
+      "request_body": {
+        "image_id": "image-01JIMG000000000000001",
+        "description": "PyTorch 2.5 base image",
+        "labels": {
+          "team": "ml"
+        }
+      },
+      "expect_method": "PUT",
+      "expect_path": "/v1/images/python-ml",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "name": "python-ml",
+        "image_id": "image-01JIMG000000000000001",
+        "description": "PyTorch 2.5 base image",
+        "labels": {
+          "team": "ml"
+        },
+        "created_unix_ms": 1733340080000,
+        "updated_unix_ms": 1733340080000
+      }
+    },
+    {
+      "id": "server_template_create",
+      "operation": "create_server_template",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-tpl-001",
+      "request_body": {
+        "name": "llm-srv",
+        "base_image": "rvisor/llm:v1",
+        "init_snapshot": true,
+        "default_variant": "stable"
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/server-templates",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-tpl-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "name": "llm-srv",
+        "service_id": "llm-srv",
+        "base_image": "rvisor/llm:v1",
+        "init_snapshot": true,
+        "default_variant": "stable",
+        "variant_rules": [],
+        "pools": [],
+        "created_unix_ms": 1733340090000,
+        "updated_unix_ms": 1733340090000
+      }
+    },
+    {
+      "id": "function_init_snapshot_set",
+      "operation": "set_function_init_snapshot",
+      "path_params": {
+        "name": "img-resize"
+      },
+      "query": {},
+      "request_body": {
+        "init_snapshot_id": "snap-01JSNAP00000000000009",
+        "init_snapshot": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/functions/img-resize/init-snapshot",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "name": "img-resize",
+        "revision": 3,
+        "image": "rvisor/fn-resize:v1",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "min_replicas": 1,
+        "max_replicas": 16,
+        "concurrency": 4,
+        "queue_name": "resize-jobs-v2",
+        "active_replicas": 2,
+        "init_snapshot": true,
+        "init_snapshot_id": "snap-01JSNAP00000000000009",
+        "created_unix_ms": 1733340030000,
+        "updated_unix_ms": 1733340095000
+      }
+    },
+    {
+      "id": "fs_read_file",
+      "operation": "fs_read_file",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {
+        "path": "/workspace/hello.txt",
+        "offset": 0,
+        "max_bytes": 64
+      },
+      "request_body": null,
+      "response_format": "bytes",
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/file",
+      "expect_query": {
+        "path": "/workspace/hello.txt",
+        "offset": "0",
+        "max_bytes": "64"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": "hello world\n"
     }
   ]
 }

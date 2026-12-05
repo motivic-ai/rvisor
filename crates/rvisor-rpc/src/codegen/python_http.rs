@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::http_schema::{HttpEndpointDef, HttpFieldDef, HttpSchema};
+use super::http_schema::{BodyFormat, HttpEndpointDef, HttpFieldDef, HttpSchema};
 
 /// Emit pure-stdlib Python 3.10+ dataclasses, Literal types, and `GeneratedHttpClient`.
 pub fn emit_python_http(schema: &HttpSchema) -> String {
@@ -97,11 +97,20 @@ pub fn emit_python_http(schema: &HttpSchema) -> String {
             Some(r) => format!("{r:?}"),
             None => "None".to_owned(),
         };
+        let res_py = match &ep.response {
+            Some(r) => format!("{r:?}"),
+            None => "None".to_owned(),
+        };
         let idem_py = if ep.idempotent { "True" } else { "False" };
         let _ = writeln!(
             out,
-            "    {:?}: {{\"method\": {:?}, \"path\": {:?}, \"tag\": {:?}, \"idempotent\": {idem_py}, \"request\": {req_py}, \"response\": {:?}}},",
-            ep.name, ep.method, ep.path, ep.tag, ep.response
+            "    {:?}: {{\"method\": {:?}, \"path\": {:?}, \"tag\": {:?}, \"idempotent\": {idem_py}, \"request\": {req_py}, \"request_format\": {:?}, \"response\": {res_py}, \"response_format\": {:?}}},",
+            ep.name,
+            ep.method,
+            ep.path,
+            ep.tag,
+            ep.request_format.as_str(),
+            ep.response_format.as_str(),
         );
     }
     out.push_str("}\n\n");
@@ -152,15 +161,7 @@ fn emit_python_client_boilerplate(out: &mut String) {
     out.push_str("        self.api_key = api_key\n");
     out.push_str("        self.timeout_s = timeout_s\n\n");
 
-    out.push_str("    def _request(\n");
-    out.push_str("        self,\n");
-    out.push_str("        method: str,\n");
-    out.push_str("        path: str,\n");
-    out.push_str("        *,\n");
-    out.push_str("        query: Optional[Dict[str, Any]] = None,\n");
-    out.push_str("        body: Optional[Dict[str, Any]] = None,\n");
-    out.push_str("        idempotency_key: Optional[str] = None,\n");
-    out.push_str("    ) -> Dict[str, Any]:\n");
+    out.push_str("    def _build_url(self, path: str, query: Optional[Dict[str, Any]]) -> str:\n");
     out.push_str("        url = f\"{self.base_url}{path}\"\n");
     out.push_str("        if query:\n");
     out.push_str("            pairs: List[Tuple[str, str]] = []\n");
@@ -173,11 +174,62 @@ fn emit_python_client_boilerplate(out: &mut String) {
     out.push_str("                    pairs.append((k, str(v)))\n");
     out.push_str("            if pairs:\n");
     out.push_str("                url = f\"{url}?{urllib.parse.urlencode(pairs)}\"\n");
-    out.push_str("        headers: Dict[str, str] = {\"Accept\": \"application/json\"}\n");
+    out.push_str("        return url\n\n");
+
+    out.push_str("    def _base_headers(\n");
+    out.push_str("        self,\n");
+    out.push_str("        accept: str,\n");
+    out.push_str("        idempotency_key: Optional[str],\n");
+    out.push_str("    ) -> Dict[str, str]:\n");
+    out.push_str("        headers: Dict[str, str] = {\"Accept\": accept}\n");
     out.push_str("        if self.api_key:\n");
     out.push_str("            headers[\"Authorization\"] = f\"Bearer {self.api_key}\"\n");
     out.push_str("        if idempotency_key:\n");
     out.push_str("            headers[IDEMPOTENCY_KEY_HEADER] = idempotency_key\n");
+    out.push_str("        return headers\n\n");
+
+    out.push_str("    def _raise_http_error(self, exc: urllib.error.HTTPError) -> None:\n");
+    out.push_str("        raw_err = exc.read().decode(\"utf-8\", errors=\"replace\")\n");
+    out.push_str("        exc_headers = exc.headers\n");
+    out.push_str("        exc.close()\n");
+    out.push_str("        code: Optional[str] = None\n");
+    out.push_str("        message = raw_err or exc.reason\n");
+    out.push_str("        request_id: Optional[str] = None\n");
+    out.push_str("        retry_after_s: Optional[int] = None\n");
+    out.push_str("        try:\n");
+    out.push_str("            parsed = json.loads(raw_err)\n");
+    out.push_str("            if isinstance(parsed, dict):\n");
+    out.push_str("                code = parsed.get(\"error\")\n");
+    out.push_str("                message = parsed.get(\"message\") or message\n");
+    out.push_str("                request_id = parsed.get(\"request_id\")\n");
+    out.push_str("                if parsed.get(\"retry_after_s\") is not None:\n");
+    out.push_str("                    retry_after_s = int(parsed[\"retry_after_s\"])\n");
+    out.push_str("        except ValueError:\n");
+    out.push_str("            pass\n");
+    out.push_str("        if retry_after_s is None and exc_headers is not None:\n");
+    out.push_str("            ra = exc_headers.get(\"Retry-After\")\n");
+    out.push_str("            if ra is not None and ra.isdigit():\n");
+    out.push_str("                retry_after_s = int(ra)\n");
+    out.push_str("        raise GeneratedApiError(\n");
+    out.push_str("            exc.code,\n");
+    out.push_str("            str(message),\n");
+    out.push_str("            code=code,\n");
+    out.push_str("            request_id=request_id,\n");
+    out.push_str("            retry_after_s=retry_after_s,\n");
+    out.push_str("            body=raw_err,\n");
+    out.push_str("        ) from None\n\n");
+
+    out.push_str("    def _request(\n");
+    out.push_str("        self,\n");
+    out.push_str("        method: str,\n");
+    out.push_str("        path: str,\n");
+    out.push_str("        *,\n");
+    out.push_str("        query: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        body: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        idempotency_key: Optional[str] = None,\n");
+    out.push_str("    ) -> Dict[str, Any]:\n");
+    out.push_str("        url = self._build_url(path, query)\n");
+    out.push_str("        headers = self._base_headers(\"application/json\", idempotency_key)\n");
     out.push_str("        data: Optional[bytes] = None\n");
     out.push_str("        if body is not None:\n");
     out.push_str("            headers[\"Content-Type\"] = \"application/json\"\n");
@@ -194,35 +246,89 @@ fn emit_python_client_boilerplate(out: &mut String) {
     out.push_str("                raw = resp.read().decode(\"utf-8\")\n");
     out.push_str("                return json.loads(raw) if raw else {}\n");
     out.push_str("        except urllib.error.HTTPError as exc:\n");
-    out.push_str("            raw_err = exc.read().decode(\"utf-8\", errors=\"replace\")\n");
-    out.push_str("            exc_headers = exc.headers\n");
-    out.push_str("            exc.close()\n");
-    out.push_str("            code: Optional[str] = None\n");
-    out.push_str("            message = raw_err or exc.reason\n");
-    out.push_str("            request_id: Optional[str] = None\n");
-    out.push_str("            retry_after_s: Optional[int] = None\n");
-    out.push_str("            try:\n");
-    out.push_str("                parsed = json.loads(raw_err)\n");
-    out.push_str("                if isinstance(parsed, dict):\n");
-    out.push_str("                    code = parsed.get(\"error\")\n");
-    out.push_str("                    message = parsed.get(\"message\") or message\n");
-    out.push_str("                    request_id = parsed.get(\"request_id\")\n");
-    out.push_str("                    if parsed.get(\"retry_after_s\") is not None:\n");
-    out.push_str("                        retry_after_s = int(parsed[\"retry_after_s\"])\n");
-    out.push_str("            except ValueError:\n");
-    out.push_str("                pass\n");
-    out.push_str("            if retry_after_s is None and exc_headers is not None:\n");
-    out.push_str("                ra = exc_headers.get(\"Retry-After\")\n");
-    out.push_str("                if ra is not None and ra.isdigit():\n");
-    out.push_str("                    retry_after_s = int(ra)\n");
-    out.push_str("            raise GeneratedApiError(\n");
-    out.push_str("                exc.code,\n");
-    out.push_str("                str(message),\n");
-    out.push_str("                code=code,\n");
-    out.push_str("                request_id=request_id,\n");
-    out.push_str("                retry_after_s=retry_after_s,\n");
-    out.push_str("                body=raw_err,\n");
-    out.push_str("            ) from None\n\n");
+    out.push_str("            self._raise_http_error(exc)\n");
+    out.push_str("            raise\n\n");
+
+    out.push_str("    def _request_bytes(\n");
+    out.push_str("        self,\n");
+    out.push_str("        method: str,\n");
+    out.push_str("        path: str,\n");
+    out.push_str("        *,\n");
+    out.push_str("        query: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        idempotency_key: Optional[str] = None,\n");
+    out.push_str("    ) -> bytes:\n");
+    out.push_str("        url = self._build_url(path, query)\n");
+    out.push_str(
+        "        headers = self._base_headers(\"application/octet-stream\", idempotency_key)\n",
+    );
+    out.push_str("        req = urllib.request.Request(url, headers=headers, method=method)\n");
+    out.push_str("        try:\n");
+    out.push_str("            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:\n");
+    out.push_str("                return resp.read()\n");
+    out.push_str("        except urllib.error.HTTPError as exc:\n");
+    out.push_str("            self._raise_http_error(exc)\n");
+    out.push_str("            raise\n\n");
+
+    out.push_str("    def _send_bytes(\n");
+    out.push_str("        self,\n");
+    out.push_str("        method: str,\n");
+    out.push_str("        path: str,\n");
+    out.push_str("        data: bytes,\n");
+    out.push_str("        *,\n");
+    out.push_str("        query: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        idempotency_key: Optional[str] = None,\n");
+    out.push_str("    ) -> Dict[str, Any]:\n");
+    out.push_str("        url = self._build_url(path, query)\n");
+    out.push_str("        headers = self._base_headers(\"application/json\", idempotency_key)\n");
+    out.push_str("        headers[\"Content-Type\"] = \"application/octet-stream\"\n");
+    out.push_str(
+        "        req = urllib.request.Request(url, data=data, headers=headers, method=method)\n",
+    );
+    out.push_str("        try:\n");
+    out.push_str("            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:\n");
+    out.push_str("                raw = resp.read().decode(\"utf-8\")\n");
+    out.push_str("                return json.loads(raw) if raw else {}\n");
+    out.push_str("        except urllib.error.HTTPError as exc:\n");
+    out.push_str("            self._raise_http_error(exc)\n");
+    out.push_str("            raise\n\n");
+
+    out.push_str("    def _request_ndjson(\n");
+    out.push_str("        self,\n");
+    out.push_str("        method: str,\n");
+    out.push_str("        path: str,\n");
+    out.push_str("        *,\n");
+    out.push_str("        query: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        body: Optional[Dict[str, Any]] = None,\n");
+    out.push_str("        idempotency_key: Optional[str] = None,\n");
+    out.push_str("    ) -> List[Dict[str, Any]]:\n");
+    out.push_str("        url = self._build_url(path, query)\n");
+    out.push_str(
+        "        headers = self._base_headers(\"application/x-ndjson\", idempotency_key)\n",
+    );
+    out.push_str("        data: Optional[bytes] = None\n");
+    out.push_str("        if body is not None:\n");
+    out.push_str("            headers[\"Content-Type\"] = \"application/json\"\n");
+    out.push_str(
+        "            data = json.dumps(body, separators=(\",\", \":\")).encode(\"utf-8\")\n",
+    );
+    out.push_str(
+        "        req = urllib.request.Request(url, data=data, headers=headers, method=method)\n",
+    );
+    out.push_str("        try:\n");
+    out.push_str("            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:\n");
+    out.push_str("                items: List[Dict[str, Any]] = []\n");
+    out.push_str("                for raw_line in resp.read().decode(\"utf-8\").splitlines():\n");
+    out.push_str("                    line = raw_line.strip()\n");
+    out.push_str("                    if not line or line.startswith(\":\") or line.startswith(\"event:\"):\n");
+    out.push_str("                        continue\n");
+    out.push_str("                    if line.startswith(\"data:\"):\n");
+    out.push_str("                        line = line[5:].strip()\n");
+    out.push_str("                    if line:\n");
+    out.push_str("                        items.append(json.loads(line))\n");
+    out.push_str("                return items\n");
+    out.push_str("        except urllib.error.HTTPError as exc:\n");
+    out.push_str("            self._raise_http_error(exc)\n");
+    out.push_str("            raise\n\n");
 }
 
 fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
@@ -230,7 +336,9 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
     for p in &ep.path_params {
         params.push(format!("{}: {}", p.name, py_type(&p.ty)));
     }
-    if let Some(req) = &ep.request {
+    if ep.request_format == BodyFormat::Bytes {
+        params.push("data: bytes".to_owned());
+    } else if let Some(req) = &ep.request {
         params.push(format!("req: Optional[{req}] = None"));
     }
     let has_kw = !ep.query_params.is_empty() || ep.idempotent;
@@ -244,12 +352,16 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
         }
     }
 
+    let ret_ty = match ep.response_format {
+        BodyFormat::Bytes => "bytes".to_owned(),
+        BodyFormat::Ndjson => format!("List[{}]", ep.response.as_deref().unwrap_or("Any")),
+        BodyFormat::Json => ep.response.as_deref().unwrap_or("Any").to_owned(),
+    };
     let _ = writeln!(
         out,
-        "    def {}({}) -> {}:",
+        "    def {}({}) -> {ret_ty}:",
         ep.name,
         params.join(", "),
-        ep.response
     );
 
     if ep.path_params.is_empty() {
@@ -265,6 +377,9 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
     }
 
     let mut call_args = vec![format!("{:?}", ep.method), "_url_path".to_owned()];
+    if ep.request_format == BodyFormat::Bytes {
+        call_args.push("data".to_owned());
+    }
     if !ep.query_params.is_empty() {
         let entries: Vec<String> = ep
             .query_params
@@ -273,18 +388,51 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
             .collect();
         call_args.push(format!("query={{{}}}", entries.join(", ")));
     }
-    if ep.request.is_some() {
+    if ep.request_format == BodyFormat::Json && ep.request.is_some() {
         call_args.push("body=req.to_dict() if req is not None else None".to_owned());
     }
     if ep.idempotent {
         call_args.push("idempotency_key=idempotency_key".to_owned());
     }
-    let _ = writeln!(
-        out,
-        "        _raw = self._request({})",
-        call_args.join(", ")
-    );
-    let _ = writeln!(out, "        return {}.from_dict(_raw)\n", ep.response);
+
+    match ep.response_format {
+        BodyFormat::Bytes => {
+            let _ = writeln!(
+                out,
+                "        return self._request_bytes({})\n",
+                call_args.join(", ")
+            );
+        }
+        BodyFormat::Ndjson => {
+            let res = ep.response.as_deref().unwrap_or("Any");
+            let _ = writeln!(
+                out,
+                "        _items = self._request_ndjson({})",
+                call_args.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "        return [{res}.from_dict(_item) for _item in _items]\n"
+            );
+        }
+        BodyFormat::Json => {
+            let res = ep.response.as_deref().unwrap_or("Any");
+            if ep.request_format == BodyFormat::Bytes {
+                let _ = writeln!(
+                    out,
+                    "        _raw = self._send_bytes({})",
+                    call_args.join(", ")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        _raw = self._request({})",
+                    call_args.join(", ")
+                );
+            }
+            let _ = writeln!(out, "        return {res}.from_dict(_raw)\n");
+        }
+    }
 }
 
 fn py_type(ty: &str) -> String {

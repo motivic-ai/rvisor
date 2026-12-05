@@ -1,6 +1,6 @@
-# Single-source public HTTP `/v1/*` API schema for rvisor (#2892, #2906 Part 2).
+# Single-source public HTTP `/v1/*` API schema for rvisor (#2892, #2906 Part 2, #3119).
 # Processed by `rvrpc-codegen` (zero external dependencies) to emit:
-#   - Rust HTTP types + endpoint builders (`crates/rvisor-sdk/src/generated.rs`)
+#   - Rust HTTP wire types + bidirectional JSON codec + endpoint builders (`crates/rvisor-rpc/src/http_wire.rs`)
 #   - Python 3.10+ stdlib dataclasses + HTTP client (`python/src/rvisor/_generated.py`)
 #   - Zero-dependency TypeScript types + fetch client (`sdk/ts/src/generated.ts`)
 #   - Deterministic OpenAPI 3.1.0 specification (`docs/openapi.json`)
@@ -106,6 +106,18 @@ values = ["s3", "r2", "gcs"]
 [[enum]]
 name = "BucketMountMode"
 values = ["ro", "rw"]
+
+[[enum]]
+name = "ExecStreamKind"
+values = ["stdout", "stderr"]
+
+[[enum]]
+name = "ExecStreamEventType"
+values = ["chunk", "truncated", "done"]
+
+[[enum]]
+name = "VariantRuleKind"
+values = ["header_exact", "header_dispatch", "path_prefix"]
 
 # ---------------------------------------------------------------------------
 # Common, Health & Quotas
@@ -379,6 +391,9 @@ fields = [
   { name = "concurrency", ty = "u32" },
   { name = "queue_name", ty = "string" },
   { name = "env", ty = "map<string>" },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "base_snapshot_id", ty = "string" },
 ]
 
 [[model]]
@@ -393,12 +408,24 @@ fields = [
   { name = "concurrency", ty = "u32" },
   { name = "queue_name", ty = "string" },
   { name = "env", ty = "map<string>" },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "base_snapshot_id", ty = "string" },
 ]
 
 [[model]]
 name = "RollbackFunctionRequest"
 fields = [
   { name = "revision", ty = "u64", required = true },
+]
+
+[[model]]
+name = "SetInitSnapshotRequest"
+fields = [
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "base_snapshot_id", ty = "string" },
+  { name = "expected_revision", ty = "u64" },
 ]
 
 [[model]]
@@ -415,6 +442,9 @@ fields = [
   { name = "concurrency", ty = "u32", required = true },
   { name = "queue_name", ty = "string" },
   { name = "active_replicas", ty = "u32", required = true },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "base_snapshot_id", ty = "string" },
   { name = "created_unix_ms", ty = "u64", required = true },
   { name = "updated_unix_ms", ty = "u64", required = true },
 ]
@@ -919,6 +949,22 @@ fields = [
   { name = "signal", ty = "i32", required = true },
 ]
 
+[[model]]
+name = "ExecStreamEvent"
+fields = [
+  { name = "type", ty = "ExecStreamEventType", required = true },
+  { name = "exec_id", ty = "string", required = true },
+  { name = "stream", ty = "ExecStreamKind" },
+  { name = "offset", ty = "u64" },
+  { name = "data", ty = "string" },
+  { name = "dropped_until", ty = "u64" },
+  { name = "state", ty = "ExecStateKind" },
+  { name = "exit_code", ty = "i32" },
+  { name = "signal", ty = "i32" },
+  { name = "error_code", ty = "i32" },
+  { name = "error_message", ty = "string" },
+]
+
 # ---------------------------------------------------------------------------
 # Wave 2B: Secrets (#2896) & CloudBucketMount (#2898)
 # ---------------------------------------------------------------------------
@@ -1008,6 +1054,152 @@ fields = [
 name = "BillingLedgerResponse"
 fields = [
   { name = "items", ty = "list<BillingDebitEntry>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Named Images & Named Snapshots
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "PutNamedImageRequest"
+fields = [
+  { name = "image_id", ty = "string" },
+  { name = "image_blob", ty = "string" },
+  { name = "description", ty = "string" },
+  { name = "labels", ty = "map<string>" },
+]
+
+[[model]]
+name = "NamedImage"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "image_id", ty = "string", required = true },
+  { name = "description", ty = "string" },
+  { name = "labels", ty = "map<string>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "NamedImageListResponse"
+fields = [
+  { name = "items", ty = "list<NamedImage>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+[[model]]
+name = "PutNamedSnapshotRequest"
+fields = [
+  { name = "snapshot_id", ty = "string" },
+  { name = "manifest_blob", ty = "string" },
+  { name = "source_job_id", ty = "string" },
+  { name = "ttl_ms", ty = "u64" },
+  { name = "expires_unix_ms", ty = "u64" },
+  { name = "description", ty = "string" },
+  { name = "labels", ty = "map<string>" },
+]
+
+[[model]]
+name = "NamedSnapshot"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "snapshot_id", ty = "string", required = true },
+  { name = "source_job_id", ty = "string" },
+  { name = "description", ty = "string" },
+  { name = "labels", ty = "map<string>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+  { name = "expires_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "NamedSnapshotListResponse"
+fields = [
+  { name = "items", ty = "list<NamedSnapshot>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: ServerTemplates & Variant Pools
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "VariantRule"
+fields = [
+  { name = "kind", ty = "VariantRuleKind", required = true },
+  { name = "header_name", ty = "string" },
+  { name = "value", ty = "string" },
+  { name = "prefix", ty = "string" },
+  { name = "strip_prefix", ty = "bool" },
+  { name = "variant", ty = "string" },
+]
+
+[[model]]
+name = "VariantPool"
+fields = [
+  { name = "variant", ty = "string", required = true },
+  { name = "template_name", ty = "string", required = true },
+  { name = "service_id", ty = "string", required = true },
+  { name = "init_snapshot", ty = "bool", required = true },
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "env", ty = "map<string>", required = true },
+  { name = "gpu_kind", ty = "string" },
+  { name = "gpu_count", ty = "u16", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "UpsertVariantPoolRequest"
+fields = [
+  { name = "variant", ty = "string" },
+  { name = "service_id", ty = "string" },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "init_snapshot_id", ty = "string" },
+  { name = "env", ty = "map<string>" },
+  { name = "gpu_kind", ty = "string" },
+  { name = "gpu_count", ty = "u16" },
+]
+
+[[model]]
+name = "VariantPoolListResponse"
+fields = [
+  { name = "template_name", ty = "string", required = true },
+  { name = "items", ty = "list<VariantPool>", required = true },
+]
+
+[[model]]
+name = "ServerTemplate"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "service_id", ty = "string", required = true },
+  { name = "base_image", ty = "string" },
+  { name = "base_snapshot_id", ty = "string" },
+  { name = "init_snapshot", ty = "bool", required = true },
+  { name = "default_variant", ty = "string" },
+  { name = "variant_rules", ty = "list<VariantRule>", required = true },
+  { name = "pools", ty = "list<VariantPool>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "UpsertServerTemplateRequest"
+fields = [
+  { name = "name", ty = "string" },
+  { name = "service_id", ty = "string" },
+  { name = "base_image", ty = "string" },
+  { name = "base_snapshot_id", ty = "string" },
+  { name = "init_snapshot", ty = "bool" },
+  { name = "default_variant", ty = "string" },
+  { name = "variant_rules", ty = "list<VariantRule>" },
+]
+
+[[model]]
+name = "ServerTemplateListResponse"
+fields = [
+  { name = "items", ty = "list<ServerTemplate>", required = true },
   { name = "next_cursor", ty = "string" },
 ]
 
@@ -1161,8 +1353,43 @@ request = "ExecSandboxRequest"
 response = "ExecSandboxResponse"
 
 # ---------------------------------------------------------------------------
-# Endpoints: Snapshots
+# Endpoints: Snapshots & Named Snapshots
 # ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "list_named_snapshots"
+method = "GET"
+path = "/v1/snapshots"
+tag = "snapshots"
+summary = "List tenant-scoped named snapshots"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "NamedSnapshotListResponse"
+
+[[endpoint]]
+name = "get_named_snapshot"
+method = "GET"
+path = "/v1/snapshots/{snapshot_id}"
+tag = "snapshots"
+summary = "Get a named snapshot"
+path_params = [
+  { name = "snapshot_id", ty = "string" },
+]
+response = "NamedSnapshot"
+
+[[endpoint]]
+name = "put_named_snapshot"
+method = "PUT"
+path = "/v1/snapshots/{snapshot_id}"
+tag = "snapshots"
+summary = "Create or update a named snapshot"
+path_params = [
+  { name = "snapshot_id", ty = "string" },
+]
+request = "PutNamedSnapshotRequest"
+response = "NamedSnapshot"
 
 [[endpoint]]
 name = "clone_snapshot"
@@ -1182,7 +1409,7 @@ name = "delete_snapshot"
 method = "DELETE"
 path = "/v1/snapshots/{snapshot_id}"
 tag = "snapshots"
-summary = "Delete a snapshot"
+summary = "Delete a snapshot or named snapshot"
 path_params = [
   { name = "snapshot_id", ty = "string" },
 ]
@@ -1335,6 +1562,18 @@ path_params = [
 ]
 request = "FunctionAdmissionRequest"
 response = "FunctionAdmissionResponse"
+
+[[endpoint]]
+name = "set_function_init_snapshot"
+method = "POST"
+path = "/v1/functions/{name}/init-snapshot"
+tag = "functions"
+summary = "Configure or clear a function pool init snapshot"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "SetInitSnapshotRequest"
+response = "FunctionPool"
 
 # ---------------------------------------------------------------------------
 # Endpoints: Workflows
@@ -1777,6 +2016,59 @@ path_params = [
 request = "FsMvRequest"
 response = "FsOpResponse"
 
+[[endpoint]]
+name = "fs_read_file"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/fs/file"
+tag = "fs"
+summary = "Read raw file bytes from a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "offset", ty = "u64" },
+  { name = "max_bytes", ty = "u64" },
+  { name = "as_root", ty = "bool" },
+]
+response_format = "bytes"
+
+[[endpoint]]
+name = "fs_write_file"
+method = "PUT"
+path = "/v1/sandboxes/{job_id}/fs/file"
+tag = "fs"
+summary = "Write raw file bytes to a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "atomic", ty = "bool" },
+  { name = "mode", ty = "u32" },
+  { name = "create_parents", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+request_format = "bytes"
+response = "FsOpResponse"
+
+[[endpoint]]
+name = "fs_watch"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/fs/watch"
+tag = "fs"
+summary = "Stream NDJSON filesystem watch events from a sandbox"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "recursive", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+response_format = "ndjson"
+response = "FsWatchEvent"
+
 # ---------------------------------------------------------------------------
 # Endpoints: Wave 2B Unified ExecHandle (#2894)
 # ---------------------------------------------------------------------------
@@ -1834,6 +2126,23 @@ path_params = [
 ]
 request = "ExecKillRequest"
 response = "ExecKillResponse"
+
+[[endpoint]]
+name = "exec_stream"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/exec/{exec_id}/stream"
+tag = "exec"
+summary = "Stream NDJSON output and exit events from a managed exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+  { name = "exec_id", ty = "string" },
+]
+query_params = [
+  { name = "stdout_offset", ty = "u64" },
+  { name = "stderr_offset", ty = "u64" },
+]
+response_format = "ndjson"
+response = "ExecStreamEvent"
 
 # ---------------------------------------------------------------------------
 # Endpoints: Wave 2B Secrets (#2896)
@@ -1914,3 +2223,161 @@ query_params = [
   { name = "end_unix_ms", ty = "u64" },
 ]
 response = "BillingLedgerResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B Named Images
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "list_named_images"
+method = "GET"
+path = "/v1/images"
+tag = "images"
+summary = "List tenant-scoped named images"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "NamedImageListResponse"
+
+[[endpoint]]
+name = "get_named_image"
+method = "GET"
+path = "/v1/images/{name}"
+tag = "images"
+summary = "Get a named image"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "NamedImage"
+
+[[endpoint]]
+name = "put_named_image"
+method = "PUT"
+path = "/v1/images/{name}"
+tag = "images"
+summary = "Create or update a named image"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "PutNamedImageRequest"
+response = "NamedImage"
+
+[[endpoint]]
+name = "delete_named_image"
+method = "DELETE"
+path = "/v1/images/{name}"
+tag = "images"
+summary = "Delete a named image"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B ServerTemplates & Variant Pools
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "list_server_templates"
+method = "GET"
+path = "/v1/server-templates"
+tag = "server-templates"
+summary = "List server templates"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "ServerTemplateListResponse"
+
+[[endpoint]]
+name = "create_server_template"
+method = "POST"
+path = "/v1/server-templates"
+tag = "server-templates"
+summary = "Create a server template"
+request = "UpsertServerTemplateRequest"
+response = "ServerTemplate"
+idempotent = true
+
+[[endpoint]]
+name = "get_server_template"
+method = "GET"
+path = "/v1/server-templates/{name}"
+tag = "server-templates"
+summary = "Get a server template"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "ServerTemplate"
+
+[[endpoint]]
+name = "put_server_template"
+method = "PUT"
+path = "/v1/server-templates/{name}"
+tag = "server-templates"
+summary = "Create or update a server template"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "UpsertServerTemplateRequest"
+response = "ServerTemplate"
+
+[[endpoint]]
+name = "delete_server_template"
+method = "DELETE"
+path = "/v1/server-templates/{name}"
+tag = "server-templates"
+summary = "Delete a server template"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "list_variant_pools"
+method = "GET"
+path = "/v1/server-templates/{name}/pools"
+tag = "server-templates"
+summary = "List variant pools for a server template"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "VariantPoolListResponse"
+
+[[endpoint]]
+name = "get_variant_pool"
+method = "GET"
+path = "/v1/server-templates/{name}/pools/{variant}"
+tag = "server-templates"
+summary = "Get a variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+response = "VariantPool"
+
+[[endpoint]]
+name = "put_variant_pool"
+method = "PUT"
+path = "/v1/server-templates/{name}/pools/{variant}"
+tag = "server-templates"
+summary = "Create or update a variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+request = "UpsertVariantPoolRequest"
+response = "VariantPool"
+
+[[endpoint]]
+name = "delete_variant_pool"
+method = "DELETE"
+path = "/v1/server-templates/{name}/pools/{variant}"
+tag = "server-templates"
+summary = "Delete a variant pool"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "variant", ty = "string" },
+]
+response = "DeleteResponse"

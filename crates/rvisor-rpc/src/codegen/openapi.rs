@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::http_schema::{HttpEndpointDef, HttpSchema};
+use super::http_schema::{BodyFormat, HttpEndpointDef, HttpSchema};
 
 /// Emit a deterministic, 2-space indented OpenAPI 3.1.0 JSON document.
 pub fn emit_openapi(schema: &HttpSchema) -> String {
@@ -88,31 +88,68 @@ pub fn emit_openapi(schema: &HttpSchema) -> String {
                 out.push_str("\n        ],\n");
             }
 
-            if let Some(req) = &ep.request {
-                out.push_str("        \"requestBody\": {\n");
-                out.push_str("          \"required\": false,\n");
-                out.push_str("          \"content\": {\n");
-                out.push_str("            \"application/json\": {\n");
-                let _ = writeln!(
-                    out,
-                    "              \"schema\": {{ \"$ref\": \"#/components/schemas/{req}\" }}"
-                );
-                out.push_str("            }\n");
-                out.push_str("          }\n");
-                out.push_str("        },\n");
+            match ep.request_format {
+                BodyFormat::Bytes => {
+                    out.push_str("        \"requestBody\": {\n");
+                    out.push_str("          \"required\": true,\n");
+                    out.push_str("          \"content\": {\n");
+                    out.push_str("            \"application/octet-stream\": {\n");
+                    out.push_str(
+                        "              \"schema\": { \"type\": \"string\", \"format\": \"binary\" }\n",
+                    );
+                    out.push_str("            }\n");
+                    out.push_str("          }\n");
+                    out.push_str("        },\n");
+                }
+                BodyFormat::Json => {
+                    if let Some(req) = &ep.request {
+                        out.push_str("        \"requestBody\": {\n");
+                        out.push_str("          \"required\": false,\n");
+                        out.push_str("          \"content\": {\n");
+                        out.push_str("            \"application/json\": {\n");
+                        let _ = writeln!(
+                            out,
+                            "              \"schema\": {{ \"$ref\": \"#/components/schemas/{req}\" }}"
+                        );
+                        out.push_str("            }\n");
+                        out.push_str("          }\n");
+                        out.push_str("        },\n");
+                    }
+                }
+                BodyFormat::Ndjson => {}
             }
 
             out.push_str("        \"responses\": {\n");
             out.push_str("          \"200\": {\n");
             out.push_str("            \"description\": \"Success\",\n");
             out.push_str("            \"content\": {\n");
-            out.push_str("              \"application/json\": {\n");
-            let _ = writeln!(
-                out,
-                "                \"schema\": {{ \"$ref\": \"#/components/schemas/{}\" }}",
-                ep.response
-            );
-            out.push_str("              }\n");
+            match ep.response_format {
+                BodyFormat::Bytes => {
+                    out.push_str("              \"application/octet-stream\": {\n");
+                    out.push_str(
+                        "                \"schema\": { \"type\": \"string\", \"format\": \"binary\" }\n",
+                    );
+                    out.push_str("              }\n");
+                }
+                BodyFormat::Ndjson => {
+                    let res = ep.response.as_deref().unwrap_or("ApiErrorEnvelope");
+                    out.push_str("              \"application/x-ndjson\": {\n");
+                    let _ = writeln!(
+                        out,
+                        "                \"schema\": {{ \"$ref\": \"#/components/schemas/{res}\" }}"
+                    );
+                    out.push_str("              }\n");
+                }
+                BodyFormat::Json => {
+                    let res = ep.response.as_deref().unwrap_or("ApiErrorEnvelope");
+                    out.push_str("              \"application/json\": {\n");
+                    let _ = writeln!(
+                        out,
+                        "                \"schema\": {{ \"$ref\": \"#/components/schemas/{res}\" }}"
+                    );
+                    out.push_str("              }\n");
+                }
+            }
             out.push_str("            }\n");
             out.push_str("          },\n");
             out.push_str("          \"default\": {\n");

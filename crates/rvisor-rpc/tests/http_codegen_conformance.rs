@@ -1,20 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Integration and cross-SDK conformance tests for single-source HTTP + RVRP codegen (#2892).
+//! Integration and cross-SDK conformance tests for single-source HTTP + RVRP codegen (#2892, #3119).
 //!
 //! Verifies:
 //! 1. Zero-drift across all generated Rust, Python, TypeScript, and OpenAPI artifacts.
-//! 2. Generated Rust HTTP types (`crates/rvisor-sdk/src/generated.rs`) compile cleanly under
-//!    `#![forbid(unsafe_code)]`, build exact paths, and serialize conformance payloads.
+//! 2. Generated Rust HTTP wire types (`rvisor_rpc::http_wire`) compile cleanly under
+//!    `#![forbid(unsafe_code)]`, build exact paths, round-trip JSON bidirectionally,
+//!    and strictly reject malformed/invalid payloads.
 //! 3. Every case in `conformance/sdk_conformance.json` maps to a declared schema endpoint.
 
-#[path = "../../rvisor-sdk/src/generated.rs"]
-mod generated_sdk;
-
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use rvisor_rpc::codegen;
+use rvisor_rpc::{codegen, http_wire};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,7 +48,7 @@ fn all_generated_artifacts_match_single_source_schemas() {
             codegen::emit_python(&edge_schema),
         ),
         (
-            "crates/rvisor-sdk/src/generated.rs",
+            "crates/rvisor-rpc/src/http_wire.rs",
             codegen::emit_rust_http(&http_schema),
         ),
         (
@@ -74,13 +73,13 @@ fn all_generated_artifacts_match_single_source_schemas() {
 }
 
 #[test]
-fn conformance_spec_operations_match_generated_rust_sdk() {
+fn conformance_spec_operations_match_generated_rust_wire() {
     let root = workspace_root();
     let spec_raw = fs::read_to_string(root.join("conformance/sdk_conformance.json"))
         .expect("read conformance/sdk_conformance.json");
 
     // Verify every `"operation": "..."` in the declarative conformance spec is present
-    // in `generated_sdk::ENDPOINTS`.
+    // in `http_wire::ENDPOINTS`.
     let mut ops = Vec::new();
     for line in spec_raw.lines() {
         let trimmed = line.trim();
@@ -91,62 +90,108 @@ fn conformance_spec_operations_match_generated_rust_sdk() {
         }
     }
     assert!(
-        ops.len() >= 20,
-        "expected >= 20 conformance cases, found {}",
+        ops.len() >= 25,
+        "expected >= 25 conformance cases, found {}",
         ops.len()
     );
     for op in &ops {
         assert!(
-            generated_sdk::ENDPOINTS.iter().any(|ep| ep.name == *op),
-            "conformance operation `{op}` missing from generated_sdk::ENDPOINTS"
+            http_wire::ENDPOINTS.iter().any(|ep| ep.name == *op),
+            "conformance operation `{op}` missing from http_wire::ENDPOINTS"
         );
     }
 
     // Exercise generated Rust endpoint builders against conformance paths.
-    assert_eq!(generated_sdk::endpoints::CREATE_SANDBOX_METHOD, "POST");
+    assert_eq!(http_wire::endpoints::CREATE_SANDBOX_METHOD, "POST");
+    assert_eq!(http_wire::endpoints::create_sandbox_path(), "/v1/sandboxes");
     assert_eq!(
-        generated_sdk::endpoints::create_sandbox_path(),
-        "/v1/sandboxes"
-    );
-    assert_eq!(
-        generated_sdk::endpoints::put_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
+        http_wire::endpoints::put_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
         "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080"
     );
     assert_eq!(
-        generated_sdk::endpoints::rotate_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
+        http_wire::endpoints::rotate_tunnel_path("sbx-01JABC1234567890XYZ01", 8080),
         "/v1/sandboxes/sbx-01JABC1234567890XYZ01/tunnels/8080/rotate"
     );
     assert_eq!(
-        generated_sdk::endpoints::clone_snapshot_path("snap-01JSNAP00000000000002"),
+        http_wire::endpoints::clone_snapshot_path("snap-01JSNAP00000000000002"),
         "/v1/snapshots/snap-01JSNAP00000000000002/clone"
     );
     assert_eq!(
-        generated_sdk::endpoints::get_cron_trigger_path("cron-01JCRON0000000000001"),
+        http_wire::endpoints::get_cron_trigger_path("cron-01JCRON0000000000001"),
         "/v1/triggers/cron/cron-01JCRON0000000000001"
     );
     assert_eq!(
-        generated_sdk::endpoints::create_job_group_path(),
+        http_wire::endpoints::create_job_group_path(),
         "/v1/job-groups"
     );
     assert_eq!(
-        generated_sdk::endpoints::fs_stat_path("sbx-01JABC1234567890XYZ01"),
+        http_wire::endpoints::fs_stat_path("sbx-01JABC1234567890XYZ01"),
         "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/stat"
     );
     assert_eq!(
-        generated_sdk::endpoints::exec_start_path("sbx-01JABC1234567890XYZ01"),
+        http_wire::endpoints::fs_read_file_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/file"
+    );
+    assert_eq!(
+        http_wire::endpoints::exec_start_path("sbx-01JABC1234567890XYZ01"),
         "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/start"
     );
     assert_eq!(
-        generated_sdk::endpoints::put_secret_path("openai-key"),
+        http_wire::endpoints::exec_stream_path(
+            "sbx-01JABC1234567890XYZ01",
+            "exec-01JEXEC000000000001"
+        ),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/exec-01JEXEC000000000001/stream"
+    );
+    assert_eq!(
+        http_wire::endpoints::put_secret_path("openai-key"),
         "/v1/secrets/openai-key"
     );
     assert_eq!(
-        generated_sdk::endpoints::get_billing_usage_path(),
+        http_wire::endpoints::get_billing_usage_path(),
         "/v1/billing/usage"
     );
+    assert_eq!(
+        http_wire::endpoints::put_named_image_path("python-ml"),
+        "/v1/images/python-ml"
+    );
+    assert_eq!(
+        http_wire::endpoints::put_variant_pool_path("llm-srv", "canary"),
+        "/v1/server-templates/llm-srv/pools/canary"
+    );
+    assert_eq!(
+        http_wire::endpoints::set_function_init_snapshot_path("img-resize"),
+        "/v1/functions/img-resize/init-snapshot"
+    );
 
-    // Exercise generated Rust request models and JSON serialization (#2906 Part 2 fields).
-    let create_req = generated_sdk::CreateSandboxRequest {
+    // Verify endpoint body format metadata.
+    let fs_read = http_wire::ENDPOINTS
+        .iter()
+        .find(|e| e.name == "fs_read_file")
+        .expect("fs_read_file");
+    assert_eq!(fs_read.request_format, http_wire::BodyFormat::Json);
+    assert_eq!(fs_read.response_format, http_wire::BodyFormat::Bytes);
+
+    let fs_write = http_wire::ENDPOINTS
+        .iter()
+        .find(|e| e.name == "fs_write_file")
+        .expect("fs_write_file");
+    assert_eq!(fs_write.request_format, http_wire::BodyFormat::Bytes);
+    assert_eq!(fs_write.response_format, http_wire::BodyFormat::Json);
+
+    let exec_stream = http_wire::ENDPOINTS
+        .iter()
+        .find(|e| e.name == "exec_stream")
+        .expect("exec_stream");
+    assert_eq!(exec_stream.response_format, http_wire::BodyFormat::Ndjson);
+}
+
+#[test]
+fn http_wire_bidirectional_roundtrip_and_strict_rejection() {
+    let mut env = BTreeMap::new();
+    env.insert("RUST_LOG".to_owned(), "info".to_owned());
+
+    let create_req = http_wire::CreateSandboxRequest {
         image: "alpine:3.20".to_owned(),
         command: Some(vec![
             "/bin/sh".to_owned(),
@@ -155,47 +200,147 @@ fn conformance_spec_operations_match_generated_rust_sdk() {
         ]),
         vcpus: Some(1.5),
         ram_mib: Some(512),
-        tier: Some(generated_sdk::JobTier::OnDemand),
-        runtime: Some(generated_sdk::JobRuntime::Rvisor),
+        tier: Some(http_wire::JobTier::OnDemand),
+        runtime: Some(http_wire::JobRuntime::Rvisor),
         preemption: None,
         wait: Some(true),
         wait_timeout_ms: None,
         name: None,
-        env: None,
+        env: Some(env),
         labels: None,
         batch_start_deadline_unix_ms: None,
-        idle_timeout_ms: None,
-        auto_pause: None,
-        auto_resume: None,
-        regions: None,
-        region_fallback: None,
-        egress_secrets: None,
-        env_secrets: None,
-        bucket_mounts: None,
+        idle_timeout_ms: Some(300_000),
+        auto_pause: Some(true),
+        auto_resume: Some(true),
+        regions: Some(vec!["us-east-1".to_owned()]),
+        region_fallback: Some(true),
+        egress_secrets: Some(vec![http_wire::SecretMount {
+            name: "openai-key".to_owned(),
+            mode: http_wire::SecretMountMode::Egress,
+            allowed_hosts: Some(vec!["api.openai.com".to_owned()]),
+            placeholder: None,
+            scope: Some(http_wire::SecretSubstitutionScope::Headers),
+            env_var: None,
+        }]),
+        env_secrets: Some(vec!["db-password".to_owned()]),
+        bucket_mounts: Some(vec![http_wire::CloudBucketMount {
+            provider: http_wire::BucketProvider::S3,
+            bucket: "datasets".to_owned(),
+            prefix: Some("v1/".to_owned()),
+            mount_path: "/mnt/data".to_owned(),
+            mode: Some(http_wire::BucketMountMode::Ro),
+            endpoint: None,
+            region: Some("us-west-2".to_owned()),
+            credentials_secret: None,
+        }]),
     };
-    let json = create_req.to_json();
-    assert!(json.contains("\"image\":\"alpine:3.20\""));
-    assert!(json.contains("\"vcpus\":1.5"));
-    assert!(json.contains("\"ram_mib\":512"));
-    assert!(json.contains("\"wait\":true"));
-    assert!(json.contains("\"command\":[\"/bin/sh\",\"-c\",\"sleep 60\"]"));
-    assert!(!json.contains("wait_ready"));
 
-    let tunnel_req = generated_sdk::PutTunnelRequest {
-        auth: generated_sdk::TunnelAuth::Token,
-        protocol: Some("http".to_owned()),
+    let json = create_req.to_json();
+    assert!(!json.contains("wait_ready"));
+    let decoded = http_wire::CreateSandboxRequest::from_json_str(&json).expect("decode str");
+    assert_eq!(decoded, create_req);
+    let decoded_slice =
+        http_wire::CreateSandboxRequest::from_json_slice(json.as_bytes()).expect("decode slice");
+    assert_eq!(decoded_slice, create_req);
+
+    // Round-trip ExecStreamEvent (exercises `r#type` keyword escaping).
+    let ev = http_wire::ExecStreamEvent {
+        r#type: http_wire::ExecStreamEventType::Chunk,
+        exec_id: "exec-01JEXEC000000000001".to_owned(),
+        stream: Some(http_wire::ExecStreamKind::Stdout),
+        offset: Some(0),
+        data: Some("hello\n".to_owned()),
+        dropped_until: None,
+        state: None,
+        exit_code: None,
+        signal: None,
+        error_code: None,
+        error_message: None,
     };
+    let ev_json = ev.to_json();
+    assert!(ev_json.contains("\"type\":\"chunk\""));
     assert_eq!(
-        tunnel_req.to_json(),
-        "{\"auth\":\"token\",\"protocol\":\"http\"}"
+        http_wire::ExecStreamEvent::from_json_str(&ev_json).expect("decode ExecStreamEvent"),
+        ev
     );
 
-    let fn_req = generated_sdk::FunctionAdmissionRequest {
-        queue_name: "resize-jobs-v2".to_owned(),
-        pending_messages: 42,
-        oldest_message_age_ms: Some(1500),
+    // Round-trip Wave 2B ServerTemplate with nested VariantRule & VariantPool.
+    let mut pool_env = BTreeMap::new();
+    pool_env.insert("MODEL".to_owned(), "v2".to_owned());
+    let tpl = http_wire::ServerTemplate {
+        name: "llm-srv".to_owned(),
+        service_id: "llm-srv".to_owned(),
+        base_image: Some("rvisor/llm:v1".to_owned()),
+        base_snapshot_id: None,
+        init_snapshot: true,
+        default_variant: Some("stable".to_owned()),
+        variant_rules: vec![http_wire::VariantRule {
+            kind: http_wire::VariantRuleKind::HeaderExact,
+            header_name: Some("x-variant".to_owned()),
+            value: Some("canary".to_owned()),
+            prefix: None,
+            strip_prefix: None,
+            variant: Some("canary".to_owned()),
+        }],
+        pools: vec![http_wire::VariantPool {
+            variant: "canary".to_owned(),
+            template_name: "llm-srv".to_owned(),
+            service_id: "llm-srv--canary".to_owned(),
+            init_snapshot: true,
+            init_snapshot_id: Some("snap-01JSNAP00000000000001".to_owned()),
+            env: pool_env,
+            gpu_kind: Some("h100".to_owned()),
+            gpu_count: 2,
+            created_unix_ms: 1_733_340_000_000,
+            updated_unix_ms: 1_733_340_001_000,
+        }],
+        created_unix_ms: 1_733_340_000_000,
+        updated_unix_ms: 1_733_340_001_000,
     };
-    let fn_json = fn_req.to_json();
-    assert!(fn_json.contains("\"queue_name\":\"resize-jobs-v2\""));
-    assert!(!fn_json.contains("queue_object_id"));
+    let tpl_json = tpl.to_json();
+    assert_eq!(
+        http_wire::ServerTemplate::from_json_str(&tpl_json).expect("decode ServerTemplate"),
+        tpl
+    );
+
+    // Strict rejection cases.
+    // 1. Non-object root.
+    assert!(http_wire::PutTunnelRequest::from_json_str("[]").is_err());
+    assert!(http_wire::PutTunnelRequest::from_json_str("42").is_err());
+
+    // 2. Missing required field or null for required field.
+    assert!(http_wire::PutTunnelRequest::from_json_str("{}").is_err());
+    assert!(http_wire::PutTunnelRequest::from_json_str(r#"{"auth":null}"#).is_err());
+
+    // 3. Invalid enum variant string.
+    assert!(http_wire::PutTunnelRequest::from_json_str(r#"{"auth":"magic"}"#).is_err());
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","tier":"invalid"}"#)
+            .is_err()
+    );
+
+    // 4. Wrong JSON types for numbers (string, bool, negative for unsigned, float for int).
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","ram_mib":"512"}"#).is_err()
+    );
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","ram_mib":-1}"#).is_err()
+    );
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","ram_mib":1.5}"#).is_err()
+    );
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","vcpus":true}"#).is_err()
+    );
+
+    // 5. Out-of-range integers (`u16` and `u32` overflow).
+    assert!(
+        http_wire::CreateSandboxRequest::from_json_str(r#"{"image":"a","ram_mib":5000000000}"#)
+            .is_err()
+    );
+    assert!(http_wire::UpsertVariantPoolRequest::from_json_str(r#"{"gpu_count":70000}"#).is_err());
+
+    // 6. Malformed JSON / invalid UTF-8 slice.
+    assert!(http_wire::PutTunnelRequest::from_json_str("{not json").is_err());
+    assert!(http_wire::PutTunnelRequest::from_json_slice(&[0xff, 0xfe]).is_err());
 }

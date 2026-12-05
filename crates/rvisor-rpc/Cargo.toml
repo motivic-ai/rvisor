@@ -26,6 +26,7 @@ harness = false
 mio = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+rvisor-common = { workspace = true }
 
 [dev-dependencies]
 ring = { workspace = true }

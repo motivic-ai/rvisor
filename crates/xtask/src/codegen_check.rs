@@ -29,7 +29,7 @@ pub(crate) fn verify_codegen_freshness(root: &Path) -> Result<(), String> {
             "--http-schema",
             "crates/rvisor-rpc/schema/rvisor_http.toml",
             "--http-rust-out",
-            "crates/rvisor-sdk/src/generated.rs",
+            "crates/rvisor-rpc/src/http_wire.rs",
             "--http-python-out",
             "python/src/rvisor/_generated.py",
             "--ts-out",

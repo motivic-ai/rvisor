@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use super::http_schema::{HttpEndpointDef, HttpSchema, to_camel, to_pascal};
+use super::http_schema::{BodyFormat, HttpEndpointDef, HttpSchema, to_camel, to_pascal};
 use super::rvrp::Schema as RvrpSchema;
 
 /// Emit zero-dependency TypeScript types, endpoint metadata, `GeneratedApiClient`,
@@ -76,9 +76,20 @@ pub fn emit_typescript(http: &HttpSchema, rvrp: Option<&RvrpSchema>) -> String {
     out.push_str("  headers?: Record<string, string>;\n");
     out.push_str("}\n\n");
 
+    out.push_str("export type BodyFormat = \"json\" | \"bytes\" | \"ndjson\";\n\n");
+
     out.push_str("export interface HttpTransport {\n");
     out.push_str(
         "  request<T>(method: string, path: string, params?: HttpRequestParams): Promise<T>;\n",
+    );
+    out.push_str(
+        "  requestBytes(method: string, path: string, params?: HttpRequestParams): Promise<Uint8Array>;\n",
+    );
+    out.push_str(
+        "  sendBytes<T>(method: string, path: string, payload: Uint8Array, params?: HttpRequestParams): Promise<T>;\n",
+    );
+    out.push_str(
+        "  streamNdjson<T>(method: string, path: string, params?: HttpRequestParams): AsyncGenerator<T, void, undefined>;\n",
     );
     out.push_str("}\n\n");
 
@@ -88,14 +99,22 @@ pub fn emit_typescript(http: &HttpSchema, rvrp: Option<&RvrpSchema>) -> String {
     out.push_str("  readonly path: string;\n");
     out.push_str("  readonly tag: string;\n");
     out.push_str("  readonly idempotent: boolean;\n");
+    out.push_str("  readonly requestFormat: BodyFormat;\n");
+    out.push_str("  readonly responseFormat: BodyFormat;\n");
     out.push_str("}\n\n");
 
     out.push_str("export const HTTP_ENDPOINTS: readonly HttpEndpointSpec[] = [\n");
     for ep in &http.endpoints {
         let _ = writeln!(
             out,
-            "  {{ name: {:?}, method: {:?}, path: {:?}, tag: {:?}, idempotent: {} }},",
-            ep.name, ep.method, ep.path, ep.tag, ep.idempotent
+            "  {{ name: {:?}, method: {:?}, path: {:?}, tag: {:?}, idempotent: {}, requestFormat: {:?}, responseFormat: {:?} }},",
+            ep.name,
+            ep.method,
+            ep.path,
+            ep.tag,
+            ep.idempotent,
+            ep.request_format.as_str(),
+            ep.response_format.as_str(),
         );
     }
     out.push_str("] as const;\n\n");
@@ -126,7 +145,9 @@ fn emit_ts_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
         let arg_name = to_camel(&p.name);
         args.push(format!("{arg_name}: {}", ts_http_type(&p.ty)));
     }
-    if let Some(req) = &ep.request {
+    if ep.request_format == BodyFormat::Bytes {
+        args.push("payload: Uint8Array".to_owned());
+    } else if let Some(req) = &ep.request {
         args.push(format!("body?: {req}"));
     }
     if !ep.query_params.is_empty() {
@@ -134,13 +155,6 @@ fn emit_ts_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
         args.push(format!("query?: {q_iface}"));
     }
     args.push("options?: RequestOptions".to_owned());
-
-    let _ = writeln!(
-        out,
-        "  async {method_name}({}): Promise<{}> {{",
-        args.join(", "),
-        ep.response
-    );
 
     let path_expr = if ep.path_params.is_empty() {
         format!("{:?}", ep.path)
@@ -162,18 +176,60 @@ fn emit_ts_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
                 .to_owned(),
         );
     }
-    if ep.request.is_some() {
+    if ep.request_format == BodyFormat::Json && ep.request.is_some() {
         params_fields.push("body".to_owned());
     }
     params_fields.push("...options".to_owned());
+    let params_obj = format!("{{ {} }}", params_fields.join(", "));
 
-    let _ = writeln!(
-        out,
-        "    return this.transport.request<{}>({:?}, {path_expr}, {{ {} }});",
-        ep.response,
-        ep.method,
-        params_fields.join(", ")
-    );
+    match ep.response_format {
+        BodyFormat::Bytes => {
+            let _ = writeln!(
+                out,
+                "  async {method_name}({}): Promise<Uint8Array> {{",
+                args.join(", "),
+            );
+            let _ = writeln!(
+                out,
+                "    return this.transport.requestBytes({:?}, {path_expr}, {params_obj});",
+                ep.method,
+            );
+        }
+        BodyFormat::Ndjson => {
+            let res = ep.response.as_deref().unwrap_or("unknown");
+            let _ = writeln!(
+                out,
+                "  {method_name}({}): AsyncGenerator<{res}, void, undefined> {{",
+                args.join(", "),
+            );
+            let _ = writeln!(
+                out,
+                "    return this.transport.streamNdjson<{res}>({:?}, {path_expr}, {params_obj});",
+                ep.method,
+            );
+        }
+        BodyFormat::Json => {
+            let res = ep.response.as_deref().unwrap_or("unknown");
+            let _ = writeln!(
+                out,
+                "  async {method_name}({}): Promise<{res}> {{",
+                args.join(", "),
+            );
+            if ep.request_format == BodyFormat::Bytes {
+                let _ = writeln!(
+                    out,
+                    "    return this.transport.sendBytes<{res}>({:?}, {path_expr}, payload, {params_obj});",
+                    ep.method,
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    return this.transport.request<{res}>({:?}, {path_expr}, {params_obj});",
+                    ep.method,
+                );
+            }
+        }
+    }
     out.push_str("  }\n\n");
 }
 

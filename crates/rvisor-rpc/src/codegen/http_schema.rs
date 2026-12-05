@@ -1,7 +1,36 @@
 //! Zero-dependency parser and validator for the single-source HTTP `/v1/*` schema
 //! (`schema/rvisor_http.toml`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Wire body encoding for an HTTP endpoint request or response.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BodyFormat {
+    Json,
+    Bytes,
+    Ndjson,
+}
+
+impl BodyFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Bytes => "bytes",
+            Self::Ndjson => "ndjson",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "json" => Ok(Self::Json),
+            "bytes" => Ok(Self::Bytes),
+            "ndjson" => Ok(Self::Ndjson),
+            other => Err(format!(
+                "invalid body format `{other}` (expected `json`, `bytes`, or `ndjson`)"
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpSchema {
@@ -51,7 +80,9 @@ pub struct HttpEndpointDef {
     pub path_params: Vec<HttpParamDef>,
     pub query_params: Vec<HttpParamDef>,
     pub request: Option<String>,
-    pub response: String,
+    pub request_format: BodyFormat,
+    pub response: Option<String>,
+    pub response_format: BodyFormat,
     pub idempotent: bool,
 }
 
@@ -141,7 +172,9 @@ pub fn parse_http_schema(raw: &str) -> Result<HttpSchema, String> {
                     path_params: Vec::new(),
                     query_params: Vec::new(),
                     request: None,
-                    response: String::new(),
+                    request_format: BodyFormat::Json,
+                    response: None,
+                    response_format: BodyFormat::Json,
                     idempotent: false,
                 },
                 EndpointList::None,
@@ -220,7 +253,15 @@ pub fn parse_http_schema(raw: &str) -> Result<HttpSchema, String> {
                         "tag" => ep.tag = unquote(v, line_no)?,
                         "summary" => ep.summary = unquote(v, line_no)?,
                         "request" => ep.request = Some(unquote(v, line_no)?),
-                        "response" => ep.response = unquote(v, line_no)?,
+                        "request_format" => {
+                            ep.request_format = BodyFormat::parse(&unquote(v, line_no)?)
+                                .map_err(|e| format!("line {line_no}: {e}"))?;
+                        }
+                        "response" => ep.response = Some(unquote(v, line_no)?),
+                        "response_format" => {
+                            ep.response_format = BodyFormat::parse(&unquote(v, line_no)?)
+                                .map_err(|e| format!("line {line_no}: {e}"))?;
+                        }
                         "idempotent" => ep.idempotent = parse_bool(v, line_no)?,
                         "path_params" => {
                             if v == "[]" {
@@ -307,7 +348,8 @@ fn validate_http_schema(schema: &HttpSchema) -> Result<(), String> {
     }
 
     let mut seen_ep_names = HashSet::new();
-    let mut seen_routes = HashSet::new();
+    let mut seen_routes: HashSet<(&str, String)> = HashSet::new();
+    let mut path_templates: HashMap<String, &str> = HashMap::new();
     for ep in &schema.endpoints {
         if ep.name.is_empty() {
             return Err("endpoint is missing a name".to_owned());
@@ -330,7 +372,17 @@ fn validate_http_schema(schema: &HttpSchema) -> Result<(), String> {
                 ep.name, ep.path
             ));
         }
-        if !seen_routes.insert((ep.method.as_str(), ep.path.as_str())) {
+        let norm_path = normalize_path_template(&ep.path);
+        if let Some(prev_path) = path_templates.get(&norm_path)
+            && *prev_path != ep.path.as_str()
+        {
+            return Err(format!(
+                "endpoint `{}` path `{}` collides with `{prev_path}` (use identical path parameter names)",
+                ep.name, ep.path
+            ));
+        }
+        path_templates.insert(norm_path.clone(), ep.path.as_str());
+        if !seen_routes.insert((ep.method.as_str(), norm_path)) {
             return Err(format!("duplicate route `{} {}`", ep.method, ep.path));
         }
 
@@ -350,19 +402,69 @@ fn validate_http_schema(schema: &HttpSchema) -> Result<(), String> {
             validate_scalar_type(schema, &q.ty)
                 .map_err(|e| format!("endpoint `{}` query param `{}`: {e}", ep.name, q.name))?;
         }
-        if let Some(req) = &ep.request
-            && !schema.is_model(req)
-        {
-            return Err(format!(
-                "endpoint `{}` references unknown request model `{req}`",
-                ep.name
-            ));
+        match ep.request_format {
+            BodyFormat::Json => {
+                if let Some(req) = &ep.request
+                    && !schema.is_model(req)
+                {
+                    return Err(format!(
+                        "endpoint `{}` references unknown request model `{req}`",
+                        ep.name
+                    ));
+                }
+            }
+            BodyFormat::Bytes => {
+                if ep.request.is_some() {
+                    return Err(format!(
+                        "endpoint `{}` with `request_format = \"bytes\"` must not specify a `request` model",
+                        ep.name
+                    ));
+                }
+            }
+            BodyFormat::Ndjson => {
+                return Err(format!(
+                    "endpoint `{}`: `request_format = \"ndjson\"` is not supported",
+                    ep.name
+                ));
+            }
         }
-        if !schema.is_model(&ep.response) {
-            return Err(format!(
-                "endpoint `{}` references unknown response model `{}`",
-                ep.name, ep.response
-            ));
+        match ep.response_format {
+            BodyFormat::Json => {
+                let Some(res) = &ep.response else {
+                    return Err(format!(
+                        "endpoint `{}` with `response_format = \"json\"` must specify a `response` model",
+                        ep.name
+                    ));
+                };
+                if !schema.is_model(res) {
+                    return Err(format!(
+                        "endpoint `{}` references unknown response model `{res}`",
+                        ep.name
+                    ));
+                }
+            }
+            BodyFormat::Bytes => {
+                if ep.response.is_some() {
+                    return Err(format!(
+                        "endpoint `{}` with `response_format = \"bytes\"` must not specify a `response` model",
+                        ep.name
+                    ));
+                }
+            }
+            BodyFormat::Ndjson => {
+                let Some(res) = &ep.response else {
+                    return Err(format!(
+                        "endpoint `{}` with `response_format = \"ndjson\"` must specify a `response` model",
+                        ep.name
+                    ));
+                };
+                if !schema.is_model(res) {
+                    return Err(format!(
+                        "endpoint `{}` references unknown NDJSON response model `{res}`",
+                        ep.name
+                    ));
+                }
+            }
         }
     }
 
@@ -397,6 +499,22 @@ fn validate_type_ref(schema: &HttpSchema, ty: &str) -> Result<(), String> {
         return validate_type_ref(schema, inner);
     }
     Err(format!("unknown type `{ty}`"))
+}
+
+fn normalize_path_template(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        out.push_str("{}");
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            return out;
+        };
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_path_placeholders(path: &str) -> Vec<&str> {
