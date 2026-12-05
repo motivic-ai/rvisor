@@ -439,7 +439,7 @@ impl BareRaftStack {
     /// Terminate node `idx` via `rvisor-worker` `TerminateRequest` with `grace_ms`, returning its
     /// `ExitRecord`, acking the exit, and waiting for its supervisor socket to disappear.
     fn terminate_node(&mut self, idx: usize, grace_ms: u32) -> ExitRecord {
-        let item = self.nodes[idx].item;
+        let item = self.nodes[idx].item.clone();
         let sock = self.supervisor_sock(&item);
         let corr_term = self.next_corr();
         let corr_ack = self.next_corr();

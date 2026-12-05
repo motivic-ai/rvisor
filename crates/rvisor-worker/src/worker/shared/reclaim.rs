@@ -199,6 +199,8 @@ impl WorkerShared {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            egress_secret_hook: None,
+            secrets_seal_key: None,
             pager_hook: None,
             pager_sock: None,
             gpu_broker: None,

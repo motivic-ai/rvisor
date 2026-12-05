@@ -233,7 +233,7 @@ fn tombstone_blocks_until_deadline_expiry() {
         WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
-            items: vec![zero_dl_item],
+            items: vec![zero_dl_item.clone()],
         }),
         t0 + Duration::from_millis(50),
         base_ms + 50,
@@ -272,7 +272,7 @@ fn tombstone_blocks_until_deadline_expiry() {
         WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(3),
-            items: vec![zero_dl_item],
+            items: vec![zero_dl_item.clone()],
         }),
         t0 + Duration::from_millis(120),
         base_ms + 120,

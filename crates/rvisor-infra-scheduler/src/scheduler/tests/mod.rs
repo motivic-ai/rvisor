@@ -618,7 +618,7 @@ fn untracked_image_build_exit_report_preserves_receipt_embedded() {
         .job_id;
 
     let item = match read_msg(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(item.job_id, job_id);
@@ -765,7 +765,7 @@ fn telemetry_ingests_monotonic_job_activity_and_notifies_sink() {
         .job_id;
 
     let item = match read_msg(&mut worker) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(item.job_id, job_id);
