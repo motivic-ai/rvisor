@@ -381,6 +381,41 @@ impl<B: BrokerTransport> DxgProxy<B> {
             .len()
     }
 
+    /// Returns `true` if any live `/dev/dxg` device context handle is open.
+    #[must_use]
+    pub fn has_active_device_context(&self) -> bool {
+        !self
+            .handles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .is_empty()
+    }
+
+    /// Tears down the open `/dev/dxg` broker descriptor and clears all tracked
+    /// adapter/device handles for an in-place rollback while preserving
+    /// `assigned_luids` and the underlying broker connection.
+    ///
+    /// Returns `Ok(1)` if an open `/dev/dxg` broker FD was closed, or `Ok(0)` if none was open.
+    pub fn reset_for_in_place_rollback(&self) -> Result<usize, DxgError> {
+        let fd = self
+            .broker_fd
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        {
+            let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
+            table.adapters.clear();
+            table.devices.clear();
+        }
+        if let Some(broker_fd) = fd {
+            self.broker.close_fd(broker_fd)?;
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Number of currently tracked live device handles.
     pub fn tracked_device_count(&self) -> usize {
         self.handles

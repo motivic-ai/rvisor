@@ -32,12 +32,14 @@
 //!    stays closed.
 
 mod mock;
+mod rollback;
 mod wire;
 
 pub use mock::{
     InMemoryCustomStorageSink, MockCudaCheckpointDriver, MockCudaProcessState,
     MockSandboxProcessControl,
 };
+pub use rollback::{InPlaceRollbackReport, RollbackTarget};
 pub use wire::{GPU_SNAPSHOT_MAGIC, GPU_SNAPSHOT_VERSION, GpuSnapshotImage};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -587,6 +589,17 @@ pub trait CudaCheckpointDriver {
         process_ctrl: &mut dyn SandboxProcessControl,
         custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<(), CudaDriverError>;
+
+    /// Tear down any active CUDA checkpoint/lock state for `tgid` prior to an
+    /// in-place rollback under the same warden process.
+    ///
+    /// Implementations that hold checkpoint lock or driver state for `tgid` should
+    /// release/discard it cleanly so broker FD teardown and target restore (or
+    /// clean non-GPU reset) can proceed without orphaned locks. The default
+    /// implementation is a no-op for drivers that do not track per-process state.
+    fn teardown_process(&mut self, _tgid: u32) -> Result<(), CudaDriverError> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

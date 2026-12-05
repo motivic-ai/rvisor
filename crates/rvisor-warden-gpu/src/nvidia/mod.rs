@@ -41,6 +41,7 @@ mod mock;
 mod os_desc;
 mod policy;
 mod rm_alloc;
+mod rollback;
 mod staged;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ mod uvm;
 pub use gate::{GateOperationGuard, GateState, SnapshotGate};
 pub use mock::{DriverByteAuditHook, MockNvidiaBroker, RecordedBrokerIoctl};
 pub use policy::{capability_mask_to_driver_caps, driver_caps_to_capability_mask};
+pub use rollback::{ActiveCudaContextSummary, RollbackResetReport};
 pub use types::{
     AssignedGpu, DeniedCall, GpuUuid, HostGpuConfig, IoctlCaller, MAX_DENIED_KINDS,
     MAX_GPU_ALLOC_BYTES, MigSliceAssignment, NV_CLASS_COMPUTE_CONTEXT, NV_CLASS_DEVICE_MEMORY,

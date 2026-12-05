@@ -23,6 +23,7 @@ pub mod cuda_checkpoint;
 pub mod driver_layer;
 pub mod dxg;
 pub mod inventory;
+pub mod mig;
 pub mod migration;
 pub mod nvidia;
 pub mod object_tree;
