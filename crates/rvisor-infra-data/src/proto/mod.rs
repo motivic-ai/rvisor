@@ -201,6 +201,7 @@ pub enum Opcode {
     OpenObject = 0x000C,
     ObjectScan = 0x000D,
     GrantPresent = 0x000E,
+    GrantPresentForwarded = 0x000F,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -269,6 +270,7 @@ impl Opcode {
             0x000C => Some(Self::OpenObject),
             0x000D => Some(Self::ObjectScan),
             0x000E => Some(Self::GrantPresent),
+            0x000F => Some(Self::GrantPresentForwarded),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),

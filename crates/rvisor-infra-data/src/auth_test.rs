@@ -21,6 +21,7 @@ fn every_opcode_has_its_grant_rule() {
         (Opcode::OpenObject, Named),
         (Opcode::ObjectScan, Never),
         (Opcode::GrantPresent, Never),
+        (Opcode::GrantPresentForwarded, Never),
         (Opcode::RingAppend, bit1),
         (Opcode::RingFetch, bit0),
         (Opcode::RingSeek, bit0),
@@ -85,6 +86,7 @@ fn exhaustive_opcode_rule_table() {
         (Opcode::OpenObject, true),
         (Opcode::ObjectScan, true),
         (Opcode::GrantPresent, false),
+        (Opcode::GrantPresentForwarded, false),
         // Ring (0x01xx)
         (Opcode::RingAppend, false),
         (Opcode::RingFetch, true),

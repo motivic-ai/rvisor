@@ -249,7 +249,7 @@ fn is_not_found(err: &DataError) -> bool {
 }
 
 #[test]
-fn grant_refuses_forwarded_operations_at_the_proxy() {
+fn grant_forwards_authorized_operations_across_regions_with_home_ids() {
     const HOME: &str = "us-east";
     let home = Node::start_in(
         DataServiceConfig {
@@ -258,21 +258,60 @@ fn grant_refuses_forwarded_operations_at_the_proxy() {
         },
         LocalWalDataLog::in_memory(),
     );
-    let proxy = Node::start_in(
-        DataServiceConfig {
-            region_name: REGION.into(),
-            region_id: 2,
-            remote_regions: [(HOME.into(), home.addr.to_string())].into(),
-            peer_tls_config: Some(client_cfg(
-                &home.authority,
-                &SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "proxy"),
-            )),
-            ..DataServiceConfig::default()
-        },
-        LocalWalDataLog::in_memory(),
+    let shared_pub = home.issuer.active_public_key();
+    let proxy_authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now_unix_secs(),
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .unwrap();
+    let proxy_clock = Arc::new(SystemClock::new());
+    let proxy_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: REGION.into(),
+                region_id: 2,
+                remote_regions: [(HOME.into(), home.addr.to_string())].into(),
+                peer_tls_config: Some(client_cfg(
+                    &home.authority,
+                    &SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "proxy"),
+                )),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&proxy_clock) as _,
+        )
+        .unwrap(),
     );
+    assert!(proxy_svc.require_grants(DataGrantVerifier::new([shared_pub]), AUDIENCE));
+    let proxy_handle = DataServer::bind_tcp_tls(
+        "127.0.0.1:0",
+        Arc::clone(&proxy_svc),
+        server_cfg(&proxy_authority, REGION),
+    )
+    .unwrap()
+    .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+    .spawn();
+    let proxy_addr = match proxy_handle.bound_addr() {
+        BoundAddress::Tcp(addr) => *addr,
+        #[cfg(unix)]
+        BoundAddress::Unix(path) => panic!("expected TCP, got {}", path.display()),
+    };
+    let proxy_connect = |role: &SvidRole| {
+        let client = DataClient::connect_tcp_tls_default_name(
+            proxy_addr,
+            client_cfg(&proxy_authority, role),
+        )
+        .unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        client.set_timeouts(timeout, timeout).unwrap();
+        client
+    };
+
     let mut direct = home.api();
-    let mut api = proxy.api();
+    let mut api = proxy_connect(&SvidRole::api(REGION, "api-1"));
     let mut global = |kind, name| {
         let mut req = CreateOrOpenReq::named(kind, NS, name);
         req.consistency = Consistency::Global;
@@ -283,53 +322,57 @@ fn grant_refuses_forwarded_operations_at_the_proxy() {
     };
     let (counter, home_counter) = global(ObjectKind::Counter, "counter");
     let (queue, home_queue) = global(ObjectKind::Queue, "queue");
-    let (dict, _) = global(ObjectKind::Dict, "dict");
+    let (dict, home_dict) = global(ObjectKind::Dict, "dict");
     direct.counter_add(home_counter, 11, false).unwrap();
     direct
         .queue_put_batch(home_queue, &[b"item"], false)
         .unwrap();
 
-    let mut job = proxy.job(&proxy.grant(&[
+    // A grant naming proxy alias IDs (instead of authoritative home IDs) is refused with NotFound.
+    let alias_grant = home.grant(&[(counter, ObjectKind::Counter, DATA_GRANT_OP_READ)]);
+    let mut alias_job = proxy_connect(&SvidRole::worker(REGION, WORKER));
+    let h = alias_job
+        .present_grant(&home.issuer.issue(&alias_grant).unwrap())
+        .unwrap();
+    alias_job.act_under_grant(Some(h));
+    assert!(is_not_found(
+        &alias_job.counter_get(counter, false).unwrap_err()
+    ));
+
+    // A grant naming authoritative home IDs forwards through the proxy with home verification.
+    let mut grant = home.grant(&[
         (
-            counter,
+            home_counter,
             ObjectKind::Counter,
             DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE | DATA_GRANT_OP_DELETE,
         ),
-        (queue, ObjectKind::Queue, DATA_GRANT_OP_READ),
-        (dict, ObjectKind::Dict, DATA_GRANT_OP_WRITE),
-    ]));
-    let refused = |err: DataError| {
-        assert!(
-            matches!(&err, DataError::Unauthorized(msg)
-            if msg.contains(HOME) && msg.contains("a grant cannot be used across regions yet")),
-            "{err:?}"
-        );
-    };
+        (home_queue, ObjectKind::Queue, DATA_GRANT_OP_READ),
+        (home_dict, ObjectKind::Dict, DATA_GRANT_OP_WRITE),
+    ]);
+    grant.job_id = JobId::new(0, 6);
+    let mut job = proxy_connect(&SvidRole::worker(REGION, WORKER));
+    let h = job
+        .present_grant(&home.issuer.issue(&grant).unwrap())
+        .unwrap();
+    job.act_under_grant(Some(h));
+
     let after_setup = home.peer_frames.load(Ordering::Relaxed);
     assert_eq!(after_setup, 3);
-    refused(job.counter_add(counter, 7, false).unwrap_err());
-    refused(job.delete_object(counter).unwrap_err());
-    refused(job.queue_get(queue, "consumer", 1, 0, 0, true).unwrap_err());
-    refused(job.counter_get(counter, false).unwrap_err());
-    refused(job.dict_put(dict, &[(b"k", b"v")], false).unwrap_err());
-    assert_eq!(home.peer_frames.load(Ordering::Relaxed), after_setup);
-
-    assert_eq!(direct.counter_get(home_counter, false).unwrap(), 11);
-    assert_eq!(direct.queue_stats(home_queue).unwrap().queued, 1);
-
-    assert_eq!(api.counter_get(counter, false).unwrap(), 11);
-    assert_eq!(api.counter_add(counter, 7, false).unwrap(), 18);
+    assert_eq!(job.counter_get(counter, false).unwrap(), 11);
+    assert_eq!(job.counter_add(counter, 7, false).unwrap(), 18);
     assert_eq!(direct.counter_get(home_counter, false).unwrap(), 18);
-    let taken = api.queue_get(queue, "consumer", 1, 0, 0, true).unwrap();
+    let taken = job.queue_get(queue, "consumer", 1, 0, 0, true).unwrap();
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].payload, b"item");
     assert_eq!(direct.queue_stats(home_queue).unwrap().queued, 0);
-    assert!(api.delete_object(counter).unwrap());
-    assert_eq!(api.dict_put(dict, &[(b"k", b"v")], false).unwrap().1, 1);
-    assert_eq!(home.peer_frames.load(Ordering::Relaxed), after_setup + 5);
+    assert_eq!(job.dict_put(dict, &[(b"k", b"v")], false).unwrap().1, 1);
+    assert!(job.delete_object(counter).unwrap());
+    // 1 GrantPresentForwarded + 5 forwarded ops (cached handle reused on the pooled connection).
+    assert_eq!(home.peer_frames.load(Ordering::Relaxed), after_setup + 6);
     assert!(is_not_found(
         &direct.counter_get(home_counter, false).unwrap_err()
     ));
+    proxy_handle.shutdown();
 }
 
 /// The case #1606 asks for: two objects of one kind in one namespace, read granted on one.

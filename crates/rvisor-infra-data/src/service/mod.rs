@@ -753,6 +753,8 @@ impl DataService {
             | Opcode::SessionOpenFenced
             | Opcode::CloseSession
             | Opcode::ListObjects
+            | Opcode::GrantPresent
+            | Opcode::GrantPresentForwarded
             // A page may build an index and read spilled bodies from the blob store, or long-poll.
             | Opcode::QueuePeek
             | Opcode::DictScan
@@ -764,7 +766,6 @@ impl DataService {
             | Opcode::HeartbeatSession
             | Opcode::OpenObject
             | Opcode::ObjectScan
-            | Opcode::GrantPresent
             | Opcode::CancelStream
             | Opcode::BlobRoots => return false,
             _ => {}
@@ -847,6 +848,12 @@ impl DataService {
             commits: t.commits.load(Ordering::Relaxed),
             commit_ns: t.commit_ns.load(Ordering::Relaxed),
         }
+    }
+
+    /// Enable or disable per-connection handle caching for cross-region `GrantPresentForwarded`
+    /// calls on this service's remote region pool (enabled by default).
+    pub fn set_forwarded_grant_cache(&self, enabled: bool) {
+        self.remote_regions.set_forwarded_grant_cache(enabled);
     }
 }
 

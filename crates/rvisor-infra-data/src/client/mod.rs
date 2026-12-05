@@ -303,7 +303,7 @@ impl DataClient {
     fn call_unary(&mut self, opcode: Opcode, mut flags: u16) -> Result<(), DataError> {
         self.check_drained()?;
         if let Some(handle) = self.grant_handle
-            && opcode != Opcode::GrantPresent
+            && !matches!(opcode, Opcode::GrantPresent | Opcode::GrantPresentForwarded)
         {
             self.req_buf.write_u32(handle);
             flags |= FLAG_GRANT;

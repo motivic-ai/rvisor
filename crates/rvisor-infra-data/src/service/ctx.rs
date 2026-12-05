@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use rvisor_protocol::JobId;
 
-use crate::auth::{Caller, JobGrant};
+use crate::auth::{Caller, ForwardedGrant, JobGrant};
 use crate::catalog::JobFence;
 use crate::error::DataError;
 
@@ -18,6 +19,9 @@ pub(super) struct JobCallerInfo {
 #[derive(Default, Debug)]
 pub(super) struct RequestCtx {
     pub(super) job_caller: Option<JobCallerInfo>,
+    /// Verified raw signed grant bytes + holder URI when `caller` is `Caller::Job`, used to
+    /// authenticate cross-region forwarded operations without re-encoding.
+    pub(super) forwarded_grant: Option<Arc<ForwardedGrant>>,
     /// Replicated term synchronized at mutation admission (zero outside that request).
     pub(super) admitted_term: u64,
     /// This object operation was forwarded to its home region.
@@ -40,15 +44,20 @@ pub(super) struct RequestCtx {
 
 impl RequestCtx {
     pub(super) fn for_caller(caller: Caller<'_>) -> Self {
-        Self {
-            job_caller: match caller {
-                Caller::Job(grant) => Some(JobCallerInfo {
+        let (job_caller, forwarded_grant) = match caller {
+            Caller::Job(grant) => (
+                Some(JobCallerInfo {
                     job_id: grant.grant().job_id,
                     fence: grant.fence(),
                     not_after_unix_ms: grant.grant().not_after_unix_ms,
                 }),
-                _ => None,
-            },
+                grant.forwarded_grant().map(Arc::clone),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            job_caller,
+            forwarded_grant,
             ..Self::default()
         }
     }

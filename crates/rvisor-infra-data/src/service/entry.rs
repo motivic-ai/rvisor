@@ -280,6 +280,13 @@ impl ObjectEntry {
             && self.meta.home_region != local_region
             && self.meta.remote_object_id.is_some()
     }
+
+    /// Authoritative object id that signed [`rvisor_protocol::DataGrant`] entries name:
+    /// the home region's id for a remote `Global` proxy entry, or this entry's local id.
+    #[inline]
+    pub(super) fn grant_object_id(&self) -> u64 {
+        self.meta.remote_object_id.unwrap_or(self.meta.object_id)
+    }
 }
 
 pub(super) struct CatalogState {

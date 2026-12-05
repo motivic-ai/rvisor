@@ -541,9 +541,11 @@ impl DataService {
             Opcode::ObjectScan => {
                 self.handle_object_scan(ctx, caller, stale_ok, follower_read, &req_payload, out)
             }
-            Opcode::GrantPresent => Err(DataError::InvalidArgument(
-                "GrantPresent is answered by the connection that receives it".into(),
-            )),
+            Opcode::GrantPresent | Opcode::GrantPresentForwarded => {
+                Err(DataError::InvalidArgument(format!(
+                    "{opcode:?} is answered by the connection that receives it"
+                )))
+            }
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(ctx, conn_id, caller, flags, stream_id, &req_payload, out)
@@ -716,7 +718,7 @@ impl DataService {
     ) -> Result<(), DataError> {
         if ctx.job_caller.is_some() {
             return Err(DataError::Unauthorized(format!(
-                "a grant cannot be used across regions yet (home region '{home_region}')"
+                "a grant cannot create a cross-region object (home region '{home_region}')"
             )));
         }
         Ok(())
@@ -730,7 +732,6 @@ impl DataService {
         flags: u16,
         req_payload: &[u8],
     ) -> Result<Vec<u8>, DataError> {
-        Self::check_region_forward(ctx, &entry.meta.home_region)?;
         let remote_id = entry.meta.remote_object_id.ok_or_else(|| {
             DataError::InternalError("missing remote_object_id for global proxy".into())
         })?;
@@ -739,12 +740,35 @@ impl DataService {
                 "payload shorter than object_id".into(),
             ));
         }
+        let grant = if ctx.job_caller.is_some() {
+            let Some(grant) = ctx
+                .forwarded_grant
+                .as_ref()
+                .filter(|g| !g.raw_bytes.is_empty())
+            else {
+                return Err(DataError::Unauthorized(
+                    "forwarded grant requires signed grant bytes".into(),
+                ));
+            };
+            Some(Arc::clone(grant))
+        } else {
+            None
+        };
         let mut rewritten = req_payload.to_vec();
         rewritten[0..8].copy_from_slice(&remote_id.to_le_bytes());
         ctx.forwarded = true;
-        let res =
+        let res = if let Some(ref grant) = grant {
+            self.remote_regions.forward_granted(
+                &entry.meta.home_region,
+                opcode,
+                flags,
+                &rewritten,
+                grant,
+            )
+        } else {
             self.remote_regions
-                .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten);
+                .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten)
+        };
         if is_replicated_mutating_opcode(opcode)
             && (res.is_ok() || res.as_ref().is_err_and(DataError::outcome_unknown))
         {
