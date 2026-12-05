@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod backup;
 pub mod catalog;
+pub mod chaos;
 pub mod client;
 pub mod counter;
 pub mod dict;
