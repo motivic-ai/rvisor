@@ -310,10 +310,12 @@ impl Switch {
                     st.stats.rate_limited_drops += 1;
                     RxAction::Handled
                 } else if is_control {
+                    // Control-plane probes over CONTROL_ENDPOINT must not reset user idle timers.
                     let _ = sb.nic.rx_enqueue(NicFrame::new_control(payload));
                     st.stats.control_endpoint_delivered += 1;
                     RxAction::Handled
                 } else {
+                    sb.activity.record_rx(now, 1);
                     let extra_flags = if is_dedicated_ingress {
                         NicFrameFlags::DEDICATED_INGRESS
                     } else {

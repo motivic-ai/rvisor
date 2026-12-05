@@ -63,3 +63,7 @@ harness = false
 [[bench]]
 name = "switch_dataplane_bench"
 harness = false
+
+[[bench]]
+name = "activity_telemetry_bench"
+harness = false

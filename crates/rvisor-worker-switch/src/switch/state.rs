@@ -15,6 +15,7 @@ use crate::policy::{DedicatedIngressIp, EgressBlock, SandboxPolicyEngine};
 use crate::ratelimit::SandboxRateLimiter;
 use crate::tunnel::{MAX_GSO_BYTES, MAX_GSO_SEGMENTS, TunnelReplayTable};
 
+use super::activity::SandboxActivityCounters;
 use super::{Switch, SwitchStats};
 
 // ============================================================================
@@ -51,6 +52,7 @@ pub(super) struct LocalSandbox {
     pub(super) rx_limiter: SandboxRateLimiter,
     pub(super) gro: GroTable,
     pub(super) tcp_dns: TcpDnsTable,
+    pub(super) activity: Arc<SandboxActivityCounters>,
     pub(super) nic: Arc<dyn NicPort>,
     /// Event-loop token of `nic`'s TX wake fd; `None` when the port has no fd and is polled.
     pub(super) token: Option<Token>,

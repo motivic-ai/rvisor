@@ -1,4 +1,5 @@
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mio::unix::SourceFd;
@@ -15,6 +16,7 @@ use crate::policy::{
 };
 use crate::ratelimit::SandboxRateLimiter;
 
+use super::activity::SandboxActivityCounters;
 use super::state::{LocalSandbox, SwitchState};
 use super::{ImportedSandboxState, SandboxRegistration, Switch, SwitchError};
 
@@ -90,6 +92,7 @@ impl Switch {
             rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
+            activity: Arc::new(SandboxActivityCounters::new(now)),
             nic: reg.nic,
             token: None,
             scheduled: false,
@@ -227,6 +230,7 @@ impl Switch {
 
     pub(super) fn remove_sandbox(&self, st: &mut SwitchState, id: JobId) -> Option<LocalSandbox> {
         let sb = st.sandboxes.remove(&id)?;
+        sb.activity.mark_unregistered();
         let dropped_holds = st.hold_queue.remove_all_for_source(id);
         if dropped_holds > 0 {
             st.stats.location_hold_unregister_drops += dropped_holds as u64;

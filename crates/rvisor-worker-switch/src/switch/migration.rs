@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 
@@ -13,6 +14,7 @@ use crate::policy::{
 use crate::ratelimit::SandboxRateLimiter;
 use crate::tunnel::{TunnelFlags, TunnelMessageType};
 
+use super::activity::SandboxActivityCounters;
 use super::state::{LocalSandbox, MovingOutEntry, PendingMoveIn};
 use super::{
     ImportedSandboxState, MoveInSummary, MoveOutSummary, SandboxRegistration, Switch, SwitchError,
@@ -295,6 +297,16 @@ impl Switch {
         };
         st.stats.move_in_delivered_frames += delivered as u64;
 
+        let activity = Arc::new(SandboxActivityCounters::new(now));
+        let delivered_user_frames = buffered_vec
+            .iter()
+            .take(delivered)
+            .filter(|f| !f.header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT))
+            .count();
+        if delivered_user_frames > 0 {
+            activity.record_rx(now, delivered_user_frames as u64);
+        }
+
         let sb = LocalSandbox {
             migration_source: None,
             job_id,
@@ -315,6 +327,7 @@ impl Switch {
             rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
             gro: GroTable::default(),
             tcp_dns: TcpDnsTable::new(),
+            activity,
             nic: reg.nic,
             token: None,
             scheduled: false,
