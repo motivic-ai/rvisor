@@ -75,12 +75,12 @@ pub(crate) fn collect_blob_roots(service: &DataService) -> Vec<BlobId> {
 /// Verify that `bytes` cryptographically hashes to `expected_id` under its tagged [`BlobClass`].
 fn verify_blob_bytes(expected_id: &BlobId, bytes: &[u8]) -> Result<(), DataError> {
     let _alg = expected_id.tag.algorithm().map_err(|err| {
-        DataError::InvalidFrame(format!("invalid blob tag for {expected_id}: {err}"))
+        DataError::InvalidFrame(format!("invalid blob tag for {expected_id:?}: {err}"))
     })?;
     let actual = hash_blob(expected_id.tag.class(), bytes);
     if actual != *expected_id {
         return Err(DataError::InvalidFrame(format!(
-            "backup blob integrity mismatch: expected {expected_id}, got {actual}"
+            "backup blob integrity mismatch: expected {expected_id:?}, got {actual:?}"
         )));
     }
     Ok(())
@@ -261,7 +261,7 @@ pub fn list_cluster_backups(
         let actual_id = hash_index(&raw);
         if actual_id != id {
             return Err(DataError::InvalidFrame(format!(
-                "backup manifest integrity mismatch: expected {id}, got {actual_id}"
+                "backup manifest integrity mismatch: expected {id:?}, got {actual_id:?}"
             )));
         }
         let manifest = BackupManifest::decode(&raw)?;
@@ -323,7 +323,7 @@ pub fn fetch_and_verify_backup(
     let actual_snap_id = hash_data(&snap_bytes);
     if actual_snap_id != manifest.snapshot_blob_id {
         return Err(DataError::InvalidFrame(format!(
-            "backup snapshot SHA-256 mismatch: expected {}, got {actual_snap_id}",
+            "backup snapshot SHA-256 mismatch: expected {:?}, got {actual_snap_id:?}",
             manifest.snapshot_blob_id
         )));
     }

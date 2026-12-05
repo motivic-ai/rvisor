@@ -12,7 +12,7 @@ use crate::error::DataError;
 #[inline]
 pub(crate) fn map_blob_err(err: BlobError) -> DataError {
     match err {
-        BlobError::NotFound(id) => DataError::NotFound(format!("backup blob not found: {id}")),
+        BlobError::NotFound(id) => DataError::NotFound(format!("backup blob not found: {id:?}")),
         other => DataError::Io(format!("backup object store error: {other}")),
     }
 }
