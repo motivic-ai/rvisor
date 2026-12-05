@@ -9,13 +9,14 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitReason, ExitRecord, GpuClass, HostArch, JobCreateRequest, JobId,
-    JobRuntime, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome,
-    ShardId, TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, GpuClass, HostArch, JobCreateRequest,
+    JobGroupSpec, JobId, JobRuntime, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::log::{
-    CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome, ShardStateMachineVersion,
+    CreateOutcome, ExitOutcome, JobGroupMemberStatus, JobGroupState, JobState, LiveJobRoot,
+    PlacementOutcome, ShardStateMachineVersion,
 };
 
 /// 4-byte magic framing internal log client/server RPC messages (`"RVSC"`).
@@ -380,6 +381,37 @@ pub enum ControlMessage {
         network_ids: Vec<u64>,
         mesh_ids: Vec<u64>,
     },
+    /// Durably register a `JobGroup` and its ordered member `JobId`s (`#2901`).
+    RegisterGroup {
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    },
+    RegisterGroupReply {
+        error: Option<String>,
+    },
+    /// Query a registered `JobGroup` and its live member statuses (`#2901`).
+    GetGroup {
+        group_id: u64,
+    },
+    GetGroupReply {
+        group: Option<JobGroupState>,
+    },
+    /// List registered `JobGroup`s, optionally filtered by `tenant_id` (`#2901`).
+    ListGroups {
+        tenant_id: Option<TenantId>,
+    },
+    ListGroupsReply {
+        groups: Vec<JobGroupState>,
+    },
+    /// Durably remove a registered `JobGroup` (`#2901`).
+    RemoveGroup {
+        group_id: u64,
+    },
+    RemoveGroupReply {
+        removed: bool,
+        error: Option<String>,
+    },
     /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
     /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
     /// no inline error field.
@@ -430,6 +462,14 @@ impl ControlMessage {
     const MSG_QUERY_SNAPSHOT_GPU_CLASS_REPLY: u16 = 39;
     const MSG_QUERY_WORKER_NETWORKS: u16 = 40;
     const MSG_QUERY_WORKER_NETWORKS_REPLY: u16 = 41;
+    const MSG_REGISTER_GROUP: u16 = 42;
+    const MSG_REGISTER_GROUP_REPLY: u16 = 43;
+    const MSG_GET_GROUP: u16 = 44;
+    const MSG_GET_GROUP_REPLY: u16 = 45;
+    const MSG_LIST_GROUPS: u16 = 46;
+    const MSG_LIST_GROUPS_REPLY: u16 = 47;
+    const MSG_REMOVE_GROUP: u16 = 48;
+    const MSG_REMOVE_GROUP_REPLY: u16 = 49;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -936,6 +976,72 @@ impl ControlMessage {
                     put_u64(&mut payload, id);
                 }
                 Self::MSG_QUERY_WORKER_NETWORKS_REPLY
+            }
+            Self::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => {
+                let spec_bytes = spec.encode()?;
+                put_u64(&mut payload, *created_unix_ms);
+                let spec_len = u16::try_from(spec_bytes.len())
+                    .map_err(|_| WireError::InvalidField("register_group.spec"))?;
+                put_u16(&mut payload, spec_len);
+                payload.extend_from_slice(&spec_bytes);
+                let count = u16::try_from(member_job_ids.len())
+                    .map_err(|_| WireError::InvalidField("register_group.member_job_ids"))?;
+                put_u16(&mut payload, count);
+                for job_id in member_job_ids {
+                    payload.extend_from_slice(&job_id.to_le_bytes());
+                }
+                Self::MSG_REGISTER_GROUP
+            }
+            Self::RegisterGroupReply { error } => {
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_REGISTER_GROUP_REPLY
+            }
+            Self::GetGroup { group_id } => {
+                put_u64(&mut payload, *group_id);
+                Self::MSG_GET_GROUP
+            }
+            Self::GetGroupReply { group } => {
+                match group {
+                    None => payload.push(0),
+                    Some(g) => {
+                        payload.push(1);
+                        encode_job_group_state(&mut payload, g)?;
+                    }
+                }
+                Self::MSG_GET_GROUP_REPLY
+            }
+            Self::ListGroups { tenant_id } => {
+                match tenant_id {
+                    None => payload.push(0),
+                    Some(tid) => {
+                        payload.push(1);
+                        put_u64(&mut payload, *tid);
+                    }
+                }
+                Self::MSG_LIST_GROUPS
+            }
+            Self::ListGroupsReply { groups } => {
+                let count = u32::try_from(groups.len())
+                    .map_err(|_| WireError::InvalidField("list_groups_reply.groups"))?;
+                put_u32(&mut payload, count);
+                for g in groups {
+                    encode_job_group_state(&mut payload, g)?;
+                    check_frame_cap(&payload)?;
+                }
+                Self::MSG_LIST_GROUPS_REPLY
+            }
+            Self::RemoveGroup { group_id } => {
+                put_u64(&mut payload, *group_id);
+                Self::MSG_REMOVE_GROUP
+            }
+            Self::RemoveGroupReply { removed, error } => {
+                payload.push(u8::from(*removed));
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_REMOVE_GROUP_REPLY
             }
             Self::Error { message } => {
                 put_str(&mut payload, message)?;
@@ -1562,6 +1668,72 @@ impl ControlMessage {
                     mesh_ids,
                 }
             }
+            Self::MSG_REGISTER_GROUP => {
+                let created_unix_ms = cur.get_u64()?;
+                let spec_len = usize::from(cur.get_u16()?);
+                let spec = JobGroupSpec::decode(cur.get_slice(spec_len)?)?;
+                let count = usize::from(cur.get_u16()?);
+                let mut member_job_ids = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    member_job_ids.push(JobId::from_le_bytes(cur.get_array::<10>()?));
+                }
+                Self::RegisterGroup {
+                    spec,
+                    member_job_ids,
+                    created_unix_ms,
+                }
+            }
+            Self::MSG_REGISTER_GROUP_REPLY => Self::RegisterGroupReply {
+                error: cur.get_opt_str(
+                    "register_group_reply.has_error",
+                    "register_group_reply.error",
+                )?,
+            },
+            Self::MSG_GET_GROUP => Self::GetGroup {
+                group_id: cur.get_u64()?,
+            },
+            Self::MSG_GET_GROUP_REPLY => {
+                let group = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(decode_job_group_state(&mut cur)?),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "get_group_reply.present",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                Self::GetGroupReply { group }
+            }
+            Self::MSG_LIST_GROUPS => {
+                let tenant_id = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(cur.get_u64()?),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "list_groups.has_tenant_id",
+                            value: u64::from(v),
+                        });
+                    }
+                };
+                Self::ListGroups { tenant_id }
+            }
+            Self::MSG_LIST_GROUPS_REPLY => {
+                let count = cur.get_u32()? as usize;
+                let mut groups = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    groups.push(decode_job_group_state(&mut cur)?);
+                }
+                Self::ListGroupsReply { groups }
+            }
+            Self::MSG_REMOVE_GROUP => Self::RemoveGroup {
+                group_id: cur.get_u64()?,
+            },
+            Self::MSG_REMOVE_GROUP_REPLY => Self::RemoveGroupReply {
+                removed: cur.get_bool("remove_group_reply.removed")?,
+                error: cur
+                    .get_opt_str("remove_group_reply.has_error", "remove_group_reply.error")?,
+            },
             Self::MSG_ERROR => Self::Error {
                 message: cur.get_str("error.message")?,
             },
@@ -1692,6 +1864,53 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
         reclaimable,
         draining,
         active_jobs,
+    })
+}
+
+fn encode_job_group_state(payload: &mut Vec<u8>, g: &JobGroupState) -> Result<(), WireError> {
+    let spec_bytes = g.spec.encode()?;
+    let spec_len = u16::try_from(spec_bytes.len())
+        .map_err(|_| WireError::InvalidField("job_group_state.spec"))?;
+    put_u64(payload, g.created_unix_ms);
+    put_u64(payload, g.updated_unix_ms);
+    put_u16(payload, spec_len);
+    payload.extend_from_slice(&spec_bytes);
+    let count = u16::try_from(g.members.len())
+        .map_err(|_| WireError::InvalidField("job_group_state.members"))?;
+    put_u16(payload, count);
+    for m in &g.members {
+        payload.extend_from_slice(&m.job_id.to_le_bytes());
+        put_u16(payload, m.rank);
+        payload.push(m.state as u8);
+    }
+    Ok(())
+}
+
+fn decode_job_group_state(cur: &mut Cursor<'_>) -> Result<JobGroupState, WireError> {
+    let created_unix_ms = cur.get_u64()?;
+    let updated_unix_ms = cur.get_u64()?;
+    let spec_len = usize::from(cur.get_u16()?);
+    let spec = JobGroupSpec::decode(cur.get_slice(spec_len)?)?;
+    let count = usize::from(cur.get_u16()?);
+    let mut member_job_ids = Vec::with_capacity(count.min(256));
+    let mut members = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+        let rank = cur.get_u16()?;
+        let state = JobState::from_u8(cur.get_u8()?)?;
+        member_job_ids.push(job_id);
+        members.push(JobGroupMemberStatus {
+            job_id,
+            rank,
+            state,
+        });
+    }
+    Ok(JobGroupState {
+        spec,
+        member_job_ids,
+        members,
+        created_unix_ms,
+        updated_unix_ms,
     })
 }
 

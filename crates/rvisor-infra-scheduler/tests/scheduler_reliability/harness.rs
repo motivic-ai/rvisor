@@ -59,6 +59,7 @@ pub(crate) fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
         user_va_bits: 48,
         cpu_feature_fingerprint: [0x22; 32],
         warden_build_digest: [0x11; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
     }
 }

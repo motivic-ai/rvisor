@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{
-    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId,
-    TenantId,
+    BlobId, Digest, ExitRecord, JobCreateRequest, JobGroupSpec, JobId, LeaderTerm, PlacementRecord,
+    ShardId, TenantId,
 };
 
 use crate::error::LogError;
@@ -43,6 +43,8 @@ const WAL_KIND_EXIT: u8 = 3;
 const WAL_KIND_TERM_ADVANCE: u8 = 4;
 const WAL_KIND_MANIFEST_OWNER: u8 = 5;
 const WAL_KIND_REMOVE_MANIFEST_OWNER: u8 = 6;
+const WAL_KIND_REGISTER_GROUP: u8 = 7;
+const WAL_KIND_REMOVE_GROUP: u8 = 8;
 
 const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
 const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
@@ -86,6 +88,16 @@ pub(crate) enum WalPayload {
     RemoveManifestOwner {
         tenant_id: TenantId,
         manifest: Digest,
+    },
+    /// Kind 7. Durably registers a `JobGroup` and its ordered member `JobId`s (`#2901`).
+    RegisterGroup {
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    },
+    /// Kind 8. Durably removes a registered `JobGroup` (`#2901`).
+    RemoveGroup {
+        group_id: u64,
     },
 }
 
@@ -404,6 +416,10 @@ impl<F: WalSink> WalStorage<F> {
 
     pub(crate) fn append(&mut self, record: &WalRecord) -> Result<(), LogError> {
         self.check_poisoned()?;
+        if matches!(record.payload, WalPayload::RegisterGroup { .. }) {
+            let encoded = encode_wal_frame_vec(record)?;
+            return self.append_encoded(&encoded);
+        }
         let mut frame = [0u8; STACK_FRAME_CAP];
         let len = encode_wal_frame(record, &mut frame)?;
         self.append_encoded(&frame[..len])
@@ -423,8 +439,13 @@ impl<F: WalSink> WalStorage<F> {
         let mut encoded = Vec::with_capacity(records.len() * 128);
         let mut frame = [0u8; STACK_FRAME_CAP];
         for record in records {
-            let len = encode_wal_frame(record, &mut frame)?;
-            encoded.extend_from_slice(&frame[..len]);
+            if matches!(record.payload, WalPayload::RegisterGroup { .. }) {
+                let vec_frame = encode_wal_frame_vec(record)?;
+                encoded.extend_from_slice(&vec_frame);
+            } else {
+                let len = encode_wal_frame(record, &mut frame)?;
+                encoded.extend_from_slice(&frame[..len]);
+            }
         }
         self.append_encoded(&encoded)
     }
@@ -662,6 +683,16 @@ fn encode_wal_frame(
             out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
             40
         }
+        WalPayload::RemoveGroup { group_id } => {
+            out[body_start + 8] = WAL_KIND_REMOVE_GROUP;
+            out[payload_start..payload_start + 8].copy_from_slice(&group_id.to_le_bytes());
+            8
+        }
+        WalPayload::RegisterGroup { .. } => {
+            return Err(LogError::Corruption(
+                "RegisterGroup must use variable-length WAL encoder".into(),
+            ));
+        }
     };
 
     let body_len = WAL_BODY_HEADER_LEN + payload_len;
@@ -669,6 +700,47 @@ fn encode_wal_frame(
     out[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
     out[4..8].copy_from_slice(&crc.to_le_bytes());
     Ok(WAL_FRAME_PREFIX_LEN + body_len)
+}
+
+fn encode_wal_frame_vec(record: &WalRecord) -> Result<Vec<u8>, LogError> {
+    let WalPayload::RegisterGroup {
+        spec,
+        member_job_ids,
+        created_unix_ms,
+    } = &record.payload
+    else {
+        let mut stack = [0u8; STACK_FRAME_CAP];
+        let len = encode_wal_frame(record, &mut stack)?;
+        return Ok(stack[..len].to_vec());
+    };
+    let spec_bytes = spec.encode()?;
+    let spec_len = u16::try_from(spec_bytes.len())
+        .map_err(|_| LogError::Corruption("WAL register group spec exceeds u16 length".into()))?;
+    let member_count = u16::try_from(member_job_ids.len())
+        .map_err(|_| LogError::Corruption("WAL register group member count exceeds u16".into()))?;
+    let payload_len = 8 + 2 + spec_bytes.len() + 2 + member_job_ids.len() * JobId::WIRE_LEN;
+    let body_len = WAL_BODY_HEADER_LEN + payload_len;
+    if body_len > MAX_WAL_BODY_LEN {
+        return Err(LogError::Corruption(format!(
+            "WAL register group body length {body_len} exceeds max {MAX_WAL_BODY_LEN}"
+        )));
+    }
+    let mut out = Vec::with_capacity(WAL_FRAME_PREFIX_LEN + body_len);
+    out.resize(WAL_FRAME_PREFIX_LEN, 0);
+    out.extend_from_slice(&record.log_index.to_le_bytes());
+    out.push(WAL_KIND_REGISTER_GROUP);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&created_unix_ms.to_le_bytes());
+    out.extend_from_slice(&spec_len.to_le_bytes());
+    out.extend_from_slice(&spec_bytes);
+    out.extend_from_slice(&member_count.to_le_bytes());
+    for job_id in member_job_ids {
+        out.extend_from_slice(&job_id.to_le_bytes());
+    }
+    let crc = crc32(&out[WAL_FRAME_PREFIX_LEN..]);
+    out[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
 }
 
 fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
@@ -793,6 +865,60 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::RemoveManifestOwner {
                 tenant_id: u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()),
                 manifest: payload_bytes[8..40].try_into().unwrap(),
+            }
+        }
+        WAL_KIND_REGISTER_GROUP => {
+            if payload_bytes.len() < 12 {
+                return Err(LogError::Corruption(format!(
+                    "WAL register group payload too short: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            let created_unix_ms = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
+            let spec_len = usize::from(u16::from_le_bytes([payload_bytes[8], payload_bytes[9]]));
+            let spec_end = 10 + spec_len;
+            if payload_bytes.len() < spec_end + 2 {
+                return Err(LogError::Corruption(
+                    "WAL register group truncated before member count".into(),
+                ));
+            }
+            let spec = JobGroupSpec::decode(&payload_bytes[10..spec_end])?;
+            let member_count = usize::from(u16::from_le_bytes([
+                payload_bytes[spec_end],
+                payload_bytes[spec_end + 1],
+            ]));
+            let expected_len = spec_end + 2 + member_count * JobId::WIRE_LEN;
+            if payload_bytes.len() != expected_len {
+                return Err(LogError::Corruption(format!(
+                    "WAL register group payload length mismatch: expected {expected_len}, got {}",
+                    payload_bytes.len()
+                )));
+            }
+            let mut member_job_ids = Vec::with_capacity(member_count);
+            let mut pos = spec_end + 2;
+            for _ in 0..member_count {
+                member_job_ids.push(JobId::from_le_bytes(
+                    payload_bytes[pos..pos + JobId::WIRE_LEN]
+                        .try_into()
+                        .unwrap(),
+                ));
+                pos += JobId::WIRE_LEN;
+            }
+            WalPayload::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            }
+        }
+        WAL_KIND_REMOVE_GROUP => {
+            if payload_bytes.len() != 8 {
+                return Err(LogError::Corruption(format!(
+                    "WAL remove group payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            WalPayload::RemoveGroup {
+                group_id: u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()),
             }
         }
         other => {

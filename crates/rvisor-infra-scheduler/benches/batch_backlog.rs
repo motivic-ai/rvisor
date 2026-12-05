@@ -98,6 +98,7 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count: 0,
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
         kernel_major: 6,
         kernel_minor: 12,

@@ -43,6 +43,7 @@ pub(crate) fn make_probe(
             HostArch::X86_64 => 47,
         },
         warden_build_digest: build,
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
     }
 }

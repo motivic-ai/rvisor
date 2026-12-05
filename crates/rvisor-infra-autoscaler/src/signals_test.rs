@@ -58,6 +58,7 @@ fn gpu_class_spec_and_hardware_profile_match_whole_card_mig_and_empty() {
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [0x22; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes,
     };
 

@@ -6,6 +6,7 @@ mod auth;
 mod create_fork;
 mod create_parse;
 mod ingress;
+mod job_groups;
 mod parse_helpers;
 mod snapshot;
 mod tenants;
@@ -213,6 +214,11 @@ pub(crate) struct ApiState {
     pub(crate) idle_pause_lease: std::sync::Arc<crate::control_store::SingletonLeaseGate>,
     /// Singleton lease gate electing the active `tunnel_watcher` across API fronts.
     pub(crate) tunnel_watcher_lease: std::sync::Arc<crate::control_store::SingletonLeaseGate>,
+    /// Optional multi-region fallback router for `POST /v1/sandboxes` (`#2902`).
+    pub(crate) region_fallback:
+        Option<std::sync::Arc<crate::region_fallback::RegionFallbackRouter>>,
+    /// Durable tenant-scoped mesh ID registry (`#1479`).
+    pub(crate) meshes: std::sync::Arc<crate::meshes::MeshStore>,
 }
 
 impl ApiState {
@@ -317,6 +323,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             "GET" | "HEAD" => crate::named_registry::handle_list_named_snapshots(req, auth, state),
             _ => HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET"),
         };
+    }
+
+    if req.path == "/v1/job-groups" || req.path.starts_with("/v1/job-groups/") {
+        return job_groups::dispatch_job_groups(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {

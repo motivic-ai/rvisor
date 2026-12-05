@@ -572,6 +572,67 @@ impl LogClient {
             ))),
         }
     }
+
+    /// Durably register a `JobGroup` and its ordered member `JobId`s (`#2901`).
+    pub fn register_group(
+        &mut self,
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<Result<(), String>, RpcError> {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::RegisterGroup {
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        })?)? {
+            ControlMessage::RegisterGroupReply { error: None } => Ok(Ok(())),
+            ControlMessage::RegisterGroupReply { error: Some(err) } => Ok(Err(err)),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "register_group_reply",
+            ))),
+        }
+    }
+
+    /// Query a registered `JobGroup` and its live member statuses (`#2901`).
+    pub fn get_group(
+        &mut self,
+        group_id: u64,
+    ) -> Result<Option<crate::log::JobGroupState>, RpcError> {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::GetGroup { group_id })?)? {
+            ControlMessage::GetGroupReply { group } => Ok(group),
+            _ => Err(RpcError::Wire(WireError::InvalidField("get_group_reply"))),
+        }
+    }
+
+    /// List registered `JobGroup`s, optionally filtered by `tenant_id` (`#2901`).
+    pub fn list_groups(
+        &mut self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<crate::log::JobGroupState>, RpcError> {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::ListGroups { tenant_id })?)?
+        {
+            ControlMessage::ListGroupsReply { groups } => Ok(groups),
+            _ => Err(RpcError::Wire(WireError::InvalidField("list_groups_reply"))),
+        }
+    }
+
+    /// Durably remove a registered `JobGroup` (`#2901`).
+    pub fn remove_group(&mut self, group_id: u64) -> Result<Result<bool, String>, RpcError> {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::RemoveGroup { group_id })?)?
+        {
+            ControlMessage::RemoveGroupReply {
+                removed,
+                error: None,
+            } => Ok(Ok(removed)),
+            ControlMessage::RemoveGroupReply {
+                removed: false,
+                error: Some(err),
+            } => Ok(Err(err)),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "remove_group_reply",
+            ))),
+        }
+    }
 }
 
 /// Probe a shard peer's `"RVSC"` endpoint for its [`ShardCapabilities`], returning `None`

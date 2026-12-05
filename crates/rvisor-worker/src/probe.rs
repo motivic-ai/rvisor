@@ -13,9 +13,13 @@ use std::time::UNIX_EPOCH;
 use rvisor_kernel_arch::arm64::CpuFeatures as Arm64CpuFeatures;
 use rvisor_kernel_arch::x86_64::CpuFeatures as X86_64CpuFeatures;
 use rvisor_protocol::{
-    Digest, GpuSlotClass, HostArch, HostProbe, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES,
+    Digest, GpuInterconnectTier, GpuSlotClass, GpuTopologySummary, HostArch, HostProbe,
+    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES,
 };
 use rvisor_warden_gpu::inventory::{GpuSlotDetail, HostGpuInventory, host_gpu_inventory};
+use rvisor_warden_gpu::topology::{
+    GpuInterconnectTier as HostInterconnectTier, HostGpuTopology, HostGpuTopologySummary,
+};
 
 /// CLI-supplied parameters folded into the host capability probe.
 #[derive(Clone, Debug)]
@@ -35,13 +39,28 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
     } else {
         detect_gpu_count()
     };
-    probe_with_gpus(opts, gpu_count, gpu_classes)
+    let gpu_topology = if gpu_count > 0 {
+        probe_gpu_topology_from_root(Path::new("/"))
+    } else {
+        GpuTopologySummary::default()
+    };
+    probe_with_gpus_and_topology(opts, gpu_count, gpu_classes, gpu_topology)
 }
 
+#[allow(dead_code)]
 pub(crate) fn probe_with_gpus(
     opts: &ProbeOptions,
     gpu_count: u16,
     gpu_classes: Vec<GpuSlotClass>,
+) -> HostProbe {
+    probe_with_gpus_and_topology(opts, gpu_count, gpu_classes, GpuTopologySummary::default())
+}
+
+pub(crate) fn probe_with_gpus_and_topology(
+    opts: &ProbeOptions,
+    gpu_count: u16,
+    gpu_classes: Vec<GpuSlotClass>,
+    gpu_topology: GpuTopologySummary,
 ) -> HostProbe {
     let arch = detect_arch();
     let total_cpu_millis = detect_cpu_millis();
@@ -91,8 +110,65 @@ pub(crate) fn probe_with_gpus(
         page_size_bytes,
         user_va_bits,
         warden_build_digest,
+        gpu_topology,
         gpu_classes,
     }
+}
+
+/// Convert a [`HostGpuTopologySummary`] from `rvisor-warden-gpu` into the validated wire
+/// [`GpuTopologySummary`] advertised in [`HostProbe`] at worker join (`#2901`).
+pub fn summarize_host_gpu_topology(summary: &HostGpuTopologySummary) -> GpuTopologySummary {
+    let mut tier = match summary.interconnect_tier {
+        HostInterconnectTier::None => GpuInterconnectTier::None,
+        HostInterconnectTier::Pcie => GpuInterconnectTier::Pcie,
+        HostInterconnectTier::NvLink => GpuInterconnectTier::NvLink,
+        HostInterconnectTier::NvSwitch => GpuInterconnectTier::NvSwitch,
+        HostInterconnectTier::NvLinkFabric => GpuInterconnectTier::NvLinkFabric,
+    };
+    let (flags, fabric_domain_hash) = if tier == GpuInterconnectTier::NvLinkFabric {
+        match summary.fabric_domain_hash() {
+            Some(hash) if hash != 0 => (GpuTopologySummary::FLAG_HAS_FABRIC_DOMAIN, hash),
+            _ => {
+                tier = GpuInterconnectTier::NvSwitch;
+                (0, 0)
+            }
+        }
+    } else {
+        (0, 0)
+    };
+    let wire = GpuTopologySummary {
+        interconnect_tier: tier,
+        flags,
+        numa_node_count: summary.numa_node_count,
+        nvlink_island_count: summary.nvlink_island_count,
+        max_nvlink_island_size: summary.max_nvlink_island_size,
+        min_nvlink_links_per_gpu: summary.min_nvlink_links_per_gpu,
+        fabric_domain_hash,
+    };
+    if wire.validate().is_ok() {
+        wire
+    } else {
+        GpuTopologySummary::default()
+    }
+}
+
+/// Discover a host's [`GpuTopologySummary`] from a pre-probed [`HostGpuInventory`] without
+/// opening NVIDIA RM character devices (pure procfs + sysfs facts, fast enough for join).
+pub fn probe_gpu_topology_from_inventory(inventory: &HostGpuInventory) -> GpuTopologySummary {
+    let Some(nv) = inventory.nvidia.as_ref() else {
+        return GpuTopologySummary::default();
+    };
+    let topo = HostGpuTopology::from_nvidia_host(nv);
+    summarize_host_gpu_topology(&topo.summary())
+}
+
+/// Discover a host's [`GpuTopologySummary`] from procfs/sysfs under `root` (e.g. `"/"` or a
+/// deterministic fake-sysfs directory in tests).
+pub fn probe_gpu_topology_from_root(root: &Path) -> GpuTopologySummary {
+    let Ok(inventory) = host_gpu_inventory(root) else {
+        return GpuTopologySummary::default();
+    };
+    probe_gpu_topology_from_inventory(&inventory)
 }
 
 /// Collect [`rvisor_infra_ami::HostHardwareFacts`] for worker `Hello` verification against the

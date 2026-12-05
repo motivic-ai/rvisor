@@ -368,11 +368,17 @@ impl ShardLog {
 
         // Trailing section, written only when non-empty so older snapshots stay readable.
         let mut manifest_owners = BTreeSet::new();
+        let mut groups = super::JobGroupRegistry::new();
         if cur.remaining() != 0 {
             let count = cur.get_u64()?;
-            if count == 0 || count != (cur.remaining() / MANIFEST_OWNER_LEN) as u64 {
+            let owners_bytes = (count as usize)
+                .checked_mul(MANIFEST_OWNER_LEN)
+                .ok_or_else(|| {
+                    LogError::Corruption("snapshot manifest owner count overflow".into())
+                })?;
+            if owners_bytes > cur.remaining() {
                 return Err(LogError::Corruption(format!(
-                    "snapshot manifest owner count {count} does not match remaining {} bytes",
+                    "snapshot manifest owner count {count} exceeds remaining {} bytes",
                     cur.remaining()
                 )));
             }
@@ -384,6 +390,49 @@ impl ShardLog {
                     ));
                 }
                 manifest_owners.insert(owner);
+            }
+            if cur.remaining() != 0 {
+                let group_count = cur.get_u64()?;
+                if group_count == 0 {
+                    return Err(LogError::Corruption(
+                        "snapshot has empty trailing job_groups section".into(),
+                    ));
+                }
+                let mut prev_group_id: Option<u64> = None;
+                for _ in 0..group_count {
+                    let created_unix_ms = cur.get_u64()?;
+                    let updated_unix_ms = cur.get_u64()?;
+                    let spec_len = usize::from(cur.get_u16()?);
+                    let spec_bytes = cur.get_slice(spec_len)?;
+                    let spec = rvisor_protocol::JobGroupSpec::decode(spec_bytes)?;
+                    if prev_group_id.is_some_and(|prev| prev >= spec.group_id) {
+                        return Err(LogError::Corruption(
+                            "snapshot job groups are not strictly ascending".into(),
+                        ));
+                    }
+                    prev_group_id = Some(spec.group_id);
+                    let member_count = usize::from(cur.get_u16()?);
+                    let mut member_job_ids = Vec::with_capacity(member_count);
+                    for _ in 0..member_count {
+                        let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                        if job_id.shard != shard_id || !jobs.contains_key(&job_id.sequence) {
+                            return Err(LogError::Corruption(format!(
+                                "snapshot job group {} references unknown job {job_id:?}",
+                                spec.group_id
+                            )));
+                        }
+                        member_job_ids.push(job_id);
+                    }
+                    groups
+                        .register_group_at(spec, member_job_ids, created_unix_ms, updated_unix_ms)
+                        .map_err(|err| {
+                            LogError::Corruption(format!("snapshot job group invalid: {err}"))
+                        })?;
+                }
+            } else if count == 0 {
+                return Err(LogError::Corruption(
+                    "snapshot has empty trailing manifest_owners section".into(),
+                ));
             }
         }
         if cur.remaining() != 0 {
@@ -403,7 +452,7 @@ impl ShardLog {
             open_move_sequences,
             jobs,
             manifest_owners,
-            groups: super::JobGroupRegistry::new(),
+            groups,
             wal: None,
         })
     }
@@ -486,11 +535,32 @@ impl ShardLog {
             }
         }
 
-        if !self.manifest_owners.is_empty() {
+        if !self.manifest_owners.is_empty() || !self.groups.is_empty() {
             out.extend_from_slice(&(self.manifest_owners.len() as u64).to_le_bytes());
             for (tenant_id, manifest) in &self.manifest_owners {
                 out.extend_from_slice(&tenant_id.to_le_bytes());
                 out.extend_from_slice(manifest);
+            }
+        }
+        if !self.groups.is_empty() {
+            let sorted = self.groups.sorted_groups();
+            out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+            for reg in sorted {
+                let spec_bytes = reg.spec.encode()?;
+                let spec_len = u16::try_from(spec_bytes.len()).map_err(|_| {
+                    LogError::Corruption("snapshot job group spec exceeds u16 length".into())
+                })?;
+                let member_count = u16::try_from(reg.member_job_ids.len()).map_err(|_| {
+                    LogError::Corruption("snapshot job group members exceed u16".into())
+                })?;
+                out.extend_from_slice(&reg.created_unix_ms.to_le_bytes());
+                out.extend_from_slice(&reg.updated_unix_ms.to_le_bytes());
+                out.extend_from_slice(&spec_len.to_le_bytes());
+                out.extend_from_slice(&spec_bytes);
+                out.extend_from_slice(&member_count.to_le_bytes());
+                for job_id in &reg.member_job_ids {
+                    out.extend_from_slice(&job_id.to_le_bytes());
+                }
             }
         }
 

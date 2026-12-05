@@ -52,6 +52,8 @@ pub(crate) struct SandboxView {
     batch_start_deadline_unix_ms: u64,
     idle_policy: Option<IdlePausePolicy>,
     bucket_mounts: Vec<ApiCloudBucketMount>,
+    placed_region: Option<String>,
+    mesh_ids: [u64; rvisor_protocol::MAX_MESH_MEMBERSHIPS],
 }
 
 impl SandboxView {
@@ -67,6 +69,19 @@ impl SandboxView {
 
     pub(super) fn with_bucket_mounts(mut self, mounts: Vec<ApiCloudBucketMount>) -> Self {
         self.bucket_mounts = mounts;
+        self
+    }
+
+    pub(super) fn with_placed_region(mut self, placed_region: Option<String>) -> Self {
+        self.placed_region = placed_region;
+        self
+    }
+
+    pub(super) fn with_mesh_ids(
+        mut self,
+        mesh_ids: [u64; rvisor_protocol::MAX_MESH_MEMBERSHIPS],
+    ) -> Self {
+        self.mesh_ids = mesh_ids;
         self
     }
 
@@ -88,6 +103,8 @@ impl SandboxView {
             batch_start_deadline_unix_ms: 0,
             idle_policy: None,
             bucket_mounts: Vec::new(),
+            placed_region: None,
+            mesh_ids: [0; rvisor_protocol::MAX_MESH_MEMBERSHIPS],
         }
     }
 
@@ -109,6 +126,8 @@ impl SandboxView {
             batch_start_deadline_unix_ms: 0,
             idle_policy: None,
             bucket_mounts: Vec::new(),
+            placed_region: None,
+            mesh_ids: [0; rvisor_protocol::MAX_MESH_MEMBERSHIPS],
         }
     }
 
@@ -132,6 +151,10 @@ impl SandboxView {
                 .map_or(0, |r| r.batch_start_deadline_unix_ms),
             idle_policy: None,
             bucket_mounts: Vec::new(),
+            placed_region: None,
+            mesh_ids: st
+                .create_request
+                .map_or([0; rvisor_protocol::MAX_MESH_MEMBERSHIPS], |r| r.mesh_ids),
         }
     }
 
@@ -200,6 +223,18 @@ impl SandboxView {
                         .collect(),
                 ),
             );
+        }
+        if let Some(ref region) = self.placed_region {
+            obj.insert("placed_region".into(), JsonValue::from(region.clone()));
+        }
+        let non_zero_meshes: Vec<JsonValue> = self
+            .mesh_ids
+            .into_iter()
+            .filter(|&id| id != 0)
+            .map(JsonValue::from)
+            .collect();
+        if !non_zero_meshes.is_empty() {
+            obj.insert("mesh_ids".into(), JsonValue::Array(non_zero_meshes));
         }
         JsonValue::Object(obj)
     }

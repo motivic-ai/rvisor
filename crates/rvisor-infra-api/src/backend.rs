@@ -570,6 +570,58 @@ impl LogBackend {
         }
     }
 
+    pub(crate) fn register_group_on_shard(
+        &self,
+        shard_id: ShardId,
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<Result<(), String>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| {
+                c.register_group(spec.clone(), member_job_ids.clone(), created_unix_ms)
+            }),
+            LogBackendInner::Embedded(shared) => Ok(shared
+                .register_group_at(spec, member_job_ids, created_unix_ms)
+                .map_err(|e| e.to_string())),
+            LogBackendInner::Multi(ms) => {
+                ms.register_group_on_shard(shard_id, spec, member_job_ids, created_unix_ms)
+            }
+        }
+    }
+
+    pub(crate) fn get_group(
+        &self,
+        group_id: u64,
+    ) -> Result<Option<rvisor_infra_log::JobGroupState>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| c.get_group(group_id)),
+            LogBackendInner::Embedded(shared) => Ok(shared.group_members(group_id)),
+            LogBackendInner::Multi(ms) => ms.get_group(group_id),
+        }
+    }
+
+    pub(crate) fn list_groups(
+        &self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| c.list_groups(tenant_id)),
+            LogBackendInner::Embedded(shared) => Ok(shared.list_groups(tenant_id)),
+            LogBackendInner::Multi(ms) => ms.list_groups(tenant_id),
+        }
+    }
+
+    pub(crate) fn remove_group(&self, group_id: u64) -> Result<Result<bool, String>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| c.remove_group(group_id)),
+            LogBackendInner::Embedded(shared) => {
+                Ok(shared.remove_group(group_id).map_err(|e| e.to_string()))
+            }
+            LogBackendInner::Multi(ms) => ms.remove_group(group_id),
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn batch_metrics(&self, shard_id: ShardId) -> Option<BatchMetrics> {
         match &self.inner {

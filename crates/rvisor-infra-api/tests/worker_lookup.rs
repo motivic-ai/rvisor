@@ -259,6 +259,7 @@ fn membership_collision_does_not_receive_terminate() {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0; 32],
+                gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
                 gpu_classes: Vec::new(),
             },
         })

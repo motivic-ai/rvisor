@@ -61,6 +61,10 @@ pub(super) struct ParsedCreate {
     pub(super) bucket_mounts: Vec<ApiCloudBucketMount>,
     /// Explicit opt-in to cross-driver-version GPU snapshot resume (default `false`, #1778).
     pub(super) allow_gpu_cross_driver_resume: bool,
+    pub(super) regions: Vec<String>,
+    pub(super) region_fallback: bool,
+    pub(super) mesh_names: Vec<String>,
+    pub(super) explicit_mesh_ids: Vec<u64>,
 }
 
 impl Default for ParsedCreate {
@@ -93,6 +97,10 @@ impl Default for ParsedCreate {
             idle_policy: None,
             bucket_mounts: Vec::new(),
             allow_gpu_cross_driver_resume: false,
+            regions: Vec::new(),
+            region_fallback: false,
+            mesh_names: Vec::new(),
+            explicit_mesh_ids: Vec::new(),
         }
     }
 }
@@ -402,6 +410,12 @@ fn is_allowed_create_field(key: &str, runtime: JobRuntime) -> bool {
             | "auto_resume"
             | "mounts"
             | "bucket_mounts"
+            | "regions"
+            | "fallback_regions"
+            | "region_fallback"
+            | "region_policy"
+            | "meshes"
+            | "mesh_ids"
             | "scheduling_constraints"
             | constraint_fields::ARCH
             | constraint_fields::OS
@@ -665,6 +679,93 @@ pub(super) fn parse_create_json(
             .collect();
         if out.inline.image.is_some() {
             out.inline_given = true;
+        }
+    }
+
+    if let Some(v) = get_non_null(obj, "regions") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "`regions` must be an array of region strings".to_owned())?;
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "`regions` elements must be strings".to_owned())?;
+            if s.is_empty() {
+                return Err("`regions` elements must be non-empty".to_owned().into());
+            }
+            if !out.regions.iter().any(|r| r == s) {
+                out.regions.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(v) = get_non_null(obj, "fallback_regions") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "`fallback_regions` must be an array of region strings".to_owned())?;
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "`fallback_regions` elements must be strings".to_owned())?;
+            if s.is_empty() {
+                return Err("`fallback_regions` elements must be non-empty"
+                    .to_owned()
+                    .into());
+            }
+            if !out.regions.iter().any(|r| r == s) {
+                out.regions.push(s.to_owned());
+            }
+        }
+        if !arr.is_empty() {
+            out.region_fallback = true;
+        }
+    }
+    if let Some(v) = get_non_null(obj, "region_fallback") {
+        out.region_fallback = v
+            .as_bool()
+            .ok_or_else(|| "`region_fallback` must be a boolean".to_owned())?;
+    }
+    if let Some(v) = get_non_null(obj, "region_policy") {
+        let policy = v
+            .as_str()
+            .ok_or_else(|| "`region_policy` must be `pinned` or `fallback`".to_owned())?;
+        match policy {
+            "fallback" => out.region_fallback = true,
+            "pinned" => out.region_fallback = false,
+            _ => {
+                return Err("`region_policy` must be `pinned` or `fallback`"
+                    .to_owned()
+                    .into());
+            }
+        }
+    }
+    if out.regions.len() > crate::region_fallback::MAX_FALLBACK_REGIONS {
+        return Err(format!(
+            "`regions` may contain at most {} entries",
+            crate::region_fallback::MAX_FALLBACK_REGIONS
+        )
+        .into());
+    }
+
+    if let Some(v) = get_non_null(obj, "meshes") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "`meshes` must be an array of mesh names".to_owned())?;
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "`meshes` elements must be strings".to_owned())?;
+            out.mesh_names.push(s.to_owned());
+        }
+    }
+    if let Some(v) = get_non_null(obj, "mesh_ids") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "`mesh_ids` must be an array of unsigned integers".to_owned())?;
+        for item in arr {
+            let id = item
+                .as_u64()
+                .ok_or_else(|| "`mesh_ids` elements must be unsigned 64-bit integers".to_owned())?;
+            out.explicit_mesh_ids.push(id);
         }
     }
     Ok(())

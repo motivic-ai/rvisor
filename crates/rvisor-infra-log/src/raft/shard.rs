@@ -44,6 +44,8 @@ const CMD_MOVE_ABORT: u8 = 6;
 const CMD_COMPACT: u8 = 7;
 const CMD_MANIFEST_OWNER: u8 = 8;
 const CMD_REMOVE_MANIFEST_OWNER: u8 = 10;
+const CMD_REGISTER_GROUP: u8 = 11;
+const CMD_REMOVE_GROUP: u8 = 12;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR: u8 = 1;
@@ -105,6 +107,14 @@ pub enum ShardCommand {
         tenant_id: TenantId,
         manifest: Digest,
     },
+    /// Durably register a `JobGroup` and its ordered member `JobId`s (`#2901`).
+    RegisterGroup {
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    },
+    /// Durably remove a registered `JobGroup` (`#2901`).
+    RemoveGroup { group_id: u64 },
 }
 
 impl ShardCommand {
@@ -258,6 +268,37 @@ impl ShardCommand {
                 out.extend_from_slice(manifest);
                 Ok(out)
             }
+            Self::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => {
+                let spec_bytes = spec
+                    .encode()
+                    .map_err(|e| RaftError::Wire(format!("encode job_group spec: {e}")))?;
+                let spec_len = u16::try_from(spec_bytes.len())
+                    .map_err(|_| RaftError::Wire("job_group spec length overflow".into()))?;
+                let member_count = u16::try_from(member_job_ids.len())
+                    .map_err(|_| RaftError::Wire("job_group member count overflow".into()))?;
+                let mut out = Vec::with_capacity(
+                    1 + 8 + 2 + spec_bytes.len() + 2 + member_job_ids.len() * JobId::WIRE_LEN,
+                );
+                out.push(CMD_REGISTER_GROUP);
+                out.extend_from_slice(&created_unix_ms.to_le_bytes());
+                out.extend_from_slice(&spec_len.to_le_bytes());
+                out.extend_from_slice(&spec_bytes);
+                out.extend_from_slice(&member_count.to_le_bytes());
+                for job_id in member_job_ids {
+                    out.extend_from_slice(&job_id.to_le_bytes());
+                }
+                Ok(out)
+            }
+            Self::RemoveGroup { group_id } => {
+                let mut out = Vec::with_capacity(1 + 8);
+                out.push(CMD_REMOVE_GROUP);
+                out.extend_from_slice(&group_id.to_le_bytes());
+                Ok(out)
+            }
         }
     }
 }
@@ -348,6 +389,8 @@ impl StateMachine for ShardStateMachine {
             CMD_REMOVE_MANIFEST_OWNER => {
                 self.apply_remove_manifest_owner(active_term, &payload[1..])
             }
+            CMD_REGISTER_GROUP => self.apply_register_group(&payload[1..]),
+            CMD_REMOVE_GROUP => self.apply_remove_group(&payload[1..]),
             other => encode_err_reply(&format!("unknown shard command tag: {other}")),
         }
     }
@@ -644,6 +687,53 @@ impl ShardStateMachine {
             .log
             .remove_manifest_owner(active_term, tenant_id, manifest)
         {
+            Ok(removed) => vec![REPLY_OK, u8::from(removed)],
+            Err(e) => encode_err_reply(&e.to_string()),
+        }
+    }
+
+    fn apply_register_group(&mut self, body: &[u8]) -> Vec<u8> {
+        if body.len() < 12 {
+            return encode_err_reply("invalid register_group command length");
+        }
+        let created_unix_ms = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let spec_len = usize::from(u16::from_le_bytes([body[8], body[9]]));
+        let spec_end = 10 + spec_len;
+        if body.len() < spec_end + 2 {
+            return encode_err_reply("truncated register_group command");
+        }
+        let spec = match rvisor_protocol::JobGroupSpec::decode(&body[10..spec_end]) {
+            Ok(s) => s,
+            Err(e) => return encode_err_reply(&e.to_string()),
+        };
+        let count = usize::from(u16::from_le_bytes([body[spec_end], body[spec_end + 1]]));
+        let expected_len = spec_end + 2 + count * JobId::WIRE_LEN;
+        if body.len() != expected_len {
+            return encode_err_reply("invalid register_group member length");
+        }
+        let mut member_job_ids = Vec::with_capacity(count);
+        let mut pos = spec_end + 2;
+        for _ in 0..count {
+            member_job_ids.push(JobId::from_le_bytes(
+                body[pos..pos + JobId::WIRE_LEN].try_into().unwrap(),
+            ));
+            pos += JobId::WIRE_LEN;
+        }
+        match self
+            .log
+            .register_group_at(spec, member_job_ids, created_unix_ms)
+        {
+            Ok(()) => vec![REPLY_OK],
+            Err(e) => encode_err_reply(&e.to_string()),
+        }
+    }
+
+    fn apply_remove_group(&mut self, body: &[u8]) -> Vec<u8> {
+        if body.len() != 8 {
+            return encode_err_reply("invalid remove_group command length");
+        }
+        let group_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        match self.log.remove_group(group_id) {
             Ok(removed) => vec![REPLY_OK, u8::from(removed)],
             Err(e) => encode_err_reply(&e.to_string()),
         }
@@ -1025,6 +1115,34 @@ impl ReplicatedShardLog {
             return Err(RaftError::Wire(
                 "invalid remove_manifest_owner reply length".into(),
             ));
+        }
+        Ok(body[0] != 0)
+    }
+
+    /// Replicate durable registration of a `JobGroup` and its member `JobId`s.
+    pub fn register_group(
+        &self,
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<(), RaftError> {
+        let payload = ShardCommand::RegisterGroup {
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        check_ok_reply(&receipt.response).map(|_| ())
+    }
+
+    /// Replicate durable removal of a `JobGroup`.
+    pub fn remove_group(&self, group_id: u64) -> Result<bool, RaftError> {
+        let payload = ShardCommand::RemoveGroup { group_id }.encode()?;
+        let receipt = self.node.propose(payload)?;
+        let body = check_ok_reply(&receipt.response)?;
+        if body.len() != 1 {
+            return Err(RaftError::Wire("invalid remove_group reply length".into()));
         }
         Ok(body[0] != 0)
     }

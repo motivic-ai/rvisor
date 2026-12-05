@@ -562,7 +562,8 @@ impl MembershipWorkerBridge {
 
         let gpu_classes_changed = table.worker_gpu_count(rec.worker_id)
             != Some(rec.probe.gpu_count)
-            || table.worker_gpu_classes(rec.worker_id) != rec.probe.gpu_classes;
+            || table.worker_gpu_classes(rec.worker_id) != rec.probe.gpu_classes
+            || table.gpu_topology_of(rec.worker_id) != rec.probe.gpu_topology;
 
         let vivid_unchanged = existing_same_term_idx.is_some_and(|idx| {
             let meta = table.host_meta[idx];
@@ -582,6 +583,7 @@ impl MembershipWorkerBridge {
         let host_meta = WorkerHostMeta::from_probe(&rec.probe, lease_expires_at);
         table.upsert(row, host_meta);
         table.set_worker_gpu_classes(rec.worker_id, rec.probe.gpu_count, &rec.probe.gpu_classes);
+        table.set_worker_gpu_topology(rec.worker_id, rec.probe.gpu_topology);
         reservations.advance_lease_term(rec.worker_id, rec.lease_term);
 
         if !is_same_term {

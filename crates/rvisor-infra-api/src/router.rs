@@ -1289,6 +1289,49 @@ impl ShardHandle {
         }
     }
 
+    fn register_group(
+        &self,
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<Result<(), String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| {
+                c.register_group(spec.clone(), member_job_ids.clone(), created_unix_ms)
+            }),
+            ShardClientKind::Embedded(s) => Ok(s
+                .register_group_at(spec, member_job_ids, created_unix_ms)
+                .map_err(|e| e.to_string())),
+        }
+    }
+
+    fn get_group(
+        &self,
+        group_id: u64,
+    ) -> Result<Option<rvisor_infra_log::JobGroupState>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.get_group(group_id)),
+            ShardClientKind::Embedded(s) => Ok(s.group_members(group_id)),
+        }
+    }
+
+    fn list_groups(
+        &self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.list_groups(tenant_id)),
+            ShardClientKind::Embedded(s) => Ok(s.list_groups(tenant_id)),
+        }
+    }
+
+    fn remove_group(&self, group_id: u64) -> Result<Result<bool, String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.remove_group(group_id)),
+            ShardClientKind::Embedded(s) => Ok(s.remove_group(group_id).map_err(|e| e.to_string())),
+        }
+    }
+
     fn list_workers(&self, shard_id: ShardId) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1705,6 +1748,60 @@ impl MultiShardBackend {
         }
         all.sort_unstable_by_key(|j| j.job_id);
         Ok(all)
+    }
+
+    /// Durably register a `JobGroup` on `shard_id` (`#2901`).
+    pub fn register_group_on_shard(
+        &self,
+        shard_id: ShardId,
+        spec: rvisor_protocol::JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<Result<(), String>, BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.register_group(spec, member_job_ids, created_unix_ms)
+    }
+
+    /// Look up a `JobGroup` across all shards (`#2901`).
+    pub fn get_group(
+        &self,
+        group_id: u64,
+    ) -> Result<Option<rvisor_infra_log::JobGroupState>, BackendError> {
+        for handle in self.shards.values() {
+            if let Some(group) = handle.get_group(group_id)? {
+                return Ok(Some(group));
+            }
+        }
+        Ok(None)
+    }
+
+    /// List `JobGroup`s across all shards, optionally filtered by `tenant_id` (`#2901`).
+    pub fn list_groups(
+        &self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
+        let mut all = Vec::new();
+        for handle in self.shards.values() {
+            let mut shard_groups = handle.list_groups(tenant_id)?;
+            all.append(&mut shard_groups);
+        }
+        all.sort_unstable_by_key(|g| g.spec.group_id);
+        Ok(all)
+    }
+
+    /// Remove a `JobGroup` from whichever shard owns it (`#2901`).
+    pub fn remove_group(&self, group_id: u64) -> Result<Result<bool, String>, BackendError> {
+        for handle in self.shards.values() {
+            match handle.remove_group(group_id)? {
+                Ok(true) => return Ok(Ok(true)),
+                Ok(false) => {}
+                Err(msg) => return Ok(Err(msg)),
+            }
+        }
+        Ok(Ok(false))
     }
 
     /// List workers known to a specific shard.

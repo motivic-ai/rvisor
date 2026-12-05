@@ -963,6 +963,7 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [build_byte; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
     }
 }

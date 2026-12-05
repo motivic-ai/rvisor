@@ -198,6 +198,8 @@ pub struct HostProbe {
     /// Guest-usable virtual address width in bits (48 on arm64, 47 on x86-64).
     pub user_va_bits: u8,
     pub warden_build_digest: Digest,
+    /// Host GPU interconnect/NUMA/NVLink topology summary advertised at join (`#2901`).
+    pub gpu_topology: crate::GpuTopologySummary,
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
     /// most [`MAX_GPU_SLOT_CLASSES`]. Always encoded and checked on `JoinRequest`.
     pub gpu_classes: Vec<GpuSlotClass>,
@@ -1028,6 +1030,7 @@ impl WorkerMessage {
                 put_u32(&mut payload, m.probe.page_size_bytes);
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
+                payload.extend_from_slice(&m.probe.gpu_topology.encode()?);
                 validate_gpu_classes(&m.probe.gpu_classes)?;
                 put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
                 for slot in &m.probe.gpu_classes {
@@ -1562,6 +1565,7 @@ impl WorkerMessage {
                 let page_size_bytes = cur.get_u32()?;
                 let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
+                let gpu_topology = crate::GpuTopologySummary::decode(&cur.get_array::<18>()?)?;
                 let count = cur.get_u16()? as usize;
                 if count > MAX_GPU_SLOT_CLASSES {
                     return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
@@ -1608,6 +1612,7 @@ impl WorkerMessage {
                         page_size_bytes,
                         user_va_bits,
                         warden_build_digest,
+                        gpu_topology,
                         gpu_classes,
                     },
                 })

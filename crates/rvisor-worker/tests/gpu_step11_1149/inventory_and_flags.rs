@@ -67,6 +67,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         page_size_bytes: 4096,
         user_va_bits: 48,
         warden_build_digest: [0u8; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
     };
     let v_no_gpu = join_request_frame_version(&probe_no_gpu);
@@ -116,6 +117,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         page_size_bytes: 4096,
         user_va_bits: 48,
         warden_build_digest: [0u8; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: classes.clone(),
     };
     let v_with_gpu = join_request_frame_version(&probe_with_gpu);

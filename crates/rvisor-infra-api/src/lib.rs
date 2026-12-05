@@ -40,8 +40,10 @@ pub use internal as internal_ingress;
 mod json;
 mod locations;
 pub mod membership_bridge;
+pub mod meshes;
 pub mod mtls;
 pub mod named_registry;
+pub mod region_fallback;
 pub mod router;
 pub mod router_tokens;
 mod routes;
@@ -143,7 +145,12 @@ pub use membership_bridge::{
     MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
     ShardEndpointConfig,
 };
+pub use meshes::{MAX_MESH_NAME_LEN, MeshRecord, MeshStore, MeshStoreError, is_valid_mesh_name};
 pub use named_registry::NamedRegistryHandle;
+pub use region_fallback::{
+    MAX_FALLBACK_REGIONS, RegionEndpointEntry, RegionFallbackDecision, RegionFallbackDemand,
+    RegionFallbackRouter, RegionFallbackRouterStats, SkippedRegion,
+};
 pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
@@ -446,6 +453,10 @@ pub struct ApiConfig {
     /// Optional worker enrollment HTTP/1.1 + mTLS 1.3 server (`--enroll-listen` /
     /// `--enroll-mtls-listen`) mounted alongside the public and internal API listeners.
     pub enrollment: Option<ApiEnrollmentConfig>,
+    /// Optional multi-region fallback router (`#2902`).
+    pub region_fallback: Option<Arc<RegionFallbackRouter>>,
+    /// Durable tenant-scoped mesh ID registry (`#1479`).
+    pub meshes: Arc<MeshStore>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -549,6 +560,11 @@ impl fmt::Debug for ApiConfig {
             .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
             .field("idle_pause_sweep_interval", &self.idle_pause_sweep_interval)
             .field("enrollment", &self.enrollment)
+            .field(
+                "region_fallback",
+                &self.region_fallback.as_ref().map(|_| "<configured>"),
+            )
+            .field("meshes", &"<configured>")
             .finish()
     }
 }
@@ -616,7 +632,21 @@ impl ApiConfig {
             clock: None,
             idle_pause_sweep_interval: Some(DEFAULT_IDLE_PAUSE_SWEEP_INTERVAL),
             enrollment: None,
+            region_fallback: None,
+            meshes: Arc::new(MeshStore::in_memory()),
         }
+    }
+
+    /// Attach a [`RegionFallbackRouter`] for multi-region failover on sandbox create (`#2902`).
+    pub fn with_region_fallback_router(mut self, router: Arc<RegionFallbackRouter>) -> Self {
+        self.region_fallback = Some(router);
+        self
+    }
+
+    /// Supply a durable [`MeshStore`] for tenant-scoped mesh ID management (`#1479`).
+    pub fn with_mesh_store(mut self, meshes: Arc<MeshStore>) -> Self {
+        self.meshes = meshes;
+        self
     }
 
     /// Override the background tunnel reconciliation interval (primarily for tests).
@@ -1290,6 +1320,8 @@ impl ApiServer {
             history,
             idle_pause_lease,
             tunnel_watcher_lease,
+            region_fallback: config.region_fallback,
+            meshes: config.meshes,
         });
         let _ = state.self_weak.set(Arc::downgrade(&state));
 

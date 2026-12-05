@@ -59,6 +59,7 @@ pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) -> Result<(),
     put_u32(out, probe.page_size_bytes);
     out.push(probe.user_va_bits);
     out.extend_from_slice(&probe.warden_build_digest);
+    out.extend_from_slice(&probe.gpu_topology.encode()?);
     put_gpu_classes(out, &probe.gpu_classes)?;
     Ok(())
 }
@@ -402,6 +403,7 @@ impl<'a> Cursor<'a> {
         let page_size_bytes = self.get_u32()?;
         let user_va_bits = self.get_u8()?;
         let warden_build_digest = self.get_array::<32>()?;
+        let gpu_topology = rvisor_protocol::GpuTopologySummary::decode(&self.get_array::<18>()?)?;
         let gpu_classes = self.get_gpu_classes()?;
         Ok(HostProbe {
             arch,
@@ -419,6 +421,7 @@ impl<'a> Cursor<'a> {
             page_size_bytes,
             user_va_bits,
             warden_build_digest,
+            gpu_topology,
             gpu_classes,
         })
     }

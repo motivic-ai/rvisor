@@ -55,5 +55,9 @@ harness = false
 name = "data_grant_issuance"
 harness = false
 
+[[bench]]
+name = "cold_create_tti"
+harness = false
+
 [lints]
 workspace = true

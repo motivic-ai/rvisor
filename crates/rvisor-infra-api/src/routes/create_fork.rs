@@ -798,6 +798,85 @@ fn execute_create_sandbox(
     {
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
+
+    // Multi-region fallback selection (#2902). Single-region fast path: when `parsed.regions`
+    // is empty, zero locks and zero allocations are executed.
+    let mut placed_region: Option<String> = None;
+    if !parsed.regions.is_empty() {
+        if let Some(ref router) = state.region_fallback {
+            let demand = crate::region_fallback::RegionFallbackDemand {
+                cpu_millis: job_req.cpu_millis,
+                memory_mib: job_req.memory_mib,
+                gpu_count: job_req.gpu_count,
+                gpu_kind: job_req.gpu_kind,
+                tier: parsed.tier,
+                sensitive: job_req.flags.is_sensitive(),
+            };
+            match router.select_region(&parsed.regions, parsed.region_fallback, &demand) {
+                crate::region_fallback::RegionFallbackDecision::Selected {
+                    region_name,
+                    region_id,
+                    ..
+                } => {
+                    job_req.affinity_hint.region_id = region_id;
+                    placed_region = Some(region_name);
+                }
+                crate::region_fallback::RegionFallbackDecision::Exhausted { skipped } => {
+                    let detail = if skipped.is_empty() {
+                        "no candidate regions available".to_owned()
+                    } else {
+                        skipped
+                            .iter()
+                            .map(|s| format!("{}:{}", s.region_name, s.reason))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return HttpResponse::error(
+                        wants_json,
+                        503,
+                        "Service Unavailable",
+                        "regions_unavailable",
+                        &format!("all candidate regions unavailable ({detail})"),
+                    );
+                }
+            }
+        } else {
+            placed_region = parsed.regions.first().cloned();
+        }
+    }
+
+    // Durable tenant-scoped mesh resolution (#1479). Zero-lock fast path when omitted.
+    if !parsed.mesh_names.is_empty() || !parsed.explicit_mesh_ids.is_empty() {
+        match state.meshes.resolve_create_meshes(
+            effective_tenant_id,
+            &parsed.mesh_names,
+            &parsed.explicit_mesh_ids,
+            now_ms,
+        ) {
+            Ok(resolved) => job_req.mesh_ids = resolved,
+            Err(crate::meshes::MeshStoreError::Forbidden(msg)) => {
+                return HttpResponse::error(wants_json, 403, "Forbidden", "mesh_forbidden", &msg);
+            }
+            Err(crate::meshes::MeshStoreError::Io(msg)) => {
+                return HttpResponse::error(
+                    wants_json,
+                    503,
+                    "Service Unavailable",
+                    "mesh_store_unavailable",
+                    &msg,
+                );
+            }
+            Err(err) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_mesh",
+                    &err.to_string(),
+                );
+            }
+        }
+    }
     let mut missing_snapshot = false;
     let mut source_spec_digest: Option<Digest> =
         fork_of.map(|(_, d)| d).filter(|&d| d != [0u8; 32]);
@@ -1145,7 +1224,9 @@ fn execute_create_sandbox(
         )
         .with_batch_start_deadline(batch_deadline)
         .with_idle_policy(state.idle_tracker.policy_for(outcome.job_id))
-        .with_bucket_mounts(state.bucket_mounts.get(outcome.job_id));
+        .with_bucket_mounts(state.bucket_mounts.get(outcome.job_id))
+        .with_placed_region(placed_region)
+        .with_mesh_ids(job_req.mesh_ids);
         return format_sandbox_response(&view, status_code, reason);
     }
 
@@ -1173,9 +1254,11 @@ fn execute_create_sandbox(
     } else {
         SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
+            .with_mesh_ids(job_req.mesh_ids)
     }
     .with_idle_policy(state.idle_tracker.policy_for(outcome.job_id))
-    .with_bucket_mounts(state.bucket_mounts.get(outcome.job_id));
+    .with_bucket_mounts(state.bucket_mounts.get(outcome.job_id))
+    .with_placed_region(placed_region);
 
     format_sandbox_response(&view, status_code, reason)
 }

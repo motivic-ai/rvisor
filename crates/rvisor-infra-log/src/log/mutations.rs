@@ -787,6 +787,21 @@ impl ShardLog {
                 self.log_index = record.log_index;
                 self.apply_remove_manifest_owner_committed(*tenant_id, *manifest);
             }
+            WalPayload::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => {
+                let _ = self.apply_register_group_committed(
+                    record.log_index,
+                    spec.clone(),
+                    member_job_ids.clone(),
+                    *created_unix_ms,
+                );
+            }
+            WalPayload::RemoveGroup { group_id } => {
+                self.apply_remove_group_committed(record.log_index, *group_id);
+            }
         }
     }
 
@@ -1025,6 +1040,34 @@ impl ShardLog {
                 }
                 self.log_index = idx;
                 self.apply_remove_manifest_owner_committed(tenant_id, manifest);
+            }
+            WalPayload::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => {
+                for &job_id in &member_job_ids {
+                    if job_id.shard != self.shard_id {
+                        return Err(LogError::Corruption(format!(
+                            "WAL register group member for wrong shard {:?} (expected {}) at index {idx}",
+                            job_id, self.shard_id
+                        )));
+                    }
+                    if !self.jobs.contains_key(&job_id.sequence) {
+                        return Err(LogError::Corruption(format!(
+                            "WAL register group member for unknown job {job_id:?} at index {idx}"
+                        )));
+                    }
+                }
+                self.apply_register_group_committed(idx, spec, member_job_ids, created_unix_ms)
+                    .map_err(|err| {
+                        LogError::Corruption(format!(
+                            "WAL register group failed at index {idx}: {err}"
+                        ))
+                    })?;
+            }
+            WalPayload::RemoveGroup { group_id } => {
+                self.apply_remove_group_committed(idx, group_id);
             }
         }
         Ok(())

@@ -616,6 +616,8 @@ pub(super) fn make_test_api_state_with_backend(
         tunnel_watcher_lease: Arc::new(crate::control_store::SingletonLeaseGate::always_leader(
             crate::control_store::CONTROL_LEASE_TUNNEL_WATCHER,
         )),
+        region_fallback: None,
+        meshes: Arc::new(crate::meshes::MeshStore::in_memory()),
     })
 }
 

@@ -69,6 +69,7 @@ fn connect_and_join(addr: SocketAddr, identity: &str, arch: HostArch) -> (TcpStr
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x22; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
         listen_addr: "127.0.0.1:9001".to_owned(),

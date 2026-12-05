@@ -98,6 +98,7 @@ impl LiveTestWorker {
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0u8; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         };
         send_worker_frame(

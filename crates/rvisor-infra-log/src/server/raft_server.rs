@@ -724,6 +724,47 @@ impl ReplicatedLogService {
                     }
                 }
             }
+            ControlMessage::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => match self
+                .replicated()
+                .register_group(spec, member_job_ids, created_unix_ms)
+            {
+                Ok(()) => ControlMessage::RegisterGroupReply { error: None },
+                Err(err) => ControlMessage::RegisterGroupReply {
+                    error: Some(self.format_raft_error(err)),
+                },
+            },
+            ControlMessage::GetGroup { group_id } => {
+                match self.read_shard_log(move |log| log.group_members(group_id)) {
+                    Ok(group) => ControlMessage::GetGroupReply { group },
+                    Err(err) => ControlMessage::Error {
+                        message: self.format_raft_error(err),
+                    },
+                }
+            }
+            ControlMessage::ListGroups { tenant_id } => {
+                match self.read_shard_log(move |log| log.list_groups(tenant_id)) {
+                    Ok(groups) => ControlMessage::ListGroupsReply { groups },
+                    Err(err) => ControlMessage::Error {
+                        message: self.format_raft_error(err),
+                    },
+                }
+            }
+            ControlMessage::RemoveGroup { group_id } => {
+                match self.replicated().remove_group(group_id) {
+                    Ok(removed) => ControlMessage::RemoveGroupReply {
+                        removed,
+                        error: None,
+                    },
+                    Err(err) => ControlMessage::RemoveGroupReply {
+                        removed: false,
+                        error: Some(self.format_raft_error(err)),
+                    },
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -742,6 +783,10 @@ impl ReplicatedLogService {
             | ControlMessage::QueryJobLocationReply { .. }
             | ControlMessage::QuerySnapshotGpuClassReply { .. }
             | ControlMessage::QueryWorkerNetworksReply { .. }
+            | ControlMessage::RegisterGroupReply { .. }
+            | ControlMessage::GetGroupReply { .. }
+            | ControlMessage::ListGroupsReply { .. }
+            | ControlMessage::RemoveGroupReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

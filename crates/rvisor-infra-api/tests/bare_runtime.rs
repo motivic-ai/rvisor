@@ -468,6 +468,16 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
         r#"[{"volume_id":"vol-1","mount_path":"/data"}]"#,
         "runtime `vivid` does not support volumes",
     );
+    refuse_schema_field(
+        "meshes",
+        r#"["mesh-a"]"#,
+        "runtime `vivid` does not support mesh memberships",
+    );
+    refuse_schema_field(
+        "mesh_ids",
+        "[1]",
+        "runtime `vivid` does not support mesh memberships",
+    );
     for (field, value) in [
         ("arch", r#""aarch64""#),
         ("os", r#""linux""#),
@@ -505,7 +515,7 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
             "network_policy net_policy egress_policy network_id policy_id",
             "7",
         ),
-        ("mesh meshes mesh_ids mesh_memberships", "[1]"),
+        ("mesh mesh_memberships", "[1]"),
         ("gpus", r#"{"kind":"h100","count":1}"#),
         ("volumes", r#"["data"]"#),
     ] {

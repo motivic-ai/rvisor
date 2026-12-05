@@ -228,3 +228,56 @@ fn shared_shard_log_gang_placement_and_checkpoint_restart_fate() {
     assert_eq!(policy, GroupFateSharing::CheckpointRestart);
     assert_eq!(peers, vec![j1]);
 }
+
+#[test]
+fn job_group_persists_across_wal_replay_and_snapshot_compaction() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let term = LeaderTerm(1);
+    let (j0, j1) = {
+        let mut log = ShardLog::open(dir.path(), 0, term).unwrap();
+        let j0 = log
+            .append_create(term, create_req(10), 1_000)
+            .unwrap()
+            .job_id;
+        let j1 = log
+            .append_create(term, create_req(11), 1_000)
+            .unwrap()
+            .job_id;
+        let spec = JobGroupSpec::new(77, "durable-gang", 9, 2);
+        log.register_group_at(spec, vec![j0, j1], 1_234).unwrap();
+        assert_eq!(log.list_groups(Some(9)).len(), 1);
+        assert_eq!(log.list_groups(Some(10)).len(), 0);
+        (j0, j1)
+    };
+
+    // Reopen from WAL only (before compaction): group must survive.
+    let mut reopened = ShardLog::open(dir.path(), 0, term).unwrap();
+    let state = reopened
+        .group_members(77)
+        .expect("group recovered from WAL");
+    assert_eq!(state.spec.name, "durable-gang");
+    assert_eq!(state.member_job_ids, vec![j0, j1]);
+    assert_eq!(state.created_unix_ms, 1_234);
+    assert_eq!(reopened.group_of_job(j0), Some((77, 0)));
+    assert_eq!(reopened.group_of_job(j1), Some((77, 1)));
+
+    // Compact into snapshot.bin and reopen: group must survive snapshot restore.
+    reopened.compact(2_000).unwrap();
+    drop(reopened);
+    let mut after_snap = ShardLog::open(dir.path(), 0, term).unwrap();
+    let state2 = after_snap
+        .group_members(77)
+        .expect("group recovered from snapshot");
+    assert_eq!(state2.spec.name, "durable-gang");
+    assert_eq!(state2.member_job_ids, vec![j0, j1]);
+    assert_eq!(state2.created_unix_ms, 1_234);
+
+    // Durably remove the group and verify removal survives restart.
+    assert!(after_snap.remove_group(77).unwrap());
+    assert!(!after_snap.remove_group(77).unwrap());
+    drop(after_snap);
+    let after_remove = ShardLog::open(dir.path(), 0, term).unwrap();
+    assert!(after_remove.group_members(77).is_none());
+    assert!(after_remove.group_of_job(j0).is_none());
+    assert!(after_remove.list_groups(None).is_empty());
+}

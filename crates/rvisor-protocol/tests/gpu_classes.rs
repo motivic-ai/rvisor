@@ -62,6 +62,7 @@ fn join(gpu_classes: Vec<GpuSlotClass>) -> WorkerMessage {
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x44; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes,
         },
     })
@@ -303,4 +304,24 @@ fn decode_bounds_every_length_and_refuses_a_malformed_class_list() {
     assert_eq!(decode(V, &raw_join(2, &descending)), Err(BAD));
     let duplicate = [good.clone(), good].concat();
     assert_eq!(decode(V, &raw_join(2, &duplicate)), Err(BAD));
+}
+
+#[test]
+fn join_round_trips_gpu_topology_summary() {
+    let mut msg = join(mixed_host());
+    let topology = rvisor_protocol::GpuTopologySummary {
+        interconnect_tier: rvisor_protocol::GpuInterconnectTier::NvSwitch,
+        flags: 0,
+        numa_node_count: 2,
+        nvlink_island_count: 1,
+        max_nvlink_island_size: 8,
+        min_nvlink_links_per_gpu: 18,
+        fabric_domain_hash: 0,
+    };
+    if let WorkerMessage::JoinRequest(ref mut req) = msg {
+        req.probe.gpu_topology = topology;
+    }
+    let frame = msg.encode_frame_with_version(V, 11).unwrap();
+    let (_, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+    assert_eq!(probe(decoded).gpu_topology, topology);
 }

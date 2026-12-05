@@ -75,6 +75,8 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         tunnel_watcher_lease: Arc::new(crate::control_store::SingletonLeaseGate::always_leader(
             crate::control_store::CONTROL_LEASE_TUNNEL_WATCHER,
         )),
+        region_fallback: None,
+        meshes: Arc::new(crate::meshes::MeshStore::in_memory()),
     }
 }
 

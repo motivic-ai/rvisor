@@ -1158,13 +1158,96 @@ impl SharedShardLog {
         Ok(outcomes)
     }
 
-    /// Register a `JobGroup` and its ordered member `JobId`s on this shard.
+    /// Durably register a `JobGroup` and its ordered member `JobId`s on this shard.
     pub fn register_group(
         &self,
         spec: JobGroupSpec,
         member_job_ids: Vec<JobId>,
     ) -> Result<(), LogError> {
-        self.lock_state().log.register_group(spec, member_job_ids)
+        self.register_group_at(spec, member_job_ids, 0)
+    }
+
+    /// Durably register a `JobGroup` with an explicit `created_unix_ms` timestamp.
+    pub fn register_group_at(
+        &self,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<(), LogError> {
+        let mut solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
+        let wal_record =
+            self.lock_state()
+                .log
+                .prepare_register_group(spec, member_job_ids, created_unix_ms)?;
+
+        if let Some(wal) = wal_guard.as_mut() {
+            solo.set_wal_touched(true);
+            let start = Instant::now();
+            let res = wal.append(&wal_record);
+            let now = Instant::now();
+            solo.record_if_slow("register_group", now.saturating_duration_since(start), now);
+            if let Err(err) = res {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
+        }
+
+        let crate::wal::WalPayload::RegisterGroup {
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        } = wal_record.payload
+        else {
+            unreachable!()
+        };
+        let res = self.lock_state().log.apply_register_group_committed(
+            wal_record.log_index,
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        );
+        solo.set_wal_touched(false);
+        res
+    }
+
+    /// Durably remove a registered `JobGroup`. Returns `true` if the group existed.
+    pub fn remove_group(&self, group_id: u64) -> Result<bool, LogError> {
+        let mut solo = self.acquire_solo_write();
+        let mut wal_guard = self.lock_wal();
+        if let Some(wal) = wal_guard.as_ref() {
+            wal.check_poisoned()?;
+        }
+        let Some(wal_record) = self.lock_state().log.prepare_remove_group(group_id)? else {
+            return Ok(false);
+        };
+
+        if let Some(wal) = wal_guard.as_mut() {
+            solo.set_wal_touched(true);
+            let start = Instant::now();
+            let res = wal.append(&wal_record);
+            let now = Instant::now();
+            solo.record_if_slow("remove_group", now.saturating_duration_since(start), now);
+            if let Err(err) = res {
+                solo.set_wal_touched(false);
+                return Err(err);
+            }
+        }
+
+        let removed = self
+            .lock_state()
+            .log
+            .apply_remove_group_committed(wal_record.log_index, group_id);
+        solo.set_wal_touched(false);
+        Ok(removed)
+    }
+
+    /// List registered `JobGroup`s, optionally filtered by `tenant_id`.
+    pub fn list_groups(&self, tenant_id: Option<rvisor_protocol::TenantId>) -> Vec<JobGroupState> {
+        self.lock_state().log.list_groups(tenant_id)
     }
 
     /// Return `(group_id, rank)` if `job_id` belongs to a registered `JobGroup`.

@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
-    HostProbe, JoinRequest, JoinResponse, PROTOCOL_VERSION, WorkerMessage, is_supported_version,
+    GpuTopologySummary, HostProbe, JoinRequest, JoinResponse, PROTOCOL_VERSION, WorkerMessage,
+    is_supported_version,
 };
 
 use crate::cli::WorkerConfig;
 use crate::net::{BoundWorkerNet, WorkerNet};
-use crate::probe::{ProbeOptions, default_identity, probe_with_gpus};
+use crate::probe::{
+    ProbeOptions, default_identity, probe_gpu_topology_from_inventory, probe_with_gpus_and_topology,
+};
 use crate::vivid::Monitor;
 use crate::wire::{
     FrameWriter, SharedMtlsReader, SharedMtlsStream, read_worker_frame,
@@ -137,7 +140,12 @@ pub(super) fn probe_and_join(
         .map_or(Path::new("/"), |m| m.config().sysfs_root.as_path());
     let inventory = host_gpu_inventory(root, &mut io::stderr());
     let (count, classes) = advertised_gpus(&inventory, config.gpu_scrub_command.is_some());
-    let mut probe = probe_with_gpus(
+    let gpu_topology = if count > 0 {
+        probe_gpu_topology_from_inventory(&inventory)
+    } else {
+        GpuTopologySummary::default()
+    };
+    let mut probe = probe_with_gpus_and_topology(
         &ProbeOptions {
             reclaimable: config.reclaimable,
             reclaim_notice_ms: config.reclaim_notice_ms,
@@ -145,6 +153,7 @@ pub(super) fn probe_and_join(
         },
         count,
         classes,
+        gpu_topology,
     );
     let tool_dirs: Vec<PathBuf> =
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();

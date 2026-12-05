@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rvisor_protocol::{
     ExitReason, GroupFateSharing, JobGroupSpec, JobId, LeaderTerm, PlacementKind, PlacementRecord,
+    TenantId,
 };
 
 use crate::error::LogError;
@@ -27,12 +28,16 @@ pub struct JobGroupState {
     pub spec: JobGroupSpec,
     pub member_job_ids: Vec<JobId>,
     pub members: Vec<JobGroupMemberStatus>,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
 }
 
 #[derive(Clone, Debug)]
-struct RegisteredGroup {
-    spec: JobGroupSpec,
-    member_job_ids: Vec<JobId>,
+pub(crate) struct RegisteredGroup {
+    pub(crate) spec: JobGroupSpec,
+    pub(crate) member_job_ids: Vec<JobId>,
+    pub(crate) created_unix_ms: u64,
+    pub(crate) updated_unix_ms: u64,
 }
 
 /// In-memory `JobGroup` registry mapping `group_id -> (spec, member_job_ids)` and
@@ -58,6 +63,40 @@ impl JobGroupRegistry {
         spec: JobGroupSpec,
         member_job_ids: Vec<JobId>,
     ) -> Result<(), LogError> {
+        self.register_group_at(spec, member_job_ids, 0, 0)
+    }
+
+    /// Register a validated `JobGroupSpec` with explicit creation/update timestamps.
+    pub fn register_group_at(
+        &mut self,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+        updated_unix_ms: u64,
+    ) -> Result<(), LogError> {
+        self.validate_register(&spec, &member_job_ids)?;
+        let group_id = spec.group_id;
+        for (rank, &job_id) in member_job_ids.iter().enumerate() {
+            self.job_to_group.insert(job_id, (group_id, rank as u16));
+        }
+        self.groups.insert(
+            group_id,
+            RegisteredGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+                updated_unix_ms,
+            },
+        );
+        Ok(())
+    }
+
+    /// Pre-validate group registration without mutating the registry.
+    pub(crate) fn validate_register(
+        &self,
+        spec: &JobGroupSpec,
+        member_job_ids: &[JobId],
+    ) -> Result<(), LogError> {
         spec.validate()?;
         let group_id = spec.group_id;
         if member_job_ids.len() != usize::from(spec.world_size) {
@@ -79,7 +118,7 @@ impl JobGroupRegistry {
 
         let mut seen: HashSet<JobId, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(member_job_ids.len(), FastBuildHasher::new());
-        for &job_id in &member_job_ids {
+        for &job_id in member_job_ids {
             if !seen.insert(job_id) {
                 return Err(LogError::GroupConflict {
                     group_id,
@@ -93,18 +132,37 @@ impl JobGroupRegistry {
                 });
             }
         }
-
-        for (rank, &job_id) in member_job_ids.iter().enumerate() {
-            self.job_to_group.insert(job_id, (group_id, rank as u16));
-        }
-        self.groups.insert(
-            group_id,
-            RegisteredGroup {
-                spec,
-                member_job_ids,
-            },
-        );
         Ok(())
+    }
+
+    /// Remove a registered group by `group_id`. Returns `true` if the group existed.
+    pub fn remove_group(&mut self, group_id: u64) -> bool {
+        let Some(removed) = self.groups.remove(&group_id) else {
+            return false;
+        };
+        for job_id in removed.member_job_ids {
+            self.job_to_group.remove(&job_id);
+        }
+        true
+    }
+
+    /// Returns `true` when no groups are registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Returns `true` if `group_id` is currently registered.
+    #[inline]
+    pub fn contains(&self, group_id: u64) -> bool {
+        self.groups.contains_key(&group_id)
+    }
+
+    /// Iterate all registered groups in deterministic ascending `group_id` order.
+    pub(crate) fn sorted_groups(&self) -> Vec<&RegisteredGroup> {
+        let mut out: Vec<&RegisteredGroup> = self.groups.values().collect();
+        out.sort_unstable_by_key(|g| g.spec.group_id);
+        out
     }
 
     /// Look up `(group_id, rank)` for a member job in O(1).
@@ -253,12 +311,13 @@ impl ShardLog {
         Ok(self.apply_gang_placement_committed(&wal_records))
     }
 
-    /// Register a `JobGroup` and its ordered member `JobId`s (all must exist on this shard).
-    pub fn register_group(
-        &mut self,
+    /// Pre-validate durable `JobGroup` registration without mutating state or writing WAL.
+    pub(crate) fn prepare_register_group(
+        &self,
         spec: JobGroupSpec,
         member_job_ids: Vec<JobId>,
-    ) -> Result<(), LogError> {
+        created_unix_ms: u64,
+    ) -> Result<WalRecord, LogError> {
         for &job_id in &member_job_ids {
             if job_id.shard != self.shard_id {
                 return Err(LogError::WrongShard {
@@ -270,7 +329,115 @@ impl ShardLog {
                 return Err(LogError::JobNotFound(job_id));
             }
         }
-        self.groups.register_group(spec, member_job_ids)
+        self.groups.validate_register(&spec, &member_job_ids)?;
+        let next_log_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        Ok(WalRecord {
+            log_index: next_log_index,
+            payload: WalPayload::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            },
+        })
+    }
+
+    /// Apply a pre-validated `RegisterGroup` WAL record to committed in-memory state.
+    pub(crate) fn apply_register_group_committed(
+        &mut self,
+        log_index: u64,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<(), LogError> {
+        self.groups
+            .register_group_at(spec, member_job_ids, created_unix_ms, created_unix_ms)?;
+        self.log_index = log_index;
+        Ok(())
+    }
+
+    /// Durably register a `JobGroup` and its ordered member `JobId`s (all must exist on this shard).
+    pub fn register_group(
+        &mut self,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+    ) -> Result<(), LogError> {
+        self.register_group_at(spec, member_job_ids, 0)
+    }
+
+    /// Durably register a `JobGroup` with an explicit `created_unix_ms` timestamp.
+    pub fn register_group_at(
+        &mut self,
+        spec: JobGroupSpec,
+        member_job_ids: Vec<JobId>,
+        created_unix_ms: u64,
+    ) -> Result<(), LogError> {
+        let wal_record = self.prepare_register_group(spec, member_job_ids, created_unix_ms)?;
+        if let Some(wal) = &mut self.wal {
+            wal.append(&wal_record)?;
+        }
+        let WalPayload::RegisterGroup {
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        } = wal_record.payload
+        else {
+            unreachable!()
+        };
+        self.apply_register_group_committed(
+            wal_record.log_index,
+            spec,
+            member_job_ids,
+            created_unix_ms,
+        )
+    }
+
+    /// Pre-validate durable `JobGroup` removal without mutating state or writing WAL.
+    pub(crate) fn prepare_remove_group(
+        &self,
+        group_id: u64,
+    ) -> Result<Option<WalRecord>, LogError> {
+        if !self.groups.contains(group_id) {
+            return Ok(None);
+        }
+        let next_log_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        Ok(Some(WalRecord {
+            log_index: next_log_index,
+            payload: WalPayload::RemoveGroup { group_id },
+        }))
+    }
+
+    /// Apply a pre-validated `RemoveGroup` WAL record to committed in-memory state.
+    pub(crate) fn apply_remove_group_committed(&mut self, log_index: u64, group_id: u64) -> bool {
+        let removed = self.groups.remove_group(group_id);
+        self.log_index = log_index;
+        removed
+    }
+
+    /// Durably remove a registered `JobGroup`. Returns `true` if the group existed.
+    pub fn remove_group(&mut self, group_id: u64) -> Result<bool, LogError> {
+        let Some(wal_record) = self.prepare_remove_group(group_id)? else {
+            return Ok(false);
+        };
+        if let Some(wal) = &mut self.wal {
+            wal.append(&wal_record)?;
+        }
+        Ok(self.apply_remove_group_committed(wal_record.log_index, group_id))
+    }
+
+    /// List all registered `JobGroup`s in ascending `group_id` order, optionally filtered by tenant.
+    pub fn list_groups(&self, tenant_id: Option<TenantId>) -> Vec<JobGroupState> {
+        self.groups
+            .sorted_groups()
+            .into_iter()
+            .filter(|reg| tenant_id.is_none_or(|tid| reg.spec.tenant_id == tid))
+            .filter_map(|reg| self.group_members(reg.spec.group_id))
+            .collect()
     }
 
     /// Return `(group_id, rank)` if `job_id` is a registered member of a `JobGroup`.
@@ -301,6 +468,8 @@ impl ShardLog {
             spec: reg.spec.clone(),
             member_job_ids: reg.member_job_ids.clone(),
             members,
+            created_unix_ms: reg.created_unix_ms,
+            updated_unix_ms: reg.updated_unix_ms,
         })
     }
 

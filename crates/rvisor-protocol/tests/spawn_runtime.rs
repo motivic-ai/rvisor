@@ -58,6 +58,7 @@ fn join(has_kvm: bool, vivid: bool, vivid_partial_restore: bool) -> WorkerMessag
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x44; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
     })

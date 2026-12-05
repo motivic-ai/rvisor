@@ -583,24 +583,78 @@ fn bridge_write_stream<R: FsClientReader>(
                 abort_warden(warden_stream, next_corr);
                 return;
             }
-            ClientRead::Frame(WorkerMessage::FsWriteChunk {
-                stream_id: sid,
-                data,
-                finish,
-            }) if sid == stream_id => {
-                last_activity = Instant::now();
-                let corr = next_corr;
-                next_corr = next_corr.wrapping_add(1);
-                if let Err(err) = write_warden_frame_with_version(
-                    warden_stream,
-                    version,
-                    &Msg::FsWriteChunk {
-                        stream_id: sid,
-                        data,
-                        finish,
-                    },
-                    corr,
-                ) {
+            ClientRead::Frame(msg) => match *msg {
+                WorkerMessage::FsWriteChunk {
+                    stream_id: sid,
+                    data,
+                    finish,
+                } if sid == stream_id => {
+                    last_activity = Instant::now();
+                    let corr = next_corr;
+                    next_corr = next_corr.wrapping_add(1);
+                    if let Err(err) = write_warden_frame_with_version(
+                        warden_stream,
+                        version,
+                        &Msg::FsWriteChunk {
+                            stream_id: sid,
+                            data,
+                            finish,
+                        },
+                        corr,
+                    ) {
+                        if let Err((code, msg)) = drain_warden_write_errors(
+                            reader,
+                            warden_stream,
+                            first_chunk_corr,
+                            corr,
+                            check_placement,
+                            control,
+                        ) {
+                            send_error(writer, job_id, client_corr_id, code, msg);
+                            return;
+                        }
+                        let (code, msg) = transport_err(err);
+                        let (code, msg) = classify_disconnect(check_placement, control, code, msg);
+                        send_error(writer, job_id, client_corr_id, code, msg);
+                        return;
+                    }
+                    if finish {
+                        match wait_correlated_reply(
+                            reader,
+                            warden_stream,
+                            corr,
+                            Some(first_chunk_corr),
+                            UNARY_TIMEOUT,
+                            shutdown,
+                            check_placement,
+                            control,
+                        ) {
+                            Ok(Msg::FsResponse(resp)) => {
+                                let reply = WorkerMessage::FsResponse(WorkerFsResponse {
+                                    job_id,
+                                    outcome: WorkerFsOutcome::Response(resp),
+                                });
+                                let _ = writer.send_with_version(
+                                    PROTOCOL_VERSION,
+                                    &reply,
+                                    client_corr_id,
+                                );
+                            }
+                            Ok(_) => {
+                                send_error(
+                                    writer,
+                                    job_id,
+                                    client_corr_id,
+                                    -5,
+                                    "unexpected warden reply after write commit",
+                                );
+                            }
+                            Err((code, msg)) => {
+                                send_error(writer, job_id, client_corr_id, code, msg);
+                            }
+                        }
+                        return;
+                    }
                     if let Err((code, msg)) = drain_warden_write_errors(
                         reader,
                         warden_stream,
@@ -612,68 +666,19 @@ fn bridge_write_stream<R: FsClientReader>(
                         send_error(writer, job_id, client_corr_id, code, msg);
                         return;
                     }
-                    let (code, msg) = transport_err(err);
-                    let (code, msg) = classify_disconnect(check_placement, control, code, msg);
-                    send_error(writer, job_id, client_corr_id, code, msg);
+                }
+                _ => {
+                    abort_warden(warden_stream, next_corr);
+                    send_error(
+                        writer,
+                        job_id,
+                        client_corr_id,
+                        -22,
+                        "unexpected message during filesystem write stream",
+                    );
                     return;
                 }
-                if finish {
-                    match wait_correlated_reply(
-                        reader,
-                        warden_stream,
-                        corr,
-                        Some(first_chunk_corr),
-                        UNARY_TIMEOUT,
-                        shutdown,
-                        check_placement,
-                        control,
-                    ) {
-                        Ok(Msg::FsResponse(resp)) => {
-                            let reply = WorkerMessage::FsResponse(WorkerFsResponse {
-                                job_id,
-                                outcome: WorkerFsOutcome::Response(resp),
-                            });
-                            let _ =
-                                writer.send_with_version(PROTOCOL_VERSION, &reply, client_corr_id);
-                        }
-                        Ok(_) => {
-                            send_error(
-                                writer,
-                                job_id,
-                                client_corr_id,
-                                -5,
-                                "unexpected warden reply after write commit",
-                            );
-                        }
-                        Err((code, msg)) => {
-                            send_error(writer, job_id, client_corr_id, code, msg);
-                        }
-                    }
-                    return;
-                }
-                if let Err((code, msg)) = drain_warden_write_errors(
-                    reader,
-                    warden_stream,
-                    first_chunk_corr,
-                    corr,
-                    check_placement,
-                    control,
-                ) {
-                    send_error(writer, job_id, client_corr_id, code, msg);
-                    return;
-                }
-            }
-            ClientRead::Frame(_) => {
-                abort_warden(warden_stream, next_corr);
-                send_error(
-                    writer,
-                    job_id,
-                    client_corr_id,
-                    -22,
-                    "unexpected message during filesystem write stream",
-                );
-                return;
-            }
+            },
         }
     }
 }
@@ -699,8 +704,11 @@ fn bridge_watch_stream<R: FsClientReader>(
             while !closed_ref.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
                 match read_client_frame_poll(client_stream) {
                     ClientRead::Timeout => continue,
-                    ClientRead::Frame(WorkerMessage::FsWatchClose { watch_id: wid })
-                        if wid == watch_id =>
+                    ClientRead::Frame(msg)
+                        if matches!(
+                            *msg,
+                            WorkerMessage::FsWatchClose { watch_id: wid } if wid == watch_id
+                        ) =>
                     {
                         closed_ref.store(true, Ordering::Release);
                         break;
@@ -757,7 +765,7 @@ fn bridge_watch_stream<R: FsClientReader>(
 }
 
 enum ClientRead {
-    Frame(WorkerMessage),
+    Frame(Box<WorkerMessage>),
     Timeout,
     Eof,
     Error,
@@ -801,7 +809,7 @@ fn read_client_frame_poll<R: FsClientReader>(client_stream: &mut R) -> ClientRea
         return ClientRead::Error;
     }
     match WorkerMessage::decode_frame(&full) {
-        Ok((_, msg)) => ClientRead::Frame(msg),
+        Ok((_, msg)) => ClientRead::Frame(Box::new(msg)),
         Err(_) => ClientRead::Error,
     }
 }

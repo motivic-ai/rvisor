@@ -777,3 +777,44 @@ http_post_grant  workers=1000 aud=cross_region entries= 8 iters= 500  =  7509.1 
 
 Persisting the verified mTLS worker `spiffe_uri` inside `WorkerSummary` at join and minting Ed25519-signed `DataGrant` tokens directly from `QueryJobLocation` keeps issuance strictly O(1) across fleet sizes (`10` -> `1,000` workers: `139.7 us` -> `149.2 us` p50 RPC, `242.4 us` -> `231.0 us` p50 HTTP) with zero regression between local and cross-region audiences (`133.7 us` / `121.9 us` p50 RPC, `238.2 us` / `107.8 us` p50 HTTP), while crypto mint+sign+encode (`26.91 us` p50) and verify (`25.12 us` p50) for 8-entry grants stay well under `40 us`. Kept the direct `QueryJobLocation` + persisted `spiffe_uri` design with no separate worker-directory hop.
 
+---
+
+## Wave 3B D7: Cold Sandbox Create TTI Overhead (`#3119`, `#2901`, `#2902`, `#1479`)
+
+Committed, reproducible `--release` benchmark measuring in the same run on a live loopback `ApiServer` + embedded `ShardLog`:
+1. Baseline single-region cold sandbox create TTI (`POST /v1/sandboxes` -> log commit -> `201 Created`).
+2. Cold sandbox create TTI with `RegionFallbackRouter` enabled (primary healthy fast-path AND primary-blackout failover path).
+3. Cold sandbox create TTI with durable tenant-scoped `MeshStore` resolution (`meshes: ["bench-mesh"]`).
+4. In-process bounded TLV `PlacementSpec` encode + decode round-trip cost.
+
+### Command
+
+```sh
+cargo bench -p rvisor-infra-api --bench cold_create_tti
+```
+
+Benchmark source: [`benches/cold_create_tti.rs`](benches/cold_create_tti.rs).
+
+### Run — Linux x86-64 (`92bd45b34`)
+
+- **Commit:** `92bd45b34` (branch `contract/w3b-d7-multiregion-gang-mesh`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` / optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+
+#### Raw Output
+
+```text
+D7 Cold Sandbox Create TTI Overhead Benchmark (warmup=100, iters=1000)
+------------------------------------------------------------------------------------------------------------------------
+baseline single-region cold create             p50= 109.96 us  p95= 145.24 us  p99= 234.68 us  mean= 116.52 us  (baseline)
+multiregion fallback (primary healthy)         p50= 110.24 us  p95= 155.40 us  p99= 212.01 us  mean= 117.03 us  delta= +0.28 us (+0.25%)
+multiregion fallback (primary blackout)        p50= 111.19 us  p95= 163.24 us  p99= 213.40 us  mean= 119.08 us  delta= +1.23 us (+1.12%)
+cold create + durable mesh resolution          p50= 108.66 us  p95= 148.18 us  p99= 242.00 us  mean= 117.36 us  delta= -1.30 us (-1.18%)
+PlacementSpec TLV encode+decode (in-proc)      p50=   0.12 us  p95=   0.14 us  p99=   0.15 us  mean=   0.13 us  (baseline)
+```
+
+### Decision
+
+Running `RegionFallbackRouter` in-process inside `rvisor-infra-api` (fed by membership region status/capacity snapshots) adds `+0.28 us` (`+0.25%`) p50 on the healthy primary fast-path and `+1.23 us` (`+1.12%`) p50 on primary-blackout failover over the `109.96 us` baseline cold create TTI. Durable `MeshStore` lookup sits within measurement noise (`-1.30 us`), and bounded TLV `PlacementSpec` encode+decode costs `0.12 us` (`120 ns`) p50. Kept the in-process `RegionFallbackRouter` + compact TLV `PlacementSpec` design with no extra network hop on cold sandbox create.

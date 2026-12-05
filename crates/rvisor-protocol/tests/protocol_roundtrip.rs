@@ -911,6 +911,7 @@ fn worker_and_warden_messages_roundtrip() {
                 page_size_bytes: 4096,
                 user_va_bits: 48,
                 warden_build_digest: [0x44; 32],
+                gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
                 gpu_classes: Vec::new(),
             },
         }),
@@ -2880,6 +2881,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [0x44; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes,
     };
 

@@ -35,6 +35,7 @@ fn sample_record() -> WorkerRecord {
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x44; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
         locality: Locality::new("us-east-1", "us-east-1c", "vpc-42"),

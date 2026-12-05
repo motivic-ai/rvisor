@@ -289,6 +289,7 @@ fn test_probe() -> HostProbe {
         user_va_bits: 48,
         cpu_feature_fingerprint: [0x22; 32],
         warden_build_digest: [0x11; 32],
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
     }
 }
@@ -589,6 +590,7 @@ fn untracked_image_build_exit_report_preserves_receipt_embedded() {
             user_va_bits: 48,
             cpu_feature_fingerprint: [0x22; 32],
             warden_build_digest: [0x11; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
         tunnel_addr: String::new(),
@@ -737,6 +739,7 @@ fn telemetry_ingests_monotonic_job_activity_and_notifies_sink() {
             cpu_feature_fingerprint: [0x22; 32],
             warden_build_digest: [0x11; 32],
             gpu_classes: Vec::new(),
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         },
         tunnel_addr: String::new(),
     };
@@ -891,6 +894,7 @@ fn image_build_malformed_exit_result_downgrades_to_failed_and_acks() {
             cpu_feature_fingerprint: [0x22; 32],
             warden_build_digest: [0x11; 32],
             gpu_classes: Vec::new(),
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         },
         tunnel_addr: String::new(),
     };

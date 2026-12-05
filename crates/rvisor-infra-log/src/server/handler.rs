@@ -215,6 +215,32 @@ impl SharedShardLog {
                     mesh_ids: nets.mesh_ids,
                 }
             }
+            ControlMessage::RegisterGroup {
+                spec,
+                member_job_ids,
+                created_unix_ms,
+            } => match self.register_group_at(spec, member_job_ids, created_unix_ms) {
+                Ok(()) => ControlMessage::RegisterGroupReply { error: None },
+                Err(err) => ControlMessage::RegisterGroupReply {
+                    error: Some(err.to_string()),
+                },
+            },
+            ControlMessage::GetGroup { group_id } => ControlMessage::GetGroupReply {
+                group: self.group_members(group_id),
+            },
+            ControlMessage::ListGroups { tenant_id } => ControlMessage::ListGroupsReply {
+                groups: self.list_groups(tenant_id),
+            },
+            ControlMessage::RemoveGroup { group_id } => match self.remove_group(group_id) {
+                Ok(removed) => ControlMessage::RemoveGroupReply {
+                    removed,
+                    error: None,
+                },
+                Err(err) => ControlMessage::RemoveGroupReply {
+                    removed: false,
+                    error: Some(err.to_string()),
+                },
+            },
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -233,6 +259,10 @@ impl SharedShardLog {
             | ControlMessage::QueryJobLocationReply { .. }
             | ControlMessage::QuerySnapshotGpuClassReply { .. }
             | ControlMessage::QueryWorkerNetworksReply { .. }
+            | ControlMessage::RegisterGroupReply { .. }
+            | ControlMessage::GetGroupReply { .. }
+            | ControlMessage::ListGroupsReply { .. }
+            | ControlMessage::RemoveGroupReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",

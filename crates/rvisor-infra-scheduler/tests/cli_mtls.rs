@@ -241,6 +241,7 @@ fn make_probe() -> HostProbe {
         kernel_minor: 12,
         page_size_bytes: 4096,
         user_va_bits: 48,
+        gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
         gpu_classes: Vec::new(),
         warden_build_digest: [0; 32],
     }

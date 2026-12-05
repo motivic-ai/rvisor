@@ -31,6 +31,7 @@ fn sample_record(
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x22; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
         locality,
@@ -519,6 +520,7 @@ fn live_bridge_observes_renewals_and_expires_unrenewed_short_leases() {
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0x22; 32],
+            gpu_topology: rvisor_protocol::GpuTopologySummary::default(),
             gpu_classes: Vec::new(),
         },
     };

@@ -24,6 +24,11 @@ pub use group::{
 pub mod ids;
 pub mod magic;
 pub mod peer_auth;
+pub mod placement_spec;
+pub use placement_spec::{
+    MAX_PLACEMENT_FALLBACK_REGIONS, MAX_PLACEMENT_GPU_CLASS_LEN, MAX_PLACEMENT_SPEC_BYTES,
+    PLACEMENT_SPEC_VERSION, PlacementSpec,
+};
 pub mod records;
 pub mod vivid_agent;
 pub mod warden;

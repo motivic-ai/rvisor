@@ -593,3 +593,83 @@ fn probe_gpu_classes_populates_whole_and_mig_slots_from_synthetic_sysfs() {
     assert_eq!(whole.class.driver_version, "580.105.08");
     assert_eq!(whole.model, "NVIDIA H100 80GB HBM3");
 }
+
+#[test]
+fn probe_gpu_topology_from_fake_sysfs_discovers_pcie_and_numa_nodes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "rvisor-probe-gpu-topo-{}-{seq}",
+        std::process::id()
+    ));
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+
+    write(
+        "proc/devices",
+        "Character devices:\n195 nvidia\n236 nvidia-uvm\n\nBlock devices:\n",
+    );
+    write(
+        "proc/driver/nvidia/version",
+        "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.105.08  Release Build\n",
+    );
+    write(
+        "proc/driver/nvidia/gpus/0000:01:00.0/information",
+        "Model: \t\t NVIDIA H100 80GB HBM3\n\
+         GPU UUID: \t GPU-11111111-2222-3333-4444-555555555555\n\
+         Bus Location: \t 0000:01:00.0\n\
+         Device Minor: \t 0\n\
+         GPU Excluded: \t No\n",
+    );
+    write("sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+    write("sys/bus/pci/devices/0000:01:00.0/device", "0x2330\n");
+    write("sys/bus/pci/devices/0000:01:00.0/numa_node", "0\n");
+
+    write(
+        "proc/driver/nvidia/gpus/0000:81:00.0/information",
+        "Model: \t\t NVIDIA H100 80GB HBM3\n\
+         GPU UUID: \t GPU-22222222-3333-4444-5555-666666666666\n\
+         Bus Location: \t 0000:81:00.0\n\
+         Device Minor: \t 1\n\
+         GPU Excluded: \t No\n",
+    );
+    write("sys/bus/pci/devices/0000:81:00.0/vendor", "0x10de\n");
+    write("sys/bus/pci/devices/0000:81:00.0/device", "0x2330\n");
+    write("sys/bus/pci/devices/0000:81:00.0/numa_node", "1\n");
+
+    let summary = probe_gpu_topology_from_root(&root);
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(summary.interconnect_tier, GpuInterconnectTier::Pcie);
+    assert_eq!(summary.numa_node_count, 2);
+    assert_eq!(summary.nvlink_island_count, 0);
+    assert_eq!(summary.fabric_domain_hash, 0);
+    assert!(summary.validate().is_ok());
+}
+
+#[test]
+fn summarize_host_gpu_topology_preserves_nvlink_fabric_domain_hash() {
+    let host_summary = HostGpuTopologySummary {
+        interconnect_tier: HostInterconnectTier::NvLinkFabric,
+        numa_node_count: 2,
+        nvlink_island_count: 1,
+        max_nvlink_island_size: 8,
+        min_nvlink_links_per_gpu: 18,
+        fabric_cluster_uuid: Some([0xAB; 16]),
+        fabric_clique_id: Some(7),
+    };
+    let wire = summarize_host_gpu_topology(&host_summary);
+    assert_eq!(wire.interconnect_tier, GpuInterconnectTier::NvLinkFabric);
+    assert!(wire.has_fabric_domain());
+    assert_eq!(
+        Some(wire.fabric_domain_hash),
+        host_summary.fabric_domain_hash()
+    );
+    assert_eq!(wire.max_nvlink_island_size, 8);
+    assert!(wire.validate().is_ok());
+}
