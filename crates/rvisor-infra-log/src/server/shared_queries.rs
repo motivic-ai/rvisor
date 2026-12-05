@@ -399,7 +399,8 @@ impl SharedShardLog {
             .workers
             .values()
             .filter(|w| {
-                w.identity == worker_identity || format_worker_id(w.worker_id) == worker_identity
+                w.identity == worker_identity
+                    || format_worker_id(w.worker_id).as_str() == worker_identity
             })
             .map(|w| w.worker_id)
             .collect();

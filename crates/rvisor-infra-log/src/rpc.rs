@@ -1520,7 +1520,7 @@ impl ControlMessage {
                 let net_count = cur.get_u32()? as usize;
                 let max_u64s = cur.remaining() / 8;
                 if net_count > max_u64s {
-                    return Err(WireError::Truncated {
+                    return Err(WireError::BufferTooShort {
                         expected: net_count.saturating_mul(8),
                         actual: cur.remaining(),
                     });
@@ -1531,7 +1531,7 @@ impl ControlMessage {
                 }
                 let mesh_count = cur.get_u32()? as usize;
                 if mesh_count > cur.remaining() / 8 {
-                    return Err(WireError::Truncated {
+                    return Err(WireError::BufferTooShort {
                         expected: mesh_count.saturating_mul(8),
                         actual: cur.remaining(),
                     });
