@@ -4,7 +4,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
-//! End-to-end tests for `WardenControlMessage::GuestReady` driven by `/run/rvisor/ready`.
+//! End-to-end tests for `RuntimeControlMessage::GuestReady` driven by `/run/rvisor/ready`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -19,8 +19,8 @@ use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_kernel_abi::signal::{SIGKILL, SIGUSR1};
 use rvisor_protocol::{
     Attempt, BlobId, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-    SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest,
+    RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_warden::cli::ControlSocketArgs;
 use rvisor_warden::control::run_control_socket_with_fs_launcher;
@@ -248,12 +248,12 @@ fn connect_with_retry(sock: &Path) -> UnixStream {
     }
 }
 
-fn send_frame(stream: &mut UnixStream, corr_id: u64, msg: &WardenControlMessage) {
+fn send_frame(stream: &mut UnixStream, corr_id: u64, msg: &RuntimeControlMessage) {
     let frame = msg.encode_frame(corr_id).expect("encode warden frame");
     stream.write_all(&frame).expect("write warden frame");
 }
 
-fn try_read_frame(stream: &mut UnixStream) -> Option<(u64, WardenControlMessage)> {
+fn try_read_frame(stream: &mut UnixStream) -> Option<(u64, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     let mut read = 0usize;
     while read < hdr_buf.len() {
@@ -273,16 +273,16 @@ fn try_read_frame(stream: &mut UnixStream) -> Option<(u64, WardenControlMessage)
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    let (h, msg) = WardenControlMessage::decode_frame(&full).expect("decode warden frame");
+    let (h, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode warden frame");
     Some((h.correlation_id, msg))
 }
 
-fn read_frame(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
+fn read_frame(stream: &mut UnixStream) -> (u64, RuntimeControlMessage) {
     try_read_frame(stream).expect("expected frame, got EOF")
 }
 
-fn start_cold(seq: u64, spec_blob: BlobId) -> WardenControlMessage {
-    WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+fn start_cold(seq: u64, spec_blob: BlobId) -> RuntimeControlMessage {
+    RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, seq),
         worker_id: 1,
         attempt: Attempt(1),
@@ -298,8 +298,8 @@ fn start_manifest(
     epoch: u64,
     manifest: BlobId,
     mode: SpawnMode,
-) -> WardenControlMessage {
-    WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+) -> RuntimeControlMessage {
+    RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
         job_id,
         worker_id: 1,
         attempt: Attempt(attempt),
@@ -327,14 +327,14 @@ fn guest_ready_sent_once_only_after_guest_writes_node() {
 
     let mut conn = connect_with_retry(&layout.control_socket_path());
     send_frame(&mut conn, 1, &start_cold(101, spec_blob));
-    assert_eq!(read_frame(&mut conn), (1, WardenControlMessage::Ready));
+    assert_eq!(read_frame(&mut conn), (1, RuntimeControlMessage::Ready));
 
     // Synchronize on guest stdout proving the guest is live and waiting before any write.
     stdout.wait_line("waiting");
-    send_frame(&mut conn, 2, &WardenControlMessage::QueryStatus);
+    send_frame(&mut conn, 2, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut conn),
-        (2, WardenControlMessage::Status(WardenStatus::Running))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // Release the guest; it writes `/run/rvisor/ready` twice and prints `wrote-ready`.
@@ -342,19 +342,22 @@ fn guest_ready_sent_once_only_after_guest_writes_node() {
     stdin.flush().expect("flush stdin");
     stdout.wait_line("wrote-ready");
 
-    assert_eq!(read_frame(&mut conn), (0, WardenControlMessage::GuestReady));
-
-    // FIFO QueryStatus confirms the guest's second write produced no second GuestReady.
-    send_frame(&mut conn, 3, &WardenControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut conn),
-        (3, WardenControlMessage::Status(WardenStatus::Running))
+        (0, RuntimeControlMessage::GuestReady)
+    );
+
+    // FIFO QueryStatus confirms the guest's second write produced no second GuestReady.
+    send_frame(&mut conn, 3, &RuntimeControlMessage::QueryStatus);
+    assert_eq!(
+        read_frame(&mut conn),
+        (3, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     drop(stdin);
     let (corr, msg) = read_frame(&mut conn);
     assert_eq!(corr, 0);
-    let WardenControlMessage::Exited(rec) = msg else {
+    let RuntimeControlMessage::Exited(rec) = msg else {
         panic!("expected Exited, got {msg:?}");
     };
     assert_eq!(rec.reason, ExitReason::Exited);
@@ -397,10 +400,10 @@ fn early_exit_without_write_sends_ready_then_exited_no_guest_ready() {
         let corr = 10 + idx as u64;
         send_frame(&mut conn, corr, &start_cold(200 + idx as u64, spec_blob));
 
-        assert_eq!(read_frame(&mut conn), (corr, WardenControlMessage::Ready));
+        assert_eq!(read_frame(&mut conn), (corr, RuntimeControlMessage::Ready));
         let (exit_corr, msg) = read_frame(&mut conn);
         assert_eq!(exit_corr, 0, "{label}: spontaneous exit uses corr 0");
-        let WardenControlMessage::Exited(rec) = msg else {
+        let RuntimeControlMessage::Exited(rec) = msg else {
             panic!("{label}: expected Exited with no GuestReady, got {msg:?}");
         };
         assert_eq!(rec.reason, want_reason, "{label}");
@@ -440,21 +443,21 @@ fn immediate_write_and_exit_never_sends_guest_ready_after_exited() {
 
         assert_eq!(
             read_frame(&mut conn),
-            (1, WardenControlMessage::Ready),
+            (1, RuntimeControlMessage::Ready),
             "iter {iter}: Ready must arrive first"
         );
 
         let mut saw_guest_ready = 0usize;
         let rec = loop {
             match read_frame(&mut conn) {
-                (0, WardenControlMessage::GuestReady) => {
+                (0, RuntimeControlMessage::GuestReady) => {
                     saw_guest_ready += 1;
                     assert_eq!(
                         saw_guest_ready, 1,
                         "iter {iter}: GuestReady sent more than once"
                     );
                 }
-                (0, WardenControlMessage::Exited(rec)) => break rec,
+                (0, RuntimeControlMessage::Exited(rec)) => break rec,
                 other => panic!("iter {iter}: unexpected frame after Ready: {other:?}"),
             }
         };
@@ -488,7 +491,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
 
     let mut starter = connect_with_retry(&layout.control_socket_path());
     send_frame(&mut starter, 1, &start_cold(401, spec_blob));
-    assert_eq!(read_frame(&mut starter), (1, WardenControlMessage::Ready));
+    assert_eq!(read_frame(&mut starter), (1, RuntimeControlMessage::Ready));
     stdout.wait_line("waiting");
 
     // Client connected BEFORE the write sees Running and no GuestReady yet.
@@ -496,7 +499,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
     send_frame(
         &mut before_write,
         10,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -505,15 +508,15 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         read_frame(&mut before_write),
         (
             10,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
-    send_frame(&mut before_write, 11, &WardenControlMessage::QueryStatus);
+    send_frame(&mut before_write, 11, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut before_write),
-        (11, WardenControlMessage::Status(WardenStatus::Running))
+        (11, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // Dropping the starting client must not affect the sandbox or other clients.
@@ -527,7 +530,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
     // Client connected before the write gets GuestReady when the write happens.
     assert_eq!(
         read_frame(&mut before_write),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
 
     // Client connecting AFTER the write gets GuestReady replayed once after HelloAck,
@@ -536,7 +539,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
     send_frame(
         &mut after_hello,
         20,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -545,36 +548,36 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         read_frame(&mut after_hello),
         (
             20,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
     assert_eq!(
         read_frame(&mut after_hello),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
-    send_frame(&mut after_hello, 21, &WardenControlMessage::QueryStatus);
+    send_frame(&mut after_hello, 21, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut after_hello),
-        (21, WardenControlMessage::Status(WardenStatus::Running))
+        (21, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // Client connecting AFTER the write without Hello gets Status(Running) then GuestReady once.
     let mut after_query = connect_with_retry(&layout.control_socket_path());
-    send_frame(&mut after_query, 30, &WardenControlMessage::QueryStatus);
+    send_frame(&mut after_query, 30, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut after_query),
-        (30, WardenControlMessage::Status(WardenStatus::Running))
+        (30, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     assert_eq!(
         read_frame(&mut after_query),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
-    send_frame(&mut after_query, 31, &WardenControlMessage::QueryStatus);
+    send_frame(&mut after_query, 31, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut after_query),
-        (31, WardenControlMessage::Status(WardenStatus::Running))
+        (31, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // Release guest to exit cleanly; keep `before_write` open so the warden stays in its
@@ -582,17 +585,17 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
     drop(stdin);
     let (c, msg) = read_frame(&mut before_write);
     assert_eq!(c, 0);
-    let WardenControlMessage::Exited(rec) = msg else {
+    let RuntimeControlMessage::Exited(rec) = msg else {
         panic!("expected Exited on before_write, got {msg:?}");
     };
     assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
     assert_eq!(
         read_frame(&mut after_hello),
-        (0, WardenControlMessage::Exited(rec))
+        (0, RuntimeControlMessage::Exited(rec))
     );
     assert_eq!(
         read_frame(&mut after_query),
-        (0, WardenControlMessage::Exited(rec))
+        (0, RuntimeControlMessage::Exited(rec))
     );
 
     // A client connecting after exit receives Exited and no GuestReady.
@@ -601,7 +604,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         let _ = after_exit.set_write_timeout(Some(Duration::from_secs(5)));
         if after_exit
             .write_all(
-                &WardenControlMessage::Hello {
+                &RuntimeControlMessage::Hello {
                     min_protocol_version: PROTOCOL_VERSION,
                     max_protocol_version: PROTOCOL_VERSION,
                 }
@@ -615,22 +618,22 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
                 first,
                 (
                     40,
-                    WardenControlMessage::HelloAck {
+                    RuntimeControlMessage::HelloAck {
                         negotiated_protocol_version: PROTOCOL_VERSION,
                     }
                 )
             );
             if after_exit
-                .write_all(&WardenControlMessage::QueryStatus.encode_frame(41).unwrap())
+                .write_all(&RuntimeControlMessage::QueryStatus.encode_frame(41).unwrap())
                 .is_ok()
                 && let Some(second) = try_read_frame(&mut after_exit)
             {
                 assert_eq!(
                     second,
-                    (41, WardenControlMessage::Status(WardenStatus::Exited))
+                    (41, RuntimeControlMessage::Status(RuntimeStatus::Exited))
                 );
                 if let Some(third) = try_read_frame(&mut after_exit) {
-                    assert_eq!(third, (41, WardenControlMessage::Exited(rec)));
+                    assert_eq!(third, (41, RuntimeControlMessage::Exited(rec)));
                 }
             }
         }
@@ -658,7 +661,7 @@ fn terminate_with_grace_suppresses_guest_ready_from_sigterm_handler() {
 
     let mut conn = connect_with_retry(&layout.control_socket_path());
     send_frame(&mut conn, 1, &start_cold(501, spec_blob));
-    assert_eq!(read_frame(&mut conn), (1, WardenControlMessage::Ready));
+    assert_eq!(read_frame(&mut conn), (1, RuntimeControlMessage::Ready));
 
     stdout.wait_line("handler-installed");
 
@@ -667,13 +670,13 @@ fn terminate_with_grace_suppresses_guest_ready_from_sigterm_handler() {
     send_frame(
         &mut conn,
         2,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
     );
     stdout.wait_line("sigterm-wrote-ready");
 
     let (corr, msg) = read_frame(&mut conn);
     assert_eq!(corr, 2);
-    let WardenControlMessage::Exited(rec) = msg else {
+    let RuntimeControlMessage::Exited(rec) = msg else {
         panic!("expected Exited with GuestReady suppressed after Terminate, got {msg:?}");
     };
     assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
@@ -706,7 +709,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         send_frame(
             &mut conn,
             1,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: unready_job,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -715,13 +718,13 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
                 lease_deadline_ms: 30_000,
             }),
         );
-        assert_eq!(read_frame(&mut conn), (1, WardenControlMessage::Ready));
+        assert_eq!(read_frame(&mut conn), (1, RuntimeControlMessage::Ready));
         stdout.wait_line("waiting-1");
 
         send_frame(
             &mut conn,
             2,
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -729,18 +732,18 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         );
         let (corr, msg) = read_frame(&mut conn);
         assert_eq!(corr, 2);
-        let WardenControlMessage::SnapshotCommitted(committed) = msg else {
+        let RuntimeControlMessage::SnapshotCommitted(committed) = msg else {
             panic!("expected SnapshotCommitted, got {msg:?}");
         };
 
         send_frame(
             &mut conn,
             3,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         assert!(matches!(
             read_frame(&mut conn),
-            (3, WardenControlMessage::Exited(_))
+            (3, RuntimeControlMessage::Exited(_))
         ));
         drop(conn);
         warden.wait_success();
@@ -768,7 +771,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         );
         assert_eq!(
             read_frame(&mut conn),
-            (10, WardenControlMessage::Ready),
+            (10, RuntimeControlMessage::Ready),
             "{label}"
         );
 
@@ -778,10 +781,10 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         stdout.wait_line("alive-after-restore");
 
         // FIFO QueryStatus confirms no GuestReady was emitted on restore.
-        send_frame(&mut conn, 11, &WardenControlMessage::QueryStatus);
+        send_frame(&mut conn, 11, &RuntimeControlMessage::QueryStatus);
         assert_eq!(
             read_frame(&mut conn),
-            (11, WardenControlMessage::Status(WardenStatus::Running)),
+            (11, RuntimeControlMessage::Status(RuntimeStatus::Running)),
             "{label}: GuestReady must not arrive before restored guest writes node"
         );
 
@@ -791,14 +794,14 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         stdout.wait_line("wrote-ready");
         assert_eq!(
             read_frame(&mut conn),
-            (0, WardenControlMessage::GuestReady),
+            (0, RuntimeControlMessage::GuestReady),
             "{label}"
         );
 
         drop(stdin);
         let (corr, msg) = read_frame(&mut conn);
         assert_eq!(corr, 0, "{label}");
-        let WardenControlMessage::Exited(rec) = msg else {
+        let RuntimeControlMessage::Exited(rec) = msg else {
             panic!("{label}: expected Exited, got {msg:?}");
         };
         assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
@@ -820,7 +823,7 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         send_frame(
             &mut conn,
             20,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: ready_job,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -829,17 +832,20 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
                 lease_deadline_ms: 30_000,
             }),
         );
-        assert_eq!(read_frame(&mut conn), (20, WardenControlMessage::Ready));
+        assert_eq!(read_frame(&mut conn), (20, RuntimeControlMessage::Ready));
         stdout.wait_line("waiting");
         stdin.write_all(b"go\n").expect("unblock ready write");
         stdin.flush().expect("flush");
         stdout.wait_line("wrote-ready");
-        assert_eq!(read_frame(&mut conn), (0, WardenControlMessage::GuestReady));
+        assert_eq!(
+            read_frame(&mut conn),
+            (0, RuntimeControlMessage::GuestReady)
+        );
 
         send_frame(
             &mut conn,
             21,
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -847,18 +853,18 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         );
         let (corr, msg) = read_frame(&mut conn);
         assert_eq!(corr, 21);
-        let WardenControlMessage::SnapshotCommitted(committed) = msg else {
+        let RuntimeControlMessage::SnapshotCommitted(committed) = msg else {
             panic!("expected SnapshotCommitted, got {msg:?}");
         };
 
         send_frame(
             &mut conn,
             22,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         assert!(matches!(
             read_frame(&mut conn),
-            (22, WardenControlMessage::Exited(_))
+            (22, RuntimeControlMessage::Exited(_))
         ));
         drop(conn);
         warden.wait_success();
@@ -886,30 +892,30 @@ fn manifest_resume_and_clone_preserve_guest_ready_state() {
         );
         assert_eq!(
             read_frame(&mut conn),
-            (30, WardenControlMessage::Ready),
+            (30, RuntimeControlMessage::Ready),
             "{label}"
         );
         assert_eq!(
             read_frame(&mut conn),
-            (0, WardenControlMessage::GuestReady),
+            (0, RuntimeControlMessage::GuestReady),
             "{label}"
         );
 
-        send_frame(&mut conn, 31, &WardenControlMessage::QueryStatus);
+        send_frame(&mut conn, 31, &RuntimeControlMessage::QueryStatus);
         assert_eq!(
             read_frame(&mut conn),
-            (31, WardenControlMessage::Status(WardenStatus::Running)),
+            (31, RuntimeControlMessage::Status(RuntimeStatus::Running)),
             "{label}: no duplicate GuestReady"
         );
 
         send_frame(
             &mut conn,
             32,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         assert!(matches!(
             read_frame(&mut conn),
-            (32, WardenControlMessage::Exited(_))
+            (32, RuntimeControlMessage::Exited(_))
         ));
         drop(conn);
         warden.wait_success();
@@ -968,23 +974,26 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
     let mut conn = connect_with_retry(&sock_path);
     send_frame(&mut conn, 42, &start_cold(601, spec_blob));
 
-    assert_eq!(read_frame(&mut conn), (42, WardenControlMessage::Ready));
-    assert_eq!(read_frame(&mut conn), (0, WardenControlMessage::GuestReady));
-
-    send_frame(&mut conn, 43, &WardenControlMessage::QueryStatus);
+    assert_eq!(read_frame(&mut conn), (42, RuntimeControlMessage::Ready));
     assert_eq!(
         read_frame(&mut conn),
-        (43, WardenControlMessage::Status(WardenStatus::Running))
+        (0, RuntimeControlMessage::GuestReady)
+    );
+
+    send_frame(&mut conn, 43, &RuntimeControlMessage::QueryStatus);
+    assert_eq!(
+        read_frame(&mut conn),
+        (43, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     send_frame(
         &mut conn,
         44,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (corr, msg) = read_frame(&mut conn);
     assert_eq!(corr, 44);
-    let WardenControlMessage::Exited(rec) = msg else {
+    let RuntimeControlMessage::Exited(rec) = msg else {
         panic!("expected Exited after single GuestReady, got {msg:?}");
     };
     assert_eq!(rec.reason, ExitReason::Killed);
@@ -1019,20 +1028,20 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
 
     let mut healthy = connect_with_retry(&layout.control_socket_path());
     send_frame(&mut healthy, 1, &start_cold(701, spec_blob));
-    assert_eq!(read_frame(&mut healthy), (1, WardenControlMessage::Ready));
+    assert_eq!(read_frame(&mut healthy), (1, RuntimeControlMessage::Ready));
     stdout.wait_line("waiting");
 
     let mut stalled = connect_with_retry(&layout.control_socket_path());
-    send_frame(&mut stalled, 10, &WardenControlMessage::QueryStatus);
+    send_frame(&mut stalled, 10, &RuntimeControlMessage::QueryStatus);
     assert_eq!(
         read_frame(&mut stalled),
-        (10, WardenControlMessage::Status(WardenStatus::Running))
+        (10, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     // Each 20-byte Ready triggers a 74-byte Error reply until the server->client buffer fills.
     stalled
         .set_write_timeout(Some(Duration::from_millis(100)))
         .expect("set stalled write timeout");
-    let fill_frame = WardenControlMessage::Ready.encode_frame(999).unwrap();
+    let fill_frame = RuntimeControlMessage::Ready.encode_frame(999).unwrap();
     let fill_deadline = Instant::now() + Duration::from_secs(5);
     let mut written = 0usize;
     loop {
@@ -1059,7 +1068,7 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
 
     assert_eq!(
         read_frame(&mut healthy),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
     let ready_elapsed = t_ready.elapsed();
     assert!(
@@ -1071,11 +1080,11 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
     send_frame(
         &mut healthy,
         2,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (corr, msg) = read_frame(&mut healthy);
     assert_eq!(corr, 2);
-    let WardenControlMessage::Exited(rec) = msg else {
+    let RuntimeControlMessage::Exited(rec) = msg else {
         panic!("expected Exited on healthy client, got {msg:?}");
     };
     assert_eq!(rec.reason, ExitReason::Killed);

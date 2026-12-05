@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rvisor_blob::BlobId;
 use rvisor_image::{ImageBase, ImageOverlay, ImageReader, ImageRecipe, apply_overlay_to_image};
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::runner::ImageBuildJobRunner;
 use super::{ImageBuildError, ImageBuildOutcome};
@@ -27,7 +27,7 @@ impl ImageBuildJobRunner {
     pub fn execute_recipe(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         recipe: &ImageRecipe,
         context_blob: Option<BlobId>,
         cancel: Arc<AtomicBool>,

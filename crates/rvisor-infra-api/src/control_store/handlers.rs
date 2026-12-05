@@ -1,6 +1,6 @@
 //! Public HTTP handlers for scoped usage and exited-job history queries
 //! (`GET /v1/usage`, `GET /v1/history/jobs/<job_id>`), strictly scoped to the
-//! authenticated `ProjectId` (`TenantId`).
+//! authenticated `ProjectId` (`ProjectId`).
 
 use std::collections::BTreeMap;
 

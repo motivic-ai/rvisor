@@ -7,7 +7,7 @@ use std::time::Instant;
 use rvisor_common::id::{ID_PREFIX_KEY, format_opaque_id_from_bytes, format_opaque_id_u64};
 use rvisor_infra_log::JobQueryStatus;
 use rvisor_infra_log::rpc::JobSummary;
-use rvisor_protocol::{JobId, JobTier, RequestId, ShardId, TenantId};
+use rvisor_protocol::{JobId, JobTier, ProjectId, RequestId, ShardId};
 
 use crate::router::{TenantQuotaMode, home_shard};
 
@@ -22,7 +22,7 @@ use super::quota::{
 };
 
 struct RegistryData {
-    tenants: BTreeMap<TenantId, TenantRecord>,
+    tenants: BTreeMap<ProjectId, TenantRecord>,
     /// Structured keys (`rvk_<key_id>.<secret>`) indexed by `key_id` for O(1) lookup.
     structured_keys: HashMap<String, StoredApiKey>,
     /// Caller-provided custom keys (arbitrary strings), stored strictly as salted hashes.
@@ -30,8 +30,8 @@ struct RegistryData {
 }
 
 struct RateLimiterState {
-    per_tier: HashMap<(TenantId, JobTier), TokenBucket>,
-    per_tenant: HashMap<TenantId, TokenBucket>,
+    per_tier: HashMap<(ProjectId, JobTier), TokenBucket>,
+    per_tenant: HashMap<ProjectId, TokenBucket>,
 }
 
 /// Thread-safe multi-tenant registry managing tenant definitions, salted API keys,
@@ -160,7 +160,7 @@ impl TenantRegistry {
     }
 
     /// Fetch a tenant record by ID.
-    pub fn get_tenant(&self, tenant_id: TenantId) -> Option<TenantRecord> {
+    pub fn get_tenant(&self, tenant_id: ProjectId) -> Option<TenantRecord> {
         let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
         guard.tenants.get(&tenant_id).cloned()
     }
@@ -173,7 +173,7 @@ impl TenantRegistry {
 
     /// Return the configured [`TenantQuotaMode`] for `tenant_id` (defaults to `HomeShard`
     /// for unregistered tenants).
-    pub fn quota_mode_for(&self, tenant_id: TenantId) -> TenantQuotaMode {
+    pub fn quota_mode_for(&self, tenant_id: ProjectId) -> TenantQuotaMode {
         let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
         guard
             .tenants
@@ -197,7 +197,7 @@ impl TenantRegistry {
     /// Only the salted SHA-256 hash is retained; the plaintext key is returned once in [`IssuedApiKey`].
     pub fn issue_api_key(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         label: impl Into<String>,
     ) -> Result<IssuedApiKey, TenancyError> {
         let _seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
@@ -215,7 +215,7 @@ impl TenantRegistry {
     /// Plaintext is immediately hashed with a fresh 128-bit salt and never stored.
     pub fn register_api_key(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         label: impl Into<String>,
         plaintext_key: impl Into<String>,
     ) -> Result<IssuedApiKey, TenancyError> {
@@ -230,7 +230,7 @@ impl TenantRegistry {
 
     fn store_api_key_internal(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         key_id: String,
         label: String,
         plaintext_key: String,
@@ -270,7 +270,7 @@ impl TenantRegistry {
     }
 
     /// List non-secret API key metadata for `tenant_id`.
-    pub fn list_api_keys(&self, tenant_id: TenantId) -> Result<Vec<ApiKeyMetadata>, TenancyError> {
+    pub fn list_api_keys(&self, tenant_id: ProjectId) -> Result<Vec<ApiKeyMetadata>, TenancyError> {
         let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
         if !guard.tenants.contains_key(&tenant_id) {
             return Err(TenancyError::TenantNotFound(tenant_id));
@@ -287,7 +287,7 @@ impl TenantRegistry {
     }
 
     /// Revoke an API key by `key_id` belonging to `tenant_id`.
-    pub fn revoke_api_key(&self, tenant_id: TenantId, key_id: &str) -> Result<bool, TenancyError> {
+    pub fn revoke_api_key(&self, tenant_id: ProjectId, key_id: &str) -> Result<bool, TenancyError> {
         let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
         if !guard.tenants.contains_key(&tenant_id) {
             return Err(TenancyError::TenantNotFound(tenant_id));
@@ -310,7 +310,7 @@ impl TenantRegistry {
     /// Enable or disable an existing tenant record in place.
     pub fn set_tenant_enabled(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         enabled: bool,
     ) -> Result<bool, TenancyError> {
         let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
@@ -326,7 +326,7 @@ impl TenantRegistry {
     ///
     /// Returns `Some(tenant_id)` if the key is valid and not revoked (even if the tenant is
     /// disabled — caller checks `enabled` separately to return `403` vs `401`).
-    pub fn authenticate_token(&self, token: &str) -> Option<TenantId> {
+    pub fn authenticate_token(&self, token: &str) -> Option<ProjectId> {
         if token.is_empty() {
             return None;
         }
@@ -346,7 +346,7 @@ impl TenantRegistry {
         }
 
         // Constant-time scan over custom keys (evaluates every active key to minimize timing signal).
-        let mut matched: Option<TenantId> = None;
+        let mut matched: Option<ProjectId> = None;
         for entry in &guard.custom_keys {
             if entry.metadata.revoked {
                 continue;
@@ -392,7 +392,7 @@ impl TenantRegistry {
             .collect();
 
         // Identify untracked live jobs belonging to registered tenants without holding the lock across RPCs.
-        let registered_tenants: HashSet<TenantId> = {
+        let registered_tenants: HashSet<ProjectId> = {
             let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
             guard.tenants.keys().copied().collect()
         };
@@ -518,7 +518,7 @@ impl TenantRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn try_reserve_create<FL, FQ>(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         shard_id: ShardId,
         request_id: RequestId,
         tier: JobTier,
@@ -623,7 +623,7 @@ impl TenantRegistry {
     pub fn known_request_job(
         &self,
         shard_id: ShardId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         request_id: RequestId,
         now_unix_ms: u64,
     ) -> Option<JobId> {
@@ -638,7 +638,7 @@ impl TenantRegistry {
     /// Take one create token from a registered tenant's rate limits (a no-op for others).
     pub fn charge_create_rate(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         tier: JobTier,
     ) -> Result<(), QuotaDenial> {
         let Some(tenant) = self.get_tenant(tenant_id) else {
@@ -702,7 +702,7 @@ impl TenantRegistry {
     #[allow(clippy::too_many_arguments)]
     fn try_insert_reservation(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         shard_id: ShardId,
         request_id: RequestId,
         tier: JobTier,
@@ -769,7 +769,7 @@ impl TenantRegistry {
     /// Compute a reconciled quota & usage snapshot for `tenant_id` across `shard_ids`.
     pub fn quota_snapshot(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         shard_ids: &[ShardId],
     ) -> Option<TenantQuotaSnapshot> {
         let tenant = self.get_tenant(tenant_id)?;
@@ -882,7 +882,7 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 /// so two tenants submitting the exact same `request_id` can never collide in `ShardLog.dedup`
 /// while retries by the same tenant deterministically produce the identical scoped key (B5).
 pub(crate) fn scope_request_id_for_tenant(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     client_request_id: RequestId,
 ) -> RequestId {
     let mut input = Vec::with_capacity(TENANT_REQ_ID_DOMAIN.len() + 8 + 16);

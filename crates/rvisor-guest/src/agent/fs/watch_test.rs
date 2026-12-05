@@ -3,17 +3,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{WardenFsWatchEvent, WardenFsWatchEventKind};
+use rvisor_protocol::{RuntimeFsWatchEvent, RuntimeFsWatchEventKind};
 use tempfile::TempDir;
 
 use super::WatchManager;
 use crate::agent::fs::ops::ERRNO_ENOENT;
 
 fn wait_for_event(
-    rx: &mpsc::Receiver<WardenFsWatchEvent>,
+    rx: &mpsc::Receiver<RuntimeFsWatchEvent>,
     deadline: Instant,
-    pred: impl Fn(&WardenFsWatchEvent) -> bool,
-) -> WardenFsWatchEvent {
+    pred: impl Fn(&RuntimeFsWatchEvent) -> bool,
+) -> RuntimeFsWatchEvent {
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         assert!(!rem.is_zero(), "timed out waiting for expected watch event");
@@ -47,7 +47,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let created = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Created
+                && e.kind == RuntimeFsWatchEventKind::Created
                 && e.path == "/watched/a.txt"
         });
         assert!(!created.is_dir);
@@ -55,7 +55,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         fs::write(root.join("watched/a.txt"), b"v2").unwrap();
         let modified = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Modified
+                && e.kind == RuntimeFsWatchEventKind::Modified
                 && e.path == "/watched/a.txt"
         });
         assert!(modified.seq > created.seq);
@@ -63,7 +63,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         fs::rename(root.join("watched/a.txt"), root.join("watched/b.txt")).unwrap();
         let renamed = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Renamed
+                && e.kind == RuntimeFsWatchEventKind::Renamed
                 && e.path == "/watched/b.txt"
                 && e.old_path.as_deref() == Some("/watched/a.txt")
         });
@@ -72,7 +72,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         fs::remove_file(root.join("watched/b.txt")).unwrap();
         let deleted = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Deleted
+                && e.kind == RuntimeFsWatchEventKind::Deleted
                 && e.path == "/watched/b.txt"
         });
         assert!(deleted.seq > renamed.seq);
@@ -81,7 +81,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         fs::create_dir(root.join("watched/sub")).unwrap();
         let dir_ev = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Created
+                && e.kind == RuntimeFsWatchEventKind::Created
                 && e.path == "/watched/sub"
                 && e.is_dir
         });
@@ -90,7 +90,7 @@ fn inotify_watch_create_modify_rename_delete_and_recursive() {
         fs::write(root.join("watched/sub/nested.txt"), b"hi").unwrap();
         let nested_ev = wait_for_event(&rx, deadline, |e| {
             e.watch_id == watch_id
-                && e.kind == WardenFsWatchEventKind::Created
+                && e.kind == RuntimeFsWatchEventKind::Created
                 && e.path == "/watched/sub/nested.txt"
         });
         assert!(nested_ev.seq > dir_ev.seq);
@@ -137,13 +137,13 @@ fn cross_watch_move_emits_deleted_and_created_and_ignored_evicts_wd() {
             );
             let ev = rx.recv_timeout(rem).unwrap();
             if ev.watch_id == watch_a
-                && ev.kind == WardenFsWatchEventKind::Deleted
+                && ev.kind == RuntimeFsWatchEventKind::Deleted
                 && ev.path == "/a/move_me.txt"
             {
                 saw_a_deleted = true;
             }
             if ev.watch_id == watch_b
-                && ev.kind == WardenFsWatchEventKind::Created
+                && ev.kind == RuntimeFsWatchEventKind::Created
                 && ev.path == "/b/move_me.txt"
             {
                 saw_b_created = true;

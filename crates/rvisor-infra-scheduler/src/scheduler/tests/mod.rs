@@ -12,7 +12,7 @@ fn sample_create_request(kind: JobKind) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 42,
         request_id: [0x11; 16],
@@ -108,7 +108,7 @@ fn validate_schedulable_kind_and_build_spawn_item_admit_image_build_and_refuse_i
     )
     .expect("JobKind::Sandbox should build SpawnItem");
     assert_eq!(item.job_id, JobId::new(0, 1));
-    assert_eq!(item.runtime, JobRuntime::Rvisor);
+    assert_eq!(item.runtime, JobRuntime::Warden);
     assert_eq!(item.environment_id, 42);
     assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 

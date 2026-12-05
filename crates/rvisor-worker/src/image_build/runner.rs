@@ -8,7 +8,7 @@ use rvisor_image::{
     BaseImageResolver, BuildCacheStore, ImageBuildExecutor, ImageBuildReceipt, ImageBuildSpec,
     ImageError, ResolvedBaseImage, StepRunner, TargetPlatform,
 };
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::sandbox::{CancellableStepRunner, SandboxStepRunner, StepSandbox};
 use super::{
@@ -156,7 +156,7 @@ impl ImageBuildJobRunner {
     }
 
     /// Execute one `JobKind::ImageBuild` job identified by `(job_id, spec_blob_id)`
-    /// under the default tenant (`TenantId = 0`).
+    /// under the default tenant (`ProjectId = 0`).
     ///
     /// Loads and strictly validates the `RVBS` [`ImageBuildSpec`] from the
     /// shared store, optionally provisions an RAII-cleaned per-build isolated
@@ -178,7 +178,7 @@ impl ImageBuildJobRunner {
     pub fn execute_job_for_tenant(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         spec_blob_id: BlobId,
         cancel: Arc<AtomicBool>,
     ) -> Result<ImageBuildOutcome, ImageBuildError> {

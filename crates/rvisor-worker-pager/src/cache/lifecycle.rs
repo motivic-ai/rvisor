@@ -17,7 +17,7 @@ use rvisor_blob::{
     decode_framed_header,
 };
 use rvisor_common::fs::atomic_write_file;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::error::{ErrorCode, PagerError};
 use crate::presence::{
@@ -219,19 +219,19 @@ impl PagerCache {
         self.config.accounting_mode
     }
 
-    /// Register the authoritative owning [`TenantId`] for `job_id`.
+    /// Register the authoritative owning [`ProjectId`] for `job_id`.
     ///
     /// Called when a sandbox is registered with the pager so `PagerCache` can enforce
     /// `max_tenant_bytes` with per-tenant `(BlobId, generation)` reference counting. Idempotent
     /// on re-registration for the same tenant; cleaned up on [`Self::release_job`].
-    pub fn register_job_tenant(&self, job_id: JobId, tenant_id: TenantId) {
+    pub fn register_job_tenant(&self, job_id: JobId, tenant_id: ProjectId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.register_job_tenant(job_id, tenant_id, self.config.accounting_mode);
     }
 
     /// Return the total cache bytes currently accounted to `tenant_id` across all active jobs of
     /// that tenant (deduplicated per distinct `(BlobId, generation)`).
-    pub fn tenant_bytes(&self, tenant_id: TenantId) -> u64 {
+    pub fn tenant_bytes(&self, tenant_id: ProjectId) -> u64 {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.tenant_bytes(tenant_id)
     }

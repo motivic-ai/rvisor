@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use ring::digest;
 use rvisor_common::id::{ID_PREFIX_TOK, format_opaque_id_from_bytes};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::directory::IngressDirectory;
 use crate::http::{HttpRequest, HttpResponse};
@@ -101,7 +101,7 @@ pub enum ServiceTokenScope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceTokenMetadata {
     pub token_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub scope: ServiceTokenScope,
     pub label: String,
     pub created_at_unix_ms: u64,
@@ -134,7 +134,7 @@ pub struct ServiceTokenHash {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceAuthSnapshot {
     pub service_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub auth_mode: ServiceAuthMode,
     pub tokens: Vec<ServiceTokenHash>,
     pub token_version: u64,
@@ -162,7 +162,7 @@ impl ServiceAuthSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceAuthDecision {
     Allowed {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         token_id: Option<String>,
     },
     Denied(&'static str),
@@ -171,7 +171,7 @@ pub enum ServiceAuthDecision {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceAuthError {
     InvalidInput(String),
-    TooManyTokens(TenantId),
+    TooManyTokens(ProjectId),
     RngFailed(String),
 }
 
@@ -210,7 +210,7 @@ struct TenantTokens {
 #[derive(Default)]
 struct StoreInner {
     tokens: HashMap<String, StoredToken>,
-    tenants: HashMap<TenantId, TenantTokens>,
+    tenants: HashMap<ProjectId, TenantTokens>,
     seq: u64,
 }
 
@@ -242,7 +242,7 @@ impl StoreInner {
         }
     }
 
-    fn of_tenant(&self, tenant_id: TenantId) -> impl Iterator<Item = &StoredToken> {
+    fn of_tenant(&self, tenant_id: ProjectId) -> impl Iterator<Item = &StoredToken> {
         self.tenants
             .get(&tenant_id)
             .into_iter()
@@ -274,14 +274,14 @@ impl ServiceTokenStore {
 
     /// Changes on every issue and revoke of `tenant_id`'s tokens and on nobody else's, so one
     /// tenant's churn never makes another tenant's routers refetch. `0` when it holds none.
-    pub fn version(&self, tenant_id: TenantId) -> u64 {
+    pub fn version(&self, tenant_id: ProjectId) -> u64 {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.tenants.get(&tenant_id).map_or(0, |t| t.version)
     }
 
     pub fn issue(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         scope: ServiceTokenScope,
         label: &str,
     ) -> Result<IssuedServiceToken, ServiceAuthError> {
@@ -333,7 +333,7 @@ impl ServiceTokenStore {
 
     pub fn list(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         scope: &ServiceTokenScope,
     ) -> Vec<ServiceTokenMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -349,7 +349,7 @@ impl ServiceTokenStore {
     }
 
     /// Returns `false` when no such token exists for this tenant and scope.
-    pub fn revoke(&self, tenant_id: TenantId, scope: &ServiceTokenScope, token_id: &str) -> bool {
+    pub fn revoke(&self, tenant_id: ProjectId, scope: &ServiceTokenScope, token_id: &str) -> bool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let owned = guard
             .tokens
@@ -366,7 +366,7 @@ impl ServiceTokenStore {
     /// caller bounds how many it derives; they do not use the tenant's issued-token limit.
     pub(crate) fn set_derived_service_token(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         token_id: &str,
         token: &str,
@@ -421,7 +421,7 @@ impl ServiceTokenStore {
     }
 
     /// Drop every token scoped to a service that no longer exists.
-    pub fn revoke_service(&self, tenant_id: TenantId, service_id: &str) -> usize {
+    pub fn revoke_service(&self, tenant_id: ProjectId, service_id: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let doomed: Vec<String> = guard
             .of_tenant(tenant_id)
@@ -439,7 +439,7 @@ impl ServiceTokenStore {
     /// Check `token` for `service_id` owned by `tenant_id`. Every mismatch is `None`.
     pub fn verify(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         token: &str,
     ) -> Option<ServiceTokenMetadata> {
@@ -457,7 +457,7 @@ impl ServiceTokenStore {
     /// Check `token` strictly scoped to `Service(service_id)` (excluding workspace tokens).
     pub(crate) fn verify_service_only(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         token: &str,
     ) -> Option<ServiceTokenMetadata> {
@@ -472,7 +472,7 @@ impl ServiceTokenStore {
         .then(|| stored.metadata.clone())
     }
 
-    pub fn hashes_for(&self, tenant_id: TenantId, service_id: &str) -> Vec<ServiceTokenHash> {
+    pub fn hashes_for(&self, tenant_id: ProjectId, service_id: &str) -> Vec<ServiceTokenHash> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard
             .of_tenant(tenant_id)
@@ -490,7 +490,7 @@ impl ServiceTokenStore {
     /// Return hashes strictly scoped to `Service(service_id)` (excluding workspace tokens).
     pub(crate) fn service_only_hashes_for(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
     ) -> Vec<ServiceTokenHash> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -675,7 +675,7 @@ fn route_owned_by_sandbox_error(scope: &ServiceTokenScope) -> HttpResponse {
 }
 
 struct TokenTarget<'a> {
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     scope: ServiceTokenScope,
     token_id: Option<&'a str>,
     /// Whether `tenant_id` may mint here: it owns the service now (always true for workspace).
@@ -750,7 +750,7 @@ fn resolve_token_target<'a>(
 fn handle_issue(
     req: &HttpRequest,
     state: &ApiState,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     scope: ServiceTokenScope,
 ) -> HttpResponse {
     let label = if req.body.iter().all(u8::is_ascii_whitespace) {

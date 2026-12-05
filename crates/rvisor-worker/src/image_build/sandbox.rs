@@ -10,7 +10,7 @@ use rvisor_image::{
     BuildCacheStore, CommandForm, ImageError, IngestOptions, RejectRunStepRunner, RunStepContext,
     RunStepOutput, StepRunner,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::mounts::{StepMount, StepMountSession};
 use super::{ABORT_CANCELLED, ABORT_NONE, ABORT_TIMED_OUT};
@@ -181,7 +181,7 @@ pub(super) struct SandboxStepRunner {
     pub(super) sandbox: Arc<dyn StepSandbox>,
     pub(super) shared_store: Arc<dyn BlobStore>,
     pub(super) cache_store: Option<Arc<BuildCacheStore>>,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) target_platform: String,
     pub(super) context_blob: BlobId,
     pub(super) stage_base_blobs: BTreeMap<String, BlobId>,

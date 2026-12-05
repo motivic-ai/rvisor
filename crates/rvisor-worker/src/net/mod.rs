@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, ProjectId, WorkerId};
 use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
     ApiAliasClientConfig, ApiLocationClientConfig, DedicatedIngressIp, EgressBlock, EgressPolicy,
@@ -131,7 +131,7 @@ pub struct WorkerNet {
     api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     egress_uplink: EgressUplinkMode,
     egress_uplink_allow: Vec<IpCidr>,
     free_blocks: Mutex<Vec<EgressBlock>>,
@@ -207,7 +207,7 @@ impl WorkerNet {
 
     /// The tenant the control plane named for the job, or `--net-tenant` on a session
     /// older than `PROTOCOL_VERSION`, which names none.
-    fn tenant_of(&self, pushed: Option<TenantId>) -> TenantId {
+    fn tenant_of(&self, pushed: Option<ProjectId>) -> ProjectId {
         pushed.unwrap_or(self.tenant_id)
     }
 
@@ -257,7 +257,7 @@ impl WorkerNet {
     pub fn attach(
         &self,
         job_id: JobId,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
         environment_id: u32,
         mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
         epoch: PlacementEpoch,
@@ -469,7 +469,7 @@ pub struct StandbyWorkerNet {
     api_resolvers: Option<ApiResolvers>,
     clock: Arc<WorkerClock>,
     region_id: u16,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     egress_uplink: EgressUplinkMode,
     egress_uplink_allow: Vec<IpCidr>,
     configured_blocks: Vec<EgressBlock>,

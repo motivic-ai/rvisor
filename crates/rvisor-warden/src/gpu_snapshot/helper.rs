@@ -2,7 +2,7 @@
 
 use rvisor_blob::BlobStore;
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_protocol::{WardenExec, WardenExecResult};
+use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 use rvisor_warden_gpu::driver_layer::CHECKPOINT_HELPER_BIN;
 use rvisor_warden_gpu::nvidia::AssignedGpu;
 use rvisor_warden_gpu::object_tree::RmObjectTreeSnapshot;
@@ -196,10 +196,10 @@ pub fn build_resume_argv(remapping: Option<&DeviceRemapping>) -> Vec<String> {
 /// Translate the result of a `rvisor-gpu-checkpoint <step>` exec into a
 /// fail-closed error carrying the step name, exit code, sanitised stdout line,
 /// and whether a rollback `resume` is required.
-pub fn classify_helper_result(step: &str, result: &WardenExecResult) -> Result<(), HelperError> {
+pub fn classify_helper_result(step: &str, result: &RuntimeExecResult) -> Result<(), HelperError> {
     match result {
-        WardenExecResult::Exited { exit_code: 0, .. } => Ok(()),
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited { exit_code: 0, .. } => Ok(()),
+        RuntimeExecResult::Exited {
             exit_code, stdout, ..
         } => {
             let line = sanitize_helper_stdout(stdout);
@@ -219,7 +219,7 @@ pub fn classify_helper_result(step: &str, result: &WardenExecResult) -> Result<(
                 needs_rollback,
             })
         }
-        WardenExecResult::Failed { code, message } => {
+        RuntimeExecResult::Failed { code, message } => {
             if *code == -Errno::ENOENT.raw() {
                 Err(HelperError {
                     message: format!(
@@ -250,7 +250,7 @@ pub fn classify_helper_result(step: &str, result: &WardenExecResult) -> Result<(
 }
 
 pub(crate) fn run_gpu_checkpoint_quiesce(executor: &GuestExecutor) -> Result<(), HelperError> {
-    let result = executor.exec(WardenExec {
+    let result = executor.exec(RuntimeExec {
         argv: vec![
             CHECKPOINT_HELPER_BIN.to_owned(),
             "quiesce".to_owned(),
@@ -268,7 +268,7 @@ pub(crate) fn run_gpu_checkpoint_resume(
     executor: &GuestExecutor,
     remapping: Option<&DeviceRemapping>,
 ) -> Result<(), String> {
-    let result = executor.exec(WardenExec {
+    let result = executor.exec(RuntimeExec {
         argv: build_resume_argv(remapping),
         env: Vec::new(),
         workdir: None,
@@ -284,7 +284,7 @@ pub(crate) fn run_gpu_checkpoint_resume_watched(
     timeout_ms: u64,
 ) -> Result<(), String> {
     let result = executor.exec_watched(
-        WardenExec {
+        RuntimeExec {
             argv: build_resume_argv(Some(remapping)),
             env: Vec::new(),
             workdir: None,

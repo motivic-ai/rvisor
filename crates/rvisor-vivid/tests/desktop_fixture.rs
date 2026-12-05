@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::vivid_agent::Client;
-use rvisor_protocol::{WardenExec, WardenExecResult};
+use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
 use rvisor_vivid::x86_64::{
     ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine,
@@ -140,7 +140,7 @@ fn exec_ok(
     argv: &[&str],
     timeout_secs: u64,
 ) -> Vec<u8> {
-    let req = WardenExec {
+    let req = RuntimeExec {
         argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
         env: Vec::new(),
         workdir: None,
@@ -148,7 +148,7 @@ fn exec_ok(
     };
     let result = client.exec(req).expect("guest agent exec");
     match result {
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout,
             ..

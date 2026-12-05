@@ -9,7 +9,7 @@ use rvisor_infra_data::{
     CreateOrOpenReq, DICT_DEBIT_FLAG_CREATE_IF_MISSING, DICT_DEBIT_FLAG_SATURATING, DataClient,
     DictDebitItem, DictDebitOutcome, DictDebitStatus, ObjectKind, QuotaAccountValue,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::rates::tenant_account_key;
 
@@ -63,7 +63,7 @@ pub trait QuotaDebitBackend: Send + Sync {
     /// Credit `amount > 0` micro-credits to `tenant_id` (creating the account if absent).
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount: i64,
         credit_id: u128,
     ) -> Result<DictDebitOutcome, QuotaDebitError>;
@@ -71,7 +71,7 @@ pub trait QuotaDebitBackend: Send + Sync {
     /// Query the current balance and cumulative debited total of `tenant_id`, if present.
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, QuotaDebitError>;
 }
 
@@ -152,7 +152,7 @@ impl QuotaDebitBackend for DataClientQuotaBackend {
 
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount: i64,
         credit_id: u128,
     ) -> Result<DictDebitOutcome, QuotaDebitError> {
@@ -175,7 +175,7 @@ impl QuotaDebitBackend for DataClientQuotaBackend {
 
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, QuotaDebitError> {
         let item = DictDebitItem {
             account_key: tenant_account_key(tenant_id),
@@ -413,7 +413,7 @@ impl QuotaDebitBackend for InMemoryQuotaBackend {
 
     fn credit_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount: i64,
         credit_id: u128,
     ) -> Result<DictDebitOutcome, QuotaDebitError> {
@@ -436,7 +436,7 @@ impl QuotaDebitBackend for InMemoryQuotaBackend {
 
     fn query_balance(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Option<QuotaAccountValue>, QuotaDebitError> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.accounts.get(&tenant_account_key(tenant_id)).copied())

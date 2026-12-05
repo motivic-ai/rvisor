@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_protocol::{
-    Attempt, BlobId, FrameHeader, JobId, PlacementEpoch, WardenControlMessage, WardenStartColdBoot,
+    Attempt, BlobId, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage,
+    RuntimeStartColdBoot,
 };
 #[cfg(target_arch = "aarch64")]
 use rvisor_vivid::monitor::probe_kvm;
@@ -261,7 +262,7 @@ pub(crate) fn connect_with_deadline(
     }
 }
 
-pub(crate) fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &WardenControlMessage) {
+pub(crate) fn send_msg(stream: &mut UnixStream, corr_id: u64, msg: &RuntimeControlMessage) {
     write_frame(stream, corr_id, msg).expect("write control frame");
 }
 
@@ -269,7 +270,7 @@ pub(crate) fn send_msg_versioned(
     stream: &mut UnixStream,
     version: u16,
     corr_id: u64,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
 ) {
     let frame = msg
         .encode_frame_with_version(version, corr_id)
@@ -281,7 +282,7 @@ pub(crate) fn send_msg_versioned(
 pub(crate) fn recv_msg(
     stream: &mut UnixStream,
     timeout: Duration,
-) -> (FrameHeader, WardenControlMessage) {
+) -> (FrameHeader, RuntimeControlMessage) {
     stream
         .set_read_timeout(Some(timeout))
         .expect("set read timeout");
@@ -290,8 +291,8 @@ pub(crate) fn recv_msg(
         .expect("unexpected EOF before control frame")
 }
 
-pub(crate) fn sample_cold_boot(seq: u64, lease_deadline_ms: u64) -> WardenStartColdBoot {
-    WardenStartColdBoot {
+pub(crate) fn sample_cold_boot(seq: u64, lease_deadline_ms: u64) -> RuntimeStartColdBoot {
+    RuntimeStartColdBoot {
         job_id: JobId::new(1, seq),
         worker_id: 7,
         attempt: Attempt(1),

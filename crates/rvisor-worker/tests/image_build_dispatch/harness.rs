@@ -15,7 +15,7 @@ use rvisor_image::{ImageBuildSpec, ImageConfig, IngestOptions, ingest_build_cont
 use rvisor_protocol::{
     AdmitDecision, Attempt, ExitRecord, ExitReport, FrameHeader, JobId, JobLimits, JobRuntime,
     JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WardenControlMessage, WardenTerminate,
+    RuntimeControlMessage, RuntimeTerminate, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     WorkerMessage,
 };
 
@@ -56,7 +56,7 @@ fn stop_supervisor(sock: &Path) {
     let Ok(mut conn) = UnixStream::connect(sock) else {
         return;
     };
-    let terminate = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let terminate = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     let _ = conn.write_all(&terminate.encode_frame(1).unwrap());
     let _ = conn.set_read_timeout(Some(STOP_WAIT));
     let mut reply = [0u8; 256];
@@ -276,7 +276,7 @@ pub(crate) fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ImageBuild { spec },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,

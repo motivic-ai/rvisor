@@ -18,7 +18,7 @@ fn sample_input(name: &str) -> CreateWorkflowInput {
         timeout_ms: 60_000,
         enabled: true,
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
     }
 }
 
@@ -65,7 +65,7 @@ fn tier_and_runtime_round_trip_refuses_vivid_workflows() {
     assert!(parse_workflow_tier("invalid").is_err());
     assert!(parse_workflow_tier(&"x".repeat(MAX_SMALL_TOKEN_LEN + 1)).is_err());
 
-    for rt in [JobRuntime::Rvisor, JobRuntime::Bare] {
+    for rt in [JobRuntime::Warden, JobRuntime::Bare] {
         let s = job_runtime_to_str(rt);
         assert_eq!(parse_workflow_runtime(s).unwrap(), rt);
     }

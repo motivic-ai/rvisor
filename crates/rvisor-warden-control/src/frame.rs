@@ -1,9 +1,9 @@
-//! Bounded framed encoding and decoding for [`WardenControlMessage`].
+//! Bounded framed encoding and decoding for [`RuntimeControlMessage`].
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{FRAME_MAGIC, FrameHeader, WardenControlMessage, WireError};
+use rvisor_protocol::{FRAME_MAGIC, FrameHeader, RuntimeControlMessage, WireError};
 
 use crate::error::{ControlError, FrameError};
 
@@ -12,11 +12,11 @@ use crate::error::{ControlError, FrameError};
 /// Accommodates bounded exec output slices, filesystem chunks, and their wire headers.
 pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * rvisor_protocol::MAX_EXEC_OUTPUT_BYTES + 1024;
 
-/// Encode and write one framed [`WardenControlMessage`] to `writer`, preserving `correlation_id`.
+/// Encode and write one framed [`RuntimeControlMessage`] to `writer`, preserving `correlation_id`.
 pub fn write_frame<W: Write>(
     writer: &mut W,
     correlation_id: u64,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
 ) -> Result<(), ControlError> {
     let frame = msg.encode_frame(correlation_id)?;
     writer.write_all(&frame)?;
@@ -24,14 +24,14 @@ pub fn write_frame<W: Write>(
     Ok(())
 }
 
-/// Read one framed [`WardenControlMessage`] from `reader`, rejecting payloads larger
+/// Read one framed [`RuntimeControlMessage`] from `reader`, rejecting payloads larger
 /// than `max_payload_len` before allocating payload storage.
 ///
 /// Returns `Ok(None)` on a clean EOF before any header byte was read.
 pub fn read_frame<R: Read>(
     reader: &mut R,
     max_payload_len: usize,
-) -> Result<Option<(FrameHeader, WardenControlMessage)>, FrameError> {
+) -> Result<Option<(FrameHeader, RuntimeControlMessage)>, FrameError> {
     read_frame_internal(reader, max_payload_len, None, || false)
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn read_frame_cancellable<R: Read, F: Fn() -> bool>(
     max_payload_len: usize,
     frame_read_timeout: Duration,
     is_shutdown: F,
-) -> Result<Option<(FrameHeader, WardenControlMessage)>, FrameError> {
+) -> Result<Option<(FrameHeader, RuntimeControlMessage)>, FrameError> {
     read_frame_internal(
         reader,
         max_payload_len,
@@ -61,7 +61,7 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
     max_payload_len: usize,
     frame_read_timeout: Option<Duration>,
     is_shutdown: F,
-) -> Result<Option<(FrameHeader, WardenControlMessage)>, FrameError> {
+) -> Result<Option<(FrameHeader, RuntimeControlMessage)>, FrameError> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     let mut read_so_far = 0usize;
     let mut frame_started_at: Option<Instant> = None;
@@ -197,7 +197,7 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
         }
     }
 
-    match WardenControlMessage::decode_frame(&frame) {
+    match RuntimeControlMessage::decode_frame(&frame) {
         Ok(decoded) => Ok(Some(decoded)),
         Err(source) => Err(decode_wire_err(header, source)),
     }

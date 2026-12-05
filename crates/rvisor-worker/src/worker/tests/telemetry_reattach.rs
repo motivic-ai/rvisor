@@ -5,7 +5,7 @@ fn reattached_jobs_are_sampled_take_exit_sample_and_unregister_on_rollback() {
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
-    use rvisor_warden_control::{WardenControlMessage, WardenStatus};
+    use rvisor_warden_control::{RuntimeControlMessage, RuntimeStatus};
 
     use crate::cgroup::job_cgroup_dir_name;
     use crate::job_series::{
@@ -84,9 +84,9 @@ fn reattached_jobs_are_sampled_take_exit_sample_and_unregister_on_rollback() {
     let mut sup_handles = Vec::new();
 
     for (jid, req_byte, runtime) in [
-        (cg_job, 0x41u8, JobRuntime::Rvisor),
+        (cg_job, 0x41u8, JobRuntime::Warden),
         (bare_job, 0x42u8, JobRuntime::Bare),
-        (missing_job, 0x43u8, JobRuntime::Rvisor),
+        (missing_job, 0x43u8, JobRuntime::Warden),
     ] {
         let (sock_path, exit_journal_path) = shared.sandbox_paths(jid, attempt, epoch);
         let active = ActiveSandboxRecord {
@@ -112,19 +112,19 @@ fn reattached_jobs_are_sampled_take_exit_sample_and_unregister_on_rollback() {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept reattach");
             let mut reader = WardenFrameReader::new();
-            let FrameRead::Frame(hdr, WardenControlMessage::QueryStatus) =
+            let FrameRead::Frame(hdr, RuntimeControlMessage::QueryStatus) =
                 reader.read_next(&mut stream).expect("read QueryStatus")
             else {
                 panic!("expected QueryStatus");
             };
             write_warden_frame(
                 &mut stream,
-                &WardenControlMessage::Status(WardenStatus::Running),
+                &RuntimeControlMessage::Status(RuntimeStatus::Running),
                 hdr.correlation_id,
             )
             .expect("write Status(Running)");
             if let Ok(rec) = rx.recv() {
-                let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
+                let _ = write_warden_frame(&mut stream, &RuntimeControlMessage::Exited(rec), 0);
             }
         });
 
@@ -295,7 +295,7 @@ fn reattached_jobs_are_sampled_take_exit_sample_and_unregister_on_rollback() {
         deadline_unix_ms: u64::MAX,
         control_socket_path: rb_sock,
         exit_journal_path: rb_exit,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_image_build: false,
         process_pid: 0,
         process_start_ticks: 0,

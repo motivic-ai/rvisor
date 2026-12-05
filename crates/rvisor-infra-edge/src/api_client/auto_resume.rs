@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::codec::json;
 use super::directory::ApiIngressDirectory;
@@ -28,7 +28,7 @@ pub struct ReadyMemberActivation {
     pub service_id: String,
     pub job_id: JobId,
     pub endpoint: ReadyMemberEndpoint,
-    pub tenant_id: Option<TenantId>,
+    pub tenant_id: Option<ProjectId>,
     pub directory_epoch: Option<u64>,
     pub directory_version: Option<u64>,
 }

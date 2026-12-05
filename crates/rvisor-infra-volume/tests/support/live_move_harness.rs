@@ -12,7 +12,7 @@ use rvisor_infra_volume::{
     BoundAddress, ListenEndpoint, LocalWalVolumeLog, SystemClock, VolumeConfig, VolumeServer,
     VolumeServerHandle, VolumeService, VolumeServiceConfig,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_ring::{RingConfig, RingError, RingPair, RingPairConfig};
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, HeldLease, MountConfig, RingVolumeTransport, SharedVolumeMount,
@@ -84,7 +84,7 @@ impl RingRelayHandle {
         server_addr: String,
         volume_id: u64,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
     ) -> Self {
         let cfg = RingPairConfig::symmetric(RingConfig {

@@ -13,7 +13,7 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 use rvisor_worker_switch::{
     DNS_TYPE_AAAA, DnsMessage, EgressPolicy, ImportAnchor, InMemoryAliasDirectory, InMemoryNicPort,
     LocationAnswer, LocationEntry, LocationFetch, LocationFetchError, LocationLookup,
@@ -251,7 +251,7 @@ fn wire_settle_hook(dir: &ResolvingLocationDirectory, sw: &Arc<Switch>) -> mpsc:
 fn register_sandbox(
     sw: &Switch,
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     network_id: u64,
     lease_deadline_ms: u64,
     rate_limits: RateLimits,
@@ -278,7 +278,7 @@ fn register_sandbox(
 fn loc_entry(
     job_id: JobId,
     sw: &Switch,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     environment_id: u32,
     network_id: u64,
     mesh_ids: MeshSet,

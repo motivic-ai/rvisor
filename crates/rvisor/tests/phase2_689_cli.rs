@@ -149,7 +149,7 @@ fn handle_conn(mut stream: TcpStream, requests: &Arc<Mutex<Vec<CapturedRequest>>
         ),
         ("POST", "/v1/sandboxes") => (
             "201 Created",
-            r#"{"job_id":"job-000000000000001a","state":"running","tier":"on-demand","runtime":"rvisor"}"#.to_owned(),
+            r#"{"job_id":"job-000000000000001a","state":"running","tier":"on-demand","runtime":"warden"}"#.to_owned(),
         ),
         ("POST", "/v1/sandboxes/job-000000000000001a/attach-ticket") => (
             "200 OK",

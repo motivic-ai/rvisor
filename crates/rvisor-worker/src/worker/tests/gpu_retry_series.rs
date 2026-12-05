@@ -304,7 +304,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
             deadline_unix_ms: u64::MAX,
             control_socket_path: sock_path.clone(),
             exit_journal_path: exit_journal_path.clone(),
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_image_build: false,
             process_pid: 0,
             process_start_ticks: 0,
@@ -340,7 +340,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
             memory_mib: 128,
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         source: SpawnSource::ColdBoot {
             spec: BlobId::new(BlobTag(1), [0xAB; 32]),
         },
@@ -360,7 +360,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
         exit_journal_path,
         blob_dir: shared.blob_dir.clone(),
         pager_sock: None,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         warden_bin: shared.warden_bin.clone(),
         inherit_warden_stdout: false,
         warden_protocol_version: PROTOCOL_VERSION,
@@ -440,7 +440,7 @@ fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
 fn gpu_retry_series_fake_warden_helper() {
     use std::os::unix::net::UnixListener;
 
-    use rvisor_warden_control::WardenControlMessage;
+    use rvisor_warden_control::RuntimeControlMessage;
 
     use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame};
 
@@ -463,7 +463,7 @@ fn gpu_retry_series_fake_warden_helper() {
     let FrameRead::Frame(hdr, msg) = reader.read_next(&mut stream).expect("read start") else {
         panic!("expected StartColdBoot");
     };
-    let WardenControlMessage::StartColdBoot(start) = msg else {
+    let RuntimeControlMessage::StartColdBoot(start) = msg else {
         panic!("expected StartColdBoot, got {msg:?}");
     };
 
@@ -475,7 +475,7 @@ fn gpu_retry_series_fake_warden_helper() {
 
     write_warden_frame(
         &mut stream,
-        &WardenControlMessage::Ready,
+        &RuntimeControlMessage::Ready,
         hdr.correlation_id,
     )
     .expect("send Ready");
@@ -483,7 +483,7 @@ fn gpu_retry_series_fake_warden_helper() {
     // Wait for Terminate from the test, then send clean Exited.
     loop {
         match reader.read_next(&mut stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::Terminate { .. })) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Terminate { .. })) => {
                 let rec = ExitRecord {
                     record_version: rvisor_protocol::RECORD_VERSION,
                     job_id: start.job_id,
@@ -496,7 +496,7 @@ fn gpu_retry_series_fake_warden_helper() {
                     cpu_usec_total: 0,
                     mem_byte_ms_total: 0,
                 };
-                let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
+                let _ = write_warden_frame(&mut stream, &RuntimeControlMessage::Exited(rec), 0);
                 break;
             }
             Ok(FrameRead::Timeout) => continue,

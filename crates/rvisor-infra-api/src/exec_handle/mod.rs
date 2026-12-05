@@ -16,7 +16,7 @@ mod tests;
 pub(crate) use stream::{ExecStreamRelay, relay_stream};
 
 use rvisor_protocol::{
-    JobId, WardenExecOutputSlice, WardenExecState, WardenExecStatus, WorkerExecHandleOp,
+    JobId, RuntimeExecOutputSlice, RuntimeExecState, RuntimeExecStatus, WorkerExecHandleOp,
     WorkerExecHandleRequest, WorkerExecHandleResult,
 };
 
@@ -324,25 +324,25 @@ pub(super) fn unexpected_result_response() -> HttpResponse {
     )
 }
 
-pub(super) fn format_status(status: &WardenExecStatus) -> JsonValue {
+pub(super) fn format_status(status: &RuntimeExecStatus) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert(
         "exec_id".into(),
         JsonValue::from(status.exec_id.to_string()),
     );
     match &status.state {
-        WardenExecState::Running { pid } => {
+        RuntimeExecState::Running { pid } => {
             obj.insert("state".into(), JsonValue::from("running"));
             obj.insert("pid".into(), JsonValue::from(*pid));
         }
-        WardenExecState::Exited { exit_code, signal } => {
+        RuntimeExecState::Exited { exit_code, signal } => {
             obj.insert("state".into(), JsonValue::from("exited"));
             obj.insert("exit_code".into(), JsonValue::from(*exit_code));
             if let Some(sig) = signal {
                 obj.insert("signal".into(), JsonValue::from(*sig));
             }
         }
-        WardenExecState::Failed { code, message } => {
+        RuntimeExecState::Failed { code, message } => {
             obj.insert("state".into(), JsonValue::from("failed"));
             obj.insert("error_code".into(), JsonValue::from(*code));
             obj.insert("error_message".into(), JsonValue::from(message.clone()));
@@ -361,7 +361,7 @@ pub(super) fn format_status(status: &WardenExecStatus) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(super) fn format_output(slice: &WardenExecOutputSlice) -> JsonValue {
+pub(super) fn format_output(slice: &RuntimeExecOutputSlice) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("exec_id".into(), JsonValue::from(slice.exec_id.to_string()));
     obj.insert(

@@ -22,9 +22,9 @@ use rvisor_kernel_abi::signal::SIGUSR1;
 use rvisor_kernel_fs::VfsSnapshot;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
-    SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
-    WardenStartFromManifest, WardenTerminate,
+    Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest,
+    RuntimeTerminate, SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_warden::error::WardenError;
 use rvisor_warden::fs_mount::{ConsoleFdSnapshot, ConsoleTtyState, SandboxFsConfig};
@@ -211,9 +211,9 @@ impl Warden {
         }
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+    fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
         let frame = match msg {
-            WardenControlMessage::ConsoleResize { .. } => msg
+            RuntimeControlMessage::ConsoleResize { .. } => msg
                 .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
                 .unwrap(),
             _ => msg.encode_frame(corr).unwrap(),
@@ -221,7 +221,7 @@ impl Warden {
         self.conn.write_all(&frame).expect("write warden frame");
     }
 
-    fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
+    fn try_recv(&mut self) -> Option<(u64, RuntimeControlMessage)> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         match self.conn.read_exact(&mut hdr) {
             Ok(()) => {}
@@ -234,11 +234,11 @@ impl Warden {
         self.conn
             .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .expect("read warden payload");
-        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode warden frame");
+        let (h, msg) = RuntimeControlMessage::decode_frame(&frame).expect("decode warden frame");
         Some((h.correlation_id, msg))
     }
 
-    fn recv(&mut self) -> (u64, WardenControlMessage) {
+    fn recv(&mut self) -> (u64, RuntimeControlMessage) {
         self.try_recv().unwrap_or_else(|| {
             panic!(
                 "warden closed control socket unexpectedly; stdout={:?} stderr={:?}",
@@ -250,7 +250,7 @@ impl Warden {
 
     fn start_cold(&mut self, job_id: JobId, epoch: PlacementEpoch, spec_blob: BlobId) {
         self.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -260,7 +260,7 @@ impl Warden {
             }),
             1,
         );
-        assert_eq!(self.recv(), (1, WardenControlMessage::Ready));
+        assert_eq!(self.recv(), (1, RuntimeControlMessage::Ready));
     }
 
     fn start_from_manifest(
@@ -271,7 +271,7 @@ impl Warden {
         mode: SpawnMode,
     ) {
         self.send(
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -283,12 +283,12 @@ impl Warden {
             }),
             1,
         );
-        assert_eq!(self.recv(), (1, WardenControlMessage::Ready));
+        assert_eq!(self.recv(), (1, RuntimeControlMessage::Ready));
     }
 
     fn snapshot(&mut self, epoch: PlacementEpoch, corr: u64) -> BlobId {
         self.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch,
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -296,7 +296,7 @@ impl Warden {
             corr,
         );
         match self.recv() {
-            (c, WardenControlMessage::SnapshotCommitted(done)) if c == corr => {
+            (c, RuntimeControlMessage::SnapshotCommitted(done)) if c == corr => {
                 assert_eq!(done.captured_parts, SnapshotParts::FS_AND_MEMORY);
                 done.manifest
             }
@@ -310,7 +310,7 @@ impl Warden {
     fn wait_exited(&mut self) -> ExitRecord {
         let rec = loop {
             match self.try_recv() {
-                Some((_, WardenControlMessage::Exited(rec))) => break rec,
+                Some((_, RuntimeControlMessage::Exited(rec))) => break rec,
                 Some(_) => {}
                 None => panic!(
                     "warden closed without Exited; stdout={:?} stderr={:?}",
@@ -325,7 +325,7 @@ impl Warden {
 
     fn kill_now(&mut self) {
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             99,
         );
         let _ = self.try_recv();
@@ -464,7 +464,7 @@ fn run_raw_winsize_scenario(mode: SpawnMode) {
 
     // Resize after restore and verify SIGWINCH delivery + new TIOCGWINSZ.
     w2.send(
-        &WardenControlMessage::ConsoleResize {
+        &RuntimeControlMessage::ConsoleResize {
             rows: 50,
             cols: 140,
         },
@@ -947,7 +947,7 @@ fn live_pty_direct_run_tty_snapshot_roundtrip() {
     let mut w1 = Warden::spawn(&tmp.0, "orig", &blob_dir);
     w1.start_cold(job1, e1, spec);
     w1.send(
-        &WardenControlMessage::ConsoleResize {
+        &RuntimeControlMessage::ConsoleResize {
             rows: 30,
             cols: 100,
         },

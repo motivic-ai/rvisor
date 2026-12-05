@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process, setpgid, test_kill_process};
 use rvisor_guest::agent::AgentConfig;
-use rvisor_protocol::{MAX_EXEC_TIMEOUT_MS, WardenControlMessage, WardenExec};
+use rvisor_protocol::{MAX_EXEC_TIMEOUT_MS, RuntimeControlMessage, RuntimeExec};
 
 use crate::harness::{
     AgentSession, CANCEL_DEADLINE, LONG_TIMEOUT_MS, PidGuard, TempDir, WAIT_DEADLINE,
@@ -40,7 +40,7 @@ fn session_close_kills_and_reaps_running_command() {
     session.send(
         ver,
         42,
-        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+        &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
 
     let content = wait_for_file(&pid_file, WAIT_DEADLINE);
@@ -119,7 +119,7 @@ fn idle_exec_has_no_periodic_wakeups() {
     session.send(
         ver,
         CORR_ID,
-        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+        &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
     wait_for_file(&ready_file, WAIT_DEADLINE);
 
@@ -199,7 +199,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             2,
-            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -229,7 +229,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             11,
-            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -267,7 +267,7 @@ fn cancel_blocked_silent_child_without_timer() {
         session.send(
             ver,
             21,
-            &WardenControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, MAX_EXEC_TIMEOUT_MS)),
         );
 
         let parent_pid = parse_pid(&wait_for_file(&parent_pid_file, WAIT_DEADLINE));
@@ -316,7 +316,7 @@ fn cancel_child_in_different_process_group() {
 
     let exe = std::env::current_exe().expect("current_exe");
     let target_pgid = getpgrp();
-    let req = WardenExec {
+    let req = RuntimeExec {
         argv: vec![
             exe.to_str().unwrap().into(),
             "--exact".into(),
@@ -339,7 +339,7 @@ fn cancel_child_in_different_process_group() {
         workdir: None,
         timeout_ms: MAX_EXEC_TIMEOUT_MS,
     };
-    session.send(ver, 2, &WardenControlMessage::Exec(req));
+    session.send(ver, 2, &RuntimeControlMessage::Exec(req));
 
     let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
     guards.track(child_pid);

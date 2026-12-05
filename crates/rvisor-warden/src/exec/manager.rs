@@ -10,7 +10,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_kernel_table::Handle;
-use rvisor_protocol::WardenExec;
+use rvisor_protocol::RuntimeExec;
 
 use crate::exec::output_ring::OutputRing;
 use crate::exec::types::{
@@ -578,7 +578,7 @@ impl ExecManager {
     /// Launch failures (e.g. `ENOENT`, `EACCES`, `ESRCH`) are returned synchronously
     /// before an [`ExecHandle`] is created. Dropping the returned handle does NOT kill
     /// the background process.
-    pub fn start(&self, req: WardenExec, opts: ExecStartOptions) -> Result<ExecHandle, ExecError> {
+    pub fn start(&self, req: RuntimeExec, opts: ExecStartOptions) -> Result<ExecHandle, ExecError> {
         req.validate()
             .map_err(|e| ExecError::InvalidArgument(e.to_string()))?;
         if self.inner.executor.is_exited() || self.inner.shutdown.load(Ordering::Acquire) {
@@ -869,7 +869,7 @@ fn run_background_exec(
     inner: Arc<ExecManagerInner>,
     session: Arc<ExecSession>,
     id: ExecId,
-    req: WardenExec,
+    req: RuntimeExec,
     timeout: Option<Duration>,
     init_tx: mpsc::SyncSender<Result<(), Errno>>,
 ) {

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobGroupSpec, JobId, LeaderTerm, PlacementRecord,
-    ShardId, TenantId,
+    ProjectId, ShardId,
 };
 
 use crate::error::LogError;
@@ -79,7 +79,7 @@ pub(crate) enum WalPayload {
     TermAdvance(LeaderTerm),
     /// Records the job and tenant that own a snapshot manifest.
     ManifestOwner {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
         job_id: JobId,
         capture_incarnation: u64,
@@ -87,7 +87,7 @@ pub(crate) enum WalPayload {
     /// Kind 6. Removes `(tenant_id, manifest)` from `manifest_owners` and clears `last_snapshot`
     /// on any job of `tenant_id` pointing at `manifest`.
     RemoveManifestOwner {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     },
     /// Kind 7. Durably registers a `JobGroup` and its ordered member `JobId`s (`#2901`).

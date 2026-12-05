@@ -41,7 +41,7 @@ pub(super) fn sample_item(req_byte: u8, seq: u64, attempt: u32, cpu: u32, mem: u
             spec: BlobId::ZERO,
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: cpu,
             memory_mib: mem,

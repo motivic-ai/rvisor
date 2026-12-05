@@ -96,7 +96,7 @@ fn create(tag: u64) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 1,
         request_id,

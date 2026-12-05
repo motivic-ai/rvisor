@@ -139,10 +139,10 @@ fn lease_renewal_case(slow_start: bool) {
             start_lease_ms <= fenced_window.as_millis() as u64,
             "a start must never carry more than the fenced lease in force, got {start_lease_ms} ms"
         );
-        // The live warden's real `LeaseFence` was extended via `WardenControlMessage::RenewLease`.
+        // The live warden's real `LeaseFence` was extended via `RuntimeControlMessage::RenewLease`.
         assert!(
             wait_for_file(&blob_dir.join("renewed-1-1.txt"), Duration::from_secs(30)),
-            "worker must forward WardenControlMessage::RenewLease to live warden on accepted LeaseRenewResponse"
+            "worker must forward RuntimeControlMessage::RenewLease to live warden on accepted LeaseRenewResponse"
         );
     }
 

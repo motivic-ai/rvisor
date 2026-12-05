@@ -16,7 +16,7 @@ use rvisor_protocol::{
     DATA_GRANT_EPHEMERAL_KINDS_MASK, DATA_GRANT_HOLDER_SCHEME, DATA_GRANT_OP_DELETE,
     DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DATA_GRANT_OPS_MASK, DataGrant, DataGrantEntry,
     MAX_DATA_GRANT_AUDIENCE_LEN, MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_HOLDER_LEN,
-    MAX_DATA_GRANT_NAMESPACE_LEN, TenantId, is_valid_data_object_kind,
+    MAX_DATA_GRANT_NAMESPACE_LEN, ProjectId, is_valid_data_object_kind,
 };
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -92,7 +92,7 @@ pub fn mint_job_data_grant_from_location(
     default_ttl_ms: u64,
     now_unix_ms: u64,
     loc: &JobLocation,
-    auth_tenant_id: Option<TenantId>,
+    auth_tenant_id: Option<ProjectId>,
     params: &DataGrantIssueParams,
 ) -> Result<IssuedDataGrant, DataGrantIssueError> {
     let Some(create) = loc.create_request.filter(|_| loc.found) else {

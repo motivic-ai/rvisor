@@ -15,8 +15,8 @@ use rvisor_blob::{
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
-    Attempt, BlobId, JobId, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode,
-    WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenStartFromManifest,
+    Attempt, BlobId, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeExec, RuntimeExecResult,
+    RuntimeSnapshot, RuntimeStartFromManifest, SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_warden_control::{
     DEFAULT_MAX_FRAME_PAYLOAD_LEN, WardenControlServer, error_codes, read_frame, write_frame,
@@ -280,14 +280,14 @@ impl StandinGpuEnv {
                 thread::sleep(Duration::from_millis(5));
             }
         } else {
-            let probe = sandbox.executor.exec(WardenExec {
+            let probe = sandbox.executor.exec(RuntimeExec {
                 argv: vec!["rvisor-gpu-checkpoint".into(), "probe-gpu-open".into()],
                 env: Vec::new(),
                 workdir: None,
                 timeout_ms: 5_000,
             });
             assert!(
-                matches!(probe, WardenExecResult::Exited { exit_code: 0, .. }),
+                matches!(probe, RuntimeExecResult::Exited { exit_code: 0, .. }),
                 "pre-fence open must succeed: {probe:?}"
             );
         }
@@ -347,7 +347,7 @@ fn run_fence_case(
         Some(&broker.gpus),
         &sandbox.installed_gpus_weak(),
         JobId::new(21, 1),
-        WardenSnapshot {
+        RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -489,7 +489,7 @@ fn gpu_take_snapshot_fork_with_mounted_volumes_refuses_before_quiesce() {
         Some(&broker.gpus),
         &sandbox.installed_gpus_weak(),
         JobId::new(22, 1),
-        WardenSnapshot {
+        RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -519,14 +519,14 @@ fn gpu_take_snapshot_fork_with_mounted_volumes_refuses_before_quiesce() {
     );
 
     // Confirm `rvisor-gpu-checkpoint quiesce` never ran inside the guest.
-    let probe = sandbox.executor.exec(WardenExec {
+    let probe = sandbox.executor.exec(RuntimeExec {
         argv: vec!["rvisor-gpu-checkpoint".into(), "probe-helper-log".into()],
         env: Vec::new(),
         workdir: None,
         timeout_ms: 5_000,
     });
     assert!(
-        matches!(probe, WardenExecResult::Exited { exit_code: 0, .. }),
+        matches!(probe, RuntimeExecResult::Exited { exit_code: 0, .. }),
         "rvisor-gpu-checkpoint quiesce must not have been invoked: {probe:?}"
     );
 
@@ -554,7 +554,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
             Some(&broker.gpus),
             &sandbox.installed_gpus_weak(),
             job_id,
-            WardenSnapshot {
+            RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Stop,
                 parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -604,8 +604,8 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
     };
 
     let admit_start_req =
-        |server: &WardenControlServer, client: &mut UnixStream, req: &WardenStartFromManifest| {
-            write_frame(client, 1, &WardenControlMessage::StartFromManifest(*req))
+        |server: &WardenControlServer, client: &mut UnixStream, req: &RuntimeStartFromManifest| {
+            write_frame(client, 1, &RuntimeControlMessage::StartFromManifest(*req))
                 .expect("send StartFromManifest");
             let _ = server
                 .recv_command_timeout(Duration::from_secs(3))
@@ -629,7 +629,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let req = WardenStartFromManifest {
+        let req = RuntimeStartFromManifest {
             job_id: target_job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -651,7 +651,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         let (_hdr, msg) = read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
             .expect("read Error frame")
             .expect("Error frame present");
-        let WardenControlMessage::Error { message, .. } = msg else {
+        let RuntimeControlMessage::Error { message, .. } = msg else {
             panic!("{label}: expected Error frame, got {msg:?}");
         };
         assert!(
@@ -672,7 +672,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         let broker = env.fresh_broker(&format!("gpuio-{label}.sock"));
         let sock = env.tmp.path().join(format!("ctrl-{label}.sock"));
         let server = WardenControlServer::bind(&sock).expect("bind control server");
-        let req = WardenStartFromManifest {
+        let req = RuntimeStartFromManifest {
             job_id: target_job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -797,14 +797,14 @@ impl BlobStore for GatedPhase2BlobStore {
 }
 
 fn read_helper_log(sandbox: &RunningSandbox) -> Option<String> {
-    let probe = sandbox.executor.exec(WardenExec {
+    let probe = sandbox.executor.exec(RuntimeExec {
         argv: vec!["rvisor-gpu-checkpoint".into(), "probe-helper-log".into()],
         env: Vec::new(),
         workdir: None,
         timeout_ms: 5_000,
     });
     match probe {
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 1,
             stdout,
             ..
@@ -814,7 +814,7 @@ fn read_helper_log(sandbox: &RunningSandbox) -> Option<String> {
                 .find_map(|l| l.strip_prefix("HELPER_LOG_PRESENT:"))
                 .map(str::to_owned)
         }
-        WardenExecResult::Exited { exit_code: 0, .. } => None,
+        RuntimeExecResult::Exited { exit_code: 0, .. } => None,
         other => panic!("unexpected probe-helper-log result: {other:?}"),
     }
 }
@@ -866,7 +866,7 @@ fn gpu_fork_snapshot_resumes_gpu_before_phase2_blob_writes_finish() {
                 Some(&gpus_for_snap),
                 &installed_for_snap,
                 JobId::new(24, 1),
-                WardenSnapshot {
+                RuntimeSnapshot {
                     epoch: PlacementEpoch(1),
                     mode: SnapshotMode::Fork,
                     parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -978,7 +978,7 @@ fn gpu_fork_snapshot_phase2_error_after_gpu_resumed_keeps_sandbox_healthy_withou
         Some(&broker.gpus),
         &sandbox.installed_gpus_weak(),
         JobId::new(24, 2),
-        WardenSnapshot {
+        RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -1005,14 +1005,14 @@ fn gpu_fork_snapshot_phase2_error_after_gpu_resumed_keeps_sandbox_healthy_withou
     // Sandbox must remain healthy, unfenced, and running with exactly one resume call.
     assert_eq!(proxy.gate().state(), GateState::Open);
     assert!(!wake.take_events().forced_terminate);
-    let probe = sandbox.executor.exec(WardenExec {
+    let probe = sandbox.executor.exec(RuntimeExec {
         argv: vec!["rvisor-gpu-checkpoint".into(), "probe-gpu-open".into()],
         env: Vec::new(),
         workdir: None,
         timeout_ms: 5_000,
     });
     assert!(
-        matches!(probe, WardenExecResult::Exited { exit_code: 0, .. }),
+        matches!(probe, RuntimeExecResult::Exited { exit_code: 0, .. }),
         "healthy sandbox must still open /dev/nvidiactl after Phase 2 error: {probe:?}"
     );
     let log = read_helper_log(&sandbox).expect("helper log must exist");
@@ -1034,7 +1034,7 @@ fn gpu_fork_snapshot_phase2_error_after_gpu_resumed_keeps_sandbox_healthy_withou
         Some(&broker.gpus),
         &sandbox.installed_gpus_weak(),
         JobId::new(24, 2),
-        WardenSnapshot {
+        RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -1110,7 +1110,7 @@ fn gpu_fork_snapshot_resume_failure_fences_while_phase2_blocked_and_discards_sna
                 Some(&gpus_for_snap),
                 &installed_for_snap,
                 JobId::new(24, 3),
-                WardenSnapshot {
+                RuntimeSnapshot {
                     epoch: PlacementEpoch(1),
                     mode: SnapshotMode::Fork,
                     parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),

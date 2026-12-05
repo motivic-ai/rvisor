@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, kill_process_group, pidfd_open};
-use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
+use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, RuntimeExec, RuntimeExecResult};
 
 use super::{AgentConfig, DEFAULT_PATH};
 
@@ -160,12 +160,12 @@ impl Drop for ChildGuard<'_> {
     }
 }
 
-/// Run one decoded `WardenExec` request. Returns `None` if cancelled by session shutdown.
+/// Run one decoded `RuntimeExec` request. Returns `None` if cancelled by session shutdown.
 pub(super) fn run_exec(
-    req: WardenExec,
+    req: RuntimeExec,
     config: &AgentConfig,
     active: &ActiveExecs,
-) -> Option<WardenExecResult> {
+) -> Option<RuntimeExecResult> {
     if let Err(err) = req.validate() {
         return Some(failed(ERRNO_EINVAL, format!("sandbox exec: {err}")));
     }
@@ -242,7 +242,7 @@ pub(super) fn run_exec(
             && stderr_pipe.is_none()
             && let Some(st) = exit_status
         {
-            break Ok(WardenExecResult::Exited {
+            break Ok(RuntimeExecResult::Exited {
                 exit_code: exit_code(st),
                 stdout,
                 stderr,
@@ -272,7 +272,7 @@ pub(super) fn run_exec(
             && !ready.stdout
             && !ready.stderr
         {
-            break Ok(WardenExecResult::Exited {
+            break Ok(RuntimeExecResult::Exited {
                 exit_code: exit_code(st),
                 stdout,
                 stderr,
@@ -403,7 +403,7 @@ fn read_pipe_once<R: Read>(
     }
 }
 
-fn fail_to_result(reason: ExecFail) -> Option<WardenExecResult> {
+fn fail_to_result(reason: ExecFail) -> Option<RuntimeExecResult> {
     match reason {
         ExecFail::Cancelled => None,
         ExecFail::TimedOut => Some(failed(ERRNO_ETIMEDOUT, "sandbox exec: timed out")),
@@ -412,10 +412,10 @@ fn fail_to_result(reason: ExecFail) -> Option<WardenExecResult> {
     }
 }
 
-fn failed(code: i32, message: impl Into<String>) -> WardenExecResult {
+fn failed(code: i32, message: impl Into<String>) -> RuntimeExecResult {
     let mut message = message.into();
     message.truncate(message.floor_char_boundary(MAX_ERROR_MESSAGE_BYTES));
-    WardenExecResult::Failed { code, message }
+    RuntimeExecResult::Failed { code, message }
 }
 
 fn io_errno(err: &io::Error) -> i32 {
@@ -542,7 +542,7 @@ mod tests {
         let cfg = AgentConfig::default();
         let active = ActiveExecs::new();
         for bad_timeout in [0, rvisor_protocol::MAX_EXEC_TIMEOUT_MS + 1] {
-            let req = WardenExec {
+            let req = RuntimeExec {
                 argv: vec!["/bin/true".into()],
                 env: Vec::new(),
                 workdir: None,
@@ -550,7 +550,7 @@ mod tests {
             };
             let res = run_exec(req, &cfg, &active);
             assert!(
-                matches!(res, Some(WardenExecResult::Failed { code, .. }) if code == ERRNO_EINVAL),
+                matches!(res, Some(RuntimeExecResult::Failed { code, .. }) if code == ERRNO_EINVAL),
                 "expected -EINVAL for timeout_ms={bad_timeout}, got {res:?}"
             );
         }

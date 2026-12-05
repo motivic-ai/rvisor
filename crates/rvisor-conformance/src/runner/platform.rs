@@ -13,7 +13,7 @@ pub enum WardenMode {
     Direct,
     /// Control-socket execution: `--control-socket <sock> --blob-dir <dir> --exit-journal <file>`,
     /// populating `LocalDirStore` with the image + `ColdBootSpec` blobs and speaking
-    /// framed `WardenControlMessage` (`Hello`/`HelloAck` + `StartColdBoot` + `Exited`).
+    /// framed `RuntimeControlMessage` (`Hello`/`HelloAck` + `StartColdBoot` + `Exited`).
     ControlSocket,
 }
 
@@ -48,7 +48,7 @@ pub enum RunnerKind {
     /// Run static binaries directly on host Linux.
     Native,
     /// Run static binaries inside `rvisor-warden` via direct `--run` mode or
-    /// framed `WardenControlMessage` over a fresh Unix control socket.
+    /// framed `RuntimeControlMessage` over a fresh Unix control socket.
     Rvisor {
         warden_bin: PathBuf,
         mode: WardenMode,

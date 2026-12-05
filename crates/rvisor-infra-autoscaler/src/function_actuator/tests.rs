@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use rvisor_infra_data::DataError;
-use rvisor_protocol::{JobRuntime, JobTier, TenantId};
+use rvisor_protocol::{JobRuntime, JobTier, ProjectId};
 
 use super::api_client::parse_scale_response;
 use super::*;
@@ -11,7 +11,7 @@ use crate::pool_scaler::{FunctionQueueSource, PoolLoad, PoolReason};
 use crate::signals::FleetSignals;
 
 fn make_fn(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     revision: u64,
     current: bool,
@@ -31,7 +31,7 @@ fn make_fn(
         cpu_millis: 1_000,
         memory_mib: 512,
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         target_concurrency: 2,
         max_concurrency: 4,
         min_replicas: 0,
@@ -88,12 +88,12 @@ impl FunctionQueueSource for FakeQueue {
 #[derive(Default)]
 struct FakeApi {
     functions: Vec<DiscoveredFunction>,
-    statuses: BTreeMap<(TenantId, String, u64), RevisionReplicaStatus>,
-    status_errors: BTreeSet<(TenantId, String)>,
+    statuses: BTreeMap<(ProjectId, String, u64), RevisionReplicaStatus>,
+    status_errors: BTreeSet<(ProjectId, String)>,
     scale_outcomes: BTreeMap<String, VecDeque<Result<RevisionReplicaStatus, FunctionApiError>>>,
     retire_outcomes: BTreeMap<String, VecDeque<Result<(), FunctionApiError>>>,
     scale_calls: Vec<ScaleFunctionRequest>,
-    retire_calls: Vec<(TenantId, String, u64)>,
+    retire_calls: Vec<(ProjectId, String, u64)>,
     /// When true, default scale responses set `ready = desired, starting = 0, stopping = 0`.
     instant_ready: bool,
 }
@@ -131,7 +131,7 @@ impl FunctionApiClient for FakeApi {
 
     fn function_status(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError> {
         if self.status_errors.contains(&(tenant_id, name.to_owned())) {
@@ -187,7 +187,7 @@ impl FunctionApiClient for FakeApi {
 
     fn retire_revision(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionApiError> {
@@ -993,7 +993,7 @@ impl FunctionApiClient for BlockingApi {
 
     fn function_status(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError> {
         self.status_calls += 1;
@@ -1015,7 +1015,7 @@ impl FunctionApiClient for BlockingApi {
 
     fn retire_revision(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionApiError> {

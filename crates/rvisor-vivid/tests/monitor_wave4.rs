@@ -29,9 +29,9 @@ mod linux {
     };
     use rvisor_kernel_core::PlatformError;
     use rvisor_protocol::{
-        Attempt, BlobId, BlobTag, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
-        WardenControlMessage as Msg, WardenExec, WardenExecResult, WardenSnapshot,
-        WardenStartColdBoot, WardenStatus, WardenTerminate,
+        Attempt, BlobId, BlobTag, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage as Msg,
+        RuntimeExec, RuntimeExecResult, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStatus,
+        RuntimeTerminate, SnapshotMode, SnapshotParts,
     };
     use rvisor_vivid::ext4_reader::Ext4Reader;
     use rvisor_vivid::fs_diff::{
@@ -145,7 +145,7 @@ mod linux {
         send(
             stream,
             corr_id,
-            &Msg::Exec(WardenExec {
+            &Msg::Exec(RuntimeExec {
                 argv: argv.iter().map(|s| (*s).to_owned()).collect(),
                 env: vec![],
                 workdir: None,
@@ -155,7 +155,7 @@ mod linux {
         let (hdr, msg) = recv(stream, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, corr_id);
         match msg {
-            Msg::ExecResult(WardenExecResult::Exited {
+            Msg::ExecResult(RuntimeExecResult::Exited {
                 exit_code: 0,
                 stdout,
                 ..
@@ -229,7 +229,7 @@ mod linux {
         send(
             &mut client,
             1,
-            &Msg::StartColdBoot(WardenStartColdBoot {
+            &Msg::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 11,
                 attempt: Attempt(1),
@@ -250,7 +250,7 @@ mod linux {
         send(
             &mut client,
             3,
-            &Msg::Snapshot(WardenSnapshot {
+            &Msg::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -272,7 +272,7 @@ mod linux {
         send(
             &mut client,
             5,
-            &Msg::Snapshot(WardenSnapshot {
+            &Msg::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -307,7 +307,7 @@ mod linux {
         let (hdr, status) = recv(&mut client, CONTROL_TIMEOUT);
         assert_eq!(
             (hdr.correlation_id, status),
-            (7, Msg::Status(WardenStatus::Running))
+            (7, Msg::Status(RuntimeStatus::Running))
         );
 
         let out_v1 = exec_shell(
@@ -348,7 +348,7 @@ mod linux {
         let (hdr, status) = recv(&mut client, CONTROL_TIMEOUT);
         assert_eq!(
             (hdr.correlation_id, status),
-            (10, Msg::Status(WardenStatus::Running))
+            (10, Msg::Status(RuntimeStatus::Running))
         );
         assert_eq!(exec_shell(&mut client, 11, "cat /tmp/ram-state"), "ram-v2");
 
@@ -356,7 +356,7 @@ mod linux {
         send(
             &mut client,
             12,
-            &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+            &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let (_, exited) = recv(&mut client, CONTROL_TIMEOUT);
         match exited {
@@ -462,7 +462,7 @@ mod linux {
         send(
             &mut client,
             1,
-            &Msg::StartColdBoot(WardenStartColdBoot {
+            &Msg::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(4, 4002),
                 worker_id: 12,
                 attempt: Attempt(1),
@@ -600,7 +600,7 @@ mod linux {
         send(
             &mut client,
             4,
-            &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+            &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let _ = recv(&mut client, CONTROL_TIMEOUT);
         monitor.join().expect("join monitor").expect("monitor ok");

@@ -192,7 +192,7 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
     }
 
     let runtime = match get_non_null(&obj, "runtime") {
-        None => JobRuntime::Rvisor,
+        None => JobRuntime::Warden,
         Some(v) => match v
             .as_str()
             .ok_or_else(|| "`runtime` must be a string".to_owned())

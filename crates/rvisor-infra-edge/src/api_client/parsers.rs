@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_common::json as common_json;
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::blackout::derive_sandbox_ipv6;
 use crate::proxy_tier::{BalancingPolicy, ExposureMode, HashKeySource};
@@ -204,7 +204,7 @@ pub(super) fn parse_ingress_lookup(
 pub(super) fn parse_replica_pool_target(
     target_obj: &json::Map<String, json::Value>,
     parent_obj: Option<&json::Map<String, json::Value>>,
-    default_tenant_id: TenantId,
+    default_tenant_id: ProjectId,
     default_staleness_ms: u64,
     default_drain_timeout_ms: u64,
     data_prefix_48: [u8; 6],

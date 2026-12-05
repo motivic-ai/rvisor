@@ -65,7 +65,7 @@ def _make_handler(state: _BareApiState):
             raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
             auth = (self.headers.get("Authorization") or "").strip()
-            runtime = payload.get("runtime", "rvisor")
+            runtime = payload.get("runtime", "warden")
             with state.lock:
                 state.last_create_payload = payload
                 if runtime == "bare":
@@ -146,8 +146,8 @@ class BareRuntimeTests(unittest.TestCase):
         self.assertEqual(info.runtime, JobRuntime.BARE)
         self.assertEqual(info.to_dict()["runtime"], "bare")
 
-        info_rv = SandboxInfo.from_dict({"job_id": "job-0000000000000002", "state": "pending", "runtime": "rvisor"})
-        self.assertEqual(info_rv.runtime, JobRuntime.RVISOR)
+        info_rv = SandboxInfo.from_dict({"job_id": "job-0000000000000002", "state": "pending", "runtime": "warden"})
+        self.assertEqual(info_rv.runtime, JobRuntime.WARDEN)
 
         info_vivid = SandboxInfo.from_dict({"job_id": "job-000000000000000b", "state": "pending", "runtime": "vivid"})
         self.assertEqual(info_vivid.runtime, JobRuntime.VIVID)
@@ -215,17 +215,17 @@ class BareRuntimeTests(unittest.TestCase):
         self.assertEqual(sb.runtime, JobRuntime.BARE)
 
         # Tenant creates rvisor sandbox and does not see bare jobs in list.
-        rv = tenant.create_sandbox(runtime="rvisor")
-        self.assertEqual(rv.runtime, JobRuntime.RVISOR)
+        rv = tenant.create_sandbox(runtime="warden")
+        self.assertEqual(rv.runtime, JobRuntime.WARDEN)
         tenant_list = tenant.list_sandboxes()
         self.assertEqual([s.job_id for s in tenant_list], [rv.job_id])
-        self.assertEqual(tenant_list[0].runtime, JobRuntime.RVISOR)
+        self.assertEqual(tenant_list[0].runtime, JobRuntime.WARDEN)
 
         admin_list = admin.list_sandboxes()
         self.assertEqual(len(admin_list), 3)
         self.assertEqual(
             {s.runtime for s in admin_list},
-            {JobRuntime.BARE, JobRuntime.RVISOR},
+            {JobRuntime.BARE, JobRuntime.WARDEN},
         )
 
     def test_bare_runtime_falls_back_from_rvrp_to_http(self) -> None:
@@ -238,16 +238,20 @@ class BareRuntimeTests(unittest.TestCase):
         self.assertEqual(fake_rpc.calls, [])
         self.assertEqual(bare.runtime, JobRuntime.BARE)
 
-        # Ordinary runtime="rvisor" still uses RVRP when configured.
-        rv = client.create_sandbox(runtime="rvisor")
+        # Ordinary runtime="warden" still uses RVRP when configured.
+        rv = client.create_sandbox(runtime="warden")
         self.assertEqual(fake_rpc.calls, ["create_sandbox"])
         self.assertEqual(rv.job_id, "job-0000000000000033")
 
     def test_job_runtime_values(self) -> None:
-        self.assertEqual(JobRuntime.RVISOR.value, "rvisor")
+        self.assertEqual(JobRuntime.WARDEN.value, "warden")
         self.assertEqual(JobRuntime.VIVID.value, "vivid")
         self.assertEqual(JobRuntime.BARE.value, "bare")
+        self.assertFalse(hasattr(JobRuntime, "RVISOR"))
         self.assertFalse(hasattr(JobRuntime, "VM"))
+        for bad in ("rvisor", "auto"):
+            with self.assertRaises(ValueError):
+                JobRuntime.coerce(bad)
 
     def test_vivid_runtime_create_payload_bypass_rvrp_and_reject_on_functions_workflows(self) -> None:
         client = Client(self.url, api_key=TENANT_KEY)

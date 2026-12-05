@@ -67,7 +67,7 @@ use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftError, WalDurability,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, RequestId, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, RequestId};
 use rvisor_worker_switch::{
     AliasDirectory, DNS_TYPE_AAAA, DnsMessage, EgressBlock as SwitchEgressBlock, EgressPolicy,
     InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, MESH_ID_BIT,
@@ -1072,7 +1072,7 @@ struct LiveApiSwitchAliasDirectory {
 impl AliasDirectory for LiveApiSwitchAliasDirectory {
     fn resolve_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         _environment_id: u32,
         network_id: u64,
         alias: &str,

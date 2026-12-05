@@ -21,7 +21,7 @@ fn make_req(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape: u32) -> BatchPla
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             shape_class: shape,
             tenant_id: 1,
             request_id: [seq as u8; 16],

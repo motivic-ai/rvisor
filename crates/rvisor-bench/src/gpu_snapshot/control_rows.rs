@@ -7,14 +7,14 @@ use rvisor_protocol::Attempt;
 use rvisor_protocol::ExitReason;
 use rvisor_protocol::JobId;
 use rvisor_protocol::PlacementEpoch;
+use rvisor_protocol::RuntimeControlMessage;
+use rvisor_protocol::RuntimeSnapshot;
+use rvisor_protocol::RuntimeStartColdBoot;
+use rvisor_protocol::RuntimeStartFromManifest;
+use rvisor_protocol::RuntimeTerminate;
 use rvisor_protocol::SnapshotMode;
 use rvisor_protocol::SnapshotParts as ProtoParts;
 use rvisor_protocol::SpawnMode;
-use rvisor_protocol::WardenControlMessage;
-use rvisor_protocol::WardenSnapshot;
-use rvisor_protocol::WardenStartColdBoot;
-use rvisor_protocol::WardenStartFromManifest;
-use rvisor_protocol::WardenTerminate;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
@@ -103,7 +103,7 @@ pub(super) fn run_control_live_snapshot_row(
                 )?;
 
                 session.send(
-                    &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                    &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                         job_id: JobId::new(20, 100 + run_idx as u64),
                         worker_id: 1,
                         attempt: Attempt(1),
@@ -114,7 +114,7 @@ pub(super) fn run_control_live_snapshot_row(
                     1,
                 )?;
                 match session.recv()? {
-                    WardenControlMessage::Ready => {}
+                    RuntimeControlMessage::Ready => {}
                     other => {
                         return Err(format!(
                             "StartColdBoot expected Ready, got {other:?} (stderr: {})",
@@ -130,7 +130,7 @@ pub(super) fn run_control_live_snapshot_row(
 
                 let t0 = Instant::now();
                 session.send(
-                    &WardenControlMessage::Snapshot(WardenSnapshot {
+                    &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                         epoch: PlacementEpoch(1),
                         mode: SnapshotMode::Fork,
                         parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
@@ -138,8 +138,8 @@ pub(super) fn run_control_live_snapshot_row(
                     2,
                 )?;
                 let committed = match session.recv()? {
-                    WardenControlMessage::SnapshotCommitted(c) => c,
-                    WardenControlMessage::Error { code, message } => {
+                    RuntimeControlMessage::SnapshotCommitted(c) => c,
+                    RuntimeControlMessage::Error { code, message } => {
                         let rollback_state = check_guest_state_running(&mut session, 3, target_pid)
                             .unwrap_or_else(|e| format!("state-check-err: {e}"));
                         let rollback_verify = session
@@ -303,7 +303,7 @@ pub(super) fn run_control_stop_restore_row(
                         gpu_spec,
                     )?;
                     s1.send(
-                        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                             job_id,
                             worker_id: 1,
                             attempt: Attempt(1),
@@ -314,7 +314,7 @@ pub(super) fn run_control_stop_restore_row(
                         1,
                     )?;
                     match s1.recv()? {
-                        WardenControlMessage::Ready => {}
+                        RuntimeControlMessage::Ready => {}
                         other => {
                             return Err(format!(
                                 "source StartColdBoot expected Ready, got {other:?} (stderr: {})",
@@ -329,7 +329,7 @@ pub(super) fn run_control_stop_restore_row(
 
                     let t0 = Instant::now();
                     s1.send(
-                        &WardenControlMessage::Snapshot(WardenSnapshot {
+                        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                             epoch: PlacementEpoch(1),
                             mode: SnapshotMode::Stop,
                             parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
@@ -337,8 +337,8 @@ pub(super) fn run_control_stop_restore_row(
                         2,
                     )?;
                     let committed = match s1.recv()? {
-                        WardenControlMessage::SnapshotCommitted(c) => c,
-                        WardenControlMessage::Error { code, message } => {
+                        RuntimeControlMessage::SnapshotCommitted(c) => c,
+                        RuntimeControlMessage::Error { code, message } => {
                             return Err(format!(
                                 "Stop GPU snapshot failed ({code}): {message} (stderr: {})",
                                 s1.stderr_summary()
@@ -350,7 +350,7 @@ pub(super) fn run_control_stop_restore_row(
                     verify_committed_gpu_manifest(&store, &committed, gpu_spec)?;
 
                     s1.send(
-                        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
                         3,
                     )?;
                     let exit1 = s1.wait_exited()?;
@@ -386,7 +386,7 @@ pub(super) fn run_control_stop_restore_row(
 
                 let t1 = Instant::now();
                 s2.send(
-                    &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                    &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                         job_id,
                         worker_id: 2,
                         attempt: Attempt(2),
@@ -399,8 +399,8 @@ pub(super) fn run_control_stop_restore_row(
                     1,
                 )?;
                 match s2.recv()? {
-                    WardenControlMessage::Ready => {}
-                    WardenControlMessage::Error { code, message } => {
+                    RuntimeControlMessage::Ready => {}
+                    RuntimeControlMessage::Error { code, message } => {
                         let reply_ms = t1.elapsed().as_millis();
                         s2.wait_resume_failure_lines();
                         return Err(format!(
@@ -604,7 +604,7 @@ pub(super) fn run_control_uvm_refusal(
             )?;
 
             session.send(
-                &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                     job_id: JobId::new(22, 1),
                     worker_id: 1,
                     attempt: Attempt(1),
@@ -615,7 +615,7 @@ pub(super) fn run_control_uvm_refusal(
                 1,
             )?;
             match session.recv()? {
-                WardenControlMessage::Ready => {}
+                RuntimeControlMessage::Ready => {}
                 other => {
                     return Err(format!(
                         "managed StartColdBoot expected Ready, got {other:?} (stderr: {})",
@@ -630,7 +630,7 @@ pub(super) fn run_control_uvm_refusal(
 
             let t0 = Instant::now();
             session.send(
-                &WardenControlMessage::Snapshot(WardenSnapshot {
+                &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                     epoch: PlacementEpoch(1),
                     mode: SnapshotMode::Fork,
                     parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
@@ -638,11 +638,11 @@ pub(super) fn run_control_uvm_refusal(
                 2,
             )?;
             let refusal_reason = match session.recv()? {
-                WardenControlMessage::Error { message, .. } => {
+                RuntimeControlMessage::Error { message, .. } => {
                     validate_control_uvm_refusal_message(&message)?;
                     message
                 }
-                WardenControlMessage::SnapshotCommitted(c) => {
+                RuntimeControlMessage::SnapshotCommitted(c) => {
                     return Err(format!(
                         "managed-memory snapshot unexpectedly committed ({c:?})"
                     ));

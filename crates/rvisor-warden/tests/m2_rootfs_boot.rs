@@ -28,8 +28,9 @@ use rvisor_kernel_fs::{
 };
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, HostArch, JobId, JobTier, PlacementEpoch, SnapshotMode,
-    SnapshotParts, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenTerminate,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, JobTier, PlacementEpoch,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeTerminate, SnapshotMode,
+    SnapshotParts,
 };
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::{ResolvedColdBoot, resolve_rootfs_elf};
@@ -444,7 +445,7 @@ fn direct_run_platform_flag_selects_backend_and_rejects_unknown() {
     assert!(err.contains("--platform"), "{err}");
 }
 
-fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+fn read_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).expect("read frame header");
     let len = FrameHeader::decode(&hdr)
@@ -455,7 +456,7 @@ fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
     stream
         .read_exact(&mut full[FrameHeader::WIRE_LEN..])
         .expect("read frame payload");
-    WardenControlMessage::decode_frame(&full)
+    RuntimeControlMessage::decode_frame(&full)
         .expect("decode frame")
         .1
 }
@@ -519,7 +520,7 @@ impl ControlWarden {
             }
         };
         conn.set_read_timeout(Some(GUEST_TIMEOUT)).unwrap();
-        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -528,7 +529,7 @@ impl ControlWarden {
             lease_deadline_ms: 60_000,
         });
         conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
         Self {
             guard,
             conn,
@@ -542,7 +543,7 @@ impl ControlWarden {
     /// code, the remaining guest stdout lines and the warden's stderr.
     fn finish(mut self) -> ((ExitReason, i32), Vec<String>, String) {
         let exit = loop {
-            if let WardenControlMessage::Exited(rec) = read_frame(&mut self.conn) {
+            if let RuntimeControlMessage::Exited(rec) = read_frame(&mut self.conn) {
                 break (rec.reason, rec.exit_code);
             }
         };
@@ -614,7 +615,7 @@ fn control_socket_snapshot_is_refused_after_the_guest_changes_tmp() {
         JobId::new(5, 10),
     );
     wait_for_line(&job.stdout, "held");
-    let snapshot = WardenControlMessage::Snapshot(WardenSnapshot {
+    let snapshot = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts::FS_AND_MEMORY,
@@ -624,10 +625,10 @@ fn control_socket_snapshot_is_refused_after_the_guest_changes_tmp() {
         .unwrap();
     // Step 4C: live snapshots now capture modified TmpFs via `RVFS0001`.
     match read_frame(&mut job.conn) {
-        WardenControlMessage::SnapshotCommitted(_) => {}
+        RuntimeControlMessage::SnapshotCommitted(_) => {}
         other => panic!("Step 4C captures tmpfs via RVFS0001, got {other:?}"),
     }
-    let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     job.conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
     assert_eq!(job.finish().0.0, ExitReason::Killed);
 }

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
-    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, WardenControlMessage, WardenFsDirEntry,
-    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
-    WardenFsWatchEventKind,
+    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, RuntimeControlMessage, RuntimeFsDirEntry,
+    RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent,
+    RuntimeFsWatchEventKind,
 };
 use rvisor_warden_control::ControlHandle;
 
@@ -48,21 +48,21 @@ impl Drop for WatchExitGuard {
 }
 
 #[inline]
-pub(crate) const fn convert_file_kind(kind: DirectFileKind) -> WardenFsFileKind {
+pub(crate) const fn convert_file_kind(kind: DirectFileKind) -> RuntimeFsFileKind {
     match kind {
-        DirectFileKind::Regular => WardenFsFileKind::Regular,
-        DirectFileKind::Directory => WardenFsFileKind::Directory,
-        DirectFileKind::Symlink => WardenFsFileKind::Symlink,
-        DirectFileKind::Fifo => WardenFsFileKind::Fifo,
-        DirectFileKind::CharDev => WardenFsFileKind::CharDev,
-        DirectFileKind::BlockDev => WardenFsFileKind::BlockDev,
-        DirectFileKind::Socket => WardenFsFileKind::Socket,
-        DirectFileKind::Other => WardenFsFileKind::Other,
+        DirectFileKind::Regular => RuntimeFsFileKind::Regular,
+        DirectFileKind::Directory => RuntimeFsFileKind::Directory,
+        DirectFileKind::Symlink => RuntimeFsFileKind::Symlink,
+        DirectFileKind::Fifo => RuntimeFsFileKind::Fifo,
+        DirectFileKind::CharDev => RuntimeFsFileKind::CharDev,
+        DirectFileKind::BlockDev => RuntimeFsFileKind::BlockDev,
+        DirectFileKind::Socket => RuntimeFsFileKind::Socket,
+        DirectFileKind::Other => RuntimeFsFileKind::Other,
     }
 }
 
-pub(crate) fn convert_stat(st: DirectStat) -> WardenFsStat {
-    WardenFsStat {
+pub(crate) fn convert_stat(st: DirectStat) -> RuntimeFsStat {
+    RuntimeFsStat {
         kind: convert_file_kind(st.kind),
         size: st.size,
         mode: st.mode,
@@ -77,8 +77,8 @@ pub(crate) fn convert_stat(st: DirectStat) -> WardenFsStat {
     }
 }
 
-pub(crate) fn convert_dir_entry(entry: DirectDirEntry) -> WardenFsDirEntry {
-    WardenFsDirEntry {
+pub(crate) fn convert_dir_entry(entry: DirectDirEntry) -> RuntimeFsDirEntry {
+    RuntimeFsDirEntry {
         name: entry.name,
         kind: convert_file_kind(entry.kind),
         ino: entry.ino,
@@ -89,19 +89,19 @@ pub(crate) fn convert_dir_entry(entry: DirectDirEntry) -> WardenFsDirEntry {
 }
 
 #[inline]
-pub(crate) const fn convert_watch_event_kind(kind: FsWatchEventKind) -> WardenFsWatchEventKind {
+pub(crate) const fn convert_watch_event_kind(kind: FsWatchEventKind) -> RuntimeFsWatchEventKind {
     match kind {
-        FsWatchEventKind::Created => WardenFsWatchEventKind::Created,
-        FsWatchEventKind::Modified => WardenFsWatchEventKind::Modified,
-        FsWatchEventKind::Deleted => WardenFsWatchEventKind::Deleted,
-        FsWatchEventKind::Renamed => WardenFsWatchEventKind::Renamed,
-        FsWatchEventKind::AttrChanged => WardenFsWatchEventKind::AttrChanged,
-        FsWatchEventKind::Overflow => WardenFsWatchEventKind::Overflow,
+        FsWatchEventKind::Created => RuntimeFsWatchEventKind::Created,
+        FsWatchEventKind::Modified => RuntimeFsWatchEventKind::Modified,
+        FsWatchEventKind::Deleted => RuntimeFsWatchEventKind::Deleted,
+        FsWatchEventKind::Renamed => RuntimeFsWatchEventKind::Renamed,
+        FsWatchEventKind::AttrChanged => RuntimeFsWatchEventKind::AttrChanged,
+        FsWatchEventKind::Overflow => RuntimeFsWatchEventKind::Overflow,
     }
 }
 
-pub(crate) fn convert_watch_event(watch_id: u64, ev: FsWatchEvent) -> WardenFsWatchEvent {
-    WardenFsWatchEvent {
+pub(crate) fn convert_watch_event(watch_id: u64, ev: FsWatchEvent) -> RuntimeFsWatchEvent {
+    RuntimeFsWatchEvent {
         watch_id,
         seq: ev.seq,
         kind: convert_watch_event_kind(ev.kind),
@@ -134,13 +134,13 @@ pub(crate) fn handle_fs_request(
     sandbox: &RunningSandbox,
     server: &ControlHandle,
     state: &mut Wave3ControlState,
-    request: WardenFsRequest,
+    request: RuntimeFsRequest,
     client_id: u64,
     correlation_id: u64,
 ) {
     let direct_fs = sandbox.direct_fs();
     match request {
-        WardenFsRequest::Stat {
+        RuntimeFsRequest::Stat {
             path,
             follow_symlinks,
             as_root,
@@ -157,13 +157,15 @@ pub(crate) fn handle_fs_request(
                         server,
                         client_id,
                         correlation_id,
-                        &WardenControlMessage::FsResponse(WardenFsResponse::Stat(convert_stat(st))),
+                        &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Stat(convert_stat(
+                            st,
+                        ))),
                     );
                 }
                 Err(errno) => reply_fs_errno(server, client_id, correlation_id, "stat", errno),
             }
         }
-        WardenFsRequest::Ls { path, as_root } => {
+        RuntimeFsRequest::Ls { path, as_root } => {
             match direct_fs.ls(&path, DirectFsOptions { as_root }) {
                 Ok(entries) => {
                     if entries.len() > MAX_FS_DIR_ENTRIES {
@@ -183,13 +185,15 @@ pub(crate) fn handle_fs_request(
                         server,
                         client_id,
                         correlation_id,
-                        &WardenControlMessage::FsResponse(WardenFsResponse::Entries(wire_entries)),
+                        &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Entries(
+                            wire_entries,
+                        )),
                     );
                 }
                 Err(errno) => reply_fs_errno(server, client_id, correlation_id, "ls", errno),
             }
         }
-        WardenFsRequest::Mkdir {
+        RuntimeFsRequest::Mkdir {
             path,
             mode,
             parents,
@@ -206,12 +210,12 @@ pub(crate) fn handle_fs_request(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsResponse(WardenFsResponse::Ok),
+                    &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok),
                 );
             }
             Err(errno) => reply_fs_errno(server, client_id, correlation_id, "mkdir", errno),
         },
-        WardenFsRequest::Rm {
+        RuntimeFsRequest::Rm {
             path,
             recursive,
             force,
@@ -228,12 +232,12 @@ pub(crate) fn handle_fs_request(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsResponse(WardenFsResponse::Ok),
+                    &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok),
                 );
             }
             Err(errno) => reply_fs_errno(server, client_id, correlation_id, "rm", errno),
         },
-        WardenFsRequest::Mv {
+        RuntimeFsRequest::Mv {
             src,
             dst,
             replace,
@@ -243,12 +247,12 @@ pub(crate) fn handle_fs_request(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsResponse(WardenFsResponse::Ok),
+                    &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok),
                 );
             }
             Err(errno) => reply_fs_errno(server, client_id, correlation_id, "mv", errno),
         },
-        WardenFsRequest::Read {
+        RuntimeFsRequest::Read {
             path,
             offset,
             max_bytes,
@@ -281,7 +285,7 @@ pub(crate) fn handle_fs_request(
             let sent = server.send_client_message(
                 client_id,
                 correlation_id,
-                &WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { stream_id }),
+                &RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }),
             );
             if !matches!(sent, Ok(true)) {
                 return;
@@ -316,7 +320,7 @@ pub(crate) fn handle_fs_request(
                 }
             }
         }
-        WardenFsRequest::WriteOpen {
+        RuntimeFsRequest::WriteOpen {
             path,
             atomic,
             mode,
@@ -353,13 +357,13 @@ pub(crate) fn handle_fs_request(
             let sent = server.send_client_message(
                 client_id,
                 correlation_id,
-                &WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { stream_id }),
+                &RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened { stream_id }),
             );
             if !matches!(sent, Ok(true)) {
                 state.write_streams.remove(&(client_id, stream_id));
             }
         }
-        WardenFsRequest::WatchOpen {
+        RuntimeFsRequest::WatchOpen {
             path,
             recursive,
             as_root,
@@ -392,7 +396,7 @@ pub(crate) fn handle_fs_request(
             let sent = server.send_client_message(
                 client_id,
                 correlation_id,
-                &WardenControlMessage::FsResponse(WardenFsResponse::WatchOpened { watch_id }),
+                &RuntimeControlMessage::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }),
             );
             if !matches!(sent, Ok(true)) {
                 return;
@@ -493,7 +497,7 @@ pub(crate) fn handle_fs_write_chunk(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsResponse(WardenFsResponse::Ok),
+                    &RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok),
                 );
             }
             Err(errno) => reply_fs_errno(server, client_id, correlation_id, "write finish", errno),
@@ -535,7 +539,7 @@ fn pump_read_stream(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsDataChunk {
+                    &RuntimeControlMessage::FsDataChunk {
                         stream_id,
                         data: Vec::new(),
                         eof: true,
@@ -551,7 +555,7 @@ fn pump_read_stream(
                 let _ = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsDataChunk {
+                    &RuntimeControlMessage::FsDataChunk {
                         stream_id,
                         data: Vec::new(),
                         eof: true,
@@ -569,7 +573,7 @@ fn pump_read_stream(
                 let sent = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsDataChunk {
+                    &RuntimeControlMessage::FsDataChunk {
                         stream_id,
                         data: buf[..n].to_vec(),
                         eof,
@@ -606,7 +610,7 @@ fn pump_watch_stream(
                 let sent = server.send_client_message(
                     client_id,
                     correlation_id,
-                    &WardenControlMessage::FsWatchEvent(wire_ev),
+                    &RuntimeControlMessage::FsWatchEvent(wire_ev),
                 );
                 if !matches!(sent, Ok(true)) {
                     break;

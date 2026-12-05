@@ -55,7 +55,7 @@ class _MockRvisorClient:
     # --- Lifecycle ---
     def create_sandbox(self, **kwargs: Any) -> SandboxInfo:
         self.calls.append(("create_sandbox", kwargs))
-        rt = JobRuntime.coerce(kwargs["runtime"]) if kwargs.get("runtime") else JobRuntime.RVISOR
+        rt = JobRuntime.coerce(kwargs["runtime"]) if kwargs.get("runtime") else JobRuntime.WARDEN
         return SandboxInfo(
             job_id="job-00000000000000aa",
             state="running",

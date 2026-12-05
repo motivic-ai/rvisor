@@ -2449,7 +2449,10 @@ impl RunningSandbox {
     }
 
     /// Execute a separate guest process in this sandbox and collect both output streams.
-    pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
+    pub fn exec(
+        &self,
+        request: rvisor_protocol::RuntimeExec,
+    ) -> rvisor_protocol::RuntimeExecResult {
         self.executor.exec(request)
     }
 
@@ -2461,7 +2464,7 @@ impl RunningSandbox {
     /// Start a managed background or live-streaming guest exec session in this sandbox.
     pub fn start_exec(
         &self,
-        request: rvisor_protocol::WardenExec,
+        request: rvisor_protocol::RuntimeExec,
         options: crate::exec::ExecStartOptions,
     ) -> Result<crate::exec::ExecHandle, crate::exec::ExecError> {
         self.exec_manager.start(request, options)

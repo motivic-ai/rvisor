@@ -34,8 +34,8 @@ use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_image::{BaseImageResolver, TargetPlatform, ingest_single_binary, root_lower_key};
 use rvisor_infra_registry::{ManifestRegistry, NamedImageEntry};
 use rvisor_protocol::{
-    Attempt, JobId, PlacementEpoch, SpawnSource, WardenControlMessage, WardenExec,
-    WardenExecResult, WardenStartColdBoot, WardenTerminate,
+    Attempt, JobId, PlacementEpoch, RuntimeControlMessage, RuntimeExec, RuntimeExecResult,
+    RuntimeStartColdBoot, RuntimeTerminate, SpawnSource,
 };
 use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 use rvisor_worker::VividConfig;
@@ -469,7 +469,7 @@ fn connect_control_socket(socket: &Path, child: &mut ChildGuard, timeout: Durati
     }
 }
 
-fn recv_control_msg(stream: &mut UnixStream, timeout: Duration) -> (u64, WardenControlMessage) {
+fn recv_control_msg(stream: &mut UnixStream, timeout: Duration) -> (u64, RuntimeControlMessage) {
     stream
         .set_read_timeout(Some(timeout))
         .expect("set control socket read timeout");
@@ -484,11 +484,11 @@ fn run_guest_exec(
     corr_id: u64,
     argv: &[&str],
     timeout_ms: u32,
-) -> WardenExecResult {
+) -> RuntimeExecResult {
     write_frame(
         stream,
         corr_id,
-        &WardenControlMessage::Exec(WardenExec {
+        &RuntimeControlMessage::Exec(RuntimeExec {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             env: Vec::new(),
             workdir: None,
@@ -499,7 +499,7 @@ fn run_guest_exec(
     let (reply_corr, msg) = recv_control_msg(stream, Duration::from_secs(15));
     assert_eq!(reply_corr, corr_id);
     match msg {
-        WardenControlMessage::ExecResult(res) => res,
+        RuntimeControlMessage::ExecResult(res) => res,
         other => panic!("expected ExecResult, got {other:?}"),
     }
 }
@@ -643,7 +643,7 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
         write_frame(
             &mut client,
             1,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(1, seq),
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -666,11 +666,11 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
 
     assert_eq!(
         recv_control_msg(&mut vm1, boot_timeout),
-        (1, WardenControlMessage::Ready)
+        (1, RuntimeControlMessage::Ready)
     );
     assert_eq!(
         recv_control_msg(&mut vm2, boot_timeout),
-        (1, WardenControlMessage::Ready)
+        (1, RuntimeControlMessage::Ready)
     );
 
     // Execute a write inside Job 1 via the guest agent.
@@ -687,7 +687,7 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
     );
     assert_eq!(
         write_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -698,7 +698,7 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
     let read_res = run_guest_exec(&mut vm1, 11, &["/busybox", "cat", "/job1-secret"], 10_000);
     assert_eq!(
         read_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: b"isolated-2427\n".to_vec(),
             stderr: Vec::new(),
@@ -714,7 +714,7 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
     );
     assert_eq!(
         check_res,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -725,7 +725,7 @@ fn real_kvm_vivid_two_jobs_named_image_write_isolation_e2e() {
         let _ = write_frame(
             &mut vm,
             99,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let _ = child.wait_with_timeout(Duration::from_secs(10));
     }

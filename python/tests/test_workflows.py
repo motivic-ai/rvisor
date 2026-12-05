@@ -187,7 +187,7 @@ class WorkflowsUnitTest(unittest.TestCase):
             "timeout_ms": 60000,
             "enabled": True,
             "tier": "spot",
-            "runtime": "rvisor",
+            "runtime": "warden",
             "created_at_unix_ms": 1,
             "updated_at_unix_ms": 2,
         }
@@ -525,7 +525,7 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                     )
                     self.assertEqual(wf.name, "nightly-etl")
                     self.assertEqual(wf.tier, JobTier.SPOT)
-                    self.assertEqual(wf.runtime, JobRuntime.RVISOR)
+                    self.assertEqual(wf.runtime, JobRuntime.WARDEN)
 
                     got = client_a.get_workflow("nightly-etl")
                     self.assertEqual(got, wf)

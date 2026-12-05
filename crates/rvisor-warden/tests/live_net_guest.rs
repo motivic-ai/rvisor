@@ -794,8 +794,8 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
 
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_protocol::{
-        Attempt, BlobId, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
-        WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+        Attempt, BlobId, FrameHeader, RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot,
+        RuntimeStartFromManifest, RuntimeTerminate, SnapshotMode, SnapshotParts, SpawnMode,
     };
     use rvisor_warden_control::error_codes;
 
@@ -839,12 +839,12 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         (child, conn, stdout, stderr)
     }
 
-    fn send_msg(conn: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+    fn send_msg(conn: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
         let frame = msg.encode_frame(corr).expect("encode warden frame");
         conn.write_all(&frame).expect("write warden frame");
     }
 
-    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, WardenControlMessage) {
+    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, RuntimeControlMessage) {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         conn.read_exact(&mut hdr).unwrap_or_else(|e| {
             panic!(
@@ -857,7 +857,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
         conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .expect("read frame payload");
-        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode frame");
+        let (h, msg) = RuntimeControlMessage::decode_frame(&frame).expect("decode frame");
         (h.correlation_id, msg)
     }
 
@@ -901,7 +901,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         let (mut warden, mut conn, stdout, stderr) = spawn_control(&tmp.0, "sock", &blobs);
         send_msg(
             &mut conn,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(1, 10),
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -913,13 +913,13 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         );
         assert_eq!(
             recv_msg(&mut conn, &stderr),
-            (1, WardenControlMessage::Ready)
+            (1, RuntimeControlMessage::Ready)
         );
         wait_stdout(&stdout, &stderr, "ready\n");
 
         send_msg(
             &mut conn,
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -927,7 +927,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
             2,
         );
         match recv_msg(&mut conn, &stderr) {
-            (2, WardenControlMessage::Error { code, message }) => {
+            (2, RuntimeControlMessage::Error { code, message }) => {
                 assert_eq!(code, error_codes::SNAPSHOT_FAILED, "[socket] msg={message}");
                 assert!(
                     message.contains("snapshot refused"),
@@ -938,7 +938,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         }
         send_msg(
             &mut conn,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             99,
         );
         let _ = warden.wait_output(GUEST_TIMEOUT);
@@ -952,7 +952,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         let (mut w1, mut conn1, stdout1, stderr1) = spawn_control(&tmp.0, "file-orig", &blobs);
         send_msg(
             &mut conn1,
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -964,13 +964,13 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         );
         assert_eq!(
             recv_msg(&mut conn1, &stderr1),
-            (1, WardenControlMessage::Ready)
+            (1, RuntimeControlMessage::Ready)
         );
         wait_stdout(&stdout1, &stderr1, "ready\n");
 
         send_msg(
             &mut conn1,
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -978,7 +978,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
             2,
         );
         let manifest = match recv_msg(&mut conn1, &stderr1) {
-            (2, WardenControlMessage::SnapshotCommitted(done)) => {
+            (2, RuntimeControlMessage::SnapshotCommitted(done)) => {
                 assert_eq!(done.captured_parts, SnapshotParts::FS_AND_MEMORY);
                 assert!(!done.manifest.is_zero());
                 done.manifest
@@ -987,7 +987,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         };
         send_msg(
             &mut conn1,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             99,
         );
         let out1 = w1.wait_output(GUEST_TIMEOUT);
@@ -1001,7 +1001,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         let (mut w2, mut conn2, _stdout2, stderr2) = spawn_control(&tmp.0, "file-restored", &blobs);
         send_msg(
             &mut conn2,
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1015,11 +1015,11 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         );
         assert_eq!(
             recv_msg(&mut conn2, &stderr2),
-            (1, WardenControlMessage::Ready)
+            (1, RuntimeControlMessage::Ready)
         );
         send_msg(
             &mut conn2,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             99,
         );
         let out2 = w2.wait_output(GUEST_TIMEOUT);

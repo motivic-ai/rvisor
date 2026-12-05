@@ -2,7 +2,7 @@
 //!
 //! A warden binds one listening Unix socket and **never** connects out; the
 //! worker (and future M2 exec/PTY clients) connects to it and speaks framed
-//! [`WardenControlMessage`] messages.
+//! [`RuntimeControlMessage`] messages.
 
 mod connection;
 mod dispatch;
@@ -23,9 +23,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    ExitRecord, WardenControlMessage, WardenExec, WardenExecResult, WardenExecStart,
-    WardenFsRequest, WardenMaintenanceNotice, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    ExitRecord, RuntimeControlMessage, RuntimeExec, RuntimeExecResult, RuntimeExecStart,
+    RuntimeFsRequest, RuntimeMaintenanceNotice, RuntimeSnapshot, RuntimeSnapshotCommitted,
+    RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeStatus, RuntimeTerminate,
 };
 
 use crate::error::ControlError;
@@ -86,21 +86,21 @@ impl Default for WardenControlConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlCommand {
     /// Cold-boot the sandbox using the provided spec/image blobs and lease fence.
-    StartColdBoot(WardenStartColdBoot),
+    StartColdBoot(RuntimeStartColdBoot),
     /// Terminate the sandbox (SIGTERM, followed by hard kill after `grace_ms`).
-    Terminate(WardenTerminate),
+    Terminate(RuntimeTerminate),
     /// Restore or clone the sandbox from a snapshot manifest and lease fence.
-    StartFromManifest(WardenStartFromManifest),
+    StartFromManifest(RuntimeStartFromManifest),
     /// Run a new program in the active guest and reply on the requesting connection.
     Exec {
-        request: WardenExec,
+        request: RuntimeExec,
         admitted_at: Instant,
         client_id: u64,
         correlation_id: u64,
     },
     /// Take a live snapshot; answer with [`ControlHandle::notify_snapshot_result`].
     Snapshot {
-        request: WardenSnapshot,
+        request: RuntimeSnapshot,
         client_id: u64,
         correlation_id: u64,
     },
@@ -108,13 +108,13 @@ pub enum ControlCommand {
     ConsoleResize { rows: u16, cols: u16 },
     /// Deliver a maintenance or graceful-exit notice to the running sandbox (`#2903`).
     NotifyMaintenance {
-        notice: WardenMaintenanceNotice,
+        notice: RuntimeMaintenanceNotice,
         client_id: u64,
         correlation_id: u64,
     },
     /// Start a managed streaming/background guest exec session (`#2894`).
     ExecStart {
-        request: WardenExecStart,
+        request: RuntimeExecStart,
         admitted_at: Instant,
         client_id: u64,
         correlation_id: u64,
@@ -151,7 +151,7 @@ pub enum ControlCommand {
     },
     /// Direct sandbox filesystem request (`#2893`).
     FsRequest {
-        request: WardenFsRequest,
+        request: RuntimeFsRequest,
         client_id: u64,
         correlation_id: u64,
     },
@@ -207,7 +207,7 @@ pub type CommandWaker = Arc<dyn Fn() + Send + Sync>;
 /// Listening Unix domain socket control server for `rvisor-warden`.
 ///
 /// Binds `--control-socket <path>` cleanly (never connecting out), serves
-/// framed [`WardenControlMessage`] requests across worker disconnects and
+/// framed [`RuntimeControlMessage`] requests across worker disconnects and
 /// reconnections, delivers runtime commands over a channel, and removes the
 /// socket path cleanly on drop.
 pub struct WardenControlServer {
@@ -308,8 +308,8 @@ impl WardenControlServer {
         ControlHandle::new(Arc::clone(&self.shared))
     }
 
-    /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
-    pub fn status(&self) -> WardenStatus {
+    /// Return the current [`RuntimeStatus`] (`Idle`, `Running`, or `Exited`).
+    pub fn status(&self) -> RuntimeStatus {
         self.handle().status()
     }
 
@@ -424,17 +424,17 @@ impl WardenControlServer {
         self.handle().close_admission();
     }
 
-    /// Signal that the sandbox is live and reply [`WardenControlMessage::Ready`].
+    /// Signal that the sandbox is live and reply [`RuntimeControlMessage::Ready`].
     pub fn notify_ready(&self) -> Result<(), ControlError> {
         self.handle().notify_ready()
     }
 
-    /// Record guest application readiness and broadcast [`WardenControlMessage::GuestReady`].
+    /// Record guest application readiness and broadcast [`RuntimeControlMessage::GuestReady`].
     pub fn notify_guest_ready(&self) -> Result<(), ControlError> {
         self.handle().notify_guest_ready()
     }
 
-    /// Signal that cold-boot startup failed before reaching [`WardenStatus::Running`].
+    /// Signal that cold-boot startup failed before reaching [`RuntimeStatus::Running`].
     pub fn notify_start_failed(
         &self,
         code: i32,
@@ -443,7 +443,7 @@ impl WardenControlServer {
         self.handle().notify_start_failed(code, message)
     }
 
-    /// Record the terminal [`ExitRecord`] and broadcast [`WardenControlMessage::Exited`]
+    /// Record the terminal [`ExitRecord`] and broadcast [`RuntimeControlMessage::Exited`]
     /// to all currently connected clients.
     pub fn notify_exited(&self, record: ExitRecord) -> Result<(), ControlError> {
         self.handle().notify_exited(record)
@@ -454,7 +454,7 @@ impl WardenControlServer {
         &self,
         client_id: u64,
         correlation_id: u64,
-        result: Result<WardenSnapshotCommitted, (i32, String)>,
+        result: Result<RuntimeSnapshotCommitted, (i32, String)>,
     ) -> Result<(), ControlError> {
         self.handle()
             .notify_snapshot_result(client_id, correlation_id, result)
@@ -465,7 +465,7 @@ impl WardenControlServer {
         &self,
         client_id: u64,
         correlation_id: u64,
-        result: WardenExecResult,
+        result: RuntimeExecResult,
     ) -> Result<(), ControlError> {
         self.handle()
             .notify_exec_result(client_id, correlation_id, result)
@@ -476,7 +476,7 @@ impl WardenControlServer {
         &self,
         client_id: u64,
         correlation_id: u64,
-        msg: &WardenControlMessage,
+        msg: &RuntimeControlMessage,
     ) -> Result<bool, ControlError> {
         self.handle()
             .send_client_message(client_id, correlation_id, msg)

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, JobKind, JobLimits, JobRuntime, JobTier,
-    PROTOCOL_VERSION, PlacementEpoch, PlacementRecord, RECORD_VERSION, TenantId, WorkerId,
+    PROTOCOL_VERSION, PlacementEpoch, PlacementRecord, ProjectId, RECORD_VERSION, WorkerId,
 };
 
 use crate::batch::FleetRoom;
@@ -54,7 +54,7 @@ impl SchedulerState {
     /// Returns `true` when [`Self::billing`] is configured and refuses new placement for
     /// `tenant_id` (`quota_exhausted`), using the non-blocking in-memory cache so the
     /// global `SchedulerState` lock is never held across backend RPCs.
-    pub(in crate::scheduler) fn is_tenant_quota_denied(&self, tenant_id: TenantId) -> bool {
+    pub(in crate::scheduler) fn is_tenant_quota_denied(&self, tenant_id: ProjectId) -> bool {
         self.billing
             .as_ref()
             .is_some_and(|billing| billing.check_admission_cached(tenant_id).is_err())

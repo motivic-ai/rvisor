@@ -119,7 +119,7 @@ impl WorkerOomCore {
         let excess = c.excess_over_requested_mib();
         // Exhaustive match on runtime for safety hygiene.
         let _runtime_tag = match c.runtime {
-            JobRuntime::Rvisor => 0u8,
+            JobRuntime::Warden => 0u8,
             JobRuntime::Bare => 1u8,
             JobRuntime::Vivid => 2u8,
         };

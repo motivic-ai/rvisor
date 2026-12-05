@@ -9,7 +9,7 @@ use crate::harness::{MockApiServer, fn_json, fn_signal, http_ok_content_length, 
 
 #[test]
 fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement() {
-    let single_rev = fn_json("single-fn", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
+    let single_rev = fn_json("single-fn", 7, 5001, 1, "spot", "warden", 2, 1, 8, 0);
     let rev1_draining = r#"{
         "name": "infer",
         "tenant_id": 7,
@@ -21,7 +21,7 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
         "cpu_millis": 1000,
         "memory_mib": 512,
         "tier": "spot",
-        "runtime": "rvisor",
+        "runtime": "warden",
         "target_concurrency": 2,
         "max_concurrency": 4,
         "min_replicas": 0,
@@ -44,7 +44,7 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
         "cpu_millis": 1000,
         "memory_mib": 512,
         "tier": "spot",
-        "runtime": "rvisor",
+        "runtime": "warden",
         "target_concurrency": 2,
         "max_concurrency": 4,
         "min_replicas": 1,
@@ -206,7 +206,7 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
 
 #[test]
 fn rejects_missing_or_null_revision_and_current() {
-    let valid = fn_json("infer", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
+    let valid = fn_json("infer", 7, 5001, 1, "spot", "warden", 2, 1, 8, 0);
 
     let missing_revision = format!(
         r#"{{"functions": [{}]}}"#,

@@ -218,7 +218,7 @@ pub(crate) fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id
             epoch: PlacementEpoch(1),
             tenant_id: 1,
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),

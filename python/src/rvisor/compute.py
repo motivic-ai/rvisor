@@ -469,7 +469,7 @@ class ServiceSpec:
     max_replicas: int = 16
     target_in_flight: int = 32
     tier: JobTier = JobTier.ON_DEMAND
-    runtime: JobRuntime = JobRuntime.RVISOR
+    runtime: JobRuntime = JobRuntime.WARDEN
     image: Any = None
     vcpus: float = 1.0
     ram_mib: int = 512
@@ -769,7 +769,7 @@ class FunctionHandle:
         app: Any = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         image: Any = None,
         schedule: Cron | None = None,
         serialize: str = "pickle",
@@ -1318,7 +1318,7 @@ class StepHandle:
         app: Any = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         retry_policy: RetryPolicy | None = None,
         serialize: str = "pickle",
     ) -> None:
@@ -1872,7 +1872,7 @@ class WorkflowHandle:
         app: Any = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         schedule: Cron | None = None,
         serialize: str = "pickle",
     ) -> None:
@@ -2274,7 +2274,7 @@ def Function(
     app: Any = None,
     tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: RuntimeLiteral | JobRuntime = "rvisor",
+    runtime: RuntimeLiteral | JobRuntime = "warden",
     image: Any = None,
     schedule: Cron | None = None,
     serialize: str = "pickle",
@@ -2314,7 +2314,7 @@ def Step(
     app: Any = None,
     tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: RuntimeLiteral | JobRuntime = "rvisor",
+    runtime: RuntimeLiteral | JobRuntime = "warden",
     retry_policy: RetryPolicy | None = None,
     serialize: str = "pickle",
 ) -> Any:
@@ -2344,7 +2344,7 @@ def Workflow(
     app: Any = None,
     tier: TierLiteral | JobTier = "spot",
     within: float | None = None,
-    runtime: RuntimeLiteral | JobRuntime = "rvisor",
+    runtime: RuntimeLiteral | JobRuntime = "warden",
     schedule: Cron | None = None,
     serialize: str = "pickle",
 ) -> Any:
@@ -2385,7 +2385,7 @@ def Server(
     max_replicas: int = 16,
     target_in_flight: int = 32,
     tier: TierLiteral | JobTier = "on-demand",
-    runtime: RuntimeLiteral | JobRuntime = "rvisor",
+    runtime: RuntimeLiteral | JobRuntime = "warden",
     image: Any = None,
     vcpus: float = 1.0,
     ram_mib: int = 512,

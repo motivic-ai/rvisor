@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{ExitReason, ExitRecord, JobRuntime, RECORD_VERSION};
-use rvisor_warden_control::{WardenControlMessage, WardenStatus};
+use rvisor_warden_control::{RuntimeControlMessage, RuntimeStatus};
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
 pub use control::{MaintenanceDelivery, SandboxControl, TerminateDelivery};
@@ -213,14 +213,14 @@ pub(super) fn monitor_warden_until_exit(
         let _ = read_stream.set_read_timeout(Some(poll));
 
         match reader.read_once(&mut read_stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Exited(rec))) => {
                 if exit_record_matches_active(&rec, &active) {
                     stage_trace::emit("warden_exited", rec.job_id);
                     socket_exit = Some(rec);
                 }
                 break;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Status(RuntimeStatus::Exited))) => {
                 // Real `rvisor-warden-control` immediately sends a follow-up
                 // `Exited(ExitRecord)` frame right after `Status(Exited)`.
                 socket_exit = try_read_followup_exited_for_active(
@@ -233,7 +233,7 @@ pub(super) fn monitor_warden_until_exit(
             }
             Ok(FrameRead::Frame(
                 _,
-                WardenControlMessage::HelloAck {
+                RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version,
                 },
             )) => {
@@ -241,24 +241,24 @@ pub(super) fn monitor_warden_until_exit(
                 control.flush_pending_resize();
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::RenewLeaseAck)) => {
                 control.record_renew_ack();
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::NotifyMaintenanceAck)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::NotifyMaintenanceAck)) => {
                 control.note_maintenance_ack();
                 continue;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::GuestReady)) => {
                 control.mark_guest_ready();
                 stage_trace::emit("guest_ready", active.job_id);
                 continue;
             }
-            Ok(FrameRead::Frame(hdr, WardenControlMessage::SnapshotCommitted(c))) => {
+            Ok(FrameRead::Frame(hdr, RuntimeControlMessage::SnapshotCommitted(c))) => {
                 control.complete_snapshot(hdr.correlation_id, Ok(c));
                 continue;
             }
-            Ok(FrameRead::Frame(hdr, WardenControlMessage::Error { code, message })) => {
+            Ok(FrameRead::Frame(hdr, RuntimeControlMessage::Error { code, message })) => {
                 control.complete_snapshot(
                     hdr.correlation_id,
                     Err(format!("warden snapshot failed ({code}): {message}")),
@@ -327,7 +327,7 @@ pub(super) fn kill_supervised(
 ) -> Option<ExitStatus> {
     let grace = match runtime {
         JobRuntime::Bare if control.notify_fence_terminate() => BARE_GROUP_KILL_WAIT,
-        JobRuntime::Bare | JobRuntime::Rvisor | JobRuntime::Vivid => Duration::ZERO,
+        JobRuntime::Bare | JobRuntime::Warden | JobRuntime::Vivid => Duration::ZERO,
     };
     wait_child_with_grace(child, grace)
 }
@@ -355,7 +355,7 @@ pub(super) fn try_read_followup_exited(
         }
         let _ = stream.set_read_timeout(Some(rem));
         match reader.read_next(stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => return Some(rec),
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Exited(rec))) => return Some(rec),
             Ok(FrameRead::Frame(_, _)) => continue,
             Ok(FrameRead::Timeout | FrameRead::Eof) | Err(_) => return None,
         }

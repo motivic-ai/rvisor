@@ -1545,10 +1545,9 @@ mod live_warden {
 
     use rvisor_blob::ColdBootSpec;
     use rvisor_protocol::{
-        Attempt, ExitReason, ExitRecord, FrameHeader, PlacementEpoch,
+        Attempt, ExitReason, ExitRecord, FrameHeader, PlacementEpoch, RuntimeControlMessage,
+        RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeTerminate,
         SnapshotMode as ProtoSnapshotMode, SnapshotParts as ProtoSnapshotParts, SpawnMode,
-        WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
-        WardenTerminate,
     };
 
     fn workspace_root() -> PathBuf {
@@ -1737,13 +1736,13 @@ mod live_warden {
             read_stderr_tail(&self.stderr)
         }
 
-        fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+        fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
             self.conn
                 .write_all(&msg.encode_frame(corr).expect("encode control frame"))
                 .unwrap_or_else(|e| panic!("write control frame: {e}{}", self.stderr_tail_diag()));
         }
 
-        fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
+        fn try_recv(&mut self) -> Option<(u64, RuntimeControlMessage)> {
             let mut hdr = [0u8; FrameHeader::WIRE_LEN];
             match self.conn.read_exact(&mut hdr) {
                 Ok(()) => {}
@@ -1759,11 +1758,11 @@ mod live_warden {
                     panic!("read control frame payload: {e}{}", self.stderr_tail_diag())
                 });
             let (h, msg) =
-                WardenControlMessage::decode_frame(&frame).expect("decode control frame");
+                RuntimeControlMessage::decode_frame(&frame).expect("decode control frame");
             Some((h.correlation_id, msg))
         }
 
-        fn recv(&mut self) -> (u64, WardenControlMessage) {
+        fn recv(&mut self) -> (u64, RuntimeControlMessage) {
             self.try_recv().unwrap_or_else(|| {
                 panic!(
                     "warden closed control socket unexpectedly{}",
@@ -1786,13 +1785,13 @@ mod live_warden {
 
         fn terminate_and_wait(mut self) -> Option<ExitRecord> {
             self.send(
-                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+                &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
                 99,
             );
             let rec = loop {
                 match self.try_recv() {
                     None => break None,
-                    Some((_, WardenControlMessage::Exited(rec))) => break Some(rec),
+                    Some((_, RuntimeControlMessage::Exited(rec))) => break Some(rec),
                     Some(_) => {}
                 }
             };
@@ -1859,7 +1858,7 @@ mod live_warden {
         //    and capture a live snapshot into `blob_dir`.
         let mut orig = WardenProc::spawn(dir.path(), "orig", &blob_dir);
         orig.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1870,7 +1869,7 @@ mod live_warden {
             1,
         );
         match orig.recv() {
-            (1, WardenControlMessage::Ready) => {}
+            (1, RuntimeControlMessage::Ready) => {}
             other => panic!(
                 "expected Ready from cold boot, got {other:?}{}",
                 orig.stderr_tail_diag()
@@ -1879,7 +1878,7 @@ mod live_warden {
         orig.wait_guest_ready();
 
         orig.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: epoch1,
                 mode: ProtoSnapshotMode::Fork,
                 parts: ProtoSnapshotParts::FS_AND_MEMORY,
@@ -1887,7 +1886,7 @@ mod live_warden {
             2,
         );
         let manifest_id = match orig.recv() {
-            (2, WardenControlMessage::SnapshotCommitted(done)) => {
+            (2, RuntimeControlMessage::SnapshotCommitted(done)) => {
                 assert_eq!(done.captured_parts, ProtoSnapshotParts::FS_AND_MEMORY);
                 assert!(done.bytes_written > 0);
                 done.manifest
@@ -1926,7 +1925,7 @@ mod live_warden {
         let epoch2 = PlacementEpoch(2);
         let mut restored = WardenProc::spawn(dir.path(), "restored", &blob_dir);
         restored.send(
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1939,7 +1938,7 @@ mod live_warden {
             10,
         );
         match restored.recv() {
-            (10, WardenControlMessage::Ready) => {}
+            (10, RuntimeControlMessage::Ready) => {}
             other => panic!(
                 "expected Ready from restored warden, got {other:?}{}",
                 restored.stderr_tail_diag()
@@ -1966,7 +1965,7 @@ mod live_warden {
 
         let mut bad_warden = WardenProc::spawn(dir.path(), "mutated", &bad_blob_dir);
         bad_warden.send(
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1979,7 +1978,7 @@ mod live_warden {
             20,
         );
         match bad_warden.recv() {
-            (20, WardenControlMessage::Error { message, .. }) => {
+            (20, RuntimeControlMessage::Error { message, .. }) => {
                 assert!(
                     message.contains("99") || message.contains("unsupported"),
                     "expected unsupported version error from warden, got: {message}{}",

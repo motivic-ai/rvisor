@@ -13,7 +13,7 @@ use std::time::Duration;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rvisor_guest::agent::Client;
-use rvisor_protocol::{WardenExec, WardenExecResult};
+use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -33,8 +33,8 @@ impl Drop for ChildGuard {
     }
 }
 
-fn command(argv: &[&str]) -> WardenExec {
-    WardenExec {
+fn command(argv: &[&str]) -> RuntimeExec {
+    RuntimeExec {
         argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
         env: Vec::new(),
         workdir: None,
@@ -42,8 +42,8 @@ fn command(argv: &[&str]) -> WardenExec {
     }
 }
 
-fn exited(code: i32, stdout: &[u8], stderr: &[u8]) -> WardenExecResult {
-    WardenExecResult::Exited {
+fn exited(code: i32, stdout: &[u8], stderr: &[u8]) -> RuntimeExecResult {
+    RuntimeExecResult::Exited {
         exit_code: code,
         stdout: stdout.to_vec(),
         stderr: stderr.to_vec(),

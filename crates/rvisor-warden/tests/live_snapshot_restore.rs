@@ -1406,9 +1406,9 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
 
     use rvisor_blob::ColdBootSpec;
     use rvisor_protocol::{
-        Attempt, BlobId, ExitReason, FrameHeader, SnapshotMode as ProtoSnapshotMode,
-        SnapshotParts as ProtoSnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-        WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+        Attempt, BlobId, ExitReason, FrameHeader, RuntimeControlMessage, RuntimeSnapshot,
+        RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeTerminate,
+        SnapshotMode as ProtoSnapshotMode, SnapshotParts as ProtoSnapshotParts, SpawnMode,
     };
 
     const WAIT: Duration = Duration::from_secs(60);
@@ -1452,12 +1452,12 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
         (child, conn, stdout, stderr)
     }
 
-    fn send_msg(conn: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+    fn send_msg(conn: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
         let frame = msg.encode_frame(corr).expect("encode warden frame");
         conn.write_all(&frame).expect("write warden frame");
     }
 
-    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, WardenControlMessage) {
+    fn recv_msg(conn: &mut UnixStream, stderr: &Path) -> (u64, RuntimeControlMessage) {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         conn.read_exact(&mut hdr).unwrap_or_else(|e| {
             panic!(
@@ -1470,7 +1470,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
         frame.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
         conn.read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .expect("read frame payload");
-        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode frame");
+        let (h, msg) = RuntimeControlMessage::decode_frame(&frame).expect("decode frame");
         (h.correlation_id, msg)
     }
 
@@ -1510,7 +1510,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
     let (mut w1, mut conn1, out1, err1) = spawn_control(dir.path(), "orig", &blob_dir);
     send_msg(
         &mut conn1,
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -1522,7 +1522,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
     );
     assert_eq!(
         recv_msg(&mut conn1, &err1),
-        (1, WardenControlMessage::Ready)
+        (1, RuntimeControlMessage::Ready)
     );
 
     let ready_deadline = Instant::now() + WAIT;
@@ -1543,7 +1543,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
 
     send_msg(
         &mut conn1,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: ProtoSnapshotMode::Fork,
             parts: ProtoSnapshotParts::FS_AND_MEMORY,
@@ -1551,7 +1551,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
         2,
     );
     let manifest = match recv_msg(&mut conn1, &err1) {
-        (2, WardenControlMessage::SnapshotCommitted(done)) => {
+        (2, RuntimeControlMessage::SnapshotCommitted(done)) => {
             assert_eq!(done.captured_parts, ProtoSnapshotParts::FS_AND_MEMORY);
             assert!(!done.manifest.is_zero(), "manifest must be non-zero");
             done.manifest
@@ -1560,7 +1560,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
     };
     send_msg(
         &mut conn1,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         99,
     );
     wait_exit(&mut w1, &err1);
@@ -1568,7 +1568,7 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
     let (mut w2, mut conn2, out2, err2) = spawn_control(dir.path(), "restored", &blob_dir);
     send_msg(
         &mut conn2,
-        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -1582,11 +1582,11 @@ fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
     );
     assert_eq!(
         recv_msg(&mut conn2, &err2),
-        (1, WardenControlMessage::Ready)
+        (1, RuntimeControlMessage::Ready)
     );
 
     let rec = loop {
-        if let (_, WardenControlMessage::Exited(rec)) = recv_msg(&mut conn2, &err2) {
+        if let (_, RuntimeControlMessage::Exited(rec)) = recv_msg(&mut conn2, &err2) {
             break rec;
         }
     };

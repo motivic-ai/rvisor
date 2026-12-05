@@ -98,7 +98,7 @@ fn lifecycle_hook_runs_before_start_and_commits_on_normal_exit() {
             assert!(ctx.pid > 0);
             assert_eq!(ctx.cpu_millis, 1500);
             assert_eq!(ctx.memory_mib, 128);
-            assert_eq!(ctx.runtime, JobRuntime::Rvisor);
+            assert_eq!(ctx.runtime, JobRuntime::Warden);
             assert!(!ctx.is_prestarted_pool);
         }
         other => panic!("expected AfterSpawn first, got {other:?}"),

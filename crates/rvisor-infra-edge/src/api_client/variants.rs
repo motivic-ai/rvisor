@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use rvisor_common::json as common_json;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::service_router::VariantRule;
 use crate::service_router::variant::{validate_variant_name, validate_variant_rule};
@@ -77,7 +77,7 @@ pub fn to_service_router_rule(rule: &ApiVariantRule) -> VariantRule {
 /// 100% backward compatibility with single-pool `GET /v1/ingress/lookup` payloads.
 pub(super) fn parse_optional_variant_routing(
     target_obj: &json::Map<String, json::Value>,
-    parent_tenant_id: TenantId,
+    parent_tenant_id: ProjectId,
     default_staleness_ms: u64,
     default_drain_timeout_ms: u64,
     data_prefix_48: [u8; 6],

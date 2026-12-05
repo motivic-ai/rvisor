@@ -2,7 +2,7 @@
 
 use rvisor_protocol::{
     DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
-    MAX_EXEC_STDIN_BYTES, MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecStart,
+    MAX_EXEC_STDIN_BYTES, MAX_EXEC_TIMEOUT_MS, RuntimeExec, RuntimeExecStart,
 };
 
 use crate::http::HttpRequest;
@@ -25,7 +25,7 @@ pub(super) fn parse_exec_id(raw: &str) -> Result<u64, String> {
     Ok(id)
 }
 
-pub(super) fn parse_start_request(body: &[u8]) -> Result<WardenExecStart, String> {
+pub(super) fn parse_start_request(body: &[u8]) -> Result<RuntimeExecStart, String> {
     let text = std::str::from_utf8(body).map_err(|_| "exec start body is not UTF-8")?;
     let json = parse_json(text).map_err(|e| e.to_string())?;
     let obj = json
@@ -121,8 +121,8 @@ pub(super) fn parse_start_request(body: &[u8]) -> Result<WardenExecStart, String
         },
     };
 
-    let start = WardenExecStart {
-        exec: WardenExec {
+    let start = RuntimeExecStart {
+        exec: RuntimeExec {
             argv,
             env,
             workdir,

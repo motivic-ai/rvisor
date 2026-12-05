@@ -1,30 +1,30 @@
 //! Bounded wire types for managed streaming/background exec handles (`#2894`).
 
 use crate::WireError;
-use crate::exec::{MAX_EXEC_OUTPUT_BYTES, WardenExec};
+use crate::exec::{MAX_EXEC_OUTPUT_BYTES, RuntimeExec};
 use crate::worker::{Cursor, put_str, put_u32, put_u64};
 
-/// Maximum byte payload carried by a single [`WardenExecStreamEvent::Chunk`].
+/// Maximum byte payload carried by a single [`RuntimeExecStreamEvent::Chunk`].
 pub const MAX_EXEC_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Maximum per-stream output ring buffer size accepted in [`WardenExecStart::max_output_buffer_bytes`].
+/// Maximum per-stream output ring buffer size accepted in [`RuntimeExecStart::max_output_buffer_bytes`].
 pub const MAX_EXEC_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
 
-/// Maximum UTF-8 byte length of an error message in [`WardenExecState::Failed`].
+/// Maximum UTF-8 byte length of an error message in [`RuntimeExecState::Failed`].
 pub const MAX_EXEC_ERROR_LEN: usize = 4096;
 
-/// Maximum byte length of optional initial stdin payload in [`WardenExecStart::stdin`].
+/// Maximum byte length of optional initial stdin payload in [`RuntimeExecStart::stdin`].
 pub const MAX_EXEC_STDIN_BYTES: usize = 1024 * 1024;
 
-/// Output stream identifier for [`WardenExecStreamEvent`].
+/// Output stream identifier for [`RuntimeExecStreamEvent`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub enum WardenExecStreamKind {
+pub enum RuntimeExecStreamKind {
     Stdout = 0,
     Stderr = 1,
 }
 
-impl WardenExecStreamKind {
+impl RuntimeExecStreamKind {
     pub(crate) fn decode(cur: &mut Cursor<'_>, field: &'static str) -> Result<Self, WireError> {
         match cur.get_u8()? {
             0 => Ok(Self::Stdout),
@@ -39,8 +39,8 @@ impl WardenExecStreamKind {
 
 /// Request to start a managed guest exec session on the warden control socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenExecStart {
-    pub exec: WardenExec,
+pub struct RuntimeExecStart {
+    pub exec: RuntimeExec,
     pub detached: bool,
     pub stream: bool,
     /// Per-stream output ring buffer limit in bytes; `0` selects the warden default.
@@ -51,7 +51,7 @@ pub struct WardenExecStart {
     pub stdin: Option<Vec<u8>>,
 }
 
-impl WardenExecStart {
+impl RuntimeExecStart {
     /// Validate all bounded fields of this start request.
     pub fn validate(&self) -> Result<(), WireError> {
         self.exec.validate()?;
@@ -88,7 +88,7 @@ impl WardenExecStart {
     }
 
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
-        let exec = WardenExec::decode(cur)?;
+        let exec = RuntimeExec::decode(cur)?;
         let detached = cur.get_bool("exec_start.detached")?;
         let stream = cur.get_bool("exec_start.stream")?;
         let max_output_buffer_bytes = cur.get_u32()?;
@@ -122,7 +122,7 @@ impl WardenExecStart {
 
 /// Lifecycle state of a managed guest exec session.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WardenExecState {
+pub enum RuntimeExecState {
     Running {
         pid: u32,
     },
@@ -137,7 +137,7 @@ pub enum WardenExecState {
     },
 }
 
-impl WardenExecState {
+impl RuntimeExecState {
     /// Validate bounded fields of this exec state.
     pub fn validate(&self) -> Result<(), WireError> {
         match self {
@@ -215,16 +215,16 @@ impl WardenExecState {
 
 /// Snapshot of a managed exec session's state and buffered output counters.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenExecStatus {
+pub struct RuntimeExecStatus {
     pub exec_id: u64,
-    pub state: WardenExecState,
+    pub state: RuntimeExecState,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub stdout_dropped_bytes: u64,
     pub stderr_dropped_bytes: u64,
 }
 
-impl WardenExecStatus {
+impl RuntimeExecStatus {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         put_u64(out, self.exec_id);
         self.state.encode(out)?;
@@ -238,7 +238,7 @@ impl WardenExecStatus {
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         Ok(Self {
             exec_id: cur.get_u64()?,
-            state: WardenExecState::decode(cur)?,
+            state: RuntimeExecState::decode(cur)?,
             stdout_bytes: cur.get_u64()?,
             stderr_bytes: cur.get_u64()?,
             stdout_dropped_bytes: cur.get_u64()?,
@@ -249,7 +249,7 @@ impl WardenExecStatus {
 
 /// Bounded slice of buffered stdout/stderr returned in reply to `ExecOutput`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenExecOutputSlice {
+pub struct RuntimeExecOutputSlice {
     pub exec_id: u64,
     pub stdout: Vec<u8>,
     pub stdout_offset: u64,
@@ -260,7 +260,7 @@ pub struct WardenExecOutputSlice {
     pub done: bool,
 }
 
-impl WardenExecOutputSlice {
+impl RuntimeExecOutputSlice {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         if self.stdout.len() > MAX_EXEC_OUTPUT_BYTES {
             return Err(WireError::InvalidField("exec_output_slice.stdout"));
@@ -313,25 +313,25 @@ impl WardenExecOutputSlice {
 
 /// Server-to-client streaming event for a subscribed managed exec session.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WardenExecStreamEvent {
+pub enum RuntimeExecStreamEvent {
     Chunk {
         exec_id: u64,
-        stream: WardenExecStreamKind,
+        stream: RuntimeExecStreamKind,
         offset: u64,
         data: Vec<u8>,
     },
     Truncated {
         exec_id: u64,
-        stream: WardenExecStreamKind,
+        stream: RuntimeExecStreamKind,
         dropped_until: u64,
     },
     Done {
         exec_id: u64,
-        state: WardenExecState,
+        state: RuntimeExecState,
     },
 }
 
-impl WardenExecStreamEvent {
+impl RuntimeExecStreamEvent {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         match self {
             Self::Chunk {
@@ -373,7 +373,7 @@ impl WardenExecStreamEvent {
         match cur.get_u8()? {
             0 => {
                 let exec_id = cur.get_u64()?;
-                let stream = WardenExecStreamKind::decode(cur, "exec_stream_event.stream")?;
+                let stream = RuntimeExecStreamKind::decode(cur, "exec_stream_event.stream")?;
                 let offset = cur.get_u64()?;
                 let len = cur.get_u32()? as usize;
                 if len > MAX_EXEC_STREAM_CHUNK_BYTES {
@@ -389,12 +389,12 @@ impl WardenExecStreamEvent {
             }
             1 => Ok(Self::Truncated {
                 exec_id: cur.get_u64()?,
-                stream: WardenExecStreamKind::decode(cur, "exec_stream_event.stream")?,
+                stream: RuntimeExecStreamKind::decode(cur, "exec_stream_event.stream")?,
                 dropped_until: cur.get_u64()?,
             }),
             2 => Ok(Self::Done {
                 exec_id: cur.get_u64()?,
-                state: WardenExecState::decode(cur)?,
+                state: RuntimeExecState::decode(cur)?,
             }),
             v => Err(WireError::InvalidDiscriminant {
                 field: "exec_stream_event",
@@ -405,5 +405,5 @@ impl WardenExecStreamEvent {
 }
 
 #[cfg(test)]
-#[path = "warden_exec_handle_test.rs"]
+#[path = "runtime_exec_handle_test.rs"]
 mod tests;

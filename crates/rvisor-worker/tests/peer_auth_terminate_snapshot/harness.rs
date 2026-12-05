@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, WardenControlMessage, WardenSnapshotCommitted, WardenStatus,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RuntimeControlMessage,
+    RuntimeSnapshotCommitted, RuntimeStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     WorkerMessage,
 };
 
@@ -56,7 +56,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal self-invoked mock warden speaking WardenControlMessage over UDS.
+// Minimal self-invoked mock warden speaking RuntimeControlMessage over UDS.
 // ---------------------------------------------------------------------------
 
 pub(crate) fn mock_warden_launcher(dir: &Path) -> PathBuf {
@@ -95,14 +95,14 @@ pub(crate) fn run_mock_warden_helper() {
     run_mock_warden(Path::new(&sock), Path::new(&journal));
 }
 
-fn read_warden_frame(conn: &mut UnixStream) -> Option<(FrameHeader, WardenControlMessage)> {
+fn read_warden_frame(conn: &mut UnixStream) -> Option<(FrameHeader, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     conn.read_exact(&mut hdr_buf).ok()?;
     let hdr = FrameHeader::decode(&hdr_buf).ok()?;
     let mut full = hdr_buf.to_vec();
     full.resize(FrameHeader::WIRE_LEN + hdr.payload_len as usize, 0);
     conn.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;
-    WardenControlMessage::decode_frame(&full).ok()
+    RuntimeControlMessage::decode_frame(&full).ok()
 }
 
 fn run_mock_warden(sock: &Path, journal: &Path) {
@@ -112,10 +112,11 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
     conn.set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
 
-    let Some((_, WardenControlMessage::StartColdBoot(start))) = read_warden_frame(&mut conn) else {
+    let Some((_, RuntimeControlMessage::StartColdBoot(start))) = read_warden_frame(&mut conn)
+    else {
         return;
     };
-    let ready = WardenControlMessage::Ready;
+    let ready = RuntimeControlMessage::Ready;
     let _ = conn.write_all(&ready.encode_frame(1).unwrap());
 
     let max_exec_version: u16 = std::env::var("RVISOR_PA419_MOCK_EXEC_VERSION")
@@ -131,7 +132,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
         while let Ok((mut peer, _)) = listener.accept() {
             let Some((
                 hello,
-                WardenControlMessage::Hello {
+                RuntimeControlMessage::Hello {
                     max_protocol_version,
                     ..
                 },
@@ -140,8 +141,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                 continue;
             };
             let version = max_protocol_version.min(max_exec_version);
-            let ready = WardenControlMessage::Ready.encode_frame(0).unwrap();
-            let ack = WardenControlMessage::HelloAck {
+            let ready = RuntimeControlMessage::Ready.encode_frame(0).unwrap();
+            let ack = RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: version,
             };
             peer.write_all(&ready).unwrap();
@@ -164,7 +165,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                 }
                 continue;
             }
-            let Some((hdr, WardenControlMessage::Exec(exec))) = read_warden_frame(&mut peer) else {
+            let Some((hdr, RuntimeControlMessage::Exec(exec))) = read_warden_frame(&mut peer)
+            else {
                 continue;
             };
             let stdout = match exec.argv[0].as_str() {
@@ -179,8 +181,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                 }
                 "bump-count" => bump_count.to_string().into_bytes(),
                 "timeout-now" => {
-                    let timed_out = WardenControlMessage::ExecResult(
-                        rvisor_protocol::WardenExecResult::Failed {
+                    let timed_out = RuntimeControlMessage::ExecResult(
+                        rvisor_protocol::RuntimeExecResult::Failed {
                             code: -110,
                             message: "sandbox exec: timed out".into(),
                         },
@@ -209,8 +211,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                         while !release_path.exists() && Instant::now() < deadline {
                             thread::sleep(Duration::from_millis(10));
                         }
-                        let result = WardenControlMessage::ExecResult(
-                            rvisor_protocol::WardenExecResult::Exited {
+                        let result = RuntimeControlMessage::ExecResult(
+                            rvisor_protocol::RuntimeExecResult::Exited {
                                 exit_code: 0,
                                 stdout: b"released".to_vec(),
                                 stderr: vec![],
@@ -243,7 +245,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             // Exercise lifecycle broadcasts and unrelated correlations interleaved with the reply.
             peer.write_all(&ready).unwrap();
             let stray =
-                WardenControlMessage::ExecResult(rvisor_protocol::WardenExecResult::Failed {
+                RuntimeControlMessage::ExecResult(rvisor_protocol::RuntimeExecResult::Failed {
                     code: -5,
                     message: "unrelated exec response".into(),
                 });
@@ -254,7 +256,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             )
             .unwrap();
             let result =
-                WardenControlMessage::ExecResult(rvisor_protocol::WardenExecResult::Exited {
+                RuntimeControlMessage::ExecResult(rvisor_protocol::RuntimeExecResult::Exited {
                     exit_code: 17,
                     stdout,
                     stderr: exec.workdir.unwrap_or_default().into_bytes(),
@@ -270,12 +272,12 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
     let mut negotiated = PROTOCOL_VERSION;
     while let Some((hdr, msg)) = read_warden_frame(&mut conn) {
         match msg {
-            WardenControlMessage::Hello {
+            RuntimeControlMessage::Hello {
                 max_protocol_version,
                 ..
             } => {
                 negotiated = max_protocol_version.min(PROTOCOL_VERSION);
-                let ack = WardenControlMessage::HelloAck {
+                let ack = RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: negotiated,
                 };
                 let _ = conn.write_all(
@@ -283,30 +285,31 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                         .unwrap(),
                 );
             }
-            WardenControlMessage::Snapshot(snap) => {
-                let committed = WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
-                    manifest: BlobId::new(
-                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                        [0x55; 32],
-                    ),
-                    captured_parts: snap.parts,
-                    bytes_written: 4096,
-                });
+            RuntimeControlMessage::Snapshot(snap) => {
+                let committed =
+                    RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
+                        manifest: BlobId::new(
+                            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                            [0x55; 32],
+                        ),
+                        captured_parts: snap.parts,
+                        bytes_written: 4096,
+                    });
                 let _ = conn.write_all(
                     &committed
                         .encode_frame_with_version(negotiated, hdr.correlation_id)
                         .unwrap(),
                 );
             }
-            WardenControlMessage::QueryStatus => {
-                let status = WardenControlMessage::Status(WardenStatus::Running);
+            RuntimeControlMessage::QueryStatus => {
+                let status = RuntimeControlMessage::Status(RuntimeStatus::Running);
                 let _ = conn.write_all(
                     &status
                         .encode_frame_with_version(negotiated, hdr.correlation_id)
                         .unwrap(),
                 );
             }
-            WardenControlMessage::Terminate(_) => {
+            RuntimeControlMessage::Terminate(_) => {
                 let rec = ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id: start.job_id,
@@ -320,7 +323,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                     mem_byte_ms_total: 0,
                 };
                 let _ = fs::write(journal, rec.encode().unwrap());
-                let exited = WardenControlMessage::Exited(rec);
+                let exited = RuntimeControlMessage::Exited(rec);
                 let _ = conn.write_all(
                     &exited
                         .encode_frame_with_version(negotiated, hdr.correlation_id)
@@ -471,7 +474,7 @@ impl Worker {
                 ),
             },
             mode: SpawnMode::Clone,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,

@@ -10,7 +10,7 @@ use rvisor_image::{
     RVISOR_IMAGE_BASE_PREFIX, RVISOR_SNAP_ID_BASE_PREFIX, RVISOR_SNAP_NAME_BASE_PREFIX, RecipeStep,
     TargetPlatform, TmpfsMountSpec, apply_overlay_to_image,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::HttpResponse;
 use crate::image_builds::blob_store_unavailable;
@@ -167,7 +167,7 @@ pub(crate) fn parse_recipe_json(val: &JsonValue) -> Result<ParsedRecipe, String>
 /// materialize it into `specs.blob_store()` (overlaying on `uploaded_context` when present).
 pub(crate) fn compile_recipe_for_build(
     parsed: &ParsedRecipe,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     raw_id_allowed: bool,
     dockerfile_path: &str,
     uploaded_context: Option<BlobId>,

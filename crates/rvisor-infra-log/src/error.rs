@@ -398,10 +398,10 @@ mod tests {
             (
                 LogError::JobRuntimeMismatch {
                     job_id: id,
-                    expected: JobRuntime::Rvisor,
+                    expected: JobRuntime::Warden,
                     got: JobRuntime::Bare,
                 },
-                "job runtime mismatch for job-001g000000000005: expected=Rvisor, got=Bare",
+                "job runtime mismatch for job-001g000000000005: expected=Warden, got=Bare",
             ),
             (
                 LogError::ResumeTenantMismatch(id),

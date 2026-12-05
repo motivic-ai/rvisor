@@ -6,7 +6,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use rvisor_protocol::{
-    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, WardenFsDirEntry, WardenFsFileKind, WardenFsStat,
+    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsStat,
     validate_fs_path,
 };
 
@@ -120,24 +120,24 @@ pub(crate) fn guest_path_from_host(root: Option<&Path>, host_path: &Path) -> Str
     }
 }
 
-fn file_kind_from_metadata(meta: &Metadata) -> WardenFsFileKind {
+fn file_kind_from_metadata(meta: &Metadata) -> RuntimeFsFileKind {
     let ft = meta.file_type();
     if ft.is_file() {
-        WardenFsFileKind::Regular
+        RuntimeFsFileKind::Regular
     } else if ft.is_dir() {
-        WardenFsFileKind::Directory
+        RuntimeFsFileKind::Directory
     } else if ft.is_symlink() {
-        WardenFsFileKind::Symlink
+        RuntimeFsFileKind::Symlink
     } else if ft.is_fifo() {
-        WardenFsFileKind::Fifo
+        RuntimeFsFileKind::Fifo
     } else if ft.is_char_device() {
-        WardenFsFileKind::CharDev
+        RuntimeFsFileKind::CharDev
     } else if ft.is_block_device() {
-        WardenFsFileKind::BlockDev
+        RuntimeFsFileKind::BlockDev
     } else if ft.is_socket() {
-        WardenFsFileKind::Socket
+        RuntimeFsFileKind::Socket
     } else {
-        WardenFsFileKind::Other
+        RuntimeFsFileKind::Other
     }
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn stat(
     root: Option<&Path>,
     path: &str,
     follow_symlinks: bool,
-) -> Result<WardenFsStat, FsError> {
+) -> Result<RuntimeFsStat, FsError> {
     let resolved = resolve_path(root, path)?;
     let meta = if follow_symlinks {
         fs::metadata(&resolved)?
@@ -158,14 +158,14 @@ pub(crate) fn stat(
         fs::symlink_metadata(&resolved)?
     };
     let kind = file_kind_from_metadata(&meta);
-    let symlink_target = if !follow_symlinks && kind == WardenFsFileKind::Symlink {
+    let symlink_target = if !follow_symlinks && kind == RuntimeFsFileKind::Symlink {
         fs::read_link(&resolved)
             .ok()
             .map(|target| target.to_string_lossy().into_owned())
     } else {
         None
     };
-    Ok(WardenFsStat {
+    Ok(RuntimeFsStat {
         kind,
         size: meta.size(),
         mode: meta.mode(),
@@ -181,7 +181,7 @@ pub(crate) fn stat(
 }
 
 /// List entries in a directory sorted by name, bounded by [`MAX_FS_DIR_ENTRIES`].
-pub(crate) fn ls(root: Option<&Path>, path: &str) -> Result<Vec<WardenFsDirEntry>, FsError> {
+pub(crate) fn ls(root: Option<&Path>, path: &str) -> Result<Vec<RuntimeFsDirEntry>, FsError> {
     let resolved = resolve_path(root, path)?;
     let dir_meta = fs::metadata(&resolved)?;
     if !dir_meta.is_dir() {
@@ -199,7 +199,7 @@ pub(crate) fn ls(root: Option<&Path>, path: &str) -> Result<Vec<WardenFsDirEntry
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         match fs::symlink_metadata(entry.path()) {
-            Ok(meta) => entries.push(WardenFsDirEntry {
+            Ok(meta) => entries.push(RuntimeFsDirEntry {
                 name,
                 kind: file_kind_from_metadata(&meta),
                 ino: meta.ino(),
@@ -213,17 +213,17 @@ pub(crate) fn ls(root: Option<&Path>, path: &str) -> Result<Vec<WardenFsDirEntry
                     .ok()
                     .map(|ft| {
                         if ft.is_file() {
-                            WardenFsFileKind::Regular
+                            RuntimeFsFileKind::Regular
                         } else if ft.is_dir() {
-                            WardenFsFileKind::Directory
+                            RuntimeFsFileKind::Directory
                         } else if ft.is_symlink() {
-                            WardenFsFileKind::Symlink
+                            RuntimeFsFileKind::Symlink
                         } else {
-                            WardenFsFileKind::Other
+                            RuntimeFsFileKind::Other
                         }
                     })
-                    .unwrap_or(WardenFsFileKind::Other);
-                entries.push(WardenFsDirEntry {
+                    .unwrap_or(RuntimeFsFileKind::Other);
+                entries.push(RuntimeFsDirEntry {
                     name,
                     kind,
                     ino: 0,

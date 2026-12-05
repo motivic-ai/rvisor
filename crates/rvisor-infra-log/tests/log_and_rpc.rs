@@ -43,7 +43,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         shape_class: 3,
         tenant_id: 99,
         request_id: req_id,
@@ -935,7 +935,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 JobSummary {
                     job_id: JobId::new(2, 9),
                     tenant_id: 99,
-                    runtime: rvisor_protocol::JobRuntime::Rvisor,
+                    runtime: rvisor_protocol::JobRuntime::Warden,
                     tier: JobTier::Spot,
                     preemption_outcome: PreemptionOutcome::Stop,
                     cpu_millis: 1500,

@@ -81,7 +81,7 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              OPTIONS:\n\
              \x20 --image <REF>                Container image reference\n\
              \x20 --spec-digest <64-HEX>       Spec digest (admin `bare` runtime only)\n\
-             \x20 --runtime <rvisor|bare|vivid>\n\
+             \x20 --runtime <warden|bare|vivid>\n\
              \x20 --tier <on-demand|spot|batch>\n\
              \x20 --preemption <move|stop|terminate>\n\
              \x20 --within <DUR>               Batch start window (e.g. 5m, 1h)\n\

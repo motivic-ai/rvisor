@@ -195,13 +195,13 @@ pub fn build_spawn_item(
             };
             let source = match req.runtime {
                 JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
-                JobRuntime::Rvisor | JobRuntime::Vivid if req.manifest_digest != [0u8; 32] => {
+                JobRuntime::Warden | JobRuntime::Vivid if req.manifest_digest != [0u8; 32] => {
                     SpawnSource::Manifest {
                         manifest: BlobId::new(req.blob_tag, req.manifest_digest),
                         spec: spec_blob,
                     }
                 }
-                JobRuntime::Rvisor | JobRuntime::Vivid => SpawnSource::ColdBoot { spec: spec_blob },
+                JobRuntime::Warden | JobRuntime::Vivid => SpawnSource::ColdBoot { spec: spec_blob },
             };
             let mode = match req.flags.mode() {
                 CreateMode::Create => SpawnMode::Clone,

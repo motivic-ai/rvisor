@@ -252,7 +252,7 @@ fn b2_duplicate_imds_eventbridge_reclaim_and_late_termination_are_idempotent() {
             tenant_id: 1,
             shape_class: 1,
             hardware: None,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             tier: JobTier::Spot,
             preemption_outcome: PreemptionOutcome::Move,
             epoch: PlacementEpoch(1),

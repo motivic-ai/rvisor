@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use rvisor_protocol::{
     Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WorkerId,
+    PlacementKind, PlacementRecord, ProjectId, RECORD_VERSION, ShardId, WorkerId,
 };
 
 use crate::error::LogError;
@@ -105,7 +105,7 @@ pub enum ShardCommand {
     /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs of
     /// `tenant_id`.
     RemoveManifestOwner {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     },
     /// Durably register a `JobGroup` and its ordered member `JobId`s (`#2901`).
@@ -1165,7 +1165,7 @@ impl ReplicatedShardLog {
     /// `last_snapshot` pointers on `tenant_id`'s jobs.
     pub fn remove_manifest_owner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, RaftError> {
         let payload = ShardCommand::RemoveManifestOwner {
@@ -1212,7 +1212,11 @@ impl ReplicatedShardLog {
     }
 
     /// Linearizable check that `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
-    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, RaftError> {
+    pub fn manifest_owned(
+        &self,
+        tenant_id: ProjectId,
+        manifest: Digest,
+    ) -> Result<bool, RaftError> {
         self.node
             .linearizable_query(move |sm| sm.log.manifest_owned(tenant_id, &manifest))
     }

@@ -16,9 +16,9 @@ use rvisor_guest::agent::{
     AgentConfig, AgentError, CONTROL_ERR_INVALID_STATE, CONTROL_ERR_MALFORMED_FRAME, serve,
 };
 use rvisor_protocol::{
-    FrameHeader, LifecycleEvent, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec,
-    WardenExecOutputSlice, WardenExecResult, WardenExecStart, WardenExecState, WardenExecStatus,
-    WardenExecStreamEvent, WardenExecStreamKind,
+    FrameHeader, LifecycleEvent, PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExec,
+    RuntimeExecOutputSlice, RuntimeExecResult, RuntimeExecStart, RuntimeExecState,
+    RuntimeExecStatus, RuntimeExecStreamEvent, RuntimeExecStreamKind,
 };
 
 const WAIT_DEADLINE: Duration = Duration::from_secs(10);
@@ -36,9 +36,9 @@ fn require_sh() -> bool {
     }
 }
 
-fn sh_start(script: &str, detached: bool, stream: bool, timeout_ms: u64) -> WardenExecStart {
-    WardenExecStart {
-        exec: WardenExec {
+fn sh_start(script: &str, detached: bool, stream: bool, timeout_ms: u64) -> RuntimeExecStart {
+    RuntimeExecStart {
+        exec: RuntimeExec {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: Vec::new(),
             workdir: None,
@@ -122,7 +122,7 @@ impl AgentSession {
         recv_frame(self.client()).expect("expected frame before EOF")
     }
 
-    fn exec_start(&mut self, ver: u16, corr_id: u64, req: WardenExecStart) -> (u64, u32) {
+    fn exec_start(&mut self, ver: u16, corr_id: u64, req: RuntimeExecStart) -> (u64, u32) {
         self.send(ver, corr_id, &Msg::ExecStart(req));
         let (hdr, msg) = self.recv();
         assert_eq!(hdr.correlation_id, corr_id);
@@ -132,7 +132,7 @@ impl AgentSession {
         }
     }
 
-    fn exec_poll(&mut self, ver: u16, corr_id: u64, exec_id: u64) -> WardenExecStatus {
+    fn exec_poll(&mut self, ver: u16, corr_id: u64, exec_id: u64) -> RuntimeExecStatus {
         self.send(ver, corr_id, &Msg::ExecPoll { exec_id });
         let (hdr, msg) = self.recv();
         assert_eq!(hdr.correlation_id, corr_id);
@@ -150,7 +150,7 @@ impl AgentSession {
         stdout_offset: u64,
         stderr_offset: u64,
         max_bytes: u32,
-    ) -> WardenExecOutputSlice {
+    ) -> RuntimeExecOutputSlice {
         self.send(
             ver,
             corr_id,
@@ -176,13 +176,13 @@ impl AgentSession {
         assert_eq!(msg, Msg::ExecKillAck);
     }
 
-    fn wait_terminal(&mut self, ver: u16, exec_id: u64, next_corr: &mut u64) -> WardenExecStatus {
+    fn wait_terminal(&mut self, ver: u16, exec_id: u64, next_corr: &mut u64) -> RuntimeExecStatus {
         let deadline = Instant::now() + WAIT_DEADLINE;
         loop {
             let corr = *next_corr;
             *next_corr += 1;
             let status = self.exec_poll(ver, corr, exec_id);
-            if !matches!(status.state, WardenExecState::Running { .. }) {
+            if !matches!(status.state, RuntimeExecState::Running { .. }) {
                 return status;
             }
             assert!(
@@ -281,7 +281,7 @@ fn detached_exec_poll_incremental_output_and_kill() {
     loop {
         let st = sess.exec_poll(ver, corr, exec_id);
         corr += 1;
-        assert_eq!(st.state, WardenExecState::Running { pid });
+        assert_eq!(st.state, RuntimeExecState::Running { pid });
         if st.stdout_bytes >= 16 && st.stderr_bytes >= 7 {
             break;
         }
@@ -319,7 +319,7 @@ fn detached_exec_poll_incremental_output_and_kill() {
     let terminal = sess.wait_terminal(ver, exec_id, &mut corr);
     assert_eq!(
         terminal.state,
-        WardenExecState::Exited {
+        RuntimeExecState::Exited {
             exit_code: 137,
             signal: Some(9),
         }
@@ -370,9 +370,9 @@ fn live_stream_on_exec_start_and_late_subscribe() {
         let (hdr, msg) = sess.recv();
         assert_eq!(hdr.correlation_id, 20);
         match msg {
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset,
                 data,
             }) => {
@@ -380,9 +380,9 @@ fn live_stream_on_exec_start_and_late_subscribe() {
                 assert_eq!(offset, got_stdout.len() as u64);
                 got_stdout.extend_from_slice(&data);
             }
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id,
-                stream: WardenExecStreamKind::Stderr,
+                stream: RuntimeExecStreamKind::Stderr,
                 offset,
                 data,
             }) => {
@@ -390,11 +390,11 @@ fn live_stream_on_exec_start_and_late_subscribe() {
                 assert_eq!(offset, got_stderr.len() as u64);
                 got_stderr.extend_from_slice(&data);
             }
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Done { exec_id, state }) => {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { exec_id, state }) => {
                 assert_eq!(exec_id, stream_id);
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 0,
                         signal: None,
                     }
@@ -461,9 +461,9 @@ fn live_stream_on_exec_start_and_late_subscribe() {
         match (hdr.correlation_id, msg) {
             (
                 40,
-                Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+                Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                     exec_id,
-                    stream: WardenExecStreamKind::Stdout,
+                    stream: RuntimeExecStreamKind::Stdout,
                     offset,
                     data,
                 }),
@@ -472,11 +472,11 @@ fn live_stream_on_exec_start_and_late_subscribe() {
                 assert_eq!(offset, sub0.len() as u64);
                 sub0.extend_from_slice(&data);
             }
-            (40, Msg::ExecStreamEvent(WardenExecStreamEvent::Done { exec_id, state })) => {
+            (40, Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { exec_id, state })) => {
                 assert_eq!(exec_id, late_id);
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 0,
                         signal: None,
                     }
@@ -485,9 +485,9 @@ fn live_stream_on_exec_start_and_late_subscribe() {
             }
             (
                 41,
-                Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+                Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                     exec_id,
-                    stream: WardenExecStreamKind::Stdout,
+                    stream: RuntimeExecStreamKind::Stdout,
                     offset,
                     data,
                 }),
@@ -496,11 +496,11 @@ fn live_stream_on_exec_start_and_late_subscribe() {
                 assert_eq!(offset, 5 + sub5.len() as u64);
                 sub5.extend_from_slice(&data);
             }
-            (41, Msg::ExecStreamEvent(WardenExecStreamEvent::Done { exec_id, state })) => {
+            (41, Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { exec_id, state })) => {
                 assert_eq!(exec_id, late_id);
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 0,
                         signal: None,
                     }
@@ -537,7 +537,7 @@ fn small_output_ring_truncation_reported_in_status_output_and_subscribe() {
     let status = sess.wait_terminal(ver, exec_id, &mut corr);
     assert_eq!(
         status.state,
-        WardenExecState::Exited {
+        RuntimeExecState::Exited {
             exit_code: 0,
             signal: None,
         }
@@ -571,9 +571,9 @@ fn small_output_ring_truncation_reported_in_status_output_and_subscribe() {
         let (hdr, msg) = sess.recv();
         assert_eq!(hdr.correlation_id, corr);
         match msg {
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Truncated {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Truncated {
                 exec_id: id,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 dropped_until,
             }) => {
                 assert_eq!(id, exec_id);
@@ -583,9 +583,9 @@ fn small_output_ring_truncation_reported_in_status_output_and_subscribe() {
                 saw_truncated = true;
                 cursor = dropped_until;
             }
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id: id,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset,
                 data,
             }) => {
@@ -595,11 +595,11 @@ fn small_output_ring_truncation_reported_in_status_output_and_subscribe() {
                 cursor += data.len() as u64;
                 received += data.len();
             }
-            Msg::ExecStreamEvent(WardenExecStreamEvent::Done { exec_id: id, state }) => {
+            Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { exec_id: id, state }) => {
                 assert_eq!(id, exec_id);
                 assert_eq!(
                     state,
-                    WardenExecState::Exited {
+                    RuntimeExecState::Exited {
                         exit_code: 0,
                         signal: None,
                     }
@@ -630,13 +630,13 @@ fn non_detached_timeout_fails_with_etimedout_and_cleans_up_process_group() {
     while done_state.is_none() {
         let (hdr, msg) = sess.recv();
         assert_eq!(hdr.correlation_id, 60);
-        if let Msg::ExecStreamEvent(WardenExecStreamEvent::Done { exec_id: id, state }) = msg {
+        if let Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { exec_id: id, state }) = msg {
             assert_eq!(id, exec_id);
             done_state = Some(state);
         }
     }
     assert!(
-        matches!(done_state, Some(WardenExecState::Failed { code, .. }) if code == ERRNO_ETIMEDOUT),
+        matches!(done_state, Some(RuntimeExecState::Failed { code, .. }) if code == ERRNO_ETIMEDOUT),
         "expected Failed(-ETIMEDOUT), got {done_state:?}"
     );
     wait_pid_gone(pid);
@@ -746,7 +746,7 @@ fn error_paths_concurrency_quiesce_and_eof_cleanup() {
     sess.send(
         ver,
         82,
-        &Msg::Exec(WardenExec {
+        &Msg::Exec(RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: Vec::new(),
             workdir: None,
@@ -756,7 +756,7 @@ fn error_paths_concurrency_quiesce_and_eof_cleanup() {
     let (hdr, msg) = sess.recv();
     assert_eq!(hdr.correlation_id, 82);
     assert!(
-        matches!(msg, Msg::ExecResult(WardenExecResult::Failed { code, .. }) if code == ERRNO_EBUSY),
+        matches!(msg, Msg::ExecResult(RuntimeExecResult::Failed { code, .. }) if code == ERRNO_EBUSY),
         "expected -EBUSY for legacy Exec, got {msg:?}"
     );
 

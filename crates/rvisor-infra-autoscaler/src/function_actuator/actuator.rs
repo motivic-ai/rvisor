@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::api_client::{
     DEFAULT_FUNCTION_REFRESH_INTERVAL, FunctionApiClient, FunctionApiError, RevisionReplicaStatus,
@@ -271,12 +271,12 @@ impl FunctionPoolActuator {
             .map(|(id, f)| (id.clone(), f.clone()))
             .collect();
 
-        let mut unique_fns: BTreeSet<(TenantId, String)> = BTreeSet::new();
+        let mut unique_fns: BTreeSet<(ProjectId, String)> = BTreeSet::new();
         for (_, func) in &managed {
             unique_fns.insert((func.tenant_id, func.name.clone()));
         }
 
-        let mut status_by_fn: BTreeMap<(TenantId, String), BTreeMap<u64, RevisionReplicaStatus>> =
+        let mut status_by_fn: BTreeMap<(ProjectId, String), BTreeMap<u64, RevisionReplicaStatus>> =
             BTreeMap::new();
         for (tenant_id, name) in unique_fns {
             if should_stop() {

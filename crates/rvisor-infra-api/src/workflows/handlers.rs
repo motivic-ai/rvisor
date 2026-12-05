@@ -1,4 +1,4 @@
-use rvisor_protocol::{JobRuntime, JobTier, TenantId};
+use rvisor_protocol::{JobRuntime, JobTier, ProjectId};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -295,7 +295,7 @@ fn handle_create_workflow(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
                 Err(msg) => return bad_request(&msg),
             }
         }
-        None => JobRuntime::Rvisor,
+        None => JobRuntime::Warden,
     };
 
     if runtime == JobRuntime::Bare && !matches!(auth, AuthIdentity::Admin) {
@@ -820,7 +820,7 @@ fn handle_record_step(
 // 4. Tenant Resolution, Parsing & JSON Serialization Helpers
 // ============================================================================
 
-fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResponse> {
+fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<ProjectId>, HttpResponse> {
     let Some(raw) = req.query_param("tenant_id") else {
         return Ok(None);
     };
@@ -837,7 +837,7 @@ fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResp
     Ok(Some(tid))
 }
 
-fn parse_body_tenant_id(obj: &JsonObject) -> Result<Option<TenantId>, HttpResponse> {
+fn parse_body_tenant_id(obj: &JsonObject) -> Result<Option<ProjectId>, HttpResponse> {
     let Some(v) = get_non_null(obj, "tenant_id") else {
         return Ok(None);
     };

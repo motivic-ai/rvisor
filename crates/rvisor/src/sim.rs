@@ -1667,7 +1667,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             && !v.is_null()
         {
             let s = v.as_str().ok_or_else(|| {
-                "`runtime` must be a string (`rvisor`, `bare`, or `vivid`)".to_owned()
+                "`runtime` must be a string (`warden`, `bare`, or `vivid`)".to_owned()
             })?;
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
@@ -2004,7 +2004,7 @@ fn handle_clone_snapshot(
     let info = SandboxInfo {
         job_id: id,
         state: "running".to_owned(),
-        runtime: Some(JobRuntime::Rvisor),
+        runtime: Some(JobRuntime::Warden),
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),
@@ -2843,7 +2843,7 @@ fn handle_fork(
     let info = SandboxInfo {
         job_id: new_id,
         state: "running".to_owned(),
-        runtime: Some(JobRuntime::Rvisor),
+        runtime: Some(JobRuntime::Warden),
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),

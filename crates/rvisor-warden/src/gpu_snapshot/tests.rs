@@ -1,7 +1,7 @@
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, MemoryStore, hash_data};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{ExtentRun, RegionId};
-use rvisor_protocol::WardenExecResult;
+use rvisor_protocol::RuntimeExecResult;
 use rvisor_warden_gpu::driver_layer::CHECKPOINT_HELPER_BIN;
 use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::object_tree::RmObjectTreeSnapshot;
@@ -334,7 +334,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
     assert!(
         classify_helper_result(
             "quiesce",
-            &WardenExecResult::Exited {
+            &RuntimeExecResult::Exited {
                 exit_code: 0,
                 stdout: b"ok pids=1\n".to_vec(),
                 stderr: Vec::new(),
@@ -345,7 +345,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err1 = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Exited {
+        &RuntimeExecResult::Exited {
             exit_code: 1,
             stdout: b"failed: undo failed\n".to_vec(),
             stderr: Vec::new(),
@@ -357,7 +357,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err2 = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Exited {
+        &RuntimeExecResult::Exited {
             exit_code: 2,
             stdout: b"usage: bad arg\n".to_vec(),
             stderr: Vec::new(),
@@ -369,7 +369,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err4 = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Exited {
+        &RuntimeExecResult::Exited {
             exit_code: 4,
             stdout: b"not_supported: pid 2 managed memory\n".to_vec(),
             stderr: Vec::new(),
@@ -388,7 +388,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err3 = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Exited {
+        &RuntimeExecResult::Exited {
             exit_code: 3,
             stdout: b"timeout: lock\n".to_vec(),
             stderr: Vec::new(),
@@ -402,7 +402,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err_sig = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Exited {
+        &RuntimeExecResult::Exited {
             exit_code: 137,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -414,7 +414,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err_missing = classify_helper_result(
         "resume",
-        &WardenExecResult::Failed {
+        &RuntimeExecResult::Failed {
             code: -Errno::ENOENT.raw(),
             message: "sandbox exec: No such file or directory".into(),
         },
@@ -439,7 +439,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let cancelled = classify_helper_result(
         "resume",
-        &WardenExecResult::Failed {
+        &RuntimeExecResult::Failed {
             code: -ECANCELED.raw(),
             message: "test".into(),
         },
@@ -450,7 +450,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err_timeout = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Failed {
+        &RuntimeExecResult::Failed {
             code: -Errno::ETIMEDOUT.raw(),
             message: "sandbox exec: Connection timed out".into(),
         },
@@ -465,7 +465,7 @@ fn classify_helper_result_distinguishes_exit_codes_and_missing_helper() {
 
     let err_e2big = classify_helper_result(
         "quiesce",
-        &WardenExecResult::Failed {
+        &RuntimeExecResult::Failed {
             code: -Errno::E2BIG.raw(),
             message: "sandbox exec: Argument list too long".into(),
         },

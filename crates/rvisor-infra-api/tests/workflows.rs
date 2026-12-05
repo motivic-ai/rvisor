@@ -132,7 +132,7 @@ fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
     assert!(wf_id.starts_with("wf-"), "expected wf-* id: {wf_id}");
     assert_eq!(json_str(&body, "name").as_deref(), Some("nightly-etl"));
     assert_eq!(json_str(&body, "tier").as_deref(), Some("spot"));
-    assert_eq!(json_str(&body, "runtime").as_deref(), Some("rvisor"));
+    assert_eq!(json_str(&body, "runtime").as_deref(), Some("warden"));
     assert!(body.contains(r#""enabled":true"#), "body: {body}");
 
     // Duplicate create fails with 409.
@@ -806,7 +806,7 @@ fn admin_discovery_bare_runtime_gating_tiers_and_validation() {
         );
         assert_eq!(st, 201, "create {name}: {body}");
         assert_eq!(json_str(&body, "tier").as_deref(), Some(tier));
-        assert_eq!(json_str(&body, "runtime").as_deref(), Some("rvisor"));
+        assert_eq!(json_str(&body, "runtime").as_deref(), Some("warden"));
     }
 
     // Tenant A cannot PATCH runtime to bare (403).

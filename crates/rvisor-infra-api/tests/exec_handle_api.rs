@@ -18,9 +18,9 @@ use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    PlacementRecord, WardenExecOutputSlice, WardenExecResult, WardenExecState, WardenExecStatus,
-    WardenExecStreamEvent, WardenExecStreamKind, WorkerExecHandleOp, WorkerExecHandleResponse,
-    WorkerExecHandleResult, WorkerExecResponse, WorkerMessage,
+    PlacementRecord, RuntimeExecOutputSlice, RuntimeExecResult, RuntimeExecState,
+    RuntimeExecStatus, RuntimeExecStreamEvent, RuntimeExecStreamKind, WorkerExecHandleOp,
+    WorkerExecHandleResponse, WorkerExecHandleResult, WorkerExecResponse, WorkerMessage,
 };
 use tempfile::TempDir;
 
@@ -142,7 +142,7 @@ fn serve_peer(
         WorkerMessage::ExecRequest(req) => {
             let reply = WorkerMessage::ExecResponse(WorkerExecResponse {
                 job_id: req.job_id,
-                result: WardenExecResult::Exited {
+                result: RuntimeExecResult::Exited {
                     exit_code: 0,
                     stdout: format!("sync:{}", req.exec.argv.join(" ")).into_bytes(),
                     stderr: Vec::new(),
@@ -171,9 +171,9 @@ fn serve_peer(
                             message: "exec handle not found".into(),
                         }
                     } else {
-                        WorkerExecHandleResult::Status(WardenExecStatus {
+                        WorkerExecHandleResult::Status(RuntimeExecStatus {
                             exec_id,
-                            state: WardenExecState::Running { pid: 9001 },
+                            state: RuntimeExecState::Running { pid: 9001 },
                             stdout_bytes: 11,
                             stderr_bytes: 4,
                             stdout_dropped_bytes: 0,
@@ -204,7 +204,7 @@ fn serve_peer(
                     };
                     let reply = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
                         job_id: req.job_id,
-                        result: WorkerExecHandleResult::Output(WardenExecOutputSlice {
+                        result: WorkerExecHandleResult::Output(RuntimeExecOutputSlice {
                             exec_id,
                             stdout,
                             stdout_offset,
@@ -264,20 +264,20 @@ fn serve_peer(
                         return;
                     }
                     let events = [
-                        WardenExecStreamEvent::Chunk {
+                        RuntimeExecStreamEvent::Chunk {
                             exec_id,
-                            stream: WardenExecStreamKind::Stdout,
+                            stream: RuntimeExecStreamKind::Stdout,
                             offset: 0,
                             data: b"hello\n".to_vec(),
                         },
-                        WardenExecStreamEvent::Truncated {
+                        RuntimeExecStreamEvent::Truncated {
                             exec_id,
-                            stream: WardenExecStreamKind::Stderr,
+                            stream: RuntimeExecStreamKind::Stderr,
                             dropped_until: 128,
                         },
-                        WardenExecStreamEvent::Done {
+                        RuntimeExecStreamEvent::Done {
                             exec_id,
-                            state: WardenExecState::Exited {
+                            state: RuntimeExecState::Exited {
                                 exit_code: 0,
                                 signal: None,
                             },

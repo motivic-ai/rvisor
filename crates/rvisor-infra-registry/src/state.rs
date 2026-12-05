@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use rvisor_blob::{BlobClass, BlobId, hash_data};
 use rvisor_common::bin::BinReader;
 use rvisor_common::fs::atomic_write_file;
-use rvisor_protocol::{ShapeClassId, TenantId};
+use rvisor_protocol::{ProjectId, ShapeClassId};
 
 use crate::error::RegistryError;
 
@@ -91,7 +91,7 @@ impl TemplateEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotEntry {
     pub snapshot_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub manifest: BlobId,
     pub created_unix_ms: u64,
     pub expires_unix_ms: Option<u64>,
@@ -142,7 +142,7 @@ impl ReservationEntry {
 /// Tenant-scoped named image entry rooted in the registry until deleted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NamedImageEntry {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub image_blob: BlobId,
     pub created_unix_ms: u64,
@@ -154,7 +154,7 @@ pub struct NamedImageEntry {
 /// Tenant-scoped named snapshot entry rooted in the registry until deleted or expired.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NamedSnapshotEntry {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub manifest: BlobId,
     pub snapshot_id: Option<String>,
@@ -180,8 +180,8 @@ pub struct RegistryState {
     pub builds: BTreeMap<String, BuildEntry>,
     pub manifest_metadata: BTreeMap<BlobId, ManifestMetadata>,
     pub reservations: BTreeMap<ReservationId, ReservationEntry>,
-    pub named_images: BTreeMap<(TenantId, String), NamedImageEntry>,
-    pub named_snapshots: BTreeMap<(TenantId, String), NamedSnapshotEntry>,
+    pub named_images: BTreeMap<(ProjectId, String), NamedImageEntry>,
+    pub named_snapshots: BTreeMap<(ProjectId, String), NamedSnapshotEntry>,
 }
 
 impl Default for RegistryState {

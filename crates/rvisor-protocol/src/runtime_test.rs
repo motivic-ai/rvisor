@@ -1,39 +1,40 @@
 use crate::WireError;
-use crate::warden::{
-    MAX_MAINTENANCE_TOKEN_LEN, WardenControlMessage, WardenMaintenanceKind, WardenMaintenanceNotice,
+use crate::runtime::{
+    MAX_MAINTENANCE_TOKEN_LEN, RuntimeControlMessage, RuntimeMaintenanceKind,
+    RuntimeMaintenanceNotice,
 };
 
 #[test]
 fn maintenance_notice_roundtrip_and_token_validation() {
     for (kind, reason) in [
-        (WardenMaintenanceKind::Migrate, None),
-        (WardenMaintenanceKind::Pause, Some("host_drain".into())),
+        (RuntimeMaintenanceKind::Migrate, None),
+        (RuntimeMaintenanceKind::Pause, Some("host_drain".into())),
         (
-            WardenMaintenanceKind::Terminate,
+            RuntimeMaintenanceKind::Terminate,
             Some("quota_exhausted".into()),
         ),
-        (WardenMaintenanceKind::Renumber, Some("v2-net".into())),
+        (RuntimeMaintenanceKind::Renumber, Some("v2-net".into())),
     ] {
-        let notice = WardenMaintenanceNotice {
+        let notice = RuntimeMaintenanceNotice {
             id: "maint-2026-001".into(),
             kind,
             grace_ms: 15_000,
             reason,
         };
-        let msg = WardenControlMessage::NotifyMaintenance(notice);
+        let msg = RuntimeControlMessage::NotifyMaintenance(notice);
         let frame = msg.encode_frame(9).unwrap();
-        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        let (hdr, decoded) = RuntimeControlMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, 9);
         assert_eq!(decoded, msg);
     }
 
     // Ack round-trips with empty payload.
-    let ack_frame = WardenControlMessage::NotifyMaintenanceAck
+    let ack_frame = RuntimeControlMessage::NotifyMaintenanceAck
         .encode_frame(10)
         .unwrap();
-    let (hdr, decoded) = WardenControlMessage::decode_frame(&ack_frame).unwrap();
+    let (hdr, decoded) = RuntimeControlMessage::decode_frame(&ack_frame).unwrap();
     assert_eq!(hdr.payload_len, 0);
-    assert_eq!(decoded, WardenControlMessage::NotifyMaintenanceAck);
+    assert_eq!(decoded, RuntimeControlMessage::NotifyMaintenanceAck);
 
     // Invalid IDs (empty, whitespace, control, over-length) rejected.
     for bad_id in [
@@ -44,14 +45,14 @@ fn maintenance_notice_roundtrip_and_token_validation() {
         "has\0nul".into(),
         "a".repeat(MAX_MAINTENANCE_TOKEN_LEN + 1),
     ] {
-        let notice = WardenMaintenanceNotice {
+        let notice = RuntimeMaintenanceNotice {
             id: bad_id,
-            kind: WardenMaintenanceKind::Terminate,
+            kind: RuntimeMaintenanceKind::Terminate,
             grace_ms: 1000,
             reason: None,
         };
         assert_eq!(
-            WardenControlMessage::NotifyMaintenance(notice).encode_frame(1),
+            RuntimeControlMessage::NotifyMaintenance(notice).encode_frame(1),
             Err(WireError::InvalidField("maintenance.id"))
         );
     }
@@ -63,22 +64,22 @@ fn maintenance_notice_roundtrip_and_token_validation() {
         "bad\x1bseq".into(),
         "r".repeat(MAX_MAINTENANCE_TOKEN_LEN + 1),
     ] {
-        let notice = WardenMaintenanceNotice {
+        let notice = RuntimeMaintenanceNotice {
             id: "ok-id".into(),
-            kind: WardenMaintenanceKind::Pause,
+            kind: RuntimeMaintenanceKind::Pause,
             grace_ms: 500,
             reason: Some(bad_reason),
         };
         assert_eq!(
-            WardenControlMessage::NotifyMaintenance(notice).encode_frame(1),
+            RuntimeControlMessage::NotifyMaintenance(notice).encode_frame(1),
             Err(WireError::InvalidField("maintenance.reason"))
         );
     }
 
     // Unknown maintenance kind rejected on decode.
-    let mut frame = WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+    let mut frame = RuntimeControlMessage::NotifyMaintenance(RuntimeMaintenanceNotice {
         id: "id".into(),
-        kind: WardenMaintenanceKind::Migrate,
+        kind: RuntimeMaintenanceKind::Migrate,
         grace_ms: 10,
         reason: None,
     })
@@ -87,7 +88,7 @@ fn maintenance_notice_roundtrip_and_token_validation() {
     // Header(20) + id len(2) + "id"(2) -> kind byte at offset 24.
     frame[24] = 9;
     assert_eq!(
-        WardenControlMessage::decode_frame(&frame),
+        RuntimeControlMessage::decode_frame(&frame),
         Err(WireError::InvalidDiscriminant {
             field: "maintenance.kind",
             value: 9,

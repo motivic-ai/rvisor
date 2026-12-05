@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use rvisor_protocol::{FrameHeader, WardenControlMessage as Msg, WardenExecStart};
+use rvisor_protocol::{FrameHeader, RuntimeControlMessage as Msg, RuntimeExecStart};
 
 pub(super) use manager::ManagedExecManager;
 use manager::{ERRNO_EAGAIN, ExecStreamReceiver};
@@ -29,7 +29,7 @@ impl<'scope, W: Write + Send> ExecDispatch<'scope, '_, W> {
     pub(super) fn handle_start(
         &self,
         hdr: FrameHeader,
-        req: WardenExecStart,
+        req: RuntimeExecStart,
         handles: &mut Vec<thread::ScopedJoinHandle<'scope, ()>>,
     ) -> Result<(), AgentError> {
         let started = match self.manager.start(req, self.config) {

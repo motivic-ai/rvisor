@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::service_auth::{ServiceAuthError, ServiceAuthMode};
 
@@ -32,7 +32,7 @@ pub enum DomainOwnership {
         txt_token: String,
     },
     Verified {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         owner_since_unix_ms: u64,
     },
     Revoked,
@@ -52,7 +52,7 @@ impl DomainOwnership {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustomDomainRecord {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub ownership: DomainOwnership,
     pub version: u64,
     pub updated_at_unix_ms: u64,
@@ -62,7 +62,7 @@ pub struct CustomDomainRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AcmeHttp01Challenge {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub token: String,
     pub key_authorization: String,
     pub version: u64,
@@ -225,7 +225,7 @@ pub enum IngressTarget {
     },
     ReplicaPool {
         service_id: String,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         balancing_policy: BalancingPolicy,
         scale_from_zero: bool,
         drain_timeout_ms: u32,
@@ -243,7 +243,7 @@ pub enum IngressTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct ReplicaPoolPatch {
     pub(crate) service_id: String,
-    pub(crate) tenant_id: TenantId,
+    pub(crate) tenant_id: ProjectId,
     pub(crate) balancing_policy: Option<BalancingPolicy>,
     pub(crate) scale_from_zero: Option<bool>,
     pub(crate) drain_timeout_ms: Option<u32>,
@@ -326,7 +326,7 @@ pub(super) enum TargetInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngressRouteRecord {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub domain_kind: DomainKind,
     pub exposure_mode: ExposureMode,
     pub target: IngressTarget,
@@ -341,13 +341,13 @@ pub struct IngressRouteRecord {
 pub struct IngressLookupRecord {
     pub hostname: String,
     pub directory_version: u64,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub domain_kind: DomainKind,
     pub exposure_mode: ExposureMode,
     pub target: IngressTarget,
     pub owner_job_id: Option<JobId>,
     pub cert_id: u64,
-    pub cert_tenant_id: TenantId,
+    pub cert_tenant_id: ProjectId,
     pub ownership: Option<DomainOwnership>,
 }
 
@@ -516,7 +516,7 @@ pub(crate) struct JobTunnelRecord {
     pub(crate) tunnel_id: [u8; 16],
     pub(crate) hostname: String,
     pub(crate) service_id: String,
-    pub(crate) tenant_id: TenantId,
+    pub(crate) tenant_id: ProjectId,
     pub(crate) port: u16,
     pub(crate) auth_mode: ServiceAuthMode,
     pub(crate) generation: u64,
@@ -565,20 +565,20 @@ pub const MAX_RELEASED_LABELS_PER_TENANT: usize = 1024;
 #[derive(Default)]
 pub(super) struct ReleasedLabels {
     /// `host -> (last owner, when it was freed)`.
-    pub(super) by_host: HashMap<String, (TenantId, Instant)>,
-    pub(super) by_tenant: HashMap<TenantId, VecDeque<String>>,
+    pub(super) by_host: HashMap<String, (ProjectId, Instant)>,
+    pub(super) by_tenant: HashMap<ProjectId, VecDeque<String>>,
 }
 
 impl ReleasedLabels {
     /// The tenant `host` is held for, if the hold is still running.
-    pub(super) fn holder(&self, host: &str, now: Instant) -> Option<TenantId> {
+    pub(super) fn holder(&self, host: &str, now: Instant) -> Option<ProjectId> {
         self.by_host
             .get(host)
             .filter(|(_, at)| now.saturating_duration_since(*at) < RELEASED_LABEL_HOLD)
             .map(|(tid, _)| *tid)
     }
 
-    pub(super) fn release(&mut self, host: String, tenant_id: TenantId, now: Instant) {
+    pub(super) fn release(&mut self, host: String, tenant_id: ProjectId, now: Instant) {
         self.forget(&host);
         let queue = self.by_tenant.entry(tenant_id).or_default();
         queue.push_back(host.clone());
@@ -606,8 +606,8 @@ impl ReleasedLabels {
 pub(super) fn effective_service_auth(
     guard: &IngressDirectoryInner,
     service_id: &str,
-) -> Option<(TenantId, ServiceAuthMode)> {
-    let mut found: Option<(TenantId, ServiceAuthMode)> = None;
+) -> Option<(ProjectId, ServiceAuthMode)> {
+    let mut found: Option<(ProjectId, ServiceAuthMode)> = None;
     let hosts = guard.service_hosts.get(service_id)?;
     for route in hosts.iter().filter_map(|h| guard.routes.get(h)) {
         let IngressTarget::ReplicaPool {

@@ -20,8 +20,8 @@ use rvisor_protocol::{
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, ExitReason,
-    ExitRecord, FrameError, FrameHeader, LeaseFence, WardenControlConfig, WardenControlMessage,
-    WardenControlServer, WardenStartColdBoot, WardenStatus, WardenTerminate, error_codes,
+    ExitRecord, FrameError, FrameHeader, LeaseFence, RuntimeControlMessage, RuntimeStartColdBoot,
+    RuntimeStatus, RuntimeTerminate, WardenControlConfig, WardenControlServer, error_codes,
     read_frame, write_frame,
 };
 
@@ -53,8 +53,8 @@ fn connect_client(sock: &Path) -> UnixStream {
     stream
 }
 
-fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
-    WardenStartColdBoot {
+fn sample_start(lease_deadline_ms: u64) -> RuntimeStartColdBoot {
+    RuntimeStartColdBoot {
         job_id: JobId::new(1, 7),
         worker_id: 42,
         attempt: Attempt(1),
@@ -82,7 +82,7 @@ fn sample_exit(exit_code: i32, reason: ExitReason) -> ExitRecord {
     }
 }
 
-fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
+fn recv_msg(stream: &mut UnixStream) -> (u64, RuntimeControlMessage) {
     let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
         .expect("read frame from server")
         .expect("expected frame, got EOF");
@@ -91,7 +91,7 @@ fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
 
 #[test]
 fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
-    use rvisor_protocol::{PROTOCOL_VERSION, WardenExec, WardenExecResult};
+    use rvisor_protocol::{PROTOCOL_VERSION, RuntimeExec, RuntimeExecResult};
     let tmp = TempDir::new("rvisor-exec");
     let sock = tmp.path().join("control");
     let server = WardenControlServer::bind(&sock).unwrap();
@@ -100,7 +100,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     write_frame(
         &mut observer,
         1,
-        &WardenControlMessage::StartColdBoot(start),
+        &RuntimeControlMessage::StartColdBoot(start),
     )
     .unwrap();
     assert_eq!(
@@ -108,13 +108,13 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         Some(ControlCommand::StartColdBoot(start))
     );
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut observer), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut observer), (1, RuntimeControlMessage::Ready));
 
     let mut client = connect_client(&sock);
     write_frame(
         &mut client,
         70,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -124,13 +124,13 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         recv_msg(&mut client),
         (
             70,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
 
-    let request = WardenExec {
+    let request = RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
@@ -138,7 +138,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     };
     client
         .write_all(
-            &WardenControlMessage::Exec(request.clone())
+            &RuntimeControlMessage::Exec(request.clone())
                 .encode_frame_with_version(PROTOCOL_VERSION, 71)
                 .unwrap(),
         )
@@ -154,7 +154,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     };
     assert_eq!(request, received);
     assert_eq!(correlation_id, 71);
-    let result = WardenExecResult::Exited {
+    let result = RuntimeExecResult::Exited {
         exit_code: 0,
         stdout: b"private".to_vec(),
         stderr: vec![],
@@ -165,30 +165,30 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         .unwrap();
     assert_eq!(
         recv_msg(&mut client),
-        (71, WardenControlMessage::ExecResult(result))
+        (71, RuntimeControlMessage::ExecResult(result))
     );
-    write_frame(&mut observer, 72, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut observer, 72, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut observer),
-        (72, WardenControlMessage::Status(WardenStatus::Running))
+        (72, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
 fn start_running(server: &WardenControlServer) -> UnixStream {
     let mut client = connect_client(server.socket_path());
     let start = sample_start(30_000);
-    write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+    write_frame(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start)).unwrap();
     assert_eq!(
         server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
         Some(ControlCommand::StartColdBoot(start))
     );
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut client), (1, RuntimeControlMessage::Ready));
     client
 }
 
-fn exec_message() -> WardenControlMessage {
-    WardenControlMessage::Exec(rvisor_protocol::WardenExec {
+fn exec_message() -> RuntimeControlMessage {
+    RuntimeControlMessage::Exec(rvisor_protocol::RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
@@ -196,8 +196,8 @@ fn exec_message() -> WardenControlMessage {
     })
 }
 
-fn snapshot_message() -> WardenControlMessage {
-    WardenControlMessage::Snapshot(rvisor_protocol::WardenSnapshot {
+fn snapshot_message() -> RuntimeControlMessage {
+    RuntimeControlMessage::Snapshot(rvisor_protocol::RuntimeSnapshot {
         epoch: PlacementEpoch(3),
         mode: rvisor_protocol::SnapshotMode::Stop,
         parts: rvisor_protocol::SnapshotParts::FS_AND_MEMORY,
@@ -205,10 +205,10 @@ fn snapshot_message() -> WardenControlMessage {
 }
 
 fn expect_running(client: &mut UnixStream) {
-    write_frame(client, 99, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(client, 99, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(client),
-        (99, WardenControlMessage::Status(WardenStatus::Running))
+        (99, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
@@ -216,7 +216,7 @@ fn expect_error(client: &mut UnixStream, corr_id: u64, expected: i32) {
     let (id, msg) = recv_msg(client);
     assert_eq!(id, corr_id);
     assert!(
-        matches!(msg, WardenControlMessage::Error { code, .. } if code == expected),
+        matches!(msg, RuntimeControlMessage::Error { code, .. } if code == expected),
         "{msg:?}"
     );
 }
@@ -258,11 +258,11 @@ fn admission_close_preserves_queued_work_and_lifecycle() {
         })
     ));
     assert_eq!(server.try_recv_command().unwrap(), None);
-    assert_eq!(server.status(), WardenStatus::Running);
+    assert_eq!(server.status(), RuntimeStatus::Running);
     assert_eq!(server.exit_record(), None);
     expect_running(&mut client);
-    let term = WardenTerminate { grace_ms: 1 };
-    write_frame(&mut client, 5, &WardenControlMessage::Terminate(term)).unwrap();
+    let term = RuntimeTerminate { grace_ms: 1 };
+    write_frame(&mut client, 5, &RuntimeControlMessage::Terminate(term)).unwrap();
     assert_eq!(
         server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
         Some(ControlCommand::Terminate(term))
@@ -271,7 +271,7 @@ fn admission_close_preserves_queued_work_and_lifecycle() {
     server.notify_exited(exit).unwrap();
     assert_eq!(
         recv_msg(&mut client),
-        (5, WardenControlMessage::Exited(exit))
+        (5, RuntimeControlMessage::Exited(exit))
     );
     server.close_admission();
     assert_eq!(server.exit_record(), Some(exit));
@@ -295,8 +295,8 @@ fn admission_limit_is_shared_and_released_on_receive() {
     expect_running(&mut client);
     write_frame(&mut peer, 4, &exec_message()).unwrap();
     expect_error(&mut peer, 4, error_codes::COMMAND_QUEUE_FULL);
-    let term = WardenTerminate { grace_ms: 0 };
-    write_frame(&mut peer, 5, &WardenControlMessage::Terminate(term)).unwrap();
+    let term = RuntimeTerminate { grace_ms: 0 };
+    write_frame(&mut peer, 5, &RuntimeControlMessage::Terminate(term)).unwrap();
     expect_running(&mut peer);
 
     assert!(matches!(
@@ -385,7 +385,7 @@ fn command_waker_fires_on_queued_commands_and_shutdown() {
     write_frame(
         &mut client,
         3,
-        &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+        &RuntimeControlMessage::ConsoleResize { rows: 24, cols: 80 },
     )
     .unwrap();
     expect_running(&mut client);
@@ -416,7 +416,7 @@ fn terminate_requested_in_idle_starting_and_running() {
         let mut client = connect_client(&sock);
         if start {
             let req = sample_start(30_000);
-            write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(req)).unwrap();
+            write_frame(&mut client, 1, &RuntimeControlMessage::StartColdBoot(req)).unwrap();
             assert_eq!(
                 server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
                 Some(ControlCommand::StartColdBoot(req))
@@ -424,12 +424,12 @@ fn terminate_requested_in_idle_starting_and_running() {
         }
         if ready {
             server.notify_ready().unwrap();
-            assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+            assert_eq!(recv_msg(&mut client), (1, RuntimeControlMessage::Ready));
         }
         assert!(!handle.terminate_requested());
         assert!(!server.terminate_requested());
-        let term = WardenTerminate { grace_ms: 0 };
-        write_frame(&mut client, 0, &WardenControlMessage::Terminate(term)).unwrap();
+        let term = RuntimeTerminate { grace_ms: 0 };
+        write_frame(&mut client, 0, &RuntimeControlMessage::Terminate(term)).unwrap();
         assert_eq!(
             server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
             Some(ControlCommand::Terminate(term))
@@ -451,22 +451,22 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
     let server = WardenControlServer::bind(&sock_path).expect("bind control server");
     assert!(sock_path.exists());
     assert_eq!(server.socket_path(), sock_path.as_path());
-    assert_eq!(server.status(), WardenStatus::Idle);
+    assert_eq!(server.status(), RuntimeStatus::Idle);
     assert_eq!(server.exit_record(), None);
     assert_eq!(server.lease_fence(), None);
 
     let mut conn = connect_client(&sock_path);
 
     // 1. QueryStatus before boot -> Idle.
-    write_frame(&mut conn, 10, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 10, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (10, WardenControlMessage::Status(WardenStatus::Idle))
+        (10, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
 
     // 2. StartColdBoot -> Ready (preserving correlation_id = 11).
     let start = sample_start(30_000);
-    write_frame(&mut conn, 11, &WardenControlMessage::StartColdBoot(start)).unwrap();
+    write_frame(&mut conn, 11, &RuntimeControlMessage::StartColdBoot(start)).unwrap();
 
     let cmd = server
         .recv_command_timeout(Duration::from_secs(2))
@@ -485,21 +485,21 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
     assert!(!standalone.is_expired());
 
     server.notify_ready().unwrap();
-    assert_eq!(server.status(), WardenStatus::Running);
-    assert_eq!(recv_msg(&mut conn), (11, WardenControlMessage::Ready));
+    assert_eq!(server.status(), RuntimeStatus::Running);
+    assert_eq!(recv_msg(&mut conn), (11, RuntimeControlMessage::Ready));
 
     // 3. QueryStatus while running -> Running (preserving correlation_id = 12).
-    write_frame(&mut conn, 12, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 12, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (12, WardenControlMessage::Status(WardenStatus::Running))
+        (12, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // 4. Terminate -> Exited (preserving correlation_id = 13) + atomic exit journal.
     write_frame(
         &mut conn,
         13,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
     )
     .unwrap();
     let term_cmd = server
@@ -508,7 +508,7 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
         .expect("expected Terminate command");
     assert_eq!(
         term_cmd,
-        ControlCommand::Terminate(WardenTerminate { grace_ms: 5_000 })
+        ControlCommand::Terminate(RuntimeTerminate { grace_ms: 5_000 })
     );
 
     let exit_rec = sample_exit(0, ExitReason::Exited);
@@ -516,11 +516,11 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
     journal.write(&exit_rec).unwrap();
     server.notify_exited(exit_rec).unwrap();
 
-    assert_eq!(server.status(), WardenStatus::Exited);
+    assert_eq!(server.status(), RuntimeStatus::Exited);
     assert_eq!(server.exit_record(), Some(exit_rec));
     assert_eq!(
         recv_msg(&mut conn),
-        (13, WardenControlMessage::Exited(exit_rec))
+        (13, RuntimeControlMessage::Exited(exit_rec))
     );
 
     // Verify atomic journal contents and zero leftover temp files.
@@ -548,7 +548,7 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
         write_frame(
             &mut conn1,
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(60_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(60_000)),
         )
         .unwrap();
         let _ = server
@@ -556,16 +556,16 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
             .unwrap()
             .unwrap();
         server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut conn1), (1, WardenControlMessage::Ready));
+        assert_eq!(recv_msg(&mut conn1), (1, RuntimeControlMessage::Ready));
     }
 
     // Worker 2 reconnects while running and queries status.
     {
         let mut conn2 = connect_client(&sock_path);
-        write_frame(&mut conn2, 20, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut conn2, 20, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut conn2),
-            (20, WardenControlMessage::Status(WardenStatus::Running))
+            (20, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
     }
 
@@ -579,27 +579,27 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
     // Sandbox exits while worker is disconnected.
     let exit_rec = sample_exit(15, ExitReason::Signaled);
     server.notify_exited(exit_rec).unwrap();
-    assert_eq!(server.status(), WardenStatus::Exited);
+    assert_eq!(server.status(), RuntimeStatus::Exited);
     assert_eq!(server.exit_record(), Some(exit_rec));
 
     // Worker 3 reconnects after exit: QueryStatus reports Exited and delivers ExitRecord.
     {
         let mut conn3 = connect_client(&sock_path);
-        write_frame(&mut conn3, 30, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut conn3, 30, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut conn3),
-            (30, WardenControlMessage::Status(WardenStatus::Exited))
+            (30, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
         assert_eq!(
             recv_msg(&mut conn3),
-            (30, WardenControlMessage::Exited(exit_rec))
+            (30, RuntimeControlMessage::Exited(exit_rec))
         );
 
         // Subsequent QueryStatus on the same connection returns only Status(Exited).
-        write_frame(&mut conn3, 31, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut conn3, 31, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut conn3),
-            (31, WardenControlMessage::Status(WardenStatus::Exited))
+            (31, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
     }
 
@@ -609,12 +609,12 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
         write_frame(
             &mut conn4,
             40,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 1_000 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 1_000 }),
         )
         .unwrap();
         assert_eq!(
             recv_msg(&mut conn4),
-            (40, WardenControlMessage::Exited(exit_rec))
+            (40, RuntimeControlMessage::Exited(exit_rec))
         );
     }
 
@@ -624,14 +624,14 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
         write_frame(
             &mut conn5,
             50,
-            &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(10_000)),
         )
         .unwrap();
         let (corr, msg) = recv_msg(&mut conn5);
         assert_eq!(corr, 50);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::INVALID_STATE,
                 ..
             }
@@ -650,7 +650,7 @@ fn worker_disconnect_during_startup_before_ready() {
         write_frame(
             &mut conn1,
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
         )
         .unwrap();
         // Receive the StartColdBoot command on the runtime side, then drop conn1 before Ready.
@@ -668,13 +668,13 @@ fn worker_disconnect_during_startup_before_ready() {
 
     // notify_ready must succeed cleanly even though the originating client disconnected.
     server.notify_ready().unwrap();
-    assert_eq!(server.status(), WardenStatus::Running);
+    assert_eq!(server.status(), RuntimeStatus::Running);
 
     let mut conn2 = connect_client(&sock_path);
-    write_frame(&mut conn2, 2, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn2, 2, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn2),
-        (2, WardenControlMessage::Status(WardenStatus::Running))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
@@ -688,7 +688,7 @@ fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
     write_frame(
         &mut client_a,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -696,13 +696,13 @@ fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut client_a), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut client_a), (1, RuntimeControlMessage::Ready));
 
     let mut client_b = connect_client(&sock_path);
-    write_frame(&mut client_b, 2, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_b, 2, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_b),
-        (2, WardenControlMessage::Status(WardenStatus::Running))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     assert_eq!(server.connected_clients(), 2);
 
@@ -717,11 +717,11 @@ fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
 
     assert_eq!(
         recv_msg(&mut client_a),
-        (0, WardenControlMessage::Exited(rec1))
+        (0, RuntimeControlMessage::Exited(rec1))
     );
     assert_eq!(
         recv_msg(&mut client_b),
-        (0, WardenControlMessage::Exited(rec1))
+        (0, RuntimeControlMessage::Exited(rec1))
     );
 }
 
@@ -735,7 +735,7 @@ fn exited_frame_survives_immediate_server_drop() {
     write_frame(
         &mut conn,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -743,12 +743,12 @@ fn exited_frame_survives_immediate_server_drop() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut conn), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut conn), (1, RuntimeControlMessage::Ready));
 
     write_frame(
         &mut conn,
         77,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 }),
     )
     .unwrap();
     let _ = server
@@ -763,7 +763,10 @@ fn exited_frame_survives_immediate_server_drop() {
     assert!(!sock_path.exists());
 
     thread::sleep(Duration::from_millis(30));
-    assert_eq!(recv_msg(&mut conn), (77, WardenControlMessage::Exited(rec)));
+    assert_eq!(
+        recv_msg(&mut conn),
+        (77, RuntimeControlMessage::Exited(rec))
+    );
 }
 
 #[test]
@@ -787,7 +790,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 0);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::MALFORMED_FRAME,
                 ..
             }
@@ -813,7 +816,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 501);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::MALFORMED_FRAME,
                 ..
             }
@@ -834,7 +837,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 502);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::PAYLOAD_TOO_LARGE,
                 ..
             }
@@ -855,7 +858,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 503);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::PAYLOAD_TOO_LARGE,
                 ..
             }
@@ -871,7 +874,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 0);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::MALFORMED_FRAME,
                 ..
             }
@@ -894,7 +897,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 504);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::MALFORMED_FRAME,
                 ..
             }
@@ -909,7 +912,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         assert_eq!(corr, 0);
         assert!(matches!(
             msg,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::READ_TIMEOUT,
                 ..
             }
@@ -927,41 +930,41 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         };
         conn.write_all(&bad_hdr.encode()).unwrap();
         conn.write_all(&[1, 2, 3]).unwrap();
-        write_frame(&mut conn, 506, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut conn, 506, &RuntimeControlMessage::QueryStatus).unwrap();
 
         let (c1, m1) = recv_msg(&mut conn);
         assert_eq!(c1, 505);
         assert!(matches!(
             m1,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::MALFORMED_FRAME,
                 ..
             }
         ));
         assert_eq!(
             recv_msg(&mut conn),
-            (506, WardenControlMessage::Status(WardenStatus::Idle))
+            (506, RuntimeControlMessage::Status(RuntimeStatus::Idle))
         );
     }
 
     // 9. Unexpected server-only message from client returns UNEXPECTED_MESSAGE and stays open.
     {
         let mut conn = connect_client(&sock_path);
-        write_frame(&mut conn, 507, &WardenControlMessage::Ready).unwrap();
-        write_frame(&mut conn, 508, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut conn, 507, &RuntimeControlMessage::Ready).unwrap();
+        write_frame(&mut conn, 508, &RuntimeControlMessage::QueryStatus).unwrap();
 
         let (c1, m1) = recv_msg(&mut conn);
         assert_eq!(c1, 507);
         assert!(matches!(
             m1,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: error_codes::UNEXPECTED_MESSAGE,
                 ..
             }
         ));
         assert_eq!(
             recv_msg(&mut conn),
-            (508, WardenControlMessage::Status(WardenStatus::Idle))
+            (508, RuntimeControlMessage::Status(RuntimeStatus::Idle))
         );
     }
 
@@ -970,7 +973,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
     write_frame(
         &mut good,
         600,
-        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(10_000)),
     )
     .unwrap();
     let _ = server
@@ -978,7 +981,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut good), (600, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut good), (600, RuntimeControlMessage::Ready));
 }
 
 #[test]
@@ -991,7 +994,7 @@ fn duplicate_start_and_start_failed_recovery() {
     write_frame(
         &mut conn,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(15_000)),
     )
     .unwrap();
     let _ = server
@@ -1003,14 +1006,14 @@ fn duplicate_start_and_start_failed_recovery() {
     write_frame(
         &mut conn,
         2,
-        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(15_000)),
     )
     .unwrap();
     let (corr2, msg2) = recv_msg(&mut conn);
     assert_eq!(corr2, 2);
     assert!(matches!(
         msg2,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::INVALID_STATE,
             ..
         }
@@ -1022,20 +1025,20 @@ fn duplicate_start_and_start_failed_recovery() {
         recv_msg(&mut conn),
         (
             1,
-            WardenControlMessage::Error {
+            RuntimeControlMessage::Error {
                 code: -42,
                 message: "missing ELF blob".into(),
             }
         )
     );
-    assert_eq!(server.status(), WardenStatus::Idle);
+    assert_eq!(server.status(), RuntimeStatus::Idle);
     assert_eq!(server.lease_fence(), None);
 
     // Retry StartColdBoot succeeds cleanly.
     write_frame(
         &mut conn,
         3,
-        &WardenControlMessage::StartColdBoot(sample_start(20_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(20_000)),
     )
     .unwrap();
     let _ = server
@@ -1043,13 +1046,13 @@ fn duplicate_start_and_start_failed_recovery() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut conn), (3, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut conn), (3, RuntimeControlMessage::Ready));
 
     // Duplicate notify_ready while Running fails with InvalidState.
     assert!(matches!(
         server.notify_ready(),
         Err(ControlError::InvalidState {
-            actual: WardenStatus::Running,
+            actual: RuntimeStatus::Running,
             ..
         })
     ));
@@ -1058,14 +1061,14 @@ fn duplicate_start_and_start_failed_recovery() {
     write_frame(
         &mut conn,
         4,
-        &WardenControlMessage::StartColdBoot(sample_start(20_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(20_000)),
     )
     .unwrap();
     let (corr4, msg4) = recv_msg(&mut conn);
     assert_eq!(corr4, 4);
     assert!(matches!(
         msg4,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::INVALID_STATE,
             ..
         }
@@ -1085,10 +1088,10 @@ fn socket_cleanup_on_drop_and_duplicate_bind_preserves_live_socket() {
     assert!(sock_path.exists());
 
     let mut conn = connect_client(&sock_path);
-    write_frame(&mut conn, 1, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 1, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (1, WardenControlMessage::Status(WardenStatus::Idle))
+        (1, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
     drop(conn);
 
@@ -1158,17 +1161,17 @@ fn max_clients_limit_rejects_excess_connections_cleanly() {
     let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
 
     let mut c1 = connect_client(&sock_path);
-    write_frame(&mut c1, 1, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut c1, 1, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut c1),
-        (1, WardenControlMessage::Status(WardenStatus::Idle))
+        (1, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
 
     let mut c2 = connect_client(&sock_path);
-    write_frame(&mut c2, 2, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut c2, 2, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut c2),
-        (2, WardenControlMessage::Status(WardenStatus::Idle))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
 
     // Third concurrent client is rejected with TOO_MANY_CLIENTS.
@@ -1177,7 +1180,7 @@ fn max_clients_limit_rejects_excess_connections_cleanly() {
     assert_eq!(corr3, 0);
     assert!(matches!(
         msg3,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::TOO_MANY_CLIENTS,
             ..
         }
@@ -1192,10 +1195,10 @@ fn max_clients_limit_rejects_excess_connections_cleanly() {
     }
 
     let mut c4 = connect_client(&sock_path);
-    write_frame(&mut c4, 4, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut c4, 4, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut c4),
-        (4, WardenControlMessage::Status(WardenStatus::Idle))
+        (4, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
 }
 
@@ -1219,7 +1222,7 @@ fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
     write_frame(
         &mut conn,
         9,
-        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(10_000)),
     )
     .unwrap();
     let _ = server
@@ -1229,10 +1232,10 @@ fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
 
     let notifier = thread::spawn(move || {
         handle.notify_ready().unwrap();
-        assert_eq!(handle.status(), WardenStatus::Running);
+        assert_eq!(handle.status(), RuntimeStatus::Running);
     });
     notifier.join().unwrap();
-    assert_eq!(recv_msg(&mut conn), (9, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut conn), (9, RuntimeControlMessage::Ready));
     drop(conn);
 
     // Verify shutdown unblocks a thread blocked in recv_command().
@@ -1264,7 +1267,7 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     write_frame(
         &mut conn,
         1,
-        &WardenControlMessage::RenewLease {
+        &RuntimeControlMessage::RenewLease {
             lease_deadline_ms: 30_000,
         },
     )
@@ -1273,7 +1276,7 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     assert_eq!(corr, 1);
     assert!(matches!(
         msg,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::INVALID_STATE,
             ..
         }
@@ -1283,7 +1286,7 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     write_frame(
         &mut conn,
         2,
-        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(10_000)),
     )
     .unwrap();
     let _ = server
@@ -1291,21 +1294,21 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut conn), (2, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut conn), (2, RuntimeControlMessage::Ready));
 
     let initial_fence = handle.lease_fence().expect("lease fence present");
 
     write_frame(
         &mut conn,
         3,
-        &WardenControlMessage::RenewLease {
+        &RuntimeControlMessage::RenewLease {
             lease_deadline_ms: 60_000,
         },
     )
     .unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (3, WardenControlMessage::RenewLeaseAck)
+        (3, RuntimeControlMessage::RenewLeaseAck)
     );
     let extended_fence = handle.lease_fence().expect("extended lease fence");
     assert!(
@@ -1317,14 +1320,14 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     write_frame(
         &mut conn,
         4,
-        &WardenControlMessage::RenewLease {
+        &RuntimeControlMessage::RenewLease {
             lease_deadline_ms: 5_000,
         },
     )
     .unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (4, WardenControlMessage::RenewLeaseAck)
+        (4, RuntimeControlMessage::RenewLeaseAck)
     );
     let after_shorter = handle.lease_fence().expect("monotonic lease fence");
     assert_eq!(after_shorter.deadline(), extended_fence.deadline());
@@ -1339,7 +1342,7 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
     let mut conn = connect_client(&sock_path);
 
     let send_v3_resize = |conn: &mut UnixStream, corr_id: u64, rows: u16, cols: u16| {
-        let frame = WardenControlMessage::ConsoleResize { rows, cols }
+        let frame = RuntimeControlMessage::ConsoleResize { rows, cols }
             .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr_id)
             .unwrap();
         conn.write_all(&frame).unwrap();
@@ -1347,10 +1350,10 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
 
     // ConsoleResize while Idle is a silent no-op and keeps the connection open.
     send_v3_resize(&mut conn, 1, 24, 80);
-    write_frame(&mut conn, 2, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 2, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (2, WardenControlMessage::Status(WardenStatus::Idle))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
     assert_eq!(
         server
@@ -1363,7 +1366,7 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
     write_frame(
         &mut conn,
         3,
-        &WardenControlMessage::StartColdBoot(sample_start(15_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(15_000)),
     )
     .unwrap();
     assert!(matches!(
@@ -1381,7 +1384,7 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
 
     // Transition to Running and send another ConsoleResize.
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut conn), (3, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut conn), (3, RuntimeControlMessage::Ready));
 
     send_v3_resize(&mut conn, 5, 55, 200);
     assert_eq!(
@@ -1393,10 +1396,10 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
     );
 
     // Connection remains synchronized for subsequent requests.
-    write_frame(&mut conn, 6, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 6, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (6, WardenControlMessage::Status(WardenStatus::Running))
+        (6, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
@@ -1414,7 +1417,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
     write_frame(
         &mut worker_a,
         1,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -1424,7 +1427,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         recv_msg(&mut worker_a),
         (
             1,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
@@ -1433,7 +1436,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
     write_frame(
         &mut worker_a,
         2,
-        &WardenControlMessage::StartColdBoot(sample_start(1_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(1_000)),
     )
     .unwrap();
     assert!(matches!(
@@ -1441,7 +1444,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         Some(ControlCommand::StartColdBoot(_))
     ));
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut worker_a), (2, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut worker_a), (2, RuntimeControlMessage::Ready));
     let initial_fence = server.lease_fence().expect("initial lease fence");
 
     // Simulate Worker A crash/upgrade disconnect.
@@ -1451,14 +1454,14 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(server.connected_clients(), 0);
-    assert_eq!(server.status(), WardenStatus::Running);
+    assert_eq!(server.status(), RuntimeStatus::Running);
 
     // Worker B connects fresh to the deterministic socket path.
     let mut worker_b = connect_client(&sock_path);
     write_frame(
         &mut worker_b,
         10,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -1468,20 +1471,20 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         recv_msg(&mut worker_b),
         (
             10,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
 
-    write_frame(&mut worker_b, 11, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut worker_b, 11, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut worker_b),
-        (11, WardenControlMessage::Status(WardenStatus::Running))
+        (11, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // RenewLease extends the monotonic lease fence across the worker handoff.
-    let renew = WardenControlMessage::RenewLease {
+    let renew = RuntimeControlMessage::RenewLease {
         lease_deadline_ms: 60_000,
     }
     .encode_frame_with_version(PROTOCOL_VERSION, 12)
@@ -1489,7 +1492,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
     worker_b.write_all(&renew).unwrap();
     assert_eq!(
         recv_msg(&mut worker_b),
-        (12, WardenControlMessage::RenewLeaseAck)
+        (12, RuntimeControlMessage::RenewLeaseAck)
     );
     let renewed_fence = server.lease_fence().expect("renewed lease fence");
     assert!(
@@ -1507,18 +1510,18 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
 
     let rec = sample_exit(0, ExitReason::Exited);
     server.notify_exited(rec).unwrap();
-    assert_eq!(server.status(), WardenStatus::Exited);
+    assert_eq!(server.status(), RuntimeStatus::Exited);
 
     // Worker C reconnects before server shutdown and recovers Status(Exited) + Exited(rec).
     let mut worker_c = connect_client(&sock_path);
-    write_frame(&mut worker_c, 20, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut worker_c, 20, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut worker_c),
-        (20, WardenControlMessage::Status(WardenStatus::Exited))
+        (20, RuntimeControlMessage::Status(RuntimeStatus::Exited))
     );
     assert_eq!(
         recv_msg(&mut worker_c),
-        (20, WardenControlMessage::Exited(rec))
+        (20, RuntimeControlMessage::Exited(rec))
     );
 }
 
@@ -1536,10 +1539,10 @@ fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
     // WardenControlServer::bind recovers from the stale socket cleanly.
     let server = WardenControlServer::bind(&sock_path).expect("bind over stale socket");
     let mut conn = connect_client(&sock_path);
-    write_frame(&mut conn, 1, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut conn, 1, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut conn),
-        (1, WardenControlMessage::Status(WardenStatus::Idle))
+        (1, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
     drop(conn);
     drop(server);
@@ -1562,7 +1565,7 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
         server.notify_guest_ready(),
         Err(ControlError::InvalidState {
             expected: "Running",
-            actual: WardenStatus::Idle,
+            actual: RuntimeStatus::Idle,
         })
     ));
 
@@ -1570,7 +1573,7 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
     write_frame(
         &mut client_a,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -1583,28 +1586,28 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
         server.notify_guest_ready(),
         Err(ControlError::InvalidState {
             expected: "Running",
-            actual: WardenStatus::Idle,
+            actual: RuntimeStatus::Idle,
         })
     ));
 
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut client_a), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut client_a), (1, RuntimeControlMessage::Ready));
 
     // A second client connecting before notify_guest_ready sees Running and no bogus replay.
     let mut client_b = connect_client(&sock_path);
-    write_frame(&mut client_b, 2, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_b, 2, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_b),
-        (2, WardenControlMessage::Status(WardenStatus::Running))
+        (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
     // Client sending server-only GuestReady gets UNEXPECTED_MESSAGE and stays open.
-    write_frame(&mut client_b, 3, &WardenControlMessage::GuestReady).unwrap();
+    write_frame(&mut client_b, 3, &RuntimeControlMessage::GuestReady).unwrap();
     let (corr3, msg3) = recv_msg(&mut client_b);
     assert_eq!(corr3, 3);
     assert!(matches!(
         msg3,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::UNEXPECTED_MESSAGE,
             ..
         }
@@ -1612,22 +1615,22 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
 
     // A warden has no guest agent: each of the agent's messages is refused the same way.
     let agent_messages = [
-        WardenControlMessage::AgentInfo {
+        RuntimeControlMessage::AgentInfo {
             agent_version: "0.1.0".to_owned(),
             guest_os: "linux".to_owned(),
             guest_arch: "x86_64".to_owned(),
         },
-        WardenControlMessage::Quiesce {
+        RuntimeControlMessage::Quiesce {
             operation_id: 1,
             timeout_ms: 1_000,
         },
-        WardenControlMessage::Quiesced,
-        WardenControlMessage::Lifecycle {
+        RuntimeControlMessage::Quiesced,
+        RuntimeControlMessage::Lifecycle {
             event: LifecycleEvent::Continued,
             operation_id: 1,
             wall_time_unix_ns: 1,
         },
-        WardenControlMessage::LifecycleAck,
+        RuntimeControlMessage::LifecycleAck,
     ];
     for (i, msg) in agent_messages.iter().enumerate() {
         let corr = 40 + i as u64;
@@ -1637,7 +1640,7 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
         assert!(
             matches!(
                 reply,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::UNEXPECTED_MESSAGE,
                     ..
                 }
@@ -1653,34 +1656,34 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
 
     assert_eq!(
         recv_msg(&mut client_a),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
     assert_eq!(
         recv_msg(&mut client_b),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
 
     // FIFO QueryStatus on both clients confirms no duplicate GuestReady was queued,
     // and a second QueryStatus catches any missing `guest_ready_sent` replay after the first Status.
-    write_frame(&mut client_a, 4, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_a, 4, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_a),
-        (4, WardenControlMessage::Status(WardenStatus::Running))
+        (4, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
-    write_frame(&mut client_a, 6, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_a, 6, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_a),
-        (6, WardenControlMessage::Status(WardenStatus::Running))
+        (6, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
-    write_frame(&mut client_b, 5, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_b, 5, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_b),
-        (5, WardenControlMessage::Status(WardenStatus::Running))
+        (5, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
-    write_frame(&mut client_b, 7, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut client_b, 7, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut client_b),
-        (7, WardenControlMessage::Status(WardenStatus::Running))
+        (7, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
@@ -1694,7 +1697,7 @@ fn guest_ready_replayed_once_to_late_clients() {
     write_frame(
         &mut starter,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -1702,12 +1705,12 @@ fn guest_ready_replayed_once_to_late_clients() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut starter), (1, RuntimeControlMessage::Ready));
 
     server.notify_guest_ready().unwrap();
     assert_eq!(
         recv_msg(&mut starter),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
 
     // Late client with Hello gets GuestReady replayed once right after HelloAck.
@@ -1715,7 +1718,7 @@ fn guest_ready_replayed_once_to_late_clients() {
     write_frame(
         &mut late_hello,
         10,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -1725,24 +1728,24 @@ fn guest_ready_replayed_once_to_late_clients() {
         recv_msg(&mut late_hello),
         (
             10,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
     assert_eq!(
         recv_msg(&mut late_hello),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
-    write_frame(&mut late_hello, 11, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut late_hello, 11, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut late_hello),
-        (11, WardenControlMessage::Status(WardenStatus::Running))
+        (11, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     write_frame(
         &mut late_hello,
         12,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -1752,7 +1755,7 @@ fn guest_ready_replayed_once_to_late_clients() {
         recv_msg(&mut late_hello),
         (
             12,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
@@ -1760,19 +1763,19 @@ fn guest_ready_replayed_once_to_late_clients() {
 
     // Late client without Hello gets GuestReady replayed once right after Status(Running).
     let mut late_query = connect_client(&sock_path);
-    write_frame(&mut late_query, 20, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut late_query, 20, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut late_query),
-        (20, WardenControlMessage::Status(WardenStatus::Running))
+        (20, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     assert_eq!(
         recv_msg(&mut late_query),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
-    write_frame(&mut late_query, 21, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut late_query, 21, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut late_query),
-        (21, WardenControlMessage::Status(WardenStatus::Running))
+        (21, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 }
 
@@ -1788,7 +1791,7 @@ fn guest_ready_never_sent_after_exited() {
         write_frame(
             &mut conn,
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
         )
         .unwrap();
         let _ = server
@@ -1796,24 +1799,24 @@ fn guest_ready_never_sent_after_exited() {
             .unwrap()
             .unwrap();
         server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut conn), (1, WardenControlMessage::Ready));
+        assert_eq!(recv_msg(&mut conn), (1, RuntimeControlMessage::Ready));
 
         let rec = sample_exit(0, ExitReason::Exited);
         server.notify_exited(rec).unwrap();
         server.notify_guest_ready().unwrap();
 
-        assert_eq!(recv_msg(&mut conn), (0, WardenControlMessage::Exited(rec)));
-        write_frame(&mut conn, 2, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(recv_msg(&mut conn), (0, RuntimeControlMessage::Exited(rec)));
+        write_frame(&mut conn, 2, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut conn),
-            (2, WardenControlMessage::Status(WardenStatus::Exited))
+            (2, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
 
         let mut late = connect_client(&sock_path);
         write_frame(
             &mut late,
             10,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: 1,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -1823,17 +1826,20 @@ fn guest_ready_never_sent_after_exited() {
             recv_msg(&mut late),
             (
                 10,
-                WardenControlMessage::HelloAck {
+                RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 }
             )
         );
-        write_frame(&mut late, 11, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut late, 11, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut late),
-            (11, WardenControlMessage::Status(WardenStatus::Exited))
+            (11, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
-        assert_eq!(recv_msg(&mut late), (11, WardenControlMessage::Exited(rec)));
+        assert_eq!(
+            recv_msg(&mut late),
+            (11, RuntimeControlMessage::Exited(rec))
+        );
     }
 
     // Case 2: notify_guest_ready called BEFORE notify_exited; late clients after exit get Exited only.
@@ -1844,7 +1850,7 @@ fn guest_ready_never_sent_after_exited() {
         write_frame(
             &mut conn,
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
         )
         .unwrap();
         let _ = server
@@ -1852,19 +1858,19 @@ fn guest_ready_never_sent_after_exited() {
             .unwrap()
             .unwrap();
         server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut conn), (1, WardenControlMessage::Ready));
+        assert_eq!(recv_msg(&mut conn), (1, RuntimeControlMessage::Ready));
         server.notify_guest_ready().unwrap();
-        assert_eq!(recv_msg(&mut conn), (0, WardenControlMessage::GuestReady));
+        assert_eq!(recv_msg(&mut conn), (0, RuntimeControlMessage::GuestReady));
 
         let rec = sample_exit(0, ExitReason::Exited);
         server.notify_exited(rec).unwrap();
-        assert_eq!(recv_msg(&mut conn), (0, WardenControlMessage::Exited(rec)));
+        assert_eq!(recv_msg(&mut conn), (0, RuntimeControlMessage::Exited(rec)));
 
         let mut late_hello = connect_client(&sock_path);
         write_frame(
             &mut late_hello,
             20,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: 1,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -1874,30 +1880,30 @@ fn guest_ready_never_sent_after_exited() {
             recv_msg(&mut late_hello),
             (
                 20,
-                WardenControlMessage::HelloAck {
+                RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 }
             )
         );
-        write_frame(&mut late_hello, 21, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut late_hello, 21, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut late_hello),
-            (21, WardenControlMessage::Status(WardenStatus::Exited))
+            (21, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
         assert_eq!(
             recv_msg(&mut late_hello),
-            (21, WardenControlMessage::Exited(rec))
+            (21, RuntimeControlMessage::Exited(rec))
         );
 
         let mut late_query = connect_client(&sock_path);
-        write_frame(&mut late_query, 30, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut late_query, 30, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut late_query),
-            (30, WardenControlMessage::Status(WardenStatus::Exited))
+            (30, RuntimeControlMessage::Status(RuntimeStatus::Exited))
         );
         assert_eq!(
             recv_msg(&mut late_query),
-            (30, WardenControlMessage::Exited(rec))
+            (30, RuntimeControlMessage::Exited(rec))
         );
     }
 }
@@ -1908,7 +1914,7 @@ fn fill_server_send_buffer(stalled: &mut UnixStream) {
     stalled
         .set_write_timeout(Some(Duration::from_millis(100)))
         .expect("set stalled write timeout");
-    let req_frame = WardenControlMessage::Ready.encode_frame(999).unwrap();
+    let req_frame = RuntimeControlMessage::Ready.encode_frame(999).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut written = 0usize;
     loop {
@@ -1951,7 +1957,7 @@ fn guest_ready_stalled_client_does_not_block_state_queries_or_healthy_clients() 
     write_frame(
         &mut healthy,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -1959,13 +1965,13 @@ fn guest_ready_stalled_client_does_not_block_state_queries_or_healthy_clients() 
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut healthy), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut healthy), (1, RuntimeControlMessage::Ready));
 
     let mut stalled = connect_client(&sock_path);
-    write_frame(&mut stalled, 10, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut stalled, 10, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut stalled),
-        (10, WardenControlMessage::Status(WardenStatus::Running))
+        (10, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     fill_server_send_buffer(&mut stalled);
     assert_eq!(server.connected_clients(), 2);
@@ -1979,15 +1985,18 @@ fn guest_ready_stalled_client_does_not_block_state_queries_or_healthy_clients() 
     );
 
     let mut prober = connect_client(&sock_path);
-    write_frame(&mut prober, 77, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut prober, 77, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut prober),
-        (77, WardenControlMessage::Status(WardenStatus::Running))
+        (77, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
-    assert_eq!(recv_msg(&mut prober), (0, WardenControlMessage::GuestReady));
+    assert_eq!(
+        recv_msg(&mut prober),
+        (0, RuntimeControlMessage::GuestReady)
+    );
     assert_eq!(
         recv_msg(&mut healthy),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
     assert!(
         t0.elapsed() < Duration::from_millis(500),
@@ -2015,7 +2024,7 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
         write_frame(
             &mut clients[0],
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
         )
         .unwrap();
         let _ = server
@@ -2023,12 +2032,12 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
             .unwrap()
             .unwrap();
         server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut clients[0]), (1, WardenControlMessage::Ready));
+        assert_eq!(recv_msg(&mut clients[0]), (1, RuntimeControlMessage::Ready));
 
-        write_frame(&mut clients[1], 2, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut clients[1], 2, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut clients[1]),
-            (2, WardenControlMessage::Status(WardenStatus::Running))
+            (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         if iter % 2 == 0 {
@@ -2057,14 +2066,14 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
         for (idx, client) in clients.iter_mut().enumerate() {
             loop {
                 match recv_msg(client) {
-                    (0, WardenControlMessage::GuestReady) => {
+                    (0, RuntimeControlMessage::GuestReady) => {
                         saw_guest_ready[idx] += 1;
                         assert_eq!(
                             saw_guest_ready[idx], 1,
                             "iter {iter} client {idx}: duplicate GuestReady"
                         );
                     }
-                    (0, WardenControlMessage::Exited(got)) => {
+                    (0, RuntimeControlMessage::Exited(got)) => {
                         assert_eq!(got, rec, "iter {iter} client {idx}");
                         break;
                     }
@@ -2075,11 +2084,11 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
             // Round-trip QueryStatus before shutdown so any racing writer runs while socket is open.
             for q in 0..2u64 {
                 let corr = 100 + q;
-                write_frame(client, corr, &WardenControlMessage::QueryStatus).unwrap();
+                write_frame(client, corr, &RuntimeControlMessage::QueryStatus).unwrap();
                 let got = recv_msg(client);
                 assert_eq!(
                     got,
-                    (corr, WardenControlMessage::Status(WardenStatus::Exited)),
+                    (corr, RuntimeControlMessage::Status(RuntimeStatus::Exited)),
                     "iter {iter} client {idx}: frame after Exited"
                 );
             }
@@ -2120,7 +2129,7 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
         write_frame(
             &mut starter,
             1,
-            &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
         )
         .unwrap();
         let _ = server
@@ -2128,7 +2137,7 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
             .unwrap()
             .unwrap();
         server.notify_ready().unwrap();
-        assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+        assert_eq!(recv_msg(&mut starter), (1, RuntimeControlMessage::Ready));
 
         let mut idle = connect_client(&sock_path);
         wait_connected_clients(&server, 2);
@@ -2136,18 +2145,18 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
         server.notify_guest_ready().unwrap();
         assert_eq!(
             recv_msg(&mut starter),
-            (0, WardenControlMessage::GuestReady)
+            (0, RuntimeControlMessage::GuestReady)
         );
-        write_frame(&mut starter, 2, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut starter, 2, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut starter),
-            (2, WardenControlMessage::Status(WardenStatus::Running))
+            (2, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         write_frame(
             &mut idle,
             10,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -2157,7 +2166,7 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
             recv_msg(&mut idle),
             (
                 10,
-                WardenControlMessage::HelloAck {
+                RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 }
             ),
@@ -2165,20 +2174,20 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
         );
         assert_eq!(
             recv_msg(&mut idle),
-            (0, WardenControlMessage::GuestReady),
+            (0, RuntimeControlMessage::GuestReady),
             "iter {iter}"
         );
 
-        write_frame(&mut idle, 11, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut idle, 11, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut idle),
-            (11, WardenControlMessage::Status(WardenStatus::Running)),
+            (11, RuntimeControlMessage::Status(RuntimeStatus::Running)),
             "iter {iter}"
         );
-        write_frame(&mut idle, 12, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut idle, 12, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut idle),
-            (12, WardenControlMessage::Status(WardenStatus::Running)),
+            (12, RuntimeControlMessage::Status(RuntimeStatus::Running)),
             "iter {iter}"
         );
     }
@@ -2196,7 +2205,7 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
     write_frame(
         &mut starter,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -2204,13 +2213,13 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut starter), (1, RuntimeControlMessage::Ready));
 
     let mut early = connect_client(&sock_path);
-    write_frame(&mut early, 30, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut early, 30, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut early),
-        (30, WardenControlMessage::Status(WardenStatus::Running))
+        (30, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
     let mut idle = connect_client(&sock_path);
     wait_connected_clients(&server, 3);
@@ -2218,26 +2227,26 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
     server.notify_guest_ready().unwrap();
     assert_eq!(
         recv_msg(&mut starter),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
-    assert_eq!(recv_msg(&mut early), (0, WardenControlMessage::GuestReady));
-    write_frame(&mut early, 31, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(recv_msg(&mut early), (0, RuntimeControlMessage::GuestReady));
+    write_frame(&mut early, 31, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut early),
-        (31, WardenControlMessage::Status(WardenStatus::Running))
+        (31, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
 
-    write_frame(&mut idle, 60, &WardenControlMessage::QueryStatus).unwrap();
+    write_frame(&mut idle, 60, &RuntimeControlMessage::QueryStatus).unwrap();
     assert_eq!(
         recv_msg(&mut idle),
-        (60, WardenControlMessage::Status(WardenStatus::Running))
+        (60, RuntimeControlMessage::Status(RuntimeStatus::Running))
     );
-    assert_eq!(recv_msg(&mut idle), (0, WardenControlMessage::GuestReady));
+    assert_eq!(recv_msg(&mut idle), (0, RuntimeControlMessage::GuestReady));
     for corr in [61, 62] {
-        write_frame(&mut idle, corr, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut idle, corr, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv_msg(&mut idle),
-            (corr, WardenControlMessage::Status(WardenStatus::Running))
+            (corr, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
     }
 }
@@ -2256,7 +2265,7 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
     write_frame(
         &mut starter,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -2264,22 +2273,22 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut starter), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut starter), (1, RuntimeControlMessage::Ready));
 
-    let renew = WardenControlMessage::RenewLease {
+    let renew = RuntimeControlMessage::RenewLease {
         lease_deadline_ms: 30_000,
     };
-    let second_start = WardenControlMessage::StartColdBoot(sample_start(30_000));
+    let second_start = RuntimeControlMessage::StartColdBoot(sample_start(30_000));
     let renewed = |sock: &mut UnixStream, corr: u64| {
         write_frame(sock, corr, &renew).unwrap();
-        assert_eq!(recv_msg(sock), (corr, WardenControlMessage::RenewLeaseAck));
+        assert_eq!(recv_msg(sock), (corr, RuntimeControlMessage::RenewLeaseAck));
     };
     let refused = |sock: &mut UnixStream, corr: u64| {
         write_frame(sock, corr, &second_start).unwrap();
         let (c, reply) = recv_msg(sock);
         assert!(
             c == corr
-                && matches!(reply, WardenControlMessage::Error { code, .. } if code == error_codes::INVALID_STATE),
+                && matches!(reply, RuntimeControlMessage::Error { code, .. } if code == error_codes::INVALID_STATE),
             "{c} {reply:?}"
         );
     };
@@ -2289,13 +2298,13 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
     let mut early_refused = connect_client(&sock_path);
     refused(&mut early_refused, 41);
     let mut early_exec = connect_client(&sock_path);
-    let exec = rvisor_protocol::WardenExec {
+    let exec = rvisor_protocol::RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
         timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
     };
-    write_frame(&mut early_exec, 42, &WardenControlMessage::Exec(exec)).unwrap();
+    write_frame(&mut early_exec, 42, &RuntimeControlMessage::Exec(exec)).unwrap();
     let Some(ControlCommand::Exec { client_id, .. }) =
         server.recv_command_timeout(Duration::from_secs(2)).unwrap()
     else {
@@ -2311,11 +2320,11 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
     ] {
         assert_eq!(
             recv_msg(sock),
-            (0, WardenControlMessage::GuestReady),
+            (0, RuntimeControlMessage::GuestReady),
             "{who}"
         );
     }
-    let result = rvisor_protocol::WardenExecResult::Exited {
+    let result = rvisor_protocol::RuntimeExecResult::Exited {
         exit_code: 0,
         stdout: vec![],
         stderr: vec![],
@@ -2326,20 +2335,20 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
         .unwrap();
     assert_eq!(
         recv_msg(&mut early_exec),
-        (42, WardenControlMessage::ExecResult(result))
+        (42, RuntimeControlMessage::ExecResult(result))
     );
 
     let mut late_renew = connect_client(&sock_path);
     renewed(&mut late_renew, 50);
     assert_eq!(
         recv_msg(&mut late_renew),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
     let mut late_refused = connect_client(&sock_path);
     refused(&mut late_refused, 51);
     assert_eq!(
         recv_msg(&mut late_refused),
-        (0, WardenControlMessage::GuestReady)
+        (0, RuntimeControlMessage::GuestReady)
     );
 
     for sock in [
@@ -2351,10 +2360,10 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
         &mut late_refused,
     ] {
         for corr in [70, 71] {
-            write_frame(sock, corr, &WardenControlMessage::QueryStatus).unwrap();
+            write_frame(sock, corr, &RuntimeControlMessage::QueryStatus).unwrap();
             assert_eq!(
                 recv_msg(sock),
-                (corr, WardenControlMessage::Status(WardenStatus::Running))
+                (corr, RuntimeControlMessage::Status(RuntimeStatus::Running))
             );
         }
     }
@@ -2362,7 +2371,7 @@ fn guest_ready_follows_the_answer_to_any_first_frame() {
 
 #[test]
 fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
-    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 
     let tmp = TempDir::new("rvisor-wc-write-timeout-close");
     let sock_path = tmp.path().join("warden.sock");
@@ -2376,7 +2385,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     write_frame(
         &mut healthy,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -2384,13 +2393,13 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut healthy), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut healthy), (1, RuntimeControlMessage::Ready));
 
     let mut stalled = connect_client(&sock_path);
     write_frame(
         &mut stalled,
         10,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
@@ -2400,13 +2409,13 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
         recv_msg(&mut stalled),
         (
             10,
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
 
-    let exec_req = WardenExec {
+    let exec_req = RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
@@ -2414,7 +2423,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     };
     stalled
         .write_all(
-            &WardenControlMessage::Exec(exec_req)
+            &RuntimeControlMessage::Exec(exec_req)
                 .encode_frame_with_version(PROTOCOL_VERSION, 11)
                 .unwrap(),
         )
@@ -2427,7 +2436,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     assert_eq!(server.connected_clients(), 2);
 
     // Stop reading on `stalled` and push ExecResult frames until a write times out.
-    let payload = WardenExecResult::Exited {
+    let payload = RuntimeExecResult::Exited {
         exit_code: 0,
         stdout: vec![b'x'; 16 * 1024],
         stderr: vec![],
@@ -2460,7 +2469,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     server.notify_exited(rec).unwrap();
     assert_eq!(
         recv_msg(&mut healthy),
-        (0, WardenControlMessage::Exited(rec))
+        (0, RuntimeControlMessage::Exited(rec))
     );
 
     let mut complete_frames = 0usize;
@@ -2468,10 +2477,10 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     loop {
         match read_frame(&mut stalled, DEFAULT_MAX_FRAME_PAYLOAD_LEN) {
             Ok(None) => break,
-            Ok(Some((_, WardenControlMessage::ExecResult(_)))) => {
+            Ok(Some((_, RuntimeControlMessage::ExecResult(_)))) => {
                 complete_frames += 1;
             }
-            Ok(Some((_, WardenControlMessage::Exited(_)))) => {
+            Ok(Some((_, RuntimeControlMessage::Exited(_)))) => {
                 panic!("Exited must not appear on stalled client after write failure");
             }
             Ok(Some(other)) => {
@@ -2499,7 +2508,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
 #[cfg(target_os = "linux")]
 #[test]
 fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
-    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
 
     let tmp = TempDir::new("rvisor-wc-sndbuf-stall");
     let sock_path = tmp.path().join("warden.sock");
@@ -2515,7 +2524,7 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
     write_frame(
         &mut client,
         1,
-        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_start(30_000)),
     )
     .unwrap();
     let _ = server
@@ -2523,9 +2532,9 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
         .unwrap()
         .unwrap();
     server.notify_ready().unwrap();
-    assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+    assert_eq!(recv_msg(&mut client), (1, RuntimeControlMessage::Ready));
 
-    let exec_req = WardenExec {
+    let exec_req = RuntimeExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
@@ -2533,7 +2542,7 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
     };
     client
         .write_all(
-            &WardenControlMessage::Exec(exec_req)
+            &RuntimeControlMessage::Exec(exec_req)
                 .encode_frame_with_version(PROTOCOL_VERSION, 2)
                 .unwrap(),
         )
@@ -2547,7 +2556,7 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
     // With SO_SNDBUF requested at 16 KiB (doubled to 32 KiB on Linux), a single 256 KiB
     // unread ExecResult must stall and hit write_timeout even on hosts with a multi-MiB
     // net.core.wmem_default.
-    let payload = WardenExecResult::Exited {
+    let payload = RuntimeExecResult::Exited {
         exit_code: 0,
         stdout: vec![b'z'; 256 * 1024],
         stderr: vec![],
@@ -2568,8 +2577,8 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
 #[test]
 fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     use rvisor_protocol::{
-        WardenExec, WardenExecStart, WardenFsRequest, WardenMaintenanceKind,
-        WardenMaintenanceNotice,
+        RuntimeExec, RuntimeExecStart, RuntimeFsRequest, RuntimeMaintenanceKind,
+        RuntimeMaintenanceNotice,
     };
 
     let tmp = TempDir::new("rvisor-w2b-maint");
@@ -2579,8 +2588,8 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     server.close_admission();
 
     // ExecStart and FsRequest are refused once admission is closed.
-    let exec_start = WardenExecStart {
-        exec: WardenExec {
+    let exec_start = RuntimeExecStart {
+        exec: RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: vec![],
             workdir: None,
@@ -2594,7 +2603,7 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     write_frame(
         &mut client,
         10,
-        &WardenControlMessage::ExecStart(exec_start),
+        &RuntimeControlMessage::ExecStart(exec_start),
     )
     .unwrap();
     expect_error(&mut client, 10, error_codes::INVALID_STATE);
@@ -2602,7 +2611,7 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     write_frame(
         &mut client,
         11,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Ls {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Ls {
             path: "/".into(),
             as_root: false,
         }),
@@ -2611,16 +2620,16 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     expect_error(&mut client, 11, error_codes::INVALID_STATE);
 
     // NotifyMaintenance is still admitted while Running even when admission is closed.
-    let notice = WardenMaintenanceNotice {
+    let notice = RuntimeMaintenanceNotice {
         id: "maint-drain-1".into(),
-        kind: WardenMaintenanceKind::Terminate,
+        kind: RuntimeMaintenanceKind::Terminate,
         grace_ms: 5_000,
         reason: Some("quota_exhausted".into()),
     };
     write_frame(
         &mut client,
         12,
-        &WardenControlMessage::NotifyMaintenance(notice.clone()),
+        &RuntimeControlMessage::NotifyMaintenance(notice.clone()),
     )
     .unwrap();
     let Some(ControlCommand::NotifyMaintenance {
@@ -2641,23 +2650,24 @@ fn wave2b_maintenance_admitted_when_admission_closed_and_acked() {
     );
     assert_eq!(
         recv_msg(&mut client),
-        (12, WardenControlMessage::NotifyMaintenanceAck)
+        (12, RuntimeControlMessage::NotifyMaintenanceAck)
     );
 }
 
 #[test]
 fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     use rvisor_protocol::{
-        WardenExec, WardenExecStart, WardenExecState, WardenExecStreamEvent, WardenExecStreamKind,
-        WardenFsRequest, WardenFsResponse, WardenFsWatchEvent, WardenFsWatchEventKind,
+        RuntimeExec, RuntimeExecStart, RuntimeExecState, RuntimeExecStreamEvent,
+        RuntimeExecStreamKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsWatchEvent,
+        RuntimeFsWatchEventKind,
     };
 
     let tmp = TempDir::new("rvisor-w2b-stream");
     let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
     let mut client = start_running(&server);
 
-    let req = WardenExecStart {
-        exec: WardenExec {
+    let req = RuntimeExecStart {
+        exec: RuntimeExec {
             argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
             env: vec![],
             workdir: None,
@@ -2671,19 +2681,19 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         20,
-        &WardenControlMessage::ExecStart(req.clone()),
+        &RuntimeControlMessage::ExecStart(req.clone()),
     )
     .unwrap();
     write_frame(
         &mut client,
         21,
-        &WardenControlMessage::ExecPoll { exec_id: 1 },
+        &RuntimeControlMessage::ExecPoll { exec_id: 1 },
     )
     .unwrap();
     write_frame(
         &mut client,
         22,
-        &WardenControlMessage::ExecOutput {
+        &RuntimeControlMessage::ExecOutput {
             exec_id: 1,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -2694,7 +2704,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         23,
-        &WardenControlMessage::ExecKill {
+        &RuntimeControlMessage::ExecKill {
             exec_id: 1,
             signo: 15,
         },
@@ -2703,7 +2713,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         24,
-        &WardenControlMessage::ExecSubscribe {
+        &RuntimeControlMessage::ExecSubscribe {
             exec_id: 1,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -2713,7 +2723,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         25,
-        &WardenControlMessage::FsRequest(WardenFsRequest::Read {
+        &RuntimeControlMessage::FsRequest(RuntimeFsRequest::Read {
             path: "/etc/hosts".into(),
             offset: 0,
             max_bytes: 0,
@@ -2724,7 +2734,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         26,
-        &WardenControlMessage::FsWriteChunk {
+        &RuntimeControlMessage::FsWriteChunk {
             stream_id: 3,
             data: b"abc".to_vec(),
             finish: true,
@@ -2734,13 +2744,13 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     write_frame(
         &mut client,
         27,
-        &WardenControlMessage::FsWriteAbort { stream_id: 3 },
+        &RuntimeControlMessage::FsWriteAbort { stream_id: 3 },
     )
     .unwrap();
     write_frame(
         &mut client,
         28,
-        &WardenControlMessage::FsWatchClose { watch_id: 9 },
+        &RuntimeControlMessage::FsWatchClose { watch_id: 9 },
     )
     .unwrap();
 
@@ -2791,7 +2801,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     assert!(matches!(
         server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
         Some(ControlCommand::FsRequest {
-            request: WardenFsRequest::Read { .. },
+            request: RuntimeFsRequest::Read { .. },
             correlation_id: 25,
             ..
         })
@@ -2826,25 +2836,25 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     let replies = [
         (
             20,
-            WardenControlMessage::ExecStarted {
+            RuntimeControlMessage::ExecStarted {
                 exec_id: 1,
                 pid: 55,
             },
         ),
         (
             24,
-            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id: 1,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset: 0,
                 data: b"hi\n".to_vec(),
             }),
         ),
         (
             24,
-            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+            RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Done {
                 exec_id: 1,
-                state: WardenExecState::Exited {
+                state: RuntimeExecState::Exited {
                     exit_code: 0,
                     signal: None,
                 },
@@ -2852,11 +2862,11 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
         ),
         (
             25,
-            WardenControlMessage::FsResponse(WardenFsResponse::StreamOpened { stream_id: 3 }),
+            RuntimeControlMessage::FsResponse(RuntimeFsResponse::StreamOpened { stream_id: 3 }),
         ),
         (
             25,
-            WardenControlMessage::FsDataChunk {
+            RuntimeControlMessage::FsDataChunk {
                 stream_id: 3,
                 data: b"127.0.0.1 localhost\n".to_vec(),
                 eof: true,
@@ -2864,10 +2874,10 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
         ),
         (
             0,
-            WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+            RuntimeControlMessage::FsWatchEvent(RuntimeFsWatchEvent {
                 watch_id: 9,
                 seq: 1,
-                kind: WardenFsWatchEventKind::Modified,
+                kind: RuntimeFsWatchEventKind::Modified,
                 path: "/etc/hosts".into(),
                 old_path: None,
                 is_dir: false,
@@ -2886,7 +2896,7 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
     wait_connected_clients(&server, 0);
     assert!(
         !server
-            .send_client_message(client_id, 0, &WardenControlMessage::ExecKillAck)
+            .send_client_message(client_id, 0, &RuntimeControlMessage::ExecKillAck)
             .unwrap()
     );
 }
@@ -2894,8 +2904,8 @@ fn wave2b_exec_handle_and_fs_dispatch_and_streaming_disconnect() {
 #[test]
 fn wave2b_server_only_messages_rejected_from_client() {
     use rvisor_protocol::{
-        WardenExecOutputSlice, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
-        WardenFsResponse, WardenFsWatchEvent, WardenFsWatchEventKind,
+        RuntimeExecOutputSlice, RuntimeExecState, RuntimeExecStatus, RuntimeExecStreamEvent,
+        RuntimeFsResponse, RuntimeFsWatchEvent, RuntimeFsWatchEventKind,
     };
 
     let tmp = TempDir::new("rvisor-w2b-server-only");
@@ -2903,17 +2913,17 @@ fn wave2b_server_only_messages_rejected_from_client() {
     let mut client = start_running(&server);
 
     let forbidden = [
-        WardenControlMessage::NotifyMaintenanceAck,
-        WardenControlMessage::ExecStarted { exec_id: 1, pid: 2 },
-        WardenControlMessage::ExecStatus(WardenExecStatus {
+        RuntimeControlMessage::NotifyMaintenanceAck,
+        RuntimeControlMessage::ExecStarted { exec_id: 1, pid: 2 },
+        RuntimeControlMessage::ExecStatus(RuntimeExecStatus {
             exec_id: 1,
-            state: WardenExecState::Running { pid: 2 },
+            state: RuntimeExecState::Running { pid: 2 },
             stdout_bytes: 0,
             stderr_bytes: 0,
             stdout_dropped_bytes: 0,
             stderr_dropped_bytes: 0,
         }),
-        WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+        RuntimeControlMessage::ExecOutputSlice(RuntimeExecOutputSlice {
             exec_id: 1,
             stdout: vec![],
             stdout_offset: 0,
@@ -2923,24 +2933,24 @@ fn wave2b_server_only_messages_rejected_from_client() {
             stderr_next_offset: 0,
             done: false,
         }),
-        WardenControlMessage::ExecKillAck,
-        WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+        RuntimeControlMessage::ExecKillAck,
+        RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Done {
             exec_id: 1,
-            state: WardenExecState::Exited {
+            state: RuntimeExecState::Exited {
                 exit_code: 0,
                 signal: None,
             },
         }),
-        WardenControlMessage::FsResponse(WardenFsResponse::Ok),
-        WardenControlMessage::FsDataChunk {
+        RuntimeControlMessage::FsResponse(RuntimeFsResponse::Ok),
+        RuntimeControlMessage::FsDataChunk {
             stream_id: 1,
             data: vec![],
             eof: true,
         },
-        WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+        RuntimeControlMessage::FsWatchEvent(RuntimeFsWatchEvent {
             watch_id: 1,
             seq: 1,
-            kind: WardenFsWatchEventKind::Overflow,
+            kind: RuntimeFsWatchEventKind::Overflow,
             path: "/".into(),
             old_path: None,
             is_dir: true,

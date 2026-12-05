@@ -70,7 +70,7 @@ pub enum WardenError {
 }
 
 impl WardenError {
-    /// Map this error to a stable negative code for `WardenControlMessage::Error`.
+    /// Map this error to a stable negative code for `RuntimeControlMessage::Error`.
     pub const fn error_code(&self) -> i32 {
         match self {
             Self::Blob(_) => error_codes::BLOB_LOAD_FAILED,

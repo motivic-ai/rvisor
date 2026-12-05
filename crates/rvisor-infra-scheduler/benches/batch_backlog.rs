@@ -171,7 +171,7 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> Job
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         batch_start_deadline_unix_ms: match tier {
             JobTier::Batch => now + 3_600_000,
             JobTier::OnDemand | JobTier::Spot => 0,

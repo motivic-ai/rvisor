@@ -34,8 +34,8 @@ pub fn deterministic_cron_firing_id(schedule_id: u64, scheduled_unix_sec: u64) -
     out
 }
 
-/// Tenant identifier.
-pub type TenantId = u64;
+/// Project identifier.
+pub type ProjectId = u64;
 
 /// Monotonically increasing fencing token issued on each new lease/lock grant for a resource.
 ///

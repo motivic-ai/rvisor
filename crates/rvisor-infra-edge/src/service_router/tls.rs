@@ -10,7 +10,7 @@ use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -27,7 +27,7 @@ use super::http_helpers::resolve_service_host;
 pub(super) fn build_rustls_server_config(
     tls_cfg: &ServiceTlsConfig,
     service_id: &str,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     service_hosts: Option<Arc<dyn IngressDirectory>>,
 ) -> io::Result<(Arc<ServerConfig>, Arc<ServiceCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -248,7 +248,7 @@ pub(super) struct ServiceCertResolver {
     provider: Arc<rustls::crypto::CryptoProvider>,
     remote_sign_timeout: Duration,
     service_id: String,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     service_domain: Option<String>,
     service_hosts: Option<Arc<dyn IngressDirectory>>,
     default_cert: Arc<CertifiedKey>,
@@ -357,7 +357,7 @@ impl ResolvesServerCert for ServiceCertResolver {
 
 struct RemotePoolSigningKey {
     pool: Arc<AsyncRemoteSignerPool>,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     hostname: String,
     cert_id: u64,
     scheme: RemoteSignScheme,
@@ -413,7 +413,7 @@ pub(super) fn rustls_sign_scheme(scheme: RemoteSignScheme) -> SignatureScheme {
 
 struct RemotePoolSigner {
     pool: Arc<AsyncRemoteSignerPool>,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     hostname: String,
     cert_id: u64,
     scheme: RemoteSignScheme,

@@ -718,12 +718,12 @@ class Client(WorkflowsMixin):
         if runtime is not None:
             if not isinstance(runtime, (str, JobRuntime)):
                 raise ValueError(
-                    f"invalid runtime {runtime!r} (expected 'rvisor', 'vivid', or 'bare')"
+                    f"invalid runtime {runtime!r} (expected 'warden', 'vivid', or 'bare')"
                 )
             runtime_enum = JobRuntime.coerce(runtime)
-            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE, JobRuntime.VIVID):
+            if runtime_enum not in (JobRuntime.WARDEN, JobRuntime.BARE, JobRuntime.VIVID):
                 raise ValueError(
-                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor', 'vivid', or 'bare')"
+                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'warden', 'vivid', or 'bare')"
                 )
         tier_enum = JobTier.coerce(tier)
         po_enum: PreemptionOutcome | None = (
@@ -809,7 +809,7 @@ class Client(WorkflowsMixin):
         # RVRP CreateSandbox path (only when no HTTP-only options are set).
         if (
             self._rpc is not None
-            and runtime_enum in (None, JobRuntime.RVISOR)
+            and runtime_enum in (None, JobRuntime.WARDEN)
             and image is None
             and deadline_unix_ms is None
             and not inline_spec
@@ -1480,8 +1480,8 @@ class Client(WorkflowsMixin):
             payload["tier"] = JobTier.coerce(tier).value
         if runtime is not None:
             rt = JobRuntime.coerce(runtime)
-            if rt not in (JobRuntime.RVISOR, JobRuntime.BARE):
-                raise ValueError(f"unsupported function runtime {rt.value!r} (expected 'rvisor' or 'bare')")
+            if rt not in (JobRuntime.WARDEN, JobRuntime.BARE):
+                raise ValueError(f"unsupported function runtime {rt.value!r} (expected 'warden' or 'bare')")
             payload["runtime"] = rt.value
         if target_concurrency is not None:
             payload["target_concurrency"] = self._validate_u32(

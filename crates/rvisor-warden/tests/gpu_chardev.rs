@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
-    SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
-    WardenTerminate,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, RuntimeControlMessage,
+    RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeTerminate,
+    SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
@@ -465,7 +465,7 @@ fn dxg_query_adapter_info_reaches_the_live_device_through_the_warden() {
     assert!(broker.wait_exit().success());
 }
 
-fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+fn read_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).expect("read frame header");
     let len = FrameHeader::decode(&hdr)
@@ -476,7 +476,7 @@ fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
     stream
         .read_exact(&mut full[FrameHeader::WIRE_LEN..])
         .expect("read frame payload");
-    WardenControlMessage::decode_frame(&full)
+    RuntimeControlMessage::decode_frame(&full)
         .expect("decode frame")
         .1
 }
@@ -558,7 +558,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     let flags = nvidia_flags(broker.socket.to_str().unwrap(), &gpu, dev.to_str().unwrap());
     let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
 
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(4, 2),
         worker_id: 1,
         attempt: Attempt(1),
@@ -567,7 +567,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         lease_deadline_ms: 60_000,
     });
     conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+    assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
     let out = lines_until(&lines, "held");
     assert!(
         out.iter()
@@ -575,14 +575,14 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         "the cold-booted guest must see its GPU: {out:?}"
     );
 
-    let snapshot = WardenControlMessage::Snapshot(WardenSnapshot {
+    let snapshot = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts::FS_AND_MEMORY,
     });
     conn.write_all(&snapshot.encode_frame(2).unwrap()).unwrap();
     match read_frame(&mut conn) {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(
                 code,
                 rvisor_warden_control::error_codes::ACTIVE_CUDA_CONTEXT,
@@ -593,7 +593,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         other => panic!("the snapshot must be refused fail-closed, got {other:?}"),
     }
 
-    let snapshot_gpu_no_mem = WardenControlMessage::Snapshot(WardenSnapshot {
+    let snapshot_gpu_no_mem = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts(SnapshotParts::FILESYSTEM.0 | SnapshotParts::GPU.0),
@@ -603,7 +603,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
     );
 
-    let snapshot_gpu_no_fs = WardenControlMessage::Snapshot(WardenSnapshot {
+    let snapshot_gpu_no_fs = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
@@ -613,7 +613,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         "wire protocol must reject SnapshotParts::GPU without SnapshotParts::FILESYSTEM"
     );
 
-    let snapshot_all = WardenControlMessage::Snapshot(WardenSnapshot {
+    let snapshot_all = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
@@ -621,17 +621,17 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     conn.write_all(&snapshot_all.encode_frame(4).unwrap())
         .unwrap();
     match read_frame(&mut conn) {
-        WardenControlMessage::Error { message, .. } => assert!(
+        RuntimeControlMessage::Error { message, .. } => assert!(
             message.contains("rvisor-gpu-checkpoint") && message.contains("missing"),
             "{message}"
         ),
         other => panic!("live GPU snapshot without guest helper must be refused, got {other:?}"),
     }
 
-    let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     conn.write_all(&kill.encode_frame(5).unwrap()).unwrap();
     let exit = loop {
-        if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+        if let RuntimeControlMessage::Exited(rec) = read_frame(&mut conn) {
             break rec.reason;
         }
     };
@@ -690,7 +690,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     .into_iter()
     .enumerate()
     {
-        let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        let start = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -703,7 +703,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         conn.write_all(&start.encode_frame((seq + 1) as u64).unwrap())
             .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(
                     message.contains("manifest has no GPU snapshot metadata for a GPU sandbox"),
                     "{message}"
@@ -712,7 +712,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
             other => panic!("{mode:?} must be refused, got {other:?}"),
         }
     }
-    let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
     conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
     assert!(guard.wait_timeout(Duration::from_secs(10)).success());
 }

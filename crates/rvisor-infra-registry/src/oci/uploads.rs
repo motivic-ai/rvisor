@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobId, BlobStore, hash_data};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 use sha2::{Digest, Sha256};
 
 use super::{OciError, OciErrorCode, format_sha256_digest, parse_sha256_digest};
@@ -22,7 +22,7 @@ mod tests;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UploadSessionInfo {
     pub uuid: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub repo: String,
     pub bytes_written: u64,
 }
@@ -51,7 +51,7 @@ pub struct CompletedUpload {
 
 struct UploadSession {
     uuid: String,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: String,
     path: PathBuf,
     file: File,
@@ -115,7 +115,7 @@ impl UploadManager {
     }
 
     /// Start a new chunked upload session owned by `(tenant_id, repo)`.
-    pub fn start(&self, tenant_id: TenantId, repo: &str) -> Result<UploadSessionInfo, OciError> {
+    pub fn start(&self, tenant_id: ProjectId, repo: &str) -> Result<UploadSessionInfo, OciError> {
         let uuid = self.allocate_uuid();
         let path = self.staging_dir.join(format!("upload-{uuid}.part"));
         let file = OpenOptions::new()
@@ -150,7 +150,7 @@ impl UploadManager {
     pub fn status(
         &self,
         uuid: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
     ) -> Result<UploadSessionInfo, OciError> {
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,7 +163,7 @@ impl UploadManager {
     pub fn append_chunk(
         &self,
         uuid: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         content_range: Option<&str>,
         data: &[u8],
@@ -184,7 +184,7 @@ impl UploadManager {
     pub fn finish(
         &self,
         uuid: &str,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         repo: &str,
         expected_digest: &str,
         content_range: Option<&str>,
@@ -270,7 +270,7 @@ impl UploadManager {
     }
 
     /// Cancel an active upload session and remove its spooled staging file.
-    pub fn cancel(&self, uuid: &str, tenant_id: TenantId, repo: &str) -> Result<(), OciError> {
+    pub fn cancel(&self, uuid: &str, tenant_id: ProjectId, repo: &str) -> Result<(), OciError> {
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let _ = lookup_owned_session(&guard, uuid, tenant_id, repo)?;
         let _removed = guard.remove(uuid);
@@ -364,7 +364,7 @@ impl UploadManager {
 fn lookup_owned_session<'a>(
     sessions: &'a HashMap<String, UploadSession>,
     uuid: &str,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: &str,
 ) -> Result<&'a UploadSession, OciError> {
     let Some(session) = sessions.get(uuid) else {
@@ -385,7 +385,7 @@ fn lookup_owned_session<'a>(
 fn lookup_owned_session_mut<'a>(
     sessions: &'a mut HashMap<String, UploadSession>,
     uuid: &str,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     repo: &str,
 ) -> Result<&'a mut UploadSession, OciError> {
     let Some(session) = sessions.get_mut(uuid) else {

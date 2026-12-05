@@ -27,7 +27,7 @@ use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, FRAME_MAGIC,
     HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
     JoinRequest, LeaderTerm, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION,
-    ReadyOutcome, SpawnAdmitReply, SpawnReadyEvent, TelemetryBatch, WardenMaintenanceKind,
+    ReadyOutcome, RuntimeMaintenanceKind, SpawnAdmitReply, SpawnReadyEvent, TelemetryBatch,
     WorkerMessage,
 };
 
@@ -152,7 +152,7 @@ fn live_dict_debit_heartbeats_preempt_on_zero_and_recover_on_top_up() {
             assert_eq!(request.job_id, job.job_id);
             assert_eq!(request.attempt, job.attempt);
             assert_eq!(request.epoch, job.epoch);
-            assert_eq!(request.notice.kind, WardenMaintenanceKind::Terminate);
+            assert_eq!(request.notice.kind, RuntimeMaintenanceKind::Terminate);
             assert_eq!(request.notice.grace_ms, 5_000);
             assert_eq!(
                 request.notice.reason.as_deref(),
@@ -381,7 +381,7 @@ fn cli_data_addr_live_heartbeat_debit_and_quota_exhausted_preemption() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id,
         request_id: [0xAB; 16],
@@ -509,7 +509,7 @@ fn cli_data_addr_live_heartbeat_debit_and_quota_exhausted_preemption() {
     assert_eq!(notice_req.job_id, job_id);
     assert_eq!(notice_req.attempt, spawn_item.attempt);
     assert_eq!(notice_req.epoch, spawn_item.epoch);
-    assert_eq!(notice_req.notice.kind, WardenMaintenanceKind::Terminate);
+    assert_eq!(notice_req.notice.kind, RuntimeMaintenanceKind::Terminate);
     assert_eq!(
         notice_req.notice.reason.as_deref(),
         Some(QUOTA_EXHAUSTED_REASON)

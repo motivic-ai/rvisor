@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Framed binary I/O helpers for `rvisor_protocol::WorkerMessage` and
-//! `rvisor_warden_control::WardenControlMessage`.
+//! `rvisor_warden_control::RuntimeControlMessage`.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream};
 use rvisor_protocol::{FrameHeader, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WorkerMessage};
-use rvisor_warden_control::WardenControlMessage;
+use rvisor_warden_control::RuntimeControlMessage;
 
 /// Maximum permitted payload length on a wire frame (16 MiB).
 pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME_PAYLOAD_LEN as usize;
@@ -414,21 +414,21 @@ pub fn read_worker_frame<R: Read>(
     Ok(Some(decoded))
 }
 
-/// Write a single [`WardenControlMessage`] frame to `writer` at [`PROTOCOL_VERSION`].
+/// Write a single [`RuntimeControlMessage`] frame to `writer` at [`PROTOCOL_VERSION`].
 pub fn write_warden_frame<W: Write>(
     writer: &mut W,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
     correlation_id: u64,
 ) -> io::Result<()> {
     write_warden_frame_with_version(writer, PROTOCOL_VERSION, msg, correlation_id)
 }
 
-/// Write a single [`WardenControlMessage`] frame to `writer` at an explicit
+/// Write a single [`RuntimeControlMessage`] frame to `writer` at an explicit
 /// negotiated wire protocol `version`.
 pub fn write_warden_frame_with_version<W: Write>(
     writer: &mut W,
     version: u16,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
     correlation_id: u64,
 ) -> io::Result<()> {
     let bytes = msg
@@ -445,7 +445,7 @@ pub enum FrameRead<T> {
     Eof,
 }
 
-/// Buffered incremental reader for [`WardenControlMessage`] frames.
+/// Buffered incremental reader for [`RuntimeControlMessage`] frames.
 ///
 /// Preserves partial reads across `WouldBlock`/`TimedOut` ticks so monitoring
 /// loops can check child exit status and termination grace deadlines without
@@ -471,7 +471,7 @@ impl WardenFrameReader {
     pub fn read_once<R: Read>(
         &mut self,
         reader: &mut R,
-    ) -> io::Result<FrameRead<WardenControlMessage>> {
+    ) -> io::Result<FrameRead<RuntimeControlMessage>> {
         if let Some(frame) = self.try_decode_buffered()? {
             return Ok(FrameRead::Frame(frame.0, frame.1));
         }
@@ -503,11 +503,11 @@ impl WardenFrameReader {
         }
     }
 
-    /// Attempt to read and decode the next [`WardenControlMessage`] frame.
+    /// Attempt to read and decode the next [`RuntimeControlMessage`] frame.
     pub fn read_next<R: Read>(
         &mut self,
         reader: &mut R,
-    ) -> io::Result<FrameRead<WardenControlMessage>> {
+    ) -> io::Result<FrameRead<RuntimeControlMessage>> {
         loop {
             if let Some(frame) = self.try_decode_buffered()? {
                 return Ok(FrameRead::Frame(frame.0, frame.1));
@@ -533,7 +533,7 @@ impl WardenFrameReader {
         }
     }
 
-    fn try_decode_buffered(&mut self) -> io::Result<Option<(FrameHeader, WardenControlMessage)>> {
+    fn try_decode_buffered(&mut self) -> io::Result<Option<(FrameHeader, RuntimeControlMessage)>> {
         if self.buf.len() < FrameHeader::WIRE_LEN {
             return Ok(None);
         }
@@ -550,7 +550,7 @@ impl WardenFrameReader {
         if self.buf.len() < total {
             return Ok(None);
         }
-        let decoded = WardenControlMessage::decode_frame(&self.buf[..total])
+        let decoded = RuntimeControlMessage::decode_frame(&self.buf[..total])
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         self.buf.drain(..total);
         Ok(Some(decoded))

@@ -148,7 +148,7 @@ fn serve_peer(
             if let Mode::ExecFail(code) = mode {
                 WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
                     job_id: req.job_id,
-                    result: rvisor_protocol::WardenExecResult::Failed {
+                    result: rvisor_protocol::RuntimeExecResult::Failed {
                         code,
                         message: format!("mock fail {code}"),
                     },
@@ -156,7 +156,7 @@ fn serve_peer(
             } else {
                 WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
                     job_id: req.job_id,
-                    result: rvisor_protocol::WardenExecResult::Exited {
+                    result: rvisor_protocol::RuntimeExecResult::Exited {
                         exit_code: 7,
                         stdout: format!("{}:{}", req.exec.argv.join(" "), req.exec.timeout_ms)
                             .into_bytes(),

@@ -104,7 +104,7 @@ fn pager_hook_registers_ro_and_rw_bucket_mounts_enforces_prefix_and_revokes_on_e
         uid: current_uid(),
         cpu_millis: 1000,
         memory_mib: 256,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
     hook.after_spawn(&ctx)

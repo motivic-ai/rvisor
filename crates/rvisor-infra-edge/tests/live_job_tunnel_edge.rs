@@ -181,7 +181,7 @@ fn create_sandbox_job(log: &SharedShardLog, tenant_id: u64, req_byte: u8) -> Job
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id,
         request_id: [req_byte; 16],

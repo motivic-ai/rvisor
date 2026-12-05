@@ -215,7 +215,7 @@ pub(super) fn recover_journal_state(
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let warden = active.runtime == JobRuntime::Rvisor && !active.is_image_build;
+                let warden = active.runtime == JobRuntime::Warden && !active.is_image_build;
                 let outcome = if warden {
                     PreemptionOutcome::Move
                 } else {

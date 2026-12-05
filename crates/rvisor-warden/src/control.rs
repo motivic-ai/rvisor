@@ -1,7 +1,7 @@
 //! Control-socket supervision mode for `rvisor-warden`.
 //!
 //! Binds `--control-socket <path>` BEFORE loading blobs or booting any guest,
-//! handles `WardenControlMessage` lifecycle transitions (`StartColdBoot`,
+//! handles `RuntimeControlMessage` lifecycle transitions (`StartColdBoot`,
 //! `StartFromManifest`, `Ready`, `Snapshot`, `Terminate`, `QueryStatus`, `Status`,
 //! `RenewLease`, `Exited`, `Error`),
 //! enforces monotonic `Terminate { grace_ms }` and `LeaseFence` deadlines,
@@ -20,14 +20,14 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION, SnapshotMode,
-    SnapshotParts, SpawnMode, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WorkerId,
+    Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION,
+    RuntimeExecResult, RuntimeSnapshot, RuntimeSnapshotCommitted, RuntimeStartColdBoot,
+    RuntimeStartFromManifest, SnapshotMode, SnapshotParts, SpawnMode, WorkerId,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, PendingRollback,
-    RollbackCommitted, WARDEN_BINARY_VERSION, WardenControlConfig, WardenControlServer,
-    WardenTerminate, check_minimum_warden_build, error_codes,
+    RollbackCommitted, RuntimeTerminate, WARDEN_BINARY_VERSION, WardenControlConfig,
+    WardenControlServer, check_minimum_warden_build, error_codes,
 };
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::GuestReadySink;
@@ -62,12 +62,12 @@ const MAX_MONITOR_SLICE: Duration = Duration::from_millis(50);
 /// while supervising a live guest in control-socket mode.
 const HOST_SIGNAL_GRACE_MS: u32 = 5_000;
 
-/// Maximum time to wait after broadcasting `WardenControlMessage::Exited` so
+/// Maximum time to wait after broadcasting `RuntimeControlMessage::Exited` so
 /// connected clients can read the frame cleanly before the listening socket closes.
 const EXITED_FLUSH_WAIT: Duration = Duration::from_millis(50);
 const EXITED_FLUSH_POLL: Duration = Duration::from_millis(5);
 
-/// Maximum byte length for `WardenControlMessage::Error` text so wire encoding
+/// Maximum byte length for `RuntimeControlMessage::Error` text so wire encoding
 /// (`u16::MAX` limit) can never fail and wedge `WardenControlServer` in `Starting`.
 const MAX_WIRE_ERROR_BYTES: usize = 4_096;
 
@@ -361,7 +361,7 @@ where
                 let _ = server.notify_exec_result(
                     client_id,
                     correlation_id,
-                    WardenExecResult::Failed {
+                    RuntimeExecResult::Failed {
                         code: error_codes::INVALID_STATE,
                         message: "sandbox is not running".into(),
                     },
@@ -752,7 +752,7 @@ where
 
     hooks.on_before_notify_exited();
 
-    // Broadcast `WardenControlMessage::Exited` to all connected clients.
+    // Broadcast `RuntimeControlMessage::Exited` to all connected clients.
     let _ = server.notify_exited(record);
 
     // Wait briefly for connected clients to read `Exited` and disconnect (capped
@@ -849,7 +849,7 @@ fn exit_restore_teardown(message: String) {
 
 fn start_sandbox_from_manifest(
     args: &ControlSocketArgs,
-    req: &WardenStartFromManifest,
+    req: &RuntimeStartFromManifest,
     nic: &Option<NicSource>,
     server: &WardenControlServer,
     cancelled: &dyn Fn() -> bool,
@@ -1042,7 +1042,7 @@ fn watch_restore_teardown(
 
 fn start_sandbox_from_blob_dir<F>(
     args: &ControlSocketArgs,
-    req: &WardenStartColdBoot,
+    req: &RuntimeStartColdBoot,
     nic: &Option<NicSource>,
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
@@ -1144,8 +1144,8 @@ struct StartIdentity {
     epoch: PlacementEpoch,
 }
 
-impl From<&WardenStartColdBoot> for StartIdentity {
-    fn from(s: &WardenStartColdBoot) -> Self {
+impl From<&RuntimeStartColdBoot> for StartIdentity {
+    fn from(s: &RuntimeStartColdBoot) -> Self {
         Self {
             job_id: s.job_id,
             worker_id: s.worker_id,
@@ -1155,8 +1155,8 @@ impl From<&WardenStartColdBoot> for StartIdentity {
     }
 }
 
-impl From<&WardenStartFromManifest> for StartIdentity {
-    fn from(s: &WardenStartFromManifest) -> Self {
+impl From<&RuntimeStartFromManifest> for StartIdentity {
+    fn from(s: &RuntimeStartFromManifest) -> Self {
         Self {
             job_id: s.job_id,
             worker_id: s.worker_id,
@@ -1183,7 +1183,7 @@ fn drain_admitted_commands_on_exit(server: &WardenControlServer) {
                 let _ = server.notify_exec_result(
                     client_id,
                     correlation_id,
-                    WardenExecResult::Failed {
+                    RuntimeExecResult::Failed {
                         code: -Errno::ESRCH.raw(),
                         message: "sandbox has already exited".into(),
                     },
@@ -1464,7 +1464,7 @@ fn on_running_command(
     hooks: &ControlTestHooks,
 ) {
     match cmd {
-        ControlCommand::Terminate(WardenTerminate { grace_ms }) => {
+        ControlCommand::Terminate(RuntimeTerminate { grace_ms }) => {
             term_state.apply_terminate(sandbox, grace_ms);
         }
         ControlCommand::Exec {
@@ -1479,7 +1479,7 @@ fn on_running_command(
                 let _ = snapshots.server.notify_exec_result(
                     client_id,
                     correlation_id,
-                    WardenExecResult::Failed {
+                    RuntimeExecResult::Failed {
                         code,
                         message: message.into(),
                     },
@@ -1663,7 +1663,7 @@ impl SnapshotRunner {
         self.console_output = sandbox.console_output();
     }
 
-    fn start(&mut self, request: WardenSnapshot, client_id: u64, correlation_id: u64) {
+    fn start(&mut self, request: RuntimeSnapshot, client_id: u64, correlation_id: u64) {
         let refusal: Option<(i32, String)> = if request.epoch != self.identity.epoch {
             Some((
                 error_codes::SNAPSHOT_FAILED,
@@ -1765,7 +1765,7 @@ impl SnapshotRunner {
     }
 }
 
-type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
+type SnapshotReply = Result<RuntimeSnapshotCommitted, (i32, String)>;
 
 fn fence_and_terminate_sandbox(
     executor: &GuestExecutor,
@@ -1790,7 +1790,7 @@ fn take_snapshot(
     gpus: Option<&SandboxGpus>,
     installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
     job_id: JobId,
-    request: WardenSnapshot,
+    request: RuntimeSnapshot,
     ending: &SandboxEnding,
     wake: &SupervisorWake,
     console_output: &ConsoleOutputPump,
@@ -1823,7 +1823,7 @@ fn take_snapshot_with_store(
     gpus: Option<&SandboxGpus>,
     installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
     job_id: JobId,
-    request: WardenSnapshot,
+    request: RuntimeSnapshot,
     ending: &SandboxEnding,
     wake: &SupervisorWake,
     console_output: &ConsoleOutputPump,
@@ -1843,7 +1843,7 @@ fn take_snapshot_with_store(
                 &store,
                 true,
                 Some(&mut |exported| {
-                    let message = WardenSnapshotCommitted {
+                    let message = RuntimeSnapshotCommitted {
                         manifest: exported.image_id,
                         captured_parts: SnapshotParts::FILESYSTEM,
                         bytes_written: exported.bytes_written,
@@ -1864,7 +1864,7 @@ fn take_snapshot_with_store(
         } else {
             let result = snapshotter
                 .export_image_live(&store, false, None)
-                .map(|exported| WardenSnapshotCommitted {
+                .map(|exported| RuntimeSnapshotCommitted {
                     manifest: exported.image_id,
                     captured_parts: SnapshotParts::FILESYSTEM,
                     bytes_written: exported.bytes_written,
@@ -2054,7 +2054,7 @@ fn take_snapshot_with_store(
 
 fn committed_message(
     committed: &CommittedSnapshot,
-) -> Result<WardenSnapshotCommitted, WardenError> {
+) -> Result<RuntimeSnapshotCommitted, WardenError> {
     // The wire requires FILESYSTEM in every committed snapshot. A live snapshot is
     // taken only while the guest filesystem is the one a restore rebuilds, so the
     // manifest not carrying it loses nothing.
@@ -2062,7 +2062,7 @@ fn committed_message(
     let captured_parts = u8::try_from(parts)
         .map(SnapshotParts)
         .map_err(|_| WardenError::Internal("manifest records unknown parts".into()))?;
-    Ok(WardenSnapshotCommitted {
+    Ok(RuntimeSnapshotCommitted {
         manifest: committed.manifest_id,
         captured_parts,
         bytes_written: committed
@@ -2561,11 +2561,11 @@ mod tests {
     fn begin_test_start(
         server: &WardenControlServer,
         client: &mut std::os::unix::net::UnixStream,
-    ) -> WardenStartColdBoot {
-        use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm, WardenControlMessage};
+    ) -> RuntimeStartColdBoot {
+        use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm, RuntimeControlMessage};
         use rvisor_warden_control::write_frame;
 
-        let start = WardenStartColdBoot {
+        let start = RuntimeStartColdBoot {
             job_id: JobId::new(1, 77),
             worker_id: 1,
             attempt: Attempt(1),
@@ -2576,7 +2576,7 @@ mod tests {
             ),
             lease_deadline_ms: 30_000,
         };
-        write_frame(client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+        write_frame(client, 1, &RuntimeControlMessage::StartColdBoot(start)).unwrap();
         assert_eq!(
             server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
             Some(ControlCommand::StartColdBoot(start))
@@ -2593,7 +2593,7 @@ mod tests {
         const TIMING: &str = "resume failed after 3 ms\nresume reads longest_gap_ms=1\n";
         const SECOND: &str = "rvisor-warden: GPU checkpoint resume took 3 ms\n";
         if let Some(log) = std::env::var_os(CHILD) {
-            use rvisor_protocol::WardenControlMessage;
+            use rvisor_protocol::RuntimeControlMessage;
             use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
             use std::os::unix::net::UnixStream;
 
@@ -2616,7 +2616,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(hdr.correlation_id, 1);
-                assert!(matches!(msg, WardenControlMessage::Error { .. }));
+                assert!(matches!(msg, RuntimeControlMessage::Error { .. }));
                 assert!(
                     std::fs::read(log).unwrap().starts_with(TIMING.as_bytes()),
                     "timing missing at Error"
@@ -2658,7 +2658,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gpu_resume_failure_surfaces_kernel_fatal_error() {
-        use rvisor_protocol::WardenControlMessage;
+        use rvisor_protocol::RuntimeControlMessage;
         use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
         use std::os::unix::net::UnixStream;
 
@@ -2698,14 +2698,14 @@ mod tests {
                 .unwrap();
             assert_eq!(hdr.correlation_id, 1);
             match msg {
-                WardenControlMessage::Error { message, .. } => {
+                RuntimeControlMessage::Error { message, .. } => {
                     assert!(
                         message.contains("GPU resume failed (exit 137)")
                             && message.contains("kernel fatal_error=Fault(OutOfMemory)"),
                         "control error message did not surface kernel fatal_error: {message}"
                     );
                 }
-                other => panic!("expected WardenControlMessage::Error, got {other:?}"),
+                other => panic!("expected RuntimeControlMessage::Error, got {other:?}"),
             }
         });
     }
@@ -2808,7 +2808,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         use rvisor_protocol::{
-            BlobClass, BlobId, BlobTag, HashAlgorithm, WardenControlMessage, WardenStatus,
+            BlobClass, BlobId, BlobTag, HashAlgorithm, RuntimeControlMessage, RuntimeStatus,
         };
         use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame, write_frame};
 
@@ -2832,7 +2832,7 @@ mod tests {
 
         let start = begin_test_start(&server, &mut client);
         server.notify_ready().unwrap();
-        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+        assert_eq!(recv(&mut client), (1, RuntimeControlMessage::Ready));
 
         let ending = Arc::new(SandboxEnding::default());
         let wake = Arc::new(SupervisorWake::default());
@@ -2844,7 +2844,7 @@ mod tests {
         write_frame(
             &mut client,
             2,
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Stop,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -2860,7 +2860,7 @@ mod tests {
             panic!("expected Snapshot command");
         };
 
-        let committed = WardenSnapshotCommitted {
+        let committed = RuntimeSnapshotCommitted {
             manifest: BlobId::new(
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 [0x33; 32],
@@ -2880,7 +2880,7 @@ mod tests {
 
         assert_eq!(
             recv(&mut client),
-            (2, WardenControlMessage::SnapshotCommitted(committed))
+            (2, RuntimeControlMessage::SnapshotCommitted(committed))
         );
 
         sink.on_ready();
@@ -2891,33 +2891,33 @@ mod tests {
         dispatch_guest_ready(&server, &ending, &mut guest_ready_sent);
         assert!(!guest_ready_sent);
 
-        write_frame(&mut client, 3, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut client, 3, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut client),
-            (3, WardenControlMessage::Status(WardenStatus::Running))
+            (3, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
-        write_frame(&mut client, 4, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut client, 4, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut client),
-            (4, WardenControlMessage::Status(WardenStatus::Running))
+            (4, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         let mut late = connect(&sock);
-        write_frame(&mut late, 5, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut late, 5, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut late),
-            (5, WardenControlMessage::Status(WardenStatus::Running))
+            (5, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
-        write_frame(&mut late, 6, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut late, 6, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut late),
-            (6, WardenControlMessage::Status(WardenStatus::Running))
+            (6, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         write_frame(
             &mut client,
             7,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         )
         .unwrap();
         assert!(matches!(
@@ -2945,8 +2945,8 @@ mod tests {
         );
         assert_eq!(rec.reason, ExitReason::Moved);
         server.notify_exited(rec).unwrap();
-        assert_eq!(recv(&mut client), (7, WardenControlMessage::Exited(rec)));
-        assert_eq!(recv(&mut late), (7, WardenControlMessage::Exited(rec)));
+        assert_eq!(recv(&mut client), (7, RuntimeControlMessage::Exited(rec)));
+        assert_eq!(recv(&mut late), (7, RuntimeControlMessage::Exited(rec)));
         server.shutdown();
         assert_eq!(
             read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN).unwrap(),
@@ -3279,7 +3279,7 @@ mod tests {
 
     #[test]
     fn exec_and_snapshot_at_exit_are_answered_or_refused_before_exited() {
-        use rvisor_protocol::{WardenControlMessage, WardenExec, WardenStatus};
+        use rvisor_protocol::{RuntimeControlMessage, RuntimeExec, RuntimeStatus};
         use rvisor_warden_control::{
             DEFAULT_MAX_FRAME_PAYLOAD_LEN, error_codes, read_frame, write_frame,
         };
@@ -3333,7 +3333,7 @@ mod tests {
             (hdr.correlation_id, msg)
         };
 
-        let start = WardenStartColdBoot {
+        let start = RuntimeStartColdBoot {
             job_id: JobId::new(9, 1),
             worker_id: 1,
             attempt: Attempt(1),
@@ -3341,8 +3341,8 @@ mod tests {
             spec_blob,
             lease_deadline_ms: 30_000,
         };
-        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
-        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+        write_frame(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(recv(&mut client), (1, RuntimeControlMessage::Ready));
 
         // Let the guest exit cleanly; supervisor leaves its running loop and pauses
         // BEFORE `close_admission()`.
@@ -3350,13 +3350,13 @@ mod tests {
         leaving_hit.wait(Duration::from_secs(5), "leaving_hit");
 
         // Window 1: Exec and Snapshot admitted right as the guest exits (before close_admission).
-        let exec_req = WardenExec {
+        let exec_req = RuntimeExec {
             argv: vec!["/bin/nonexistent".into()],
             env: Vec::new(),
             workdir: None,
             timeout_ms: 5_000,
         };
-        let snap_req = WardenSnapshot {
+        let snap_req = RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -3364,15 +3364,15 @@ mod tests {
         write_frame(
             &mut client,
             10,
-            &WardenControlMessage::Exec(exec_req.clone()),
+            &RuntimeControlMessage::Exec(exec_req.clone()),
         )
         .unwrap();
-        write_frame(&mut client, 11, &WardenControlMessage::Snapshot(snap_req)).unwrap();
+        write_frame(&mut client, 11, &RuntimeControlMessage::Snapshot(snap_req)).unwrap();
         // QueryStatus barrier guarantees both frames above were decoded and admitted.
-        write_frame(&mut client, 12, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut client, 12, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut client),
-            (12, WardenControlMessage::Status(WardenStatus::Running))
+            (12, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         // Resume teardown: supervisor calls close_admission(), drains admitted commands,
@@ -3386,7 +3386,7 @@ mod tests {
         assert!(
             matches!(
                 m10,
-                WardenControlMessage::ExecResult(WardenExecResult::Failed { .. })
+                RuntimeControlMessage::ExecResult(RuntimeExecResult::Failed { .. })
             ),
             "expected failed ExecResult for drained Exec, got {m10:?}"
         );
@@ -3395,7 +3395,7 @@ mod tests {
         assert!(
             matches!(
                 m11,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::SNAPSHOT_FAILED,
                     ..
                 }
@@ -3406,13 +3406,13 @@ mod tests {
         // Window 2: After close_admission() and before notify_exited(), new Exec/Snapshot
         // are refused immediately with INVALID_STATE, while ConsoleResize and Terminate
         // still succeed without deadlocking.
-        write_frame(&mut client, 20, &WardenControlMessage::Exec(exec_req)).unwrap();
+        write_frame(&mut client, 20, &RuntimeControlMessage::Exec(exec_req)).unwrap();
         let (c20, m20) = recv(&mut client);
         assert_eq!(c20, 20);
         assert!(
             matches!(
                 m20,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::INVALID_STATE,
                     ..
                 }
@@ -3420,13 +3420,13 @@ mod tests {
             "Exec after close_admission must be refused with INVALID_STATE, got {m20:?}"
         );
 
-        write_frame(&mut client, 21, &WardenControlMessage::Snapshot(snap_req)).unwrap();
+        write_frame(&mut client, 21, &RuntimeControlMessage::Snapshot(snap_req)).unwrap();
         let (c21, m21) = recv(&mut client);
         assert_eq!(c21, 21);
         assert!(
             matches!(
                 m21,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::INVALID_STATE,
                     ..
                 }
@@ -3437,19 +3437,19 @@ mod tests {
         write_frame(
             &mut client,
             22,
-            &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+            &RuntimeControlMessage::ConsoleResize { rows: 24, cols: 80 },
         )
         .unwrap();
         write_frame(
             &mut client,
             23,
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         )
         .unwrap();
-        write_frame(&mut client, 24, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut client, 24, &RuntimeControlMessage::QueryStatus).unwrap();
         assert_eq!(
             recv(&mut client),
-            (24, WardenControlMessage::Status(WardenStatus::Running))
+            (24, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         // Release notify_exited().
@@ -3458,7 +3458,7 @@ mod tests {
         let (ex_corr, ex_msg) = recv(&mut client);
         assert_eq!(ex_corr, 23, "Exited should carry last Terminate corr_id");
         let rec = match ex_msg {
-            WardenControlMessage::Exited(rec) => rec,
+            RuntimeControlMessage::Exited(rec) => rec,
             other => panic!("expected Exited, got {other:?}"),
         };
         assert_eq!(rec.reason, ExitReason::Exited);
@@ -3481,7 +3481,7 @@ mod tests {
 
     #[test]
     fn command_queue_bound_refuses_pipelined_exec_and_snapshot_while_supervisor_busy() {
-        use rvisor_protocol::{WardenControlMessage, WardenExec, WardenStatus};
+        use rvisor_protocol::{RuntimeControlMessage, RuntimeExec, RuntimeStatus};
         use rvisor_warden_control::{
             DEFAULT_MAX_FRAME_PAYLOAD_LEN, error_codes, read_frame, write_frame,
         };
@@ -3533,7 +3533,7 @@ mod tests {
             (hdr.correlation_id, msg)
         };
 
-        let start = WardenStartColdBoot {
+        let start = RuntimeStartColdBoot {
             job_id: JobId::new(9, 2),
             worker_id: 1,
             attempt: Attempt(1),
@@ -3541,25 +3541,25 @@ mod tests {
             spec_blob,
             lease_deadline_ms: 30_000,
         };
-        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
-        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+        write_frame(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(recv(&mut client), (1, RuntimeControlMessage::Ready));
 
         // Pause the supervisor while handling ConsoleResize so it stops taking commands.
         write_frame(
             &mut client,
             10,
-            &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+            &RuntimeControlMessage::ConsoleResize { rows: 24, cols: 80 },
         )
         .unwrap();
         busy_hit.wait(Duration::from_secs(5), "busy_hit");
 
-        let exec_req = WardenExec {
+        let exec_req = RuntimeExec {
             argv: vec!["/bin/nonexistent".into()],
             env: Vec::new(),
             workdir: None,
             timeout_ms: 5_000,
         };
-        let snap_req = WardenSnapshot {
+        let snap_req = RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -3569,30 +3569,30 @@ mod tests {
         write_frame(
             &mut client,
             11,
-            &WardenControlMessage::Exec(exec_req.clone()),
+            &RuntimeControlMessage::Exec(exec_req.clone()),
         )
         .unwrap();
         write_frame(
             &mut client,
             12,
-            &WardenControlMessage::Exec(exec_req.clone()),
+            &RuntimeControlMessage::Exec(exec_req.clone()),
         )
         .unwrap();
         write_frame(
             &mut client,
             13,
-            &WardenControlMessage::Exec(exec_req.clone()),
+            &RuntimeControlMessage::Exec(exec_req.clone()),
         )
         .unwrap();
-        write_frame(&mut client, 14, &WardenControlMessage::Snapshot(snap_req)).unwrap();
-        write_frame(&mut client, 15, &WardenControlMessage::QueryStatus).unwrap();
+        write_frame(&mut client, 14, &RuntimeControlMessage::Snapshot(snap_req)).unwrap();
+        write_frame(&mut client, 15, &RuntimeControlMessage::QueryStatus).unwrap();
 
         let (c13, m13) = recv(&mut client);
         assert_eq!(c13, 13, "3rd pipelined Exec must be refused immediately");
         assert!(
             matches!(
                 m13,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::COMMAND_QUEUE_FULL,
                     ..
                 }
@@ -3605,7 +3605,7 @@ mod tests {
         assert!(
             matches!(
                 m14,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: error_codes::COMMAND_QUEUE_FULL,
                     ..
                 }
@@ -3615,7 +3615,7 @@ mod tests {
 
         assert_eq!(
             recv(&mut client),
-            (15, WardenControlMessage::Status(WardenStatus::Running))
+            (15, RuntimeControlMessage::Status(RuntimeStatus::Running))
         );
 
         // Resume the supervisor: the 2 queued Execs are taken, releasing both slots.
@@ -3625,7 +3625,7 @@ mod tests {
         for _ in 0..2 {
             let (corr, msg) = recv(&mut client);
             assert!(
-                matches!(msg, WardenControlMessage::ExecResult(_)),
+                matches!(msg, RuntimeControlMessage::ExecResult(_)),
                 "expected ExecResult for queued exec {corr}, got {msg:?}"
             );
             answered.push(corr);
@@ -3634,18 +3634,18 @@ mod tests {
         assert_eq!(answered, vec![11, 12]);
 
         // Slots are released: another Exec is admitted and answered with ExecResult.
-        write_frame(&mut client, 16, &WardenControlMessage::Exec(exec_req)).unwrap();
+        write_frame(&mut client, 16, &RuntimeControlMessage::Exec(exec_req)).unwrap();
         let (c16, m16) = recv(&mut client);
         assert_eq!(c16, 16);
         assert!(
-            matches!(m16, WardenControlMessage::ExecResult(_)),
+            matches!(m16, RuntimeControlMessage::ExecResult(_)),
             "expected ExecResult after slots released, got {m16:?}"
         );
 
         // Clean shutdown.
         platform.release_exit();
         let (_, ex_msg) = recv(&mut client);
-        assert!(matches!(ex_msg, WardenControlMessage::Exited(_)));
+        assert!(matches!(ex_msg, RuntimeControlMessage::Exited(_)));
         drop(client);
 
         let outcome = server_thread

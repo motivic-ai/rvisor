@@ -49,7 +49,7 @@ fn cgroup_v2_hook_mock_filesystem_writes_exact_limits_kill_and_cleans_up() {
         uid: 1000,
         cpu_millis: 2000,
         memory_mib: 256,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
 
@@ -365,7 +365,7 @@ fn live_linux_cgroup_v2_pids_max_caps_fork_bomb_and_cgroup_kill_reaps_all() {
             uid: 0,
             cpu_millis: 1000,
             memory_mib: 64,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             is_prestarted_pool: false,
         };
 
@@ -428,7 +428,7 @@ fn cgroup_v2_hook_on_exit_committed_prevents_aba_across_epochs_and_attempts() {
         uid: 1000,
         cpu_millis: 1000,
         memory_mib: 64,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
 
@@ -512,7 +512,7 @@ fn nested_warden_guest_cgroup_layout_limits_pid_placement_and_teardown() {
         uid: 1000,
         cpu_millis: 2000,
         memory_mib: 256,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
 

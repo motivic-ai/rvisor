@@ -6,8 +6,8 @@ use rvisor_protocol::{
     AdmitDecision, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, JobId, JobLimits, JoinResponse,
     LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, RECORD_VERSION,
-    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
-    TerminateRequest, TerminateResponse, TerminateStatus, WardenExecResult, WorkerExecResponse,
+    ReadyOutcome, RefusalReason, RuntimeExecResult, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnReadyEvent, TerminateRequest, TerminateResponse, TerminateStatus, WorkerExecResponse,
     WorkerMessage, is_supported_version,
 };
 
@@ -365,7 +365,7 @@ impl NullWorkerState {
                 correlation_id: hdr.correlation_id,
                 message: WorkerMessage::ExecResponse(WorkerExecResponse {
                     job_id: req.job_id,
-                    result: WardenExecResult::Failed {
+                    result: RuntimeExecResult::Failed {
                         code: -95, // EOPNOTSUPP
                         message: "null worker has no guest runtime".into(),
                     },

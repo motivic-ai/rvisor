@@ -1,6 +1,6 @@
 //! Transport-neutral core of `rvisor-vivid-agent`.
 //!
-//! Speaks the versioned [`WardenControlMessage`] exec framing over any duplex
+//! Speaks the versioned [`RuntimeControlMessage`] exec framing over any duplex
 //! `Read + Write` byte stream so the worker can drive a Vivid microVM guest
 //! agent with the same exec wire protocol it speaks to an in-process warden.
 //!
@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use rvisor_protocol::{
     BINARY_VERSION_TAG, FRAME_MAGIC, FrameHeader, LifecycleEvent, MAX_EXEC_OUTPUT_BYTES,
-    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExecResult,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, RuntimeControlMessage as Msg, RuntimeExecResult,
     WireError, negotiate_protocol_version,
 };
 
@@ -105,7 +105,7 @@ pub fn serve_channel(
 /// Configuration for [`serve`].
 ///
 /// Each spawned child starts with a cleared environment populated from `default_env`,
-/// overlaid with `WardenExec::env`, with `PATH` falling back to [`DEFAULT_PATH`] if
+/// overlaid with `RuntimeExec::env`, with `PATH` falling back to [`DEFAULT_PATH`] if
 /// neither sets it. [`AgentConfig::default`] populates `default_env` with every valid
 /// UTF-8 `(key, value)` entry from the agent process's own environment.
 ///
@@ -668,7 +668,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn send_busy(&self, ver: u16, corr_id: u64, msg: &str) -> Result<(), AgentError> {
-        let reply = Msg::ExecResult(WardenExecResult::Failed {
+        let reply = Msg::ExecResult(RuntimeExecResult::Failed {
             code: ERRNO_EBUSY,
             message: msg.into(),
         });

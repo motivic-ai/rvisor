@@ -6,9 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, JobId, PROTOCOL_VERSION, PlacementEpoch, SnapshotMode,
-    SnapshotParts, SpawnMode, WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot,
-    WardenStartFromManifest, WardenStatus, WardenTerminate,
+    Attempt, BlobId, ExitReason, JobId, PROTOCOL_VERSION, PlacementEpoch, RuntimeControlMessage,
+    RuntimeExec, RuntimeExecResult, RuntimeSnapshot, RuntimeStartFromManifest, RuntimeStatus,
+    RuntimeTerminate, SnapshotMode, SnapshotParts, SpawnMode,
 };
 use rvisor_vivid::monitor::error_codes;
 use rvisor_warden_control::{ExitJournal, error_codes as control_error_codes};
@@ -44,12 +44,12 @@ fn monitor_start_failure_missing_kernel_and_unreadable_root_disk() {
         send_msg(
             &mut client,
             40,
-            &WardenControlMessage::StartColdBoot(sample_cold_boot(401, 60_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_cold_boot(401, 60_000)),
         );
         let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, 40);
         match msg {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
                 assert!(
                     message.contains("kernel"),
@@ -117,12 +117,12 @@ fn monitor_start_failure_missing_kernel_and_unreadable_root_disk() {
         send_msg(
             &mut client,
             41,
-            &WardenControlMessage::StartColdBoot(sample_cold_boot(402, 60_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_cold_boot(402, 60_000)),
         );
         let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, 41);
         match msg {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
                 assert!(
                     message.contains("root disk"),
@@ -189,11 +189,11 @@ fn monitor_refuses_an_overlay_disk_it_cannot_open() {
         send_msg(
             &mut client,
             42,
-            &WardenControlMessage::StartColdBoot(sample_cold_boot(403, 60_000)),
+            &RuntimeControlMessage::StartColdBoot(sample_cold_boot(403, 60_000)),
         );
         let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, 42);
-        let WardenControlMessage::Error { code, message } = msg else {
+        let RuntimeControlMessage::Error { code, message } = msg else {
             panic!("expected Error for {lower} and {upper}, got {msg:?}");
         };
         assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED, "{message}");
@@ -232,13 +232,13 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     send_msg(
         &mut client,
         1,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    let WardenControlMessage::HelloAck {
+    let RuntimeControlMessage::HelloAck {
         negotiated_protocol_version: wire_ver,
     } = msg
     else {
@@ -247,7 +247,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     assert!(wire_ver >= PROTOCOL_VERSION);
 
     // StartFromManifest while Idle without --blob-dir fails cleanly and leaves monitor Idle.
-    let manifest_start = WardenStartFromManifest {
+    let manifest_start = RuntimeStartFromManifest {
         job_id: JobId::new(1, 500),
         worker_id: 7,
         attempt: Attempt(1),
@@ -261,33 +261,33 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
         &mut client,
         wire_ver,
         2,
-        &WardenControlMessage::StartFromManifest(manifest_start),
+        &RuntimeControlMessage::StartFromManifest(manifest_start),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 2);
     match msg {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(message.contains("--blob-dir"), "msg: {message}");
         }
         other => panic!("expected Error for StartFromManifest, got {other:?}"),
     }
 
-    send_msg(&mut client, 3, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 3, &RuntimeControlMessage::QueryStatus);
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     // StartColdBoot with lease_deadline_ms == 0 is refused and leaves monitor Idle.
     let zero_lease = sample_cold_boot(500, 0);
     send_msg(
         &mut client,
         30,
-        &WardenControlMessage::StartColdBoot(zero_lease),
+        &RuntimeControlMessage::StartColdBoot(zero_lease),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 30);
     match msg {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::RUNTIME_INIT_FAILED);
             assert!(message.contains("lease_deadline_ms"), "msg: {message}");
         }
@@ -300,34 +300,34 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     send_msg(
         &mut client,
         31,
-        &WardenControlMessage::StartColdBoot(unresolved_spec),
+        &RuntimeControlMessage::StartColdBoot(unresolved_spec),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 31);
     match msg {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::EOPNOTSUPP);
             assert!(message.contains("spec_blob"), "msg: {message}");
         }
         other => panic!("expected Error for unresolved spec_blob, got {other:?}"),
     }
 
-    send_msg(&mut client, 32, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 32, &RuntimeControlMessage::QueryStatus);
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     // Now start via StartColdBoot.
     let start = sample_cold_boot(501, 60_000);
-    send_msg(&mut client, 4, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 4, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     // ConsoleResize is ignored without affecting the running machine.
     send_msg_versioned(
         &mut client,
         wire_ver,
         5,
-        &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+        &RuntimeControlMessage::ConsoleResize { rows: 24, cols: 80 },
     );
 
     // Exec is answered with ExecResult::Failed(-EOPNOTSUPP) naming Exec.
@@ -335,7 +335,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
         &mut client,
         wire_ver,
         6,
-        &WardenControlMessage::Exec(WardenExec {
+        &RuntimeControlMessage::Exec(RuntimeExec {
             argv: vec![String::from("/bin/true")],
             env: Vec::new(),
             workdir: None,
@@ -345,7 +345,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 6);
     match msg {
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code, message }) => {
+        RuntimeControlMessage::ExecResult(RuntimeExecResult::Failed { code, message }) => {
             assert_eq!(code, error_codes::EOPNOTSUPP);
             assert!(message.contains("Exec"), "msg: {message}");
         }
@@ -357,7 +357,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
         &mut client,
         wire_ver,
         7,
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(3),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -366,7 +366,7 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 7);
     match msg {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(message.contains("--blob-dir"), "msg: {message}");
         }
@@ -378,31 +378,31 @@ fn monitor_refuses_unsupported_commands_without_ending_machine() {
         &mut client,
         wire_ver,
         8,
-        &WardenControlMessage::StartFromManifest(manifest_start),
+        &RuntimeControlMessage::StartFromManifest(manifest_start),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 8);
     assert!(matches!(
         msg,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: control_error_codes::INVALID_STATE,
             ..
         }
     ));
 
     // Machine is still running and Terminate afterwards works cleanly.
-    send_msg(&mut client, 9, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 9, &RuntimeControlMessage::QueryStatus);
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
     send_msg(
         &mut client,
         10,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 }),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 10);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited after Terminate, got {msg:?}");
     };
     assert_eq!(record.reason, ExitReason::Killed);
@@ -710,9 +710,13 @@ fn monitor_survives_worker_disconnect_and_reconnect() {
     let mut client1 =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(707, 60_000);
-    send_msg(&mut client1, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(
+        &mut client1,
+        1,
+        &RuntimeControlMessage::StartColdBoot(start),
+    );
     let (_, msg) = recv_msg(&mut client1, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     // Worker goes away completely.
     drop(client1);
@@ -725,19 +729,19 @@ fn monitor_survives_worker_disconnect_and_reconnect() {
     // New worker connects, checks status, and terminates the job.
     let mut client2 =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-    send_msg(&mut client2, 2, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client2, 2, &RuntimeControlMessage::QueryStatus);
     let (hdr, msg) = recv_msg(&mut client2, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 2);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
     send_msg(
         &mut client2,
         3,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 }),
     );
     let (hdr, msg) = recv_msg(&mut client2, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 3);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited after reconnect Terminate, got {msg:?}");
     };
     assert_eq!(record.reason, ExitReason::Killed);
@@ -767,13 +771,13 @@ fn monitor_lease_fence_expiry_ends_machine() {
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(808, 300);
-    send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     // Do not renew the 300ms lease; wait for the monitor to fence itself.
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited on lease expiry, got {msg:?}");
     };
     let on_disk = ExitJournal::read_file(&journal_path)
@@ -805,36 +809,36 @@ fn monitor_renewed_lease_outlives_its_first_deadline() {
     send_msg(
         &mut client,
         1,
-        &WardenControlMessage::StartColdBoot(sample_cold_boot(909, 3_000)),
+        &RuntimeControlMessage::StartColdBoot(sample_cold_boot(909, 3_000)),
     );
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     send_msg_versioned(
         &mut client,
         PROTOCOL_VERSION,
         2,
-        &WardenControlMessage::RenewLease {
+        &RuntimeControlMessage::RenewLease {
             lease_deadline_ms: 60_000,
         },
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 2);
-    assert_eq!(msg, WardenControlMessage::RenewLeaseAck);
+    assert_eq!(msg, RuntimeControlMessage::RenewLeaseAck);
 
     // Past the first deadline of 3 s.
     thread::sleep(Duration::from_millis(4_000));
-    send_msg(&mut client, 3, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 3, &RuntimeControlMessage::QueryStatus);
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
     send_msg(
         &mut client,
         4,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited after Terminate, got {msg:?}");
     };
     assert_eq!(record.reason, ExitReason::Killed);
@@ -861,14 +865,14 @@ fn monitor_terminate_while_idle_ends_the_process_without_a_journal() {
 
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-    send_msg(&mut client, 1, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 1, &RuntimeControlMessage::QueryStatus);
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     send_msg(
         &mut client,
         2,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (status, stdout, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
     assert_eq!(status.code(), Some(0), "stderr: {stderr}");
@@ -889,28 +893,28 @@ fn monitor_terminate_honors_grace_period_and_allows_immediate_override() {
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(950, 60_000);
-    send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     // Request a long grace period and verify the machine remains running during it.
     send_msg(
         &mut client,
         2,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 10_000 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 10_000 }),
     );
     thread::sleep(Duration::from_millis(150));
-    send_msg(&mut client, 3, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 3, &RuntimeControlMessage::QueryStatus);
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 3);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
     // A follow-up Terminate with grace_ms == 0 cuts the grace window short immediately.
     let t0 = Instant::now();
     send_msg(
         &mut client,
         4,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 4);
@@ -918,7 +922,7 @@ fn monitor_terminate_honors_grace_period_and_allows_immediate_override() {
         t0.elapsed() < Duration::from_secs(5),
         "immediate Terminate override should not wait for the 10s grace window"
     );
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited after immediate Terminate override, got {msg:?}");
     };
     assert_eq!(record.reason, ExitReason::Killed);

@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rvisor_protocol::{FrameHeader, WardenControlMessage};
+use rvisor_protocol::{FrameHeader, RuntimeControlMessage};
 
 use crate::error::error_codes;
 use crate::lease::LeaseFence;
@@ -16,17 +16,17 @@ use super::{CommandWaker, ControlCommand};
 pub(super) fn handle_client_message(
     client_id: u64,
     header: FrameHeader,
-    msg: WardenControlMessage,
+    msg: RuntimeControlMessage,
     conn: &ClientConn,
     shared: &Shared,
 ) -> bool {
     let corr_id = header.correlation_id;
     match msg {
-        WardenControlMessage::QueryStatus => {
+        RuntimeControlMessage::QueryStatus => {
             let (status_frame, exited_frame) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let status = state.lifecycle.status();
-                let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
+                let Ok(status_frame) = RuntimeControlMessage::Status(status).encode_frame(corr_id)
                 else {
                     return false;
                 };
@@ -38,7 +38,7 @@ pub(super) fn handle_client_message(
                     && !entry.exited_sent
                 {
                     entry.exited_sent = true;
-                    WardenControlMessage::Exited(record)
+                    RuntimeControlMessage::Exited(record)
                         .encode_frame(corr_id)
                         .ok()
                 } else {
@@ -51,7 +51,7 @@ pub(super) fn handle_client_message(
             conn.send_frame_then_exited(&status_frame, exited_frame.as_deref())
                 .is_ok()
         }
-        WardenControlMessage::StartColdBoot(start) => begin_start(
+        RuntimeControlMessage::StartColdBoot(start) => begin_start(
             client_id,
             corr_id,
             start.lease_deadline_ms,
@@ -59,7 +59,7 @@ pub(super) fn handle_client_message(
             conn,
             shared,
         ),
-        WardenControlMessage::StartFromManifest(start) => begin_start(
+        RuntimeControlMessage::StartFromManifest(start) => begin_start(
             client_id,
             corr_id,
             start.lease_deadline_ms,
@@ -67,7 +67,7 @@ pub(super) fn handle_client_message(
             conn,
             shared,
         ),
-        WardenControlMessage::Exec(request) => {
+        RuntimeControlMessage::Exec(request) => {
             admit_command(shared, conn, corr_id, || ControlCommand::Exec {
                 request,
                 admitted_at: Instant::now(),
@@ -75,14 +75,14 @@ pub(super) fn handle_client_message(
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::Snapshot(request) => {
+        RuntimeControlMessage::Snapshot(request) => {
             admit_command(shared, conn, corr_id, || ControlCommand::Snapshot {
                 request,
                 client_id,
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::NotifyMaintenance(notice) => {
+        RuntimeControlMessage::NotifyMaintenance(notice) => {
             admit_command_inner(shared, conn, corr_id, true, || {
                 ControlCommand::NotifyMaintenance {
                     notice,
@@ -91,7 +91,7 @@ pub(super) fn handle_client_message(
                 }
             })
         }
-        WardenControlMessage::ExecStart(request) => {
+        RuntimeControlMessage::ExecStart(request) => {
             admit_command(shared, conn, corr_id, || ControlCommand::ExecStart {
                 request,
                 admitted_at: Instant::now(),
@@ -99,14 +99,14 @@ pub(super) fn handle_client_message(
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::ExecPoll { exec_id } => {
+        RuntimeControlMessage::ExecPoll { exec_id } => {
             admit_command(shared, conn, corr_id, || ControlCommand::ExecPoll {
                 exec_id,
                 client_id,
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::ExecOutput {
+        RuntimeControlMessage::ExecOutput {
             exec_id,
             stdout_offset,
             stderr_offset,
@@ -119,7 +119,7 @@ pub(super) fn handle_client_message(
             client_id,
             correlation_id: corr_id,
         }),
-        WardenControlMessage::ExecKill { exec_id, signo } => {
+        RuntimeControlMessage::ExecKill { exec_id, signo } => {
             admit_command(shared, conn, corr_id, || ControlCommand::ExecKill {
                 exec_id,
                 signo,
@@ -127,7 +127,7 @@ pub(super) fn handle_client_message(
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::ExecSubscribe {
+        RuntimeControlMessage::ExecSubscribe {
             exec_id,
             stdout_offset,
             stderr_offset,
@@ -138,14 +138,14 @@ pub(super) fn handle_client_message(
             client_id,
             correlation_id: corr_id,
         }),
-        WardenControlMessage::FsRequest(request) => {
+        RuntimeControlMessage::FsRequest(request) => {
             admit_command(shared, conn, corr_id, || ControlCommand::FsRequest {
                 request,
                 client_id,
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::FsWriteChunk {
+        RuntimeControlMessage::FsWriteChunk {
             stream_id,
             data,
             finish,
@@ -156,21 +156,21 @@ pub(super) fn handle_client_message(
             client_id,
             correlation_id: corr_id,
         }),
-        WardenControlMessage::FsWriteAbort { stream_id } => {
+        RuntimeControlMessage::FsWriteAbort { stream_id } => {
             admit_command(shared, conn, corr_id, || ControlCommand::FsWriteAbort {
                 stream_id,
                 client_id,
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::FsWatchClose { watch_id } => {
+        RuntimeControlMessage::FsWatchClose { watch_id } => {
             admit_command(shared, conn, corr_id, || ControlCommand::FsWatchClose {
                 watch_id,
                 client_id,
                 correlation_id: corr_id,
             })
         }
-        WardenControlMessage::Terminate(term) => {
+        RuntimeControlMessage::Terminate(term) => {
             let (already_exited, waker) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.lifecycle {
@@ -199,13 +199,13 @@ pub(super) fn handle_client_message(
             }
             match already_exited {
                 None => true,
-                Some(record) => match WardenControlMessage::Exited(record).encode_frame(corr_id) {
+                Some(record) => match RuntimeControlMessage::Exited(record).encode_frame(corr_id) {
                     Ok(frame) => conn.send_exited_frame(&frame).is_ok(),
                     Err(_) => false,
                 },
             }
         }
-        WardenControlMessage::Hello {
+        RuntimeControlMessage::Hello {
             min_protocol_version,
             max_protocol_version,
         } => match rvisor_protocol::negotiate_protocol_version(
@@ -213,7 +213,7 @@ pub(super) fn handle_client_message(
             max_protocol_version,
         ) {
             Some(negotiated_protocol_version) => {
-                let ack = WardenControlMessage::HelloAck {
+                let ack = RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version,
                 };
                 let Ok(ack_frame) =
@@ -231,7 +231,7 @@ pub(super) fn handle_client_message(
                 )
                 .is_ok(),
         },
-        WardenControlMessage::RenewLease { lease_deadline_ms } => {
+        RuntimeControlMessage::RenewLease { lease_deadline_ms } => {
             let reply = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.lifecycle {
@@ -241,7 +241,7 @@ pub(super) fn handle_client_message(
                             Some(cur) => cur.extend_monotonic_at(now, lease_deadline_ms),
                             None => LeaseFence::from_instant_and_ms(now, lease_deadline_ms),
                         });
-                        WardenControlMessage::RenewLeaseAck
+                        RuntimeControlMessage::RenewLeaseAck
                             .encode_frame_with_version(header.version, corr_id)
                             .ok()
                     }
@@ -259,7 +259,7 @@ pub(super) fn handle_client_message(
                     .is_ok(),
             }
         }
-        WardenControlMessage::ConsoleResize { rows, cols } => {
+        RuntimeControlMessage::ConsoleResize { rows, cols } => {
             let waker = {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let sent = matches!(
@@ -276,35 +276,35 @@ pub(super) fn handle_client_message(
             }
             true
         }
-        WardenControlMessage::ExecResult(_)
-        | WardenControlMessage::HelloAck { .. }
-        | WardenControlMessage::RenewLeaseAck
-        | WardenControlMessage::SnapshotCommitted(_)
-        | WardenControlMessage::Ready
-        | WardenControlMessage::GuestReady
-        | WardenControlMessage::Status(_)
-        | WardenControlMessage::Exited(_)
-        | WardenControlMessage::Error { .. }
-        | WardenControlMessage::NotifyMaintenanceAck
-        | WardenControlMessage::ExecStarted { .. }
-        | WardenControlMessage::ExecStatus(_)
-        | WardenControlMessage::ExecOutputSlice(_)
-        | WardenControlMessage::ExecKillAck
-        | WardenControlMessage::ExecStreamEvent(_)
-        | WardenControlMessage::FsResponse(_)
-        | WardenControlMessage::FsDataChunk { .. }
-        | WardenControlMessage::FsWatchEvent(_) => conn
+        RuntimeControlMessage::ExecResult(_)
+        | RuntimeControlMessage::HelloAck { .. }
+        | RuntimeControlMessage::RenewLeaseAck
+        | RuntimeControlMessage::SnapshotCommitted(_)
+        | RuntimeControlMessage::Ready
+        | RuntimeControlMessage::GuestReady
+        | RuntimeControlMessage::Status(_)
+        | RuntimeControlMessage::Exited(_)
+        | RuntimeControlMessage::Error { .. }
+        | RuntimeControlMessage::NotifyMaintenanceAck
+        | RuntimeControlMessage::ExecStarted { .. }
+        | RuntimeControlMessage::ExecStatus(_)
+        | RuntimeControlMessage::ExecOutputSlice(_)
+        | RuntimeControlMessage::ExecKillAck
+        | RuntimeControlMessage::ExecStreamEvent(_)
+        | RuntimeControlMessage::FsResponse(_)
+        | RuntimeControlMessage::FsDataChunk { .. }
+        | RuntimeControlMessage::FsWatchEvent(_) => conn
             .send_error(
                 corr_id,
                 error_codes::UNEXPECTED_MESSAGE,
                 "unexpected server-only control message from client",
             )
             .is_ok(),
-        WardenControlMessage::AgentInfo { .. }
-        | WardenControlMessage::Quiesce { .. }
-        | WardenControlMessage::Quiesced
-        | WardenControlMessage::Lifecycle { .. }
-        | WardenControlMessage::LifecycleAck => conn
+        RuntimeControlMessage::AgentInfo { .. }
+        | RuntimeControlMessage::Quiesce { .. }
+        | RuntimeControlMessage::Quiesced
+        | RuntimeControlMessage::Lifecycle { .. }
+        | RuntimeControlMessage::LifecycleAck => conn
             .send_error(
                 corr_id,
                 error_codes::UNEXPECTED_MESSAGE,

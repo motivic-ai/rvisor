@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use rvisor_blob::{BlobId, FramedHeader, LeafManifest};
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::presence::PresenceRecord;
 
@@ -122,7 +122,7 @@ pub(super) enum BudgetDenial {
         needed: u64,
     },
     Tenant {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         charged: u64,
         limit: u64,
         needed: u64,
@@ -135,8 +135,8 @@ pub(super) struct CacheState {
     pub(super) pins: HashMap<BlobId, HashSet<JobId>>,
     pub(super) job_pins: HashMap<JobId, HashSet<BlobId>>,
     pub(super) charges: HashMap<JobId, JobCharge>,
-    pub(super) job_tenants: HashMap<JobId, TenantId>,
-    pub(super) tenants: HashMap<TenantId, TenantAccounting>,
+    pub(super) job_tenants: HashMap<JobId, ProjectId>,
+    pub(super) tenants: HashMap<ProjectId, TenantAccounting>,
     pub(super) failure_limiters: HashMap<JobId, FailureLimiter>,
     pub(super) active_fetches: HashMap<BlobId, usize>,
     pub(super) held: HashSet<BlobId>,
@@ -173,7 +173,7 @@ impl CacheState {
 
     #[cfg(debug_assertions)]
     pub(super) fn debug_assert_accounting_invariants(&self) {
-        let mut expected_refs: HashMap<(TenantId, BlobGenKey), usize> = HashMap::new();
+        let mut expected_refs: HashMap<(ProjectId, BlobGenKey), usize> = HashMap::new();
         for (&job_id, charge) in &self.charges {
             let sum: u64 = charge.held_gens.values().map(|h| h.job_bytes).sum();
             debug_assert_eq!(charge.bytes, sum, "job charge bytes mismatch");
@@ -212,7 +212,7 @@ impl CacheState {
     pub(super) fn register_job_tenant(
         &mut self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         accounting_mode: CacheAccountingMode,
     ) {
         match self.job_tenants.get(&job_id).copied() {
@@ -283,7 +283,7 @@ impl CacheState {
 
     pub(super) fn acquire_tenant_ref(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         key: BlobGenKey,
         target_bytes: u64,
     ) {
@@ -310,7 +310,7 @@ impl CacheState {
         }
     }
 
-    pub(super) fn release_tenant_ref(&mut self, tenant_id: TenantId, key: BlobGenKey) {
+    pub(super) fn release_tenant_ref(&mut self, tenant_id: ProjectId, key: BlobGenKey) {
         let remove_tenant = if let Some(tenant) = self.tenants.get_mut(&tenant_id) {
             if let Some(tref) = tenant.blobs.get_mut(&key) {
                 if tref.refcount <= 1 {
@@ -343,7 +343,7 @@ impl CacheState {
         self.debug_assert_accounting_invariants();
     }
 
-    pub(super) fn tenant_bytes(&self, tenant_id: TenantId) -> u64 {
+    pub(super) fn tenant_bytes(&self, tenant_id: ProjectId) -> u64 {
         self.tenants.get(&tenant_id).map_or(0, |t| t.total_bytes)
     }
 

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::crypto::sha256;
 
@@ -256,7 +256,7 @@ struct CachedHashRing {
 /// and atomic draining/health filtering.
 pub struct ServicePool {
     service_id: String,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     created_at: Instant,
     policy: RwLock<BalancingPolicy>,
     scale_from_zero: AtomicBool,
@@ -271,7 +271,7 @@ pub struct ServicePool {
 impl ServicePool {
     pub fn new(
         service_id: String,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         policy: BalancingPolicy,
         scale_from_zero: bool,
     ) -> Self {
@@ -298,7 +298,7 @@ impl ServicePool {
         &self.service_id
     }
 
-    pub const fn tenant_id(&self) -> TenantId {
+    pub const fn tenant_id(&self) -> ProjectId {
         self.tenant_id
     }
 

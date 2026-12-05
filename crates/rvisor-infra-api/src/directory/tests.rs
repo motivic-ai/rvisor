@@ -2,7 +2,7 @@ use super::ingress_model::ReleasedLabels;
 use super::*;
 use crate::service_auth::ServiceAuthMode;
 use rvisor_protocol::JobId;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -619,7 +619,7 @@ fn released_label_holds_are_bounded_per_tenant() {
 #[allow(clippy::too_many_arguments)]
 fn replica_pool(
     service_id: &str,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     balancing_policy: BalancingPolicy,
     scale_from_zero: bool,
     drain_timeout_ms: u32,

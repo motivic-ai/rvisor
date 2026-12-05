@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rvisor_blob::{BlobClass, BlobId, format_key};
 use rvisor_common::json::{Map as JsonMap, Value as JsonValue};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::state::{NamedImageEntry, NamedSnapshotEntry, validate_object_name};
 
@@ -278,7 +278,7 @@ impl RegistryHttpHandler {
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_tenant_id_query(query: Option<&str>) -> Result<TenantId, HttpResponse> {
+fn parse_tenant_id_query(query: Option<&str>) -> Result<ProjectId, HttpResponse> {
     let [raw_tenant] = strict_query(query, ["tenant_id"])
         .map_err(|msg| HttpResponse::json_error(400, "Bad Request", &msg))?;
     parse_decimal_u64(raw_tenant).ok_or_else(|| {
@@ -453,7 +453,7 @@ fn format_named_image_json(entry: &NamedImageEntry) -> String {
     out
 }
 
-fn format_named_images_json(tenant_id: TenantId, entries: &[NamedImageEntry]) -> String {
+fn format_named_images_json(tenant_id: ProjectId, entries: &[NamedImageEntry]) -> String {
     let mut out = format!("{{\"tenant_id\":{tenant_id},\"images\":[");
     for (idx, entry) in entries.iter().enumerate() {
         if idx > 0 {
@@ -486,7 +486,7 @@ fn format_named_snapshot_json(entry: &NamedSnapshotEntry) -> String {
     out
 }
 
-fn format_named_snapshots_json(tenant_id: TenantId, entries: &[NamedSnapshotEntry]) -> String {
+fn format_named_snapshots_json(tenant_id: ProjectId, entries: &[NamedSnapshotEntry]) -> String {
     let mut out = format!("{{\"tenant_id\":{tenant_id},\"snapshots\":[");
     for (idx, entry) in entries.iter().enumerate() {
         if idx > 0 {

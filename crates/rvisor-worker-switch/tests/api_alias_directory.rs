@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_worker_switch::{
     AliasAnswer, AliasDirectory, AliasFetch, AliasFetchError, AliasRecord, AliasResolverConfig,
     ApiAliasClientConfig, ApiAliasFetch, DNS_TYPE_AAAA, DnsMessage, EgressPolicy,
@@ -150,7 +150,7 @@ impl Drop for StoppableServer {
     }
 }
 
-fn alias_json(network_id: u64, alias: &str, tenant_id: TenantId, job_id: JobId) -> String {
+fn alias_json(network_id: u64, alias: &str, tenant_id: ProjectId, job_id: JobId) -> String {
     format!(
         r#"{{"network_id":{network_id},"alias":"{alias}","tenant_id":{tenant_id},"job_id":"{job_id}"}}"#
     )
@@ -865,7 +865,7 @@ fn slow_drip_timeout_and_prompt_cancel_unblocks_stop() {
 
 #[test]
 fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
-    let tenant_id: TenantId = 42;
+    let tenant_id: ProjectId = 42;
     let env_id: u32 = 7;
     let home_net: u64 = 100;
     let mesh_id: u64 = MESH_ID_BIT | 0x5555;
@@ -1380,7 +1380,7 @@ fn make_test_switch(
 fn register_sb(
     sw: &Switch,
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     network_id: u64,
 ) -> (Ipv6Addr, WardenNicHandle) {
     let (port, warden) = InMemoryNicPort::pair(64);
@@ -2088,7 +2088,7 @@ fn alias_hold_settled_waiters_overflow_and_unregister_reregister_during_checkout
         impl AliasDirectory for ReregisterOnSecondAliasLookup {
             fn resolve_alias(
                 &self,
-                _tenant_id: TenantId,
+                _tenant_id: ProjectId,
                 _environment_id: u32,
                 _network_id: u64,
                 _alias: &str,
@@ -2098,7 +2098,7 @@ fn alias_hold_settled_waiters_overflow_and_unregister_reregister_during_checkout
 
             fn resolve_alias_or_pending(
                 &self,
-                _tenant_id: TenantId,
+                _tenant_id: ProjectId,
                 _environment_id: u32,
                 _network_id: u64,
                 _alias: &str,

@@ -28,7 +28,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 use rvisor_blob::{BucketMountGrant, ExternalPin, hash_data, hex_encode};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 pub use cache::ExternalCache;
 pub use fetcher::{ExternalFetcher, ExternalRangeStoreFetcher};
@@ -51,7 +51,7 @@ pub struct SandboxRegistration {
     /// Globally unique job identifier of the sandbox.
     pub job_id: JobId,
     /// Owning tenant identifier.
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Authoritative per-job placement epoch stamped onto outbound volume relay calls.
     pub placement_epoch: PlacementEpoch,
     /// External bucket mount grants authorized for this sandbox.
@@ -66,7 +66,7 @@ pub struct SandboxRegistration {
 
 impl SandboxRegistration {
     /// Construct a minimal registration with no external grants or volumes.
-    pub fn new(job_id: JobId, tenant_id: TenantId, placement_epoch: PlacementEpoch) -> Self {
+    pub fn new(job_id: JobId, tenant_id: ProjectId, placement_epoch: PlacementEpoch) -> Self {
         Self {
             job_id,
             tenant_id,

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, HashAlgorithm, JobId,
-    PlacementEpoch, RECORD_VERSION, WardenControlMessage, WardenStartColdBoot, WardenTerminate,
+    PlacementEpoch, RECORD_VERSION, RuntimeControlMessage, RuntimeStartColdBoot, RuntimeTerminate,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 use rvisor_worker::wire::{FrameRead, WardenFrameReader, write_warden_frame};
@@ -294,7 +294,7 @@ impl BenchWardenGuard {
         if let Some(mut stream) = self.stream.take() {
             let _ = write_warden_frame(
                 &mut stream,
-                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
                 2,
             );
             drop(stream);
@@ -475,7 +475,7 @@ fn connect_with_backoff(sock_path: &Path, child: &mut Child) -> UnixStream {
 fn send_start_and_wait_ready(stream: &mut UnixStream, seq: u64) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start_msg = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, seq),
         worker_id: 1,
         attempt: Attempt(1),
@@ -490,7 +490,7 @@ fn send_start_and_wait_ready(stream: &mut UnixStream, seq: u64) {
 
     let mut reader = WardenFrameReader::new();
     match reader.read_next(stream).expect("read Ready") {
-        FrameRead::Frame(_, WardenControlMessage::Ready) => {}
+        FrameRead::Frame(_, RuntimeControlMessage::Ready) => {}
         other => panic!("expected Ready, got {other:?}"),
     }
 }

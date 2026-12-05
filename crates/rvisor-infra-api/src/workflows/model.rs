@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, JobTier, ProjectId};
 
 /// Maximum length of a workflow name (`1..=63`, `[a-z0-9-]`, no leading/trailing `-`).
 pub const MAX_WORKFLOW_NAME_LEN: usize = 63;
@@ -62,7 +62,7 @@ pub(super) const MAX_SMALL_TOKEN_LEN: usize = 32;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowDefinition {
     pub id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub generation: u64,
     pub description: Option<String>,
@@ -169,7 +169,7 @@ pub struct WorkflowStepRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowRun {
     pub run_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub workflow_name: String,
     pub workflow_generation: u64,
     pub status: WorkflowRunStatus,

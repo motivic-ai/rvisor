@@ -4,7 +4,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::directory::CertificateMaterial;
 
@@ -48,7 +48,7 @@ impl IngressSignScheme {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngressSignRequest {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub cert_id: u64,
     pub scheme: IngressSignScheme,
     /// Full RFC 8446 §4.4.3 signing input: 98-byte server context prefix + 32/48-byte hash.

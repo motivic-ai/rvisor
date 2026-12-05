@@ -270,9 +270,9 @@ pub fn validate_bucket_mounts(
     if mounts.is_empty() {
         return Ok(());
     }
-    if runtime != JobRuntime::Rvisor {
+    if runtime != JobRuntime::Warden {
         let rt = match runtime {
-            JobRuntime::Rvisor => "rvisor",
+            JobRuntime::Warden => "warden",
             JobRuntime::Bare => "bare",
             JobRuntime::Vivid => "vivid",
         };

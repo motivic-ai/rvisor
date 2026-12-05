@@ -45,7 +45,7 @@ mod bench {
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::Kvm;
     use rvisor_protocol::vivid_agent::Client;
-    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult};
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::console;
     use rvisor_vivid::ram_image::RamPiece;
@@ -674,7 +674,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                             Client::hello(sock.try_clone().unwrap(), sock).expect("agent hello");
                         let hello_ms = t0.elapsed().as_secs_f64() * 1e3;
                         let res = client
-                            .exec(WardenExec {
+                            .exec(RuntimeExec {
                                 argv: vec![String::from("/bin/true")],
                                 env: Vec::new(),
                                 workdir: None,
@@ -683,7 +683,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                             .expect("first agent exec");
                         assert_eq!(
                             res,
-                            WardenExecResult::Exited {
+                            RuntimeExecResult::Exited {
                                 exit_code: 0,
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
@@ -698,7 +698,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                         let client = agent_client.as_mut().expect("agent client");
                         let t0 = Instant::now();
                         let res = client
-                            .exec(WardenExec {
+                            .exec(RuntimeExec {
                                 argv: vec![String::from("/bin/true")],
                                 env: Vec::new(),
                                 workdir: None,
@@ -708,7 +708,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                         let us = t0.elapsed().as_secs_f64() * 1e6;
                         assert_eq!(
                             res,
-                            WardenExecResult::Exited {
+                            RuntimeExecResult::Exited {
                                 exit_code: 0,
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),

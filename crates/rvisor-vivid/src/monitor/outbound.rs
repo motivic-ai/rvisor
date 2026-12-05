@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use rvisor_protocol::WardenControlMessage as Msg;
+use rvisor_protocol::RuntimeControlMessage as Msg;
 
 use crate::output::lock_unpoison;
 

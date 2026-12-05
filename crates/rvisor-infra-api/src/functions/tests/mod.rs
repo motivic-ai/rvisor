@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::JobState;
 use rvisor_protocol::{
-    JobId, JobKind, JobRuntime, JobTier, RECORD_VERSION, TenantId, TerminateStatus,
+    JobId, JobKind, JobRuntime, JobTier, ProjectId, RECORD_VERSION, TerminateStatus,
 };
 
 use crate::function_store::{
@@ -82,7 +82,7 @@ fn store_crud_and_atomic_validation() {
     rec.image = Some("registry.local/infer:v1".into());
     let created = store.create(rec).unwrap();
     assert_eq!(created.tier, JobTier::Spot);
-    assert_eq!(created.runtime, JobRuntime::Rvisor);
+    assert_eq!(created.runtime, JobRuntime::Warden);
     assert_eq!(created.min_replicas, 0);
     assert_eq!(created.max_replicas, 16);
     assert!(created.created_at_unix_ms > 0);
@@ -644,7 +644,7 @@ pub(super) fn live_fn_jobs(log: &rvisor_infra_log::SharedShardLog) -> Vec<JobId>
 
 pub(super) fn seed_pending_slot_entry(
     backing: &MemoryFunctionBacking,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     name: &str,
     desired: u32,
     include_rev2_current: bool,
@@ -969,7 +969,7 @@ fn init_snapshot_id_wires_manifest_digest_for_pool_variant_cold_boot_and_fail_cl
     let backing = Arc::new(MemoryFunctionBacking::new());
     let state = make_test_api_state(log.clone(), backing);
 
-    let make_seed_job = |tenant_id: TenantId, req_byte: u8| -> JobId {
+    let make_seed_job = |tenant_id: ProjectId, req_byte: u8| -> JobId {
         let now_ms = now_unix_ms();
         let req = rvisor_protocol::JobCreateRequest {
             gpu_count: 0,
@@ -980,7 +980,7 @@ fn init_snapshot_id_wires_manifest_digest_for_pool_variant_cold_boot_and_fail_cl
                 rvisor_protocol::BlobClass::Index,
             ),
             kind: JobKind::Sandbox,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 0,
             tenant_id,
             request_id: [req_byte; 16],

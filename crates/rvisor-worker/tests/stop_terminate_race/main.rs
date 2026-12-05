@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION};
-use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
+use rvisor_warden_control::{ControlCommand, RuntimeSnapshotCommitted, WardenControlServer};
 
 use harness::{now_unix_ms, write_exit_journal_atomic};
 
@@ -68,7 +68,7 @@ fn fake_warden_race_helper() {
                 let _ = server.notify_snapshot_result(
                     client_id,
                     correlation_id,
-                    Ok(WardenSnapshotCommitted {
+                    Ok(RuntimeSnapshotCommitted {
                         manifest,
                         captured_parts: request.parts,
                         bytes_written: 0,

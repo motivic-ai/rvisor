@@ -36,8 +36,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-    SnapshotMode, SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeSnapshotCommitted, RuntimeStartColdBoot,
+    RuntimeStartFromManifest, RuntimeTerminate, SnapshotMode, SnapshotParts as ProtoParts,
+    SpawnMode,
 };
 
 use crate::drain::{
@@ -1066,7 +1067,7 @@ fn manifest_tree_bytes(store: &LocalDirStore, manifest: BlobId) -> u64 {
 }
 
 #[cfg(any(unix, test))]
-fn snapshot_data_bytes(store: &LocalDirStore, committed: &WardenSnapshotCommitted) -> u64 {
+fn snapshot_data_bytes(store: &LocalDirStore, committed: &RuntimeSnapshotCommitted) -> u64 {
     if committed.bytes_written > 0 {
         committed.bytes_written
     } else {
@@ -1618,15 +1619,15 @@ impl ControlLink {
             stderr_lines,
         };
         link.send(
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
             0,
         )?;
         match link.recv()? {
-            WardenControlMessage::HelloAck { .. } => Ok(link),
-            WardenControlMessage::Error { code, message } => Err(format!(
+            RuntimeControlMessage::HelloAck { .. } => Ok(link),
+            RuntimeControlMessage::Error { code, message } => Err(format!(
                 "control Hello failed ({code}): {message} (stderr: {})",
                 link.stderr_summary()
             )),
@@ -1641,7 +1642,7 @@ impl ControlLink {
             .unwrap_or_default()
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+    fn send(&mut self, msg: &RuntimeControlMessage, seq: u64) -> Result<(), String> {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, seq)
             .map_err(|e| format!("encode control frame: {e}"))?;
@@ -1650,7 +1651,7 @@ impl ControlLink {
             .map_err(|e| format!("write control frame: {e}"))
     }
 
-    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+    fn recv(&mut self) -> Result<RuntimeControlMessage, String> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         self.conn.read_exact(&mut hdr).map_err(|e| {
             format!(
@@ -1674,7 +1675,7 @@ impl ControlLink {
                     self.stderr_summary()
                 )
             })?;
-        WardenControlMessage::decode_frame(&full)
+        RuntimeControlMessage::decode_frame(&full)
             .map(|(_, message)| message)
             .map_err(|e| format!("decode control message: {e}"))
     }
@@ -1682,9 +1683,9 @@ impl ControlLink {
     fn recv_ready(&mut self, context: &str) -> Result<(), String> {
         loop {
             match self.recv()? {
-                WardenControlMessage::Ready => return Ok(()),
-                WardenControlMessage::GuestReady => continue,
-                WardenControlMessage::Error { code, message } => {
+                RuntimeControlMessage::Ready => return Ok(()),
+                RuntimeControlMessage::GuestReady => continue,
+                RuntimeControlMessage::Error { code, message } => {
                     return Err(format!(
                         "{context} failed ({code}): {message} (stderr: {})",
                         self.stderr_summary()
@@ -1740,9 +1741,9 @@ impl ControlLink {
     fn wait_exited(&mut self) -> Result<ExitRecord, String> {
         loop {
             match self.recv()? {
-                WardenControlMessage::Exited(rec) => return Ok(rec),
-                WardenControlMessage::GuestReady => continue,
-                WardenControlMessage::Error { code, message } => {
+                RuntimeControlMessage::Exited(rec) => return Ok(rec),
+                RuntimeControlMessage::GuestReady => continue,
+                RuntimeControlMessage::Error { code, message } => {
                     return Err(format!(
                         "warden error ({code}) waiting for Exited: {message} (stderr: {})",
                         self.stderr_summary()
@@ -1763,9 +1764,9 @@ impl ControlLink {
         spec_blob: BlobId,
         lease_ms: u64,
         timeout: Duration,
-    ) -> Result<(WardenSnapshotCommitted, f64), String> {
+    ) -> Result<(RuntimeSnapshotCommitted, f64), String> {
         self.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1780,7 +1781,7 @@ impl ControlLink {
 
         let t_snap = Instant::now();
         self.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Stop,
                 parts: ProtoParts::FS_AND_MEMORY,
@@ -1789,9 +1790,9 @@ impl ControlLink {
         )?;
         let committed = loop {
             match self.recv()? {
-                WardenControlMessage::SnapshotCommitted(c) => break c,
-                WardenControlMessage::GuestReady => continue,
-                WardenControlMessage::Error { code, message } => {
+                RuntimeControlMessage::SnapshotCommitted(c) => break c,
+                RuntimeControlMessage::GuestReady => continue,
+                RuntimeControlMessage::Error { code, message } => {
                     return Err(format!(
                         "Stop snapshot failed ({code}): {message} (stderr: {})",
                         self.stderr_summary()
@@ -1808,7 +1809,7 @@ impl ControlLink {
         let snapshot_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
 
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             3,
         )?;
         let exit1 = self.wait_exited()?;
@@ -1829,7 +1830,7 @@ impl ControlLink {
     ) -> Result<f64, String> {
         let t_restore = Instant::now();
         self.send(
-            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id,
                 worker_id: 2,
                 attempt: Attempt(2),
@@ -1845,7 +1846,7 @@ impl ControlLink {
         let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
 
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             2,
         )?;
         let _ = self.wait_exited()?;
@@ -1976,11 +1977,11 @@ impl CpuControlWardenSession {
         self.link.stderr_summary()
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+    fn send(&mut self, msg: &RuntimeControlMessage, seq: u64) -> Result<(), String> {
         self.link.send(msg, seq)
     }
 
-    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+    fn recv(&mut self) -> Result<RuntimeControlMessage, String> {
         self.link.recv()
     }
 
@@ -2081,7 +2082,7 @@ fn measure_rvisor_scaling_verified(
             warden_bin, platform, &sock1, blob_dir, &journal1, timeout,
         )?;
         s1.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -2092,7 +2093,7 @@ fn measure_rvisor_scaling_verified(
             1,
         )?;
         match s1.recv()? {
-            WardenControlMessage::Ready => {}
+            RuntimeControlMessage::Ready => {}
             other => {
                 return Err(format!(
                     "source StartColdBoot expected Ready, got {other:?} (stderr: {})",
@@ -2107,7 +2108,7 @@ fn measure_rvisor_scaling_verified(
 
         let t_snap = Instant::now();
         s1.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Stop,
                 parts: ProtoParts::FS_AND_MEMORY,
@@ -2115,8 +2116,8 @@ fn measure_rvisor_scaling_verified(
             2,
         )?;
         let committed = match s1.recv()? {
-            WardenControlMessage::SnapshotCommitted(c) => c,
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::SnapshotCommitted(c) => c,
+            RuntimeControlMessage::Error { code, message } => {
                 return Err(format!(
                     "Stop snapshot failed ({code}): {message} (stderr: {})",
                     s1.stderr_summary()
@@ -2127,7 +2128,7 @@ fn measure_rvisor_scaling_verified(
         let snapshot_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
 
         s1.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
             3,
         )?;
         let exit1 = s1.wait_exited()?;
@@ -2155,7 +2156,7 @@ fn measure_rvisor_scaling_verified(
 
     let t_restore = Instant::now();
     s2.send(
-        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        &RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 2,
             attempt: Attempt(2),
@@ -2168,8 +2169,8 @@ fn measure_rvisor_scaling_verified(
         1,
     )?;
     match s2.recv()? {
-        WardenControlMessage::Ready => {}
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Ready => {}
+        RuntimeControlMessage::Error { code, message } => {
             return Err(format!(
                 "StartFromManifest restore failed ({code}): {message} (stderr: {})",
                 s2.stderr_summary()
@@ -3515,7 +3516,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn read_mock_frame(stream: &mut std::os::unix::net::UnixStream) -> (u64, WardenControlMessage) {
+    fn read_mock_frame(
+        stream: &mut std::os::unix::net::UnixStream,
+    ) -> (u64, RuntimeControlMessage) {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         stream.read_exact(&mut hdr).expect("read mock header");
         let len = FrameHeader::decode(&hdr)
@@ -3526,7 +3529,7 @@ mod tests {
         stream
             .read_exact(&mut full[FrameHeader::WIRE_LEN..])
             .expect("read mock payload");
-        let (header, msg) = WardenControlMessage::decode_frame(&full).expect("decode mock frame");
+        let (header, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode mock frame");
         (header.correlation_id, msg)
     }
 
@@ -3534,7 +3537,7 @@ mod tests {
     fn write_mock_frame(
         stream: &mut std::os::unix::net::UnixStream,
         seq: u64,
-        msg: &WardenControlMessage,
+        msg: &RuntimeControlMessage,
     ) {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, seq)
@@ -3605,18 +3608,18 @@ mod tests {
         let src_server = thread::spawn(move || {
             let (mut conn, _) = listener1.accept().expect("accept src");
             let (seq, msg) = read_mock_frame(&mut conn);
-            assert!(matches!(msg, WardenControlMessage::Hello { .. }));
+            assert!(matches!(msg, RuntimeControlMessage::Hello { .. }));
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::HelloAck {
+                &RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 },
             );
 
             let (seq, msg) = read_mock_frame(&mut conn);
             match msg {
-                WardenControlMessage::StartColdBoot(req) => {
+                RuntimeControlMessage::StartColdBoot(req) => {
                     assert_eq!(req.job_id, job_id);
                     assert_eq!(req.spec_blob, spec_blob);
                     assert_eq!(req.attempt, Attempt(1));
@@ -3624,14 +3627,14 @@ mod tests {
                 }
                 other => panic!("expected StartColdBoot, got {other:?}"),
             }
-            write_mock_frame(&mut conn, seq, &WardenControlMessage::Ready);
+            write_mock_frame(&mut conn, seq, &RuntimeControlMessage::Ready);
             stdout_tx1
                 .send("ready pages=16".to_owned())
                 .expect("send guest ready");
 
             let (seq, msg) = read_mock_frame(&mut conn);
             match msg {
-                WardenControlMessage::Snapshot(snap) => {
+                RuntimeControlMessage::Snapshot(snap) => {
                     assert_eq!(snap.mode, SnapshotMode::Stop);
                     assert_eq!(snap.parts, ProtoParts::FS_AND_MEMORY);
                 }
@@ -3640,7 +3643,7 @@ mod tests {
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+                &RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
                     manifest: manifest_id,
                     captured_parts: ProtoParts::FS_AND_MEMORY,
                     bytes_written: 65_536,
@@ -3648,11 +3651,17 @@ mod tests {
             );
 
             let (seq, msg) = read_mock_frame(&mut conn);
-            assert!(matches!(msg, WardenControlMessage::Terminate(_)));
+            assert!(matches!(msg, RuntimeControlMessage::Terminate(_)));
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Exited(mock_exit_record(job_id, 1, 1, 1, ExitReason::Moved)),
+                &RuntimeControlMessage::Exited(mock_exit_record(
+                    job_id,
+                    1,
+                    1,
+                    1,
+                    ExitReason::Moved,
+                )),
             );
         });
 
@@ -3678,18 +3687,18 @@ mod tests {
         let dst_server = thread::spawn(move || {
             let (mut conn, _) = listener2.accept().expect("accept dst");
             let (seq, msg) = read_mock_frame(&mut conn);
-            assert!(matches!(msg, WardenControlMessage::Hello { .. }));
+            assert!(matches!(msg, RuntimeControlMessage::Hello { .. }));
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::HelloAck {
+                &RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 },
             );
 
             let (seq, msg) = read_mock_frame(&mut conn);
             match msg {
-                WardenControlMessage::StartFromManifest(req) => {
+                RuntimeControlMessage::StartFromManifest(req) => {
                     assert_eq!(req.job_id, job_id);
                     assert_eq!(req.manifest, manifest_id);
                     assert_eq!(req.mode, SpawnMode::Resume);
@@ -3698,14 +3707,14 @@ mod tests {
                 }
                 other => panic!("expected StartFromManifest, got {other:?}"),
             }
-            write_mock_frame(&mut conn, seq, &WardenControlMessage::Ready);
+            write_mock_frame(&mut conn, seq, &RuntimeControlMessage::Ready);
 
             let (seq, msg) = read_mock_frame(&mut conn);
-            assert!(matches!(msg, WardenControlMessage::Terminate(_)));
+            assert!(matches!(msg, RuntimeControlMessage::Terminate(_)));
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Exited(mock_exit_record(
+                &RuntimeControlMessage::Exited(mock_exit_record(
                     job_id,
                     2,
                     2,
@@ -3760,7 +3769,7 @@ mod tests {
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::HelloAck {
+                &RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 },
             );
@@ -3768,7 +3777,7 @@ mod tests {
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Error {
+                &RuntimeControlMessage::Error {
                     code: -22,
                     message: "bad cold boot spec".to_owned(),
                 },
@@ -3800,7 +3809,7 @@ mod tests {
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::HelloAck {
+                &RuntimeControlMessage::HelloAck {
                     negotiated_protocol_version: PROTOCOL_VERSION,
                 },
             );
@@ -3808,7 +3817,7 @@ mod tests {
             write_mock_frame(
                 &mut conn,
                 seq,
-                &WardenControlMessage::Error {
+                &RuntimeControlMessage::Error {
                     code: -5,
                     message: "corrupt manifest".to_owned(),
                 },
@@ -3850,14 +3859,14 @@ mod tests {
         );
         let (manifest_id, manifest_meta) = store.put_index(&manifest_env).expect("put manifest");
 
-        let reported = WardenSnapshotCommitted {
+        let reported = RuntimeSnapshotCommitted {
             manifest: manifest_id,
             captured_parts: ProtoParts::FS_AND_MEMORY,
             bytes_written: 99_999,
         };
         assert_eq!(snapshot_data_bytes(&store, &reported), 99_999);
 
-        let fallback = WardenSnapshotCommitted {
+        let fallback = RuntimeSnapshotCommitted {
             manifest: manifest_id,
             captured_parts: ProtoParts::FS_AND_MEMORY,
             bytes_written: 0,

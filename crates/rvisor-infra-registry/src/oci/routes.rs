@@ -682,7 +682,7 @@ fn handle_manifest(
 
 fn handle_delete_manifest(
     registry: &OciRegistry,
-    tenant_id: rvisor_protocol::TenantId,
+    tenant_id: rvisor_protocol::ProjectId,
     repo: &str,
     reference: &str,
 ) -> HttpResponse {
@@ -811,7 +811,7 @@ fn handle_tags_list(registry: &OciRegistry, req: &HttpRequest, repo: &str) -> Ht
 
 fn record_tenant_blob(
     registry: &OciRegistry,
-    tenant_id: rvisor_protocol::TenantId,
+    tenant_id: rvisor_protocol::ProjectId,
     repo: &str,
     digest: String,
     record: OciBlobRecord,

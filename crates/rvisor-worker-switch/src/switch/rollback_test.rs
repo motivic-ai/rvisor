@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 
 use crate::address::{build_ipv4_tcp_packet, build_ipv6_udp_packet, parse_ip_packet, tcp_flags};
 use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
@@ -43,7 +43,7 @@ struct RecordingUplink {
 }
 
 impl EgressUplink for RecordingUplink {
-    fn send(&self, _job_id: JobId, _tenant_id: TenantId, _frame: NicFrame) {}
+    fn send(&self, _job_id: JobId, _tenant_id: ProjectId, _frame: NicFrame) {}
 
     fn sandbox_removed(&self, job_id: JobId) {
         self.removed.lock().unwrap().push(job_id);

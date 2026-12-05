@@ -947,7 +947,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "cpu_millis": {"type": "integer", "minimum": 1, "description": "CPU reservation in millicores (1000 = 1 vCPU)."},
                 "memory_mib": {"type": "integer", "minimum": 1, "description": "Memory reservation in MiB."},
                 "env": _ENV_SCHEMA,
-                "runtime": {"type": "string", "enum": ["rvisor", "vivid", "bare"], "description": "Isolation runtime."},
+                "runtime": {"type": "string", "enum": ["warden", "vivid", "bare"], "description": "Isolation runtime."},
                 "regions": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},

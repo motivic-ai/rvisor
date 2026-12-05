@@ -170,7 +170,7 @@ pub struct DirectImageArgs {
 /// Parsed top-level CLI command for `rvisor-warden`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WardenCommand {
-    /// Bind `--control-socket` and supervise a sandbox driven by `WardenControlMessage`.
+    /// Bind `--control-socket` and supervise a sandbox driven by `RuntimeControlMessage`.
     ControlSocket(ControlSocketArgs),
     /// Execute a static ELF directly without a control socket or blob directory.
     DirectRun(DirectRunArgs),

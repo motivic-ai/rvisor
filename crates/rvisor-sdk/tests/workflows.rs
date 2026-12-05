@@ -249,7 +249,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
     }
     assert!("bogus".parse::<WorkflowStepStatus>().is_err());
 
-    for rt in [JobRuntime::Rvisor, JobRuntime::Bare] {
+    for rt in [JobRuntime::Warden, JobRuntime::Bare] {
         assert_eq!(parse_job_runtime(job_runtime_str(rt)).unwrap(), rt);
     }
     assert!(parse_job_runtime("kvm").is_err());
@@ -354,7 +354,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         timeout_ms: 60_000,
         enabled: true,
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         created_at_unix_ms: 1000,
         updated_at_unix_ms: 1001,
     };
@@ -763,7 +763,7 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     assert_eq!(created.max_retries, 5);
     assert_eq!(created.timeout_ms, 120_000);
     assert_eq!(created.tier, JobTier::Spot);
-    assert_eq!(created.runtime, JobRuntime::Rvisor);
+    assert_eq!(created.runtime, JobRuntime::Warden);
     assert!(created.enabled);
 
     // Duplicate create -> 409.

@@ -1,6 +1,6 @@
 use rvisor_common::id::{ID_PREFIX_CERT, format_opaque_id_u64, parse_opaque_id_u64};
 use rvisor_infra_log::JobQueryStatus;
-use rvisor_protocol::{JobId, JobRuntime, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, ProjectId};
 
 use crate::directory::{
     BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
@@ -878,7 +878,7 @@ pub(super) fn job_owner(
     status: &JobQueryStatus,
     auth: AuthIdentity,
     redact_job_id: bool,
-) -> Result<TenantId, HttpResponse> {
+) -> Result<ProjectId, HttpResponse> {
     if status.found
         && let Some(req) = status.create_request
         && !matches!(auth, AuthIdentity::Tenant(tid) if req.tenant_id != tid)

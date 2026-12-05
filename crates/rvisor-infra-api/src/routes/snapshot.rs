@@ -6,8 +6,8 @@ use rvisor_common::id::{ID_PREFIX_SNAP, format_opaque_id_from_bytes, validate_op
 use rvisor_infra_log::{ExitOutcome, JobQueryStatus, JobState, SHARD_SM_VERSION_V2};
 use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, Digest, ExitReason, ExitRecord, HashAlgorithm, JobCreateRequest,
-    JobId, JobRuntime, PlacementRecord, RECORD_VERSION, SnapshotMode, SnapshotParts,
-    SnapshotRequest, SnapshotStatus, TenantId,
+    JobId, JobRuntime, PlacementRecord, ProjectId, RECORD_VERSION, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotStatus,
 };
 
 use crate::backend::BackendError;
@@ -38,10 +38,10 @@ pub(crate) fn format_snapshot_id(digest: &Digest) -> String {
     format_opaque_id_from_bytes(ID_PREFIX_SNAP, &bytes)
 }
 
-/// Thread-safe mapping between opaque `snap-*` IDs and `(TenantId, Digest)`.
+/// Thread-safe mapping between opaque `snap-*` IDs and `(ProjectId, Digest)`.
 #[derive(Clone, Default)]
 pub(crate) struct SnapshotIdMap {
-    inner: Arc<RwLock<HashMap<(TenantId, String), Digest>>>,
+    inner: Arc<RwLock<HashMap<(ProjectId, String), Digest>>>,
 }
 
 impl SnapshotIdMap {
@@ -49,19 +49,19 @@ impl SnapshotIdMap {
         Self::default()
     }
 
-    pub(crate) fn register(&self, tenant_id: TenantId, digest: Digest) -> String {
+    pub(crate) fn register(&self, tenant_id: ProjectId, digest: Digest) -> String {
         let id = format_snapshot_id(&digest);
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.insert((tenant_id, id.clone()), digest);
         id
     }
 
-    pub(crate) fn resolve(&self, tenant_id: TenantId, snap_id: &str) -> Option<Digest> {
+    pub(crate) fn resolve(&self, tenant_id: ProjectId, snap_id: &str) -> Option<Digest> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.get(&(tenant_id, snap_id.to_owned())).copied()
     }
 
-    pub(crate) fn remove(&self, tenant_id: TenantId, snap_id: &str) {
+    pub(crate) fn remove(&self, tenant_id: ProjectId, snap_id: &str) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, snap_id.to_owned()));
     }
@@ -370,7 +370,7 @@ pub(crate) fn execute_snapshot(
 pub(crate) fn trigger_idle_stop(
     state: &ApiState,
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
 ) -> Result<SnapshotOk, SnapshotOpError> {
     execute_snapshot(
         job_id,

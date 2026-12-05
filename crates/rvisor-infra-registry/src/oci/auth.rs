@@ -7,7 +7,7 @@ use rvisor_common::base64::{decode_std, decode_url_nopad, encode_url_nopad};
 use rvisor_common::json::{
     Value as JsonValue, parse_slice as parse_json_slice, to_string as json_to_string,
 };
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 use sha2::{Digest, Sha256};
 
 use crate::clock::{Clock, SystemClock};
@@ -41,7 +41,7 @@ impl OciAction {
 /// Authenticated OCI principal derived from a workspace token or signed Bearer token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OciPrincipal {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub workspace_id: String,
     pub allowed_repo_prefixes: Vec<String>,
     pub can_pull: bool,
@@ -124,7 +124,7 @@ pub trait OciTokenAuthenticator: Send + Sync {
 /// Grant attached to a registered rvisor workspace token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceTokenGrant {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub workspace_id: String,
     pub allowed_repo_prefixes: Vec<String>,
     pub can_pull: bool,

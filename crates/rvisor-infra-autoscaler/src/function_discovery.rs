@@ -19,7 +19,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use rvisor_protocol::{JobRuntime, JobTier, ShapeClassId, TenantId};
+use rvisor_protocol::{JobRuntime, JobTier, ProjectId, ShapeClassId};
 
 use crate::error::AutoscalerError;
 use crate::http_util::{self, HttpClientError};
@@ -47,7 +47,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// restricted to `[a-z0-9-]`, so none contains `:` and the mapping
 /// `(tenant_id, name, revision) -> "fn:{tenant_id}:{name}:r{revision}"` is injective and
 /// disjoint from service pool identifiers.
-pub fn function_pool_id(tenant_id: TenantId, name: &str, revision: u64) -> String {
+pub fn function_pool_id(tenant_id: ProjectId, name: &str, revision: u64) -> String {
     format!("fn:{tenant_id}:{name}:r{revision}")
 }
 
@@ -198,7 +198,7 @@ impl From<FunctionDiscoveryError> for AutoscalerError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredFunction {
     pub name: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub revision: u64,
     pub current: bool,
     pub image: Option<String>,
@@ -634,7 +634,7 @@ fn parse_job_tier(raw: &str, index: usize) -> Result<JobTier, FunctionDiscoveryE
 
 fn parse_job_runtime(raw: &str, index: usize) -> Result<JobRuntime, FunctionDiscoveryError> {
     match raw {
-        "rvisor" => Ok(JobRuntime::Rvisor),
+        "warden" => Ok(JobRuntime::Warden),
         "bare" => Ok(JobRuntime::Bare),
         other => Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].runtime has unknown value `{other}`"

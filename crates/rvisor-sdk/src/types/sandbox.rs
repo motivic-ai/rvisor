@@ -61,7 +61,7 @@ pub fn validate_regions(regions: &[String]) -> Result<()> {
 pub struct CreateSandboxRequest {
     /// Optional 16-byte idempotency key sent in the `Idempotency-Key` HTTP header (never in JSON body).
     pub request_id: Option<RequestId>,
-    /// Isolation runtime (`rvisor`, `bare`, or `vivid`).
+    /// Isolation runtime (`warden`, `bare`, or `vivid`).
     pub runtime: Option<JobRuntime>,
     /// Cold-boot spec digest (admin `bare` runtime only).
     pub spec_digest: Option<Digest>,
@@ -109,7 +109,7 @@ impl CreateSandboxRequest {
         self
     }
 
-    /// Set the isolation runtime (`rvisor`, `bare`, or `vivid`).
+    /// Set the isolation runtime (`warden`, `bare`, or `vivid`).
     pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
         self.runtime = Some(runtime);
         self
@@ -930,7 +930,7 @@ impl SandboxExit {
 pub struct SandboxInfo {
     pub job_id: JobId,
     pub state: String,
-    /// Isolation runtime (`rvisor`, `bare`, or `vivid`), if reported by the server.
+    /// Isolation runtime (`warden`, `bare`, or `vivid`), if reported by the server.
     pub runtime: Option<JobRuntime>,
     pub worker_id: Option<WorkerId>,
     pub attempt: Option<Attempt>,

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{constant_time_eq, encode_hex, fill_random_bytes};
@@ -225,7 +225,7 @@ impl IngressDirectory {
     /// Rejects `api.*` / `console.*` / reserved control domains and platform wildcard subdomains.
     pub fn register_custom_domain(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         raw_host: &str,
     ) -> Result<CustomDomainRecord, DirectoryError> {
         let host = normalize_hostname(raw_host)?;
@@ -284,7 +284,7 @@ impl IngressDirectory {
     /// at registration time.
     pub fn verify_custom_domain(
         &self,
-        _tenant_id: TenantId,
+        _tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         provided_txt_token: &str,
@@ -334,7 +334,7 @@ impl IngressDirectory {
     /// and bumping `directory_version`.
     pub fn revoke_custom_domain(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
     ) -> Result<CustomDomainRecord, DirectoryError> {
@@ -372,7 +372,7 @@ impl IngressDirectory {
     /// Register or update an ACME HTTP-01 challenge response for a non-revoked custom domain.
     pub fn set_acme_http01(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         token: &str,
@@ -446,7 +446,7 @@ impl IngressDirectory {
     /// while `PendingOwnership`, but [`Self::lookup`] strictly fails closed until `Verified`.
     pub fn upsert_route(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
@@ -471,7 +471,7 @@ impl IngressDirectory {
     /// and single `directory_version` bump.
     pub fn upsert_route_replacing(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
@@ -502,7 +502,7 @@ impl IngressDirectory {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_route_patch_replacing(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
@@ -525,7 +525,7 @@ impl IngressDirectory {
     /// of `tenant_id` already names `service_id`.
     pub(crate) fn service_pool(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
     ) -> (Option<IngressTarget>, ServicePoolVersion) {
         let service_id = service_id.trim();
@@ -545,7 +545,7 @@ impl IngressDirectory {
     /// Whether a routable route of `tenant_id` lists `job_id` as a replica of `service_id`'s pool.
     pub(crate) fn pool_has_replica(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         job_id: JobId,
     ) -> bool {
@@ -568,7 +568,7 @@ impl IngressDirectory {
     /// `job_id` as a replica of its pool.
     pub(crate) fn service_owns_or_lists_job(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         service_id: &str,
         job_id: JobId,
     ) -> bool {
@@ -590,7 +590,7 @@ impl IngressDirectory {
     #[allow(clippy::too_many_arguments)]
     fn upsert_route_replacing_inner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
@@ -851,7 +851,7 @@ impl IngressDirectory {
     /// Delete an ingress route owned by `tenant_id` (or any route if `is_admin`).
     pub fn delete_route(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         is_admin: bool,
         raw_host: &str,
     ) -> Result<Option<IngressRouteRecord>, DirectoryError> {
@@ -903,7 +903,7 @@ impl IngressDirectory {
     pub(crate) fn service_auth_details(
         &self,
         service_id: &str,
-    ) -> Option<(TenantId, ServiceAuthMode, u64, bool)> {
+    ) -> Option<(ProjectId, ServiceAuthMode, u64, bool)> {
         let sid = service_id.trim();
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let (owner, mode) = effective_service_auth(&guard, sid)?;
@@ -919,7 +919,7 @@ impl IngressDirectory {
     /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
     /// route naming it. `None` if no route does or if routes disagree on the owner. The service
     /// is public only if every one of its routes says so.
-    pub fn service_auth(&self, service_id: &str) -> Option<(TenantId, ServiceAuthMode, u64)> {
+    pub fn service_auth(&self, service_id: &str) -> Option<(ProjectId, ServiceAuthMode, u64)> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         effective_service_auth(&guard, service_id.trim())
             .map(|(owner, mode)| (owner, mode, guard.directory_version.get()))
@@ -1093,7 +1093,7 @@ impl IngressDirectory {
             };
         }
 
-        let mut owner_tenant: Option<TenantId> = None;
+        let mut owner_tenant: Option<ProjectId> = None;
         let mut ready_match: Option<&IngressRouteRecord> = None;
         let mut fallback: Option<&IngressRouteRecord> = None;
 

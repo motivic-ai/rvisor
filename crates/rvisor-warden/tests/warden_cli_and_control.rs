@@ -37,7 +37,7 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::PAGE_SIZE;
 use rvisor_protocol::{
     Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
-    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+    RuntimeControlMessage, RuntimeStartColdBoot, RuntimeStatus, RuntimeTerminate,
 };
 use rvisor_warden::cli::{ControlSocketArgs, DirectRunArgs};
 use rvisor_warden::control::run_control_socket_with_launcher;
@@ -120,7 +120,7 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn read_warden_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+fn read_warden_frame(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -131,7 +131,7 @@ fn read_warden_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMess
         stream.read_exact(&mut payload).expect("read frame payload");
         full.extend_from_slice(&payload);
     }
-    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+    RuntimeControlMessage::decode_frame(&full).expect("decode warden frame")
 }
 
 /// Build a valid minimal static arm64 ELF64 binary with one RX `PT_LOAD` page.
@@ -676,7 +676,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
 
     // 2. Hello handshake negotiates protocol version cleanly.
-    let hello = WardenControlMessage::Hello {
+    let hello = RuntimeControlMessage::Hello {
         min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
     };
@@ -685,24 +685,24 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert_eq!(hdr.correlation_id, 10);
     assert_eq!(
         reply,
-        WardenControlMessage::HelloAck {
+        RuntimeControlMessage::HelloAck {
             negotiated_protocol_version: PROTOCOL_VERSION,
         }
     );
 
     // 3. QueryStatus reports Idle before boot.
-    conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(11).unwrap())
+    conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(11).unwrap())
         .unwrap();
     let (hdr, reply) = read_warden_frame(&mut conn);
     assert_eq!(hdr.correlation_id, 11);
-    assert_eq!(reply, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(reply, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     // 4. Missing spec_blob returns structured Error(BLOB_LOAD_FAILED) and returns to Idle.
     let missing_spec_id = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         [0x55; 32],
     );
-    let start_missing = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start_missing = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 1),
         worker_id: 1,
         attempt: Attempt(1),
@@ -715,7 +715,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     let (hdr, reply) = read_warden_frame(&mut conn);
     assert_eq!(hdr.correlation_id, 12);
     match reply {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::BLOB_LOAD_FAILED);
             assert!(!message.is_empty());
         }
@@ -723,7 +723,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     }
 
     // 5. Corrupt spec_blob returns structured Error(BLOB_LOAD_FAILED) without crashing.
-    let start_corrupt = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start_corrupt = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 2),
         worker_id: 1,
         attempt: Attempt(1),
@@ -737,14 +737,14 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert_eq!(hdr.correlation_id, 13);
     assert!(matches!(
         reply,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::BLOB_LOAD_FAILED,
             ..
         }
     ));
 
     // 6. Valid RVIM image with missing entrypoint path returns Error(IMAGE_RESOLVE_FAILED).
-    let start_bad_path = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start_bad_path = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 3),
         worker_id: 1,
         attempt: Attempt(1),
@@ -758,7 +758,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert_eq!(hdr.correlation_id, 14);
     assert!(matches!(
         reply,
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: error_codes::IMAGE_RESOLVE_FAILED,
             ..
         }
@@ -781,7 +781,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
             options: Default::default(),
         };
         let (valid_spec_id, _) = store.put_cold_boot_spec(&valid_spec).unwrap();
-        let start_valid = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start_valid = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, 4),
             worker_id: 1,
             attempt: Attempt(1),
@@ -794,7 +794,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         let (hdr, reply) = read_warden_frame(&mut conn);
         assert_eq!(hdr.correlation_id, 15);
         match reply {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(code, error_codes::UNSUPPORTED_PLATFORM);
                 assert!(
                     message.contains(std::env::consts::ARCH),
@@ -806,15 +806,15 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     }
 
     // 8. Warden is still alive and Idle after recoverable cold-boot errors.
-    conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(16).unwrap())
+    conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(16).unwrap())
         .unwrap();
     let (hdr, reply) = read_warden_frame(&mut conn);
     assert_eq!(hdr.correlation_id, 16);
-    assert_eq!(reply, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(reply, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     // 9. Terminate while Idle shuts down warden cleanly and removes the socket.
     conn.write_all(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
             .encode_frame(17)
             .unwrap(),
     )
@@ -1005,7 +1005,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
     });
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
-    let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start_msg = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(3, 101),
         worker_id: 77,
         attempt: Attempt(2),
@@ -1015,7 +1015,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
     });
     conn.write_all(&start_msg.encode_frame(1).unwrap()).unwrap();
     let (_, ready) = read_warden_frame(&mut conn);
-    assert_eq!(ready, WardenControlMessage::Ready);
+    assert_eq!(ready, RuntimeControlMessage::Ready);
 
     // Wait until guest installed its SIGTERM handler.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1025,14 +1025,17 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
     }
 
     // QueryStatus must report Running.
-    conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(2).unwrap())
+    conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(2).unwrap())
         .unwrap();
     let (_, status) = read_warden_frame(&mut conn);
-    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(
+        status,
+        RuntimeControlMessage::Status(RuntimeStatus::Running)
+    );
 
     // Send Terminate -> guest catches SIGTERM via trampoline, calls exit_group(0).
     conn.write_all(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 })
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 })
             .encode_frame(3)
             .unwrap(),
     )
@@ -1040,7 +1043,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
 
     let (_, exited) = read_warden_frame(&mut conn);
     let socket_rec = match exited {
-        WardenControlMessage::Exited(rec) => rec,
+        RuntimeControlMessage::Exited(rec) => rec,
         other => panic!("expected Exited, got {other:?}"),
     };
     assert_eq!(socket_rec.record_version, RECORD_VERSION);
@@ -1135,7 +1138,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
     conn.write_all(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(1, 42),
             worker_id: 2,
             attempt: Attempt(1),
@@ -1150,10 +1153,10 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
 
     // Even when guest exits instantaneously, Ready MUST precede Exited.
     let (_, first) = read_warden_frame(&mut conn);
-    assert_eq!(first, WardenControlMessage::Ready);
+    assert_eq!(first, RuntimeControlMessage::Ready);
     let (_, second) = read_warden_frame(&mut conn);
     match second {
-        WardenControlMessage::Exited(rec) => {
+        RuntimeControlMessage::Exited(rec) => {
             assert_eq!(rec.reason, ExitReason::Exited);
             assert_eq!(rec.exit_code, 42);
             assert_eq!(ExitJournal::read_file(&journal_path).unwrap(), rec);
@@ -1245,7 +1248,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
 
         let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
         conn.write_all(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(2, u64::from(grace_ms) + 1),
                 worker_id: 5,
                 attempt: Attempt(1),
@@ -1257,7 +1260,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
+        assert_eq!(read_warden_frame(&mut conn).1, RuntimeControlMessage::Ready);
 
         let wait_dl = Instant::now() + Duration::from_secs(5);
         while !ignored_ready.load(Ordering::Acquire) {
@@ -1267,7 +1270,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
 
         let t0 = Instant::now();
         conn.write_all(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms })
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms })
                 .encode_frame(2)
                 .unwrap(),
         )
@@ -1281,7 +1284,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             );
         }
         match exited {
-            WardenControlMessage::Exited(rec) => {
+            RuntimeControlMessage::Exited(rec) => {
                 assert_eq!(rec.reason, ExitReason::Killed);
                 assert_eq!(rec.exit_code, SIGKILL);
                 assert_eq!(ExitJournal::read_file(&journal_path).unwrap(), rec);
@@ -1346,7 +1349,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
 
         let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
         conn.write_all(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(4, 1),
                 worker_id: 8,
                 attempt: Attempt(1),
@@ -1358,11 +1361,11 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
+        assert_eq!(read_warden_frame(&mut conn).1, RuntimeControlMessage::Ready);
 
         let (_, exited) = read_warden_frame(&mut conn);
         match exited {
-            WardenControlMessage::Exited(rec) => {
+            RuntimeControlMessage::Exited(rec) => {
                 assert_eq!(rec.reason, ExitReason::Failed);
                 assert_eq!(rec.exit_code, -1);
                 assert_eq!(ExitJournal::read_file(&journal_path).unwrap(), rec);
@@ -1424,7 +1427,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
 
         let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
         conn.write_all(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(4, 2),
                 worker_id: 8,
                 attempt: Attempt(1),
@@ -1436,11 +1439,11 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
+        assert_eq!(read_warden_frame(&mut conn).1, RuntimeControlMessage::Ready);
 
         // Renew lease for 5s before the 350ms fence expires.
         conn.write_all(
-            &WardenControlMessage::RenewLease {
+            &RuntimeControlMessage::RenewLease {
                 lease_deadline_ms: 5_000,
             }
             .encode_frame(2)
@@ -1449,21 +1452,21 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
         .unwrap();
         assert_eq!(
             read_warden_frame(&mut conn).1,
-            WardenControlMessage::RenewLeaseAck
+            RuntimeControlMessage::RenewLeaseAck
         );
 
         // Sleep past the original 350ms lease deadline and verify sandbox is still Running.
         thread::sleep(Duration::from_millis(420));
-        conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(3).unwrap())
+        conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(3).unwrap())
             .unwrap();
         assert_eq!(
             read_warden_frame(&mut conn).1,
-            WardenControlMessage::Status(WardenStatus::Running)
+            RuntimeControlMessage::Status(RuntimeStatus::Running)
         );
 
         // Cleanly hard-kill and exit.
         conn.write_all(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
                 .encode_frame(4)
                 .unwrap(),
         )
@@ -1471,7 +1474,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
         let (_, exited) = read_warden_frame(&mut conn);
         assert!(matches!(
             exited,
-            WardenControlMessage::Exited(rec) if rec.reason == ExitReason::Killed
+            RuntimeControlMessage::Exited(rec) if rec.reason == ExitReason::Killed
         ));
 
         drop(conn);
@@ -1639,7 +1642,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
     conn.write_all(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(9, 1),
             worker_id: 1,
             attempt: Attempt(1),
@@ -1654,7 +1657,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
     let (hdr, resp) = read_warden_frame(&mut conn);
     assert_eq!(hdr.correlation_id, 1);
     match resp {
-        WardenControlMessage::Error { code, message } => {
+        RuntimeControlMessage::Error { code, message } => {
             assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
             assert!(message.len() <= 4_096, "error message must be wire-bounded");
             assert!(message.ends_with("..."));
@@ -1663,14 +1666,14 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
     }
 
     // Warden must recover back to Idle (not wedged in Starting) and accept Terminate.
-    conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(2).unwrap())
+    conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(2).unwrap())
         .unwrap();
     assert_eq!(
         read_warden_frame(&mut conn).1,
-        WardenControlMessage::Status(WardenStatus::Idle)
+        RuntimeControlMessage::Status(RuntimeStatus::Idle)
     );
     conn.write_all(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
             .encode_frame(3)
             .unwrap(),
     )
@@ -1746,7 +1749,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
 
         let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
         conn.write_all(
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             }
@@ -1756,11 +1759,11 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
         .unwrap();
         assert!(matches!(
             read_warden_frame(&mut conn).1,
-            WardenControlMessage::HelloAck { .. }
+            RuntimeControlMessage::HelloAck { .. }
         ));
 
         conn.write_all(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(42, u64::from(want_tty)),
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1772,11 +1775,11 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
+        assert_eq!(read_warden_frame(&mut conn).1, RuntimeControlMessage::Ready);
 
         // Send ConsoleResize (valid and zero-dimension no-op) while running.
         conn.write_all(
-            &WardenControlMessage::ConsoleResize {
+            &RuntimeControlMessage::ConsoleResize {
                 rows: 40,
                 cols: 120,
             }
@@ -1785,21 +1788,21 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
         )
         .unwrap();
         conn.write_all(
-            &WardenControlMessage::ConsoleResize { rows: 0, cols: 0 }
+            &RuntimeControlMessage::ConsoleResize { rows: 0, cols: 0 }
                 .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 4)
                 .unwrap(),
         )
         .unwrap();
 
         conn.write_all(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
                 .encode_frame(5)
                 .unwrap(),
         )
         .unwrap();
         assert!(matches!(
             read_warden_frame(&mut conn).1,
-            WardenControlMessage::Exited(_)
+            RuntimeControlMessage::Exited(_)
         ));
         drop(conn);
 
@@ -1949,7 +1952,7 @@ fn control_job_dir_creates_missing_dir_for_explicit_export_root_inside_it() {
         "--job-dir must be created ahead of explicit --export-root inside it"
     );
     conn.write_all(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
             .encode_frame(1)
             .unwrap(),
     )

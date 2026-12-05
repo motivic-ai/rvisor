@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
 use rvisor_blob::{BucketMountGrant, ExternalPin, validate_key_within_prefix};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::error::{ErrorCode, PagerError};
 use crate::presence::cleanup_tmp_files;
@@ -44,11 +44,11 @@ pub(super) struct ExtCachedObject {
 pub(super) struct ExtCacheState {
     pub(super) objects: HashMap<ExtCacheKey, ExtCachedObject>,
     pub(super) accounted_bytes: u64,
-    pub(super) tenant_bytes: HashMap<TenantId, u64>,
+    pub(super) tenant_bytes: HashMap<ProjectId, u64>,
     /// Sum of `reserved_target(k).saturating_sub(accounted(k))` across all keys.
     pub(super) reserved_bytes: u64,
     /// Per-tenant sum of `reserved_target(k).saturating_sub(accounted(k))`.
-    pub(super) tenant_reserved: HashMap<TenantId, u64>,
+    pub(super) tenant_reserved: HashMap<ProjectId, u64>,
     /// Per-key cached excess `reserved_target(k).saturating_sub(accounted(k))` currently reflected
     /// in `reserved_bytes` and `tenant_reserved`.
     in_flight_excess: HashMap<ExtCacheKey, u64>,
@@ -76,11 +76,11 @@ impl ExtCacheState {
         self.accounted_bytes.saturating_add(self.reserved_bytes)
     }
 
-    fn tenant_accounted(&self, tenant_id: TenantId) -> u64 {
+    fn tenant_accounted(&self, tenant_id: ProjectId) -> u64 {
         self.tenant_bytes.get(&tenant_id).copied().unwrap_or(0)
     }
 
-    pub(super) fn tenant_used(&self, tenant_id: TenantId) -> u64 {
+    pub(super) fn tenant_used(&self, tenant_id: ProjectId) -> u64 {
         self.tenant_accounted(tenant_id)
             .saturating_add(self.tenant_reserved.get(&tenant_id).copied().unwrap_or(0))
     }
@@ -98,7 +98,7 @@ impl ExtCacheState {
             .unwrap_or(0)
     }
 
-    fn add_accounted(&mut self, tenant_id: TenantId, bytes: u64) {
+    fn add_accounted(&mut self, tenant_id: ProjectId, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -107,7 +107,7 @@ impl ExtCacheState {
             self.tenant_accounted(tenant_id).saturating_add(bytes);
     }
 
-    fn sub_accounted(&mut self, tenant_id: TenantId, bytes: u64) {
+    fn sub_accounted(&mut self, tenant_id: ProjectId, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -339,8 +339,8 @@ impl ExtInflight {
     }
 }
 
-pub(super) type ExtCacheKey = (TenantId, String);
-type ExtInflightKey = (TenantId, String, u32);
+pub(super) type ExtCacheKey = (ProjectId, String);
+type ExtInflightKey = (ProjectId, String, u32);
 type ExtInflightMap = Mutex<HashMap<ExtInflightKey, Arc<ExtInflight>>>;
 
 /// Strictly tenant-isolated sparse file cache for external bucket mounts.
@@ -446,7 +446,7 @@ impl ExternalCache {
     }
 
     /// Return the currently accounted bytes for `tenant_id`.
-    pub fn tenant_bytes(&self, tenant_id: TenantId) -> u64 {
+    pub fn tenant_bytes(&self, tenant_id: ProjectId) -> u64 {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.tenant_accounted(tenant_id)
     }
@@ -478,7 +478,7 @@ impl ExternalCache {
     /// Compute the tenant-scoped cache file path `<cache_dir>/ext/<tenant_id>/<hash>`.
     pub fn object_cache_path(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         bucket: &str,
         key: &str,
         pin: &ExternalPin,
@@ -498,7 +498,7 @@ impl ExternalCache {
 
     /// Invalidate and unlink all cached entries belonging to `(tenant_id, bucket, key)` across
     /// any pin, updating global and per-tenant byte accounting.
-    pub(super) fn invalidate_object(&self, tenant_id: TenantId, bucket: &str, key: &str) {
+    pub(super) fn invalidate_object(&self, tenant_id: ProjectId, bucket: &str, key: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let matching_keys: Vec<ExtCacheKey> = state
             .objects
@@ -938,7 +938,7 @@ impl ExternalCache {
 
     fn check_single_object_cap(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         object_bytes: u64,
     ) -> Result<(), PagerError> {
         if let Some(t_cap) = self.max_tenant_bytes
@@ -966,7 +966,7 @@ impl ExternalCache {
     /// evicting innocent entries if the budget cannot be satisfied.
     pub(super) fn reserve_budget(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         cache_key: &ExtCacheKey,
         target_bytes: u64,
     ) -> Result<ExtReservationGuard<'_>, PagerError> {
@@ -1233,7 +1233,7 @@ impl ExternalCache {
     #[allow(clippy::too_many_arguments)]
     fn fetch_unit(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         hash: &str,
         cache_path: &Path,
         grant: &BucketMountGrant,
@@ -1455,7 +1455,7 @@ impl ExternalCache {
 
 struct ScannedExtFile {
     mtime: SystemTime,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     file_name: String,
     path: PathBuf,
     bytes: u64,
@@ -1485,7 +1485,7 @@ fn scan_existing_ext_dir(
         let Some(tenant_name) = tenant_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(tenant_id) = tenant_name.parse::<TenantId>() else {
+        let Ok(tenant_id) = tenant_name.parse::<ProjectId>() else {
             continue;
         };
         cleanup_tmp_files(&tenant_path)?;

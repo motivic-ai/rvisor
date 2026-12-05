@@ -215,7 +215,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 64,

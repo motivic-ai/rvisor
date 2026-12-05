@@ -33,7 +33,7 @@ fn spawn_python_lease_helper(py_script: &str, path: &Path) -> std::io::Result<Ch
 }
 
 use rvisor_blob::{BlobError, BucketMountGrant, ExternalPin, MemoryStore, S3Credentials};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_worker_pager::{
     ExternalCache, ExternalFetcher, PagerConfig, PagerDaemon, PagerError, PlainBlobStore,
     SandboxRegistration,
@@ -141,7 +141,12 @@ impl ExternalFetcher for MockExternalFetcher {
     }
 }
 
-fn make_reg(job_seq: u64, tenant_id: TenantId, grant_id: u32, bucket: &str) -> SandboxRegistration {
+fn make_reg(
+    job_seq: u64,
+    tenant_id: ProjectId,
+    grant_id: u32,
+    bucket: &str,
+) -> SandboxRegistration {
     let grant = BucketMountGrant {
         grant_id,
         tenant_id,

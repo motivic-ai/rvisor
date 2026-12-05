@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
@@ -38,7 +38,7 @@ pub struct ServiceAuthFeedConfig {
     pub client: ApiClientConfig,
     pub service_id: String,
     /// A snapshot naming another owner is refused: this router serves one tenant.
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Fixed refetch cadence (default 1 s), capped at half the snapshot's `max_age_ms` and
     /// floored at [`MIN_SERVICE_AUTH_POLL`].
     pub poll_interval: Duration,
@@ -48,7 +48,7 @@ impl ServiceAuthFeedConfig {
     pub fn new(
         client: ApiClientConfig,
         service_id: impl Into<String>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Self {
         Self {
             client,

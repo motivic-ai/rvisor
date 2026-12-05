@@ -12,7 +12,7 @@ use rvisor_infra_svid::{
     SEALED_SCOPE_BODY, SEALED_SCOPE_HEADERS, SEALED_SECRETS_KEY_LEN, SealedEgressSecret,
     SpawnSecretsAad, SpawnSecretsBundle, seal_spawn_secrets,
 };
-use rvisor_protocol::{Attempt, JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{Attempt, JobId, PlacementEpoch, ProjectId};
 
 use super::model::{
     CreateOrUpdateSecretRequest, ResolvedSecretEntry, SecretMetadata, generate_secret_id,
@@ -32,12 +32,12 @@ const DATA_SCAN_PAGE_LIMIT: u32 = 256;
 const DATA_GET_BATCH_SIZE: usize = 64;
 
 /// Canonical tenant prefix inside the shared encrypted `Dict`: `"t:<tenant_id>:s:"`.
-pub fn secret_tenant_prefix(tenant_id: TenantId) -> String {
+pub fn secret_tenant_prefix(tenant_id: ProjectId) -> String {
     format!("t:{tenant_id}:s:")
 }
 
 /// Canonical entry key inside the shared encrypted `Dict`: `"t:<tenant_id>:s:<name>"`.
-pub fn secret_dict_key(tenant_id: TenantId, name: &str) -> String {
+pub fn secret_dict_key(tenant_id: ProjectId, name: &str) -> String {
     format!("t:{tenant_id}:s:{name}")
 }
 
@@ -73,7 +73,7 @@ pub trait SecretStoreBackend: Send + Sync {
     /// `req.name` already exists for this tenant.
     fn create(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
     ) -> Result<SecretMetadata, SecretStoreError>;
@@ -83,7 +83,7 @@ pub trait SecretStoreBackend: Send + Sync {
     /// On update, preserves `id` and `created_at_unix_ms` and increments `version`.
     fn upsert(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
@@ -92,15 +92,15 @@ pub trait SecretStoreBackend: Send + Sync {
     /// Fetch public metadata for `(tenant_id, name)` without exposing the secret value.
     fn get_metadata(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<Option<SecretMetadata>, SecretStoreError>;
 
     /// List public metadata for all secrets owned by `tenant_id`, sorted by name.
-    fn list_metadata(&self, tenant_id: TenantId) -> Result<Vec<SecretMetadata>, SecretStoreError>;
+    fn list_metadata(&self, tenant_id: ProjectId) -> Result<Vec<SecretMetadata>, SecretStoreError>;
 
     /// Delete `(tenant_id, name)`, returning `true` if a secret existed and was removed.
-    fn delete(&self, tenant_id: TenantId, name: &str) -> Result<bool, SecretStoreError>;
+    fn delete(&self, tenant_id: ProjectId, name: &str) -> Result<bool, SecretStoreError>;
 
     /// Resolve decrypted secret entries strictly for `tenant_id`.
     ///
@@ -108,7 +108,7 @@ pub trait SecretStoreBackend: Send + Sync {
     /// `tenant_id`.
     fn resolve_for_worker(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         names: &[String],
     ) -> Result<Vec<ResolvedSecretEntry>, SecretStoreError>;
 }
@@ -139,7 +139,7 @@ impl SecretStoreHandle {
 
     pub fn create(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
     ) -> Result<SecretMetadata, SecretStoreError> {
@@ -148,7 +148,7 @@ impl SecretStoreHandle {
 
     pub fn upsert(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
@@ -158,7 +158,7 @@ impl SecretStoreHandle {
 
     pub fn get_metadata(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<Option<SecretMetadata>, SecretStoreError> {
         self.backend.get_metadata(tenant_id, name)
@@ -166,18 +166,18 @@ impl SecretStoreHandle {
 
     pub fn list_metadata(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Vec<SecretMetadata>, SecretStoreError> {
         self.backend.list_metadata(tenant_id)
     }
 
-    pub fn delete(&self, tenant_id: TenantId, name: &str) -> Result<bool, SecretStoreError> {
+    pub fn delete(&self, tenant_id: ProjectId, name: &str) -> Result<bool, SecretStoreError> {
         self.backend.delete(tenant_id, name)
     }
 
     pub fn resolve_for_worker(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         names: &[String],
     ) -> Result<Vec<ResolvedSecretEntry>, SecretStoreError> {
         self.backend.resolve_for_worker(tenant_id, names)
@@ -192,7 +192,7 @@ impl SecretStoreHandle {
         &self,
         seal_key: &[u8; SEALED_SECRETS_KEY_LEN],
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         attempt: Attempt,
         epoch: PlacementEpoch,
         names: &[String],
@@ -250,7 +250,7 @@ impl fmt::Debug for SecretStoreHandle {
 }
 
 fn decode_checked_record(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     expected_name: Option<&str>,
     bytes: &[u8],
 ) -> Result<SecretRecord, SecretStoreError> {
@@ -290,7 +290,7 @@ fn prepare_upsert_request(
 /// Thread-safe in-memory [`SecretStoreBackend`] storing canonical `RVSR`-encoded bytes under
 /// `(tenant_id, name)` so dev/test paths exercise the exact wire codec and validation.
 pub struct InMemorySecretStore {
-    entries: RwLock<BTreeMap<(TenantId, String), Vec<u8>>>,
+    entries: RwLock<BTreeMap<(ProjectId, String), Vec<u8>>>,
     max_secrets_per_tenant: usize,
 }
 
@@ -328,7 +328,7 @@ impl fmt::Debug for InMemorySecretStore {
 impl SecretStoreBackend for InMemorySecretStore {
     fn create(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
     ) -> Result<SecretMetadata, SecretStoreError> {
@@ -366,7 +366,7 @@ impl SecretStoreBackend for InMemorySecretStore {
 
     fn upsert(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
@@ -419,7 +419,7 @@ impl SecretStoreBackend for InMemorySecretStore {
 
     fn get_metadata(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<Option<SecretMetadata>, SecretStoreError> {
         validate_secret_name(name).map_err(SecretStoreError::InvalidArgument)?;
@@ -431,7 +431,7 @@ impl SecretStoreBackend for InMemorySecretStore {
         Ok(Some(SecretMetadata::from_record(&rec)))
     }
 
-    fn list_metadata(&self, tenant_id: TenantId) -> Result<Vec<SecretMetadata>, SecretStoreError> {
+    fn list_metadata(&self, tenant_id: ProjectId) -> Result<Vec<SecretMetadata>, SecretStoreError> {
         let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for ((_, name), bytes) in map
@@ -444,7 +444,7 @@ impl SecretStoreBackend for InMemorySecretStore {
         Ok(out)
     }
 
-    fn delete(&self, tenant_id: TenantId, name: &str) -> Result<bool, SecretStoreError> {
+    fn delete(&self, tenant_id: ProjectId, name: &str) -> Result<bool, SecretStoreError> {
         validate_secret_name(name).map_err(SecretStoreError::InvalidArgument)?;
         let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
         Ok(map.remove(&(tenant_id, name.to_owned())).is_some())
@@ -452,7 +452,7 @@ impl SecretStoreBackend for InMemorySecretStore {
 
     fn resolve_for_worker(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         names: &[String],
     ) -> Result<Vec<ResolvedSecretEntry>, SecretStoreError> {
         let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
@@ -522,7 +522,7 @@ impl DataClientSecretStore {
     fn scan_tenant_keys(
         client: &mut DataClient,
         object_id: u64,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Result<Vec<Vec<u8>>, SecretStoreError> {
         let prefix = secret_tenant_prefix(tenant_id);
         let mut keys = Vec::new();
@@ -562,7 +562,7 @@ impl fmt::Debug for DataClientSecretStore {
 impl SecretStoreBackend for DataClientSecretStore {
     fn create(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
     ) -> Result<SecretMetadata, SecretStoreError> {
@@ -608,7 +608,7 @@ impl SecretStoreBackend for DataClientSecretStore {
 
     fn upsert(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         req: &CreateOrUpdateSecretRequest,
         now_ms: u64,
@@ -665,7 +665,7 @@ impl SecretStoreBackend for DataClientSecretStore {
 
     fn get_metadata(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
     ) -> Result<Option<SecretMetadata>, SecretStoreError> {
         validate_secret_name(name).map_err(SecretStoreError::InvalidArgument)?;
@@ -681,7 +681,7 @@ impl SecretStoreBackend for DataClientSecretStore {
         Ok(Some(SecretMetadata::from_record(&rec)))
     }
 
-    fn list_metadata(&self, tenant_id: TenantId) -> Result<Vec<SecretMetadata>, SecretStoreError> {
+    fn list_metadata(&self, tenant_id: ProjectId) -> Result<Vec<SecretMetadata>, SecretStoreError> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         let keys = Self::scan_tenant_keys(&mut client, self.object_id, tenant_id)?;
         if keys.is_empty() {
@@ -701,7 +701,7 @@ impl SecretStoreBackend for DataClientSecretStore {
         Ok(out)
     }
 
-    fn delete(&self, tenant_id: TenantId, name: &str) -> Result<bool, SecretStoreError> {
+    fn delete(&self, tenant_id: ProjectId, name: &str) -> Result<bool, SecretStoreError> {
         validate_secret_name(name).map_err(SecretStoreError::InvalidArgument)?;
         let key = secret_dict_key(tenant_id, name);
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,7 +713,7 @@ impl SecretStoreBackend for DataClientSecretStore {
 
     fn resolve_for_worker(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         names: &[String],
     ) -> Result<Vec<ResolvedSecretEntry>, SecretStoreError> {
         if names.is_empty() {

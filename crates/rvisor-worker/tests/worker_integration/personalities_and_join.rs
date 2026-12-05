@@ -111,7 +111,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         "expected missing --socket error from real gpuio broker, got: {gpuio_stderr}"
     );
 
-    // 2. Startup error (`WardenControlMessage::Error`) emits Failed and releases capacity.
+    // 2. Startup error (`RuntimeControlMessage::Error`) emits Failed and releases capacity.
     let blob_dir = tmp.0.join("blobs-err");
     let journal_dir = tmp.0.join("journal-err");
     let addr_file = tmp.0.join("worker.addr");

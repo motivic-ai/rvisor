@@ -207,7 +207,7 @@ pub(crate) fn apply_constraints_selective(
 ) -> Result<(), String> {
     (req.gpu_count, req.gpu_kind) = match &constraints.gpu {
         Some(gpu) => {
-            if req.runtime != rvisor_protocol::JobRuntime::Rvisor
+            if req.runtime != rvisor_protocol::JobRuntime::Warden
                 || !matches!(
                     req.kind,
                     rvisor_protocol::JobKind::Sandbox | rvisor_protocol::JobKind::Function

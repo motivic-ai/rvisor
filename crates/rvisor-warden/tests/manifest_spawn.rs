@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::LocalDirStore;
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode,
-    SnapshotParts, SnapshotStatus, SpawnMode, SpawnSource, WardenControlMessage, WardenSnapshot,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    HashAlgorithm, JobId, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason,
+    RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest,
+    RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts, SnapshotStatus, SpawnMode,
+    SpawnSource,
 };
 use rvisor_warden_snapshot::SnapshotManifest;
 use rvisor_worker::{SnapshotCommitEvent, SnapshotCommittedHook};
@@ -129,13 +130,13 @@ impl Warden {
         }
     }
 
-    fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+    fn send(&mut self, msg: &RuntimeControlMessage, corr: u64) {
         self.conn
             .write_all(&msg.encode_frame(corr).unwrap())
             .expect("write warden frame");
     }
 
-    fn try_recv(&mut self) -> Option<(u64, WardenControlMessage)> {
+    fn try_recv(&mut self) -> Option<(u64, RuntimeControlMessage)> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         match self.conn.read_exact(&mut hdr) {
             Ok(()) => {}
@@ -155,30 +156,30 @@ impl Warden {
         self.conn
             .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
             .expect("read warden payload");
-        let (h, msg) = WardenControlMessage::decode_frame(&frame).expect("decode warden frame");
+        let (h, msg) = RuntimeControlMessage::decode_frame(&frame).expect("decode warden frame");
         Some((h.correlation_id, msg))
     }
 
-    fn recv(&mut self) -> (u64, WardenControlMessage) {
+    fn recv(&mut self) -> (u64, RuntimeControlMessage) {
         self.try_recv().expect("warden closed its control socket")
     }
 
     fn expect_error(&mut self, corr: u64) -> String {
         match self.recv() {
-            (c, WardenControlMessage::Error { message, .. }) if c == corr => message,
+            (c, RuntimeControlMessage::Error { message, .. }) if c == corr => message,
             other => panic!("expected Error for corr {corr}, got {other:?}"),
         }
     }
 
     fn snapshot(&mut self, epoch: PlacementEpoch, corr: u64) -> BlobId {
-        let req = WardenSnapshot {
+        let req = RuntimeSnapshot {
             epoch,
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
         };
-        self.send(&WardenControlMessage::Snapshot(req), corr);
+        self.send(&RuntimeControlMessage::Snapshot(req), corr);
         match self.recv() {
-            (c, WardenControlMessage::SnapshotCommitted(done)) if c == corr => {
+            (c, RuntimeControlMessage::SnapshotCommitted(done)) if c == corr => {
                 assert_eq!(done.captured_parts, SnapshotParts::FS_AND_MEMORY);
                 assert!(done.bytes_written > 0);
                 done.manifest
@@ -193,13 +194,13 @@ impl Warden {
 
     fn kill_with_grace(&mut self, grace_ms: u32) -> Option<ExitRecord> {
         self.send(
-            &WardenControlMessage::Terminate(WardenTerminate { grace_ms }),
+            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms }),
             2,
         );
         let rec = loop {
             match self.try_recv() {
                 None => break None,
-                Some((_, WardenControlMessage::Exited(rec))) => break Some(rec),
+                Some((_, RuntimeControlMessage::Exited(rec))) => break Some(rec),
                 Some(_) => {}
             }
         };
@@ -236,8 +237,8 @@ fn manifest_start(
     manifest: BlobId,
     mode: SpawnMode,
     lease_deadline_ms: u64,
-) -> WardenControlMessage {
-    WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+) -> RuntimeControlMessage {
+    RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
         job_id,
         worker_id: 1,
         attempt: Attempt(1),
@@ -259,7 +260,7 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
 
     let mut a = Warden::spawn(&tmp.0, "a", &blob_dir);
     a.send(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -269,10 +270,10 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
         }),
         1,
     );
-    assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    assert_eq!(a.recv(), (1, RuntimeControlMessage::Ready));
     a.wait_guest_ready();
     a.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(9),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -293,7 +294,7 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
         &manifest_start(job, e2, manifest, SpawnMode::Resume, 60_000),
         1,
     );
-    assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
+    assert_eq!(b.recv(), (1, RuntimeControlMessage::Ready));
     let resumed_manifest = b.snapshot(e2, 5);
     assert_ne!(resumed_manifest, manifest);
     assert_eq!(manifest_job_id(&blob_dir, &resumed_manifest), job);
@@ -305,7 +306,7 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
         &manifest_start(clone_job, e1, manifest, SpawnMode::Clone, 60_000),
         1,
     );
-    assert_eq!(c.recv(), (1, WardenControlMessage::Ready));
+    assert_eq!(c.recv(), (1, RuntimeControlMessage::Ready));
     let clone_manifest = c.snapshot(e1, 6);
     assert_eq!(manifest_job_id(&blob_dir, &clone_manifest), clone_job);
     assert_sigterm_exit(&c.terminate().expect("clone exit record"), clone_job, e1);
@@ -321,7 +322,7 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
 
     let mut a = Warden::spawn(&tmp.0, "a", &blob_dir);
     a.send(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -331,7 +332,7 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
         }),
         1,
     );
-    assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    assert_eq!(a.recv(), (1, RuntimeControlMessage::Ready));
     a.wait_guest_ready();
     // Aim the kill at the middle of the commit using one timed snapshot. The
     // assertions below hold whichever side wins.
@@ -339,7 +340,7 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
     a.snapshot(e1, 3);
     let half = t0.elapsed() / 2;
     a.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: e1,
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -348,15 +349,15 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
     );
     thread::sleep(half);
     a.send(
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
         2,
     );
     let mut reply = None;
     let rec = loop {
         match a.recv() {
-            (4, WardenControlMessage::SnapshotCommitted(done)) => reply = Some(Ok(done)),
-            (4, WardenControlMessage::Error { message, .. }) => reply = Some(Err(message)),
-            (_, WardenControlMessage::Exited(rec)) => break rec,
+            (4, RuntimeControlMessage::SnapshotCommitted(done)) => reply = Some(Ok(done)),
+            (4, RuntimeControlMessage::Error { message, .. }) => reply = Some(Err(message)),
+            (_, RuntimeControlMessage::Exited(rec)) => break rec,
             _ => {}
         }
     };
@@ -380,7 +381,7 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
             &manifest_start(job, e2, done.manifest, SpawnMode::Resume, 60_000),
             1,
         );
-        assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
+        assert_eq!(b.recv(), (1, RuntimeControlMessage::Ready));
         assert_sigterm_exit(&b.terminate().expect("resume exit record"), job, e2);
     }
 }
@@ -398,7 +399,7 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
         let job = JobId::new(7, 10 + n);
         let mut a = Warden::spawn(&tmp.0, &format!("stop{n}"), &blob_dir);
         a.send(
-            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
                 job_id: job,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -408,7 +409,7 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
             }),
             1,
         );
-        assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+        assert_eq!(a.recv(), (1, RuntimeControlMessage::Ready));
         a.wait_guest_ready();
         a.wait_guest_ready();
         let mode = if terminate {
@@ -417,7 +418,7 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
             SnapshotMode::Move
         };
         a.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
+            &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
                 epoch: e1,
                 mode,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -425,20 +426,20 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
             3,
         );
         let manifest = match a.recv() {
-            (3, WardenControlMessage::SnapshotCommitted(done)) => done.manifest,
+            (3, RuntimeControlMessage::SnapshotCommitted(done)) => done.manifest,
             other => panic!("expected SnapshotCommitted, got {other:?}"),
         };
         let replied = Instant::now();
         if terminate {
             a.send(
-                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
                 2,
             );
         }
         let rec = loop {
             match a.try_recv() {
                 None => panic!("warden closed its socket without Exited"),
-                Some((_, WardenControlMessage::Exited(rec))) => break rec,
+                Some((_, RuntimeControlMessage::Exited(rec))) => break rec,
                 Some(_) => {}
             }
         };
@@ -467,7 +468,7 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
             &manifest_start(job, e2, manifest, SpawnMode::Resume, 60_000),
             1,
         );
-        assert_eq!(b.recv(), (1, WardenControlMessage::Ready));
+        assert_eq!(b.recv(), (1, RuntimeControlMessage::Ready));
         assert_sigterm_exit(&b.terminate().expect("resume exit record"), job, e2);
     }
 }
@@ -481,7 +482,7 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
 
     let mut a = Warden::spawn(&tmp.0, "a", &blob_dir);
     a.send(
-        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        &RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: job,
             worker_id: 1,
             attempt: Attempt(1),
@@ -491,7 +492,7 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
         }),
         1,
     );
-    assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    assert_eq!(a.recv(), (1, RuntimeControlMessage::Ready));
     a.wait_guest_ready();
     let manifest = a.snapshot(PlacementEpoch(1), 4);
     a.terminate();
@@ -503,7 +504,7 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
     let e2 = PlacementEpoch(2);
     let mut d = Warden::spawn(&tmp.0, "d", &blob_dir);
     d.send(
-        &WardenControlMessage::Snapshot(WardenSnapshot {
+        &RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: e2,
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
@@ -540,10 +541,10 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
         "a frame at a retired version ends the connection"
     );
     d.reconnect();
-    d.send(&WardenControlMessage::QueryStatus, 16);
+    d.send(&RuntimeControlMessage::QueryStatus, 16);
     assert_eq!(
         d.recv(),
-        (16, WardenControlMessage::Status(WardenStatus::Idle))
+        (16, RuntimeControlMessage::Status(RuntimeStatus::Idle))
     );
     assert_eq!(d.terminate(), None);
 }

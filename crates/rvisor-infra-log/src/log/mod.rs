@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use rvisor_protocol::{
     BlobClass, BlobId, BlobTag, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm,
-    JobCreateRequest, JobId, JobKind, LeaderTerm, PlacementEpoch, PlacementRecord, RequestId,
-    ShardId, TenantId, WireError,
+    JobCreateRequest, JobId, JobKind, LeaderTerm, PlacementEpoch, PlacementRecord, ProjectId,
+    RequestId, ShardId, WireError,
 };
 
 use crate::error::{ExitResultError, LogError};
@@ -425,7 +425,7 @@ pub struct ShardLog {
     open_move_sequences: Vec<u64>,
     jobs: JobTable,
     /// `(tenant, manifest)` for every snapshot manifest committed for one of the tenant's jobs.
-    manifest_owners: BTreeSet<(TenantId, Digest)>,
+    manifest_owners: BTreeSet<(ProjectId, Digest)>,
     /// In-memory `JobGroup` membership and fate-sharing registry (`#2901`).
     groups: JobGroupRegistry,
     /// Durable mapping of Vivid snapshot manifest digest -> captured CPU generation tag and

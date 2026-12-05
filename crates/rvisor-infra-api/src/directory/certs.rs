@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::aliases::{DirectoryError, PLATFORM_WILDCARD_TENANT_ID};
 use super::hostname::{normalize_hostname, now_unix_ms};
@@ -47,7 +47,7 @@ impl fmt::Display for PrivateKeyBytes {
 /// Public certificate metadata safe for API responses and dashboards (contains NO private key).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CertificateMetadata {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub cert_id: u64,
     pub hostname: Option<String>,
     pub is_wildcard: bool,
@@ -61,7 +61,7 @@ pub struct CertificateMetadata {
 /// `Debug` redacts `private_key` automatically via [`PrivateKeyBytes`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CertificateMaterial {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub cert_id: u64,
     pub hostname: Option<String>,
     pub is_wildcard: bool,
@@ -88,10 +88,10 @@ impl CertificateMaterial {
 
 #[derive(Default)]
 struct CertStoreInner {
-    by_key: BTreeMap<(TenantId, u64), CertificateMaterial>,
+    by_key: BTreeMap<(ProjectId, u64), CertificateMaterial>,
     /// Keyed strictly by `(tenant_id, normalized_hostname) -> cert_id` so one tenant
     /// can never overwrite or shadow another tenant's certificate index entry (B6).
-    by_hostname: HashMap<(TenantId, String), u64>,
+    by_hostname: HashMap<(ProjectId, String), u64>,
 }
 
 /// Thread-safe certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
@@ -137,7 +137,7 @@ impl CertificateKeySource {
     #[allow(clippy::too_many_arguments)]
     pub fn store_certificate(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         cert_id: u64,
         hostname: Option<&str>,
         is_wildcard: bool,
@@ -247,7 +247,7 @@ impl CertificateKeySource {
     pub fn store_verified_custom_cert(
         &self,
         directory: &IngressDirectory,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         cert_id: u64,
         raw_host: &str,
         cert_chain_pem: String,
@@ -293,7 +293,7 @@ impl CertificateKeySource {
     }
 
     /// Public non-secret metadata lookup for `(tenant_id, cert_id)`.
-    pub fn get_metadata(&self, tenant_id: TenantId, cert_id: u64) -> Option<CertificateMetadata> {
+    pub fn get_metadata(&self, tenant_id: ProjectId, cert_id: u64) -> Option<CertificateMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .by_key
@@ -302,7 +302,7 @@ impl CertificateKeySource {
     }
 
     /// List public certificate metadata owned by `tenant_id`.
-    pub fn list_metadata_for_tenant(&self, tenant_id: TenantId) -> Vec<CertificateMetadata> {
+    pub fn list_metadata_for_tenant(&self, tenant_id: ProjectId) -> Vec<CertificateMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .by_key
@@ -316,7 +316,7 @@ impl CertificateKeySource {
     pub fn fetch_for_signer(
         &self,
         authorized_signer: bool,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         cert_id: u64,
     ) -> Result<CertificateMaterial, DirectoryError> {
         if !authorized_signer {

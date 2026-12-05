@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 
 use rvisor_protocol::{
-    Attempt, BlobId, JobId, JobRuntime, PlacementEpoch, SnapshotMode, SnapshotParts, TenantId,
+    Attempt, BlobId, JobId, JobRuntime, PlacementEpoch, ProjectId, SnapshotMode, SnapshotParts,
 };
 
 use super::{GpuCleanupHook, TlsSignerHook};
@@ -35,7 +35,7 @@ pub trait SnapshotCommittedHook: Send + Sync {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobSpawnContext {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
     pub pid: u32,

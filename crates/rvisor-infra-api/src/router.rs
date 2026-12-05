@@ -36,8 +36,8 @@ use rvisor_infra_log::{
 };
 use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
-    BlobId, CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId,
-    ShardId, TenantId, WorkerId,
+    BlobId, CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ProjectId,
+    RequestId, ShardId, WorkerId,
 };
 
 use crate::backend::{
@@ -100,7 +100,7 @@ impl TenantQuotaMode {
 
 /// Deterministic, cross-process stable 64-bit hash (FNV-1a + SplitMix64 finalizer)
 /// over `tenant_id` alone, used to assign a small tenant's home shard.
-pub fn stable_tenant_hash(tenant_id: TenantId) -> u64 {
+pub fn stable_tenant_hash(tenant_id: ProjectId) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in tenant_id.to_le_bytes() {
         h ^= u64::from(b);
@@ -111,7 +111,7 @@ pub fn stable_tenant_hash(tenant_id: TenantId) -> u64 {
 
 /// Deterministic, cross-process stable 64-bit hash (FNV-1a + SplitMix64 finalizer)
 /// over `(tenant_id, request_id)` — matches `rvisor_infra_log::route_shard` bit-for-bit.
-pub fn stable_request_hash(tenant_id: TenantId, request_id: &RequestId) -> u64 {
+pub fn stable_request_hash(tenant_id: ProjectId, request_id: &RequestId) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in tenant_id.to_le_bytes() {
         h ^= u64::from(b);
@@ -137,7 +137,7 @@ const fn splitmix64_finalize(mut h: u64) -> u64 {
 ///
 /// # Panics
 /// Panics if `shard_count == 0`.
-pub fn home_shard(tenant_id: TenantId, shard_count: u16) -> ShardId {
+pub fn home_shard(tenant_id: ProjectId, shard_count: u16) -> ShardId {
     assert!(shard_count > 0, "shard_count must be > 0");
     (stable_tenant_hash(tenant_id) % u64::from(shard_count)) as ShardId
 }
@@ -152,7 +152,7 @@ pub fn home_shard(tenant_id: TenantId, shard_count: u16) -> ShardId {
 /// # Panics
 /// Panics if `shard_count == 0`.
 pub fn route_create(
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     request_id: &RequestId,
     shard_count: u16,
     tenant_quota_mode: TenantQuotaMode,
@@ -1240,7 +1240,7 @@ impl ShardHandle {
         }
     }
 
-    fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, BackendError> {
+    fn manifest_owned(&self, tenant_id: ProjectId, manifest: Digest) -> Result<bool, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
                 r.execute_with_failover(|c| c.manifest_owned(tenant_id, manifest))
@@ -1278,7 +1278,7 @@ impl ShardHandle {
 
     fn remove_manifest_owner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<Result<bool, String>, BackendError> {
         match &self.client {
@@ -1344,7 +1344,7 @@ impl ShardHandle {
 
     fn list_groups(
         &self,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.list_groups(tenant_id)),
@@ -1524,7 +1524,7 @@ impl MultiShardBackend {
     /// When shards are standard `0..N`, this returns the exact slot index as `ShardId`.
     pub fn resolve_create_shard(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         request_id: &RequestId,
         quota_mode: TenantQuotaMode,
     ) -> ShardId {
@@ -1654,7 +1654,7 @@ impl MultiShardBackend {
     /// A miss is only reported when every shard answered.
     pub fn manifest_owned(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, BackendError> {
         let mut failed = None;
@@ -1716,7 +1716,7 @@ impl MultiShardBackend {
     /// owner record; a miss (`Ok(Ok(false))`) is only reported when every shard answered cleanly.
     pub fn remove_manifest_owner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<Result<bool, String>, BackendError> {
         let mut removed_any = false;
@@ -1851,7 +1851,7 @@ impl MultiShardBackend {
     /// List `JobGroup`s across all shards, optionally filtered by `tenant_id` (`#2901`).
     pub fn list_groups(
         &self,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
         let mut all = Vec::new();
         for handle in self.shards.values() {

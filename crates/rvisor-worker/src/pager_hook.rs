@@ -2,7 +2,7 @@
 
 //! Per-job pager registration and teardown lifecycle hook (`PagerLifecycleHook`, issue #469).
 //!
-//! Registers each [`JobRuntime::Rvisor`] sandbox with `rvisor-worker-pager` over its
+//! Registers each [`JobRuntime::Warden`] sandbox with `rvisor-worker-pager` over its
 //! worker-only `--admin-socket` strictly after the warden process exists (with exact
 //! kernel-authenticated `SO_PEERCRED` `(uid, pid)`) and before `StartColdBoot` /
 //! `StartFromManifest` is sent, and unregisters it idempotently on `on_exit_committed`
@@ -42,7 +42,7 @@ fn socket_dev_ino(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// [`JobLifecycleHook`] that registers and unregisters `JobRuntime::Rvisor` sandboxes
+/// [`JobLifecycleHook`] that registers and unregisters `JobRuntime::Warden` sandboxes
 /// with `rvisor-worker-pager` over its `--admin-socket`.
 ///
 /// - **Before guest start (`after_spawn`):** validates `ctx.pid`, sends a

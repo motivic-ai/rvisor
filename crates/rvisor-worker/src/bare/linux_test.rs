@@ -11,7 +11,7 @@ use rvisor_image::{
     ingest_build_context,
 };
 use rvisor_infra_registry::{ManifestRegistry, NamedImageEntry};
-use rvisor_protocol::{Attempt, JobId, PlacementEpoch, WardenStartColdBoot};
+use rvisor_protocol::{Attempt, JobId, PlacementEpoch, RuntimeStartColdBoot};
 use tempfile::TempDir;
 
 use super::{
@@ -49,8 +49,8 @@ fn make_supervisor_args(
     }
 }
 
-fn make_start(seq: u64, spec_blob: BlobId) -> WardenStartColdBoot {
-    WardenStartColdBoot {
+fn make_start(seq: u64, spec_blob: BlobId) -> RuntimeStartColdBoot {
+    RuntimeStartColdBoot {
         job_id: JobId::new(1, seq),
         worker_id: 1,
         attempt: Attempt(1),

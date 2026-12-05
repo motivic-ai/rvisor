@@ -3,17 +3,19 @@
 
 use crate::exec::MAX_EXEC_OUTPUT_BYTES;
 use crate::ids::{
-    Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
-    TenantId, WorkerId,
+    Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, ProjectId, RequestId,
+    ShardId, WorkerId,
 };
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::{ExitRecord, JobRuntime, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
-use crate::warden::WardenMaintenanceNotice;
-use crate::warden_exec_handle::{
-    MAX_EXEC_ERROR_LEN, WardenExecOutputSlice, WardenExecStart, WardenExecStatus,
-    WardenExecStreamEvent,
+use crate::runtime::RuntimeMaintenanceNotice;
+use crate::runtime_exec_handle::{
+    MAX_EXEC_ERROR_LEN, RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecStatus,
+    RuntimeExecStreamEvent,
 };
-use crate::warden_fs::{MAX_FS_CHUNK_BYTES, WardenFsRequest, WardenFsResponse, WardenFsWatchEvent};
+use crate::runtime_fs::{
+    MAX_FS_CHUNK_BYTES, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsWatchEvent,
+};
 use crate::{
     FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
@@ -345,7 +347,7 @@ pub struct SpawnItem {
     /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
     /// place the sandbox on its tenant's network without trusting the spec (`0` is
     /// also the operator tenant of bare jobs).
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Environment inside the project (`JobCreateRequest::environment_id`); `0` is the
     /// project's default environment.
     pub environment_id: u32,
@@ -819,14 +821,14 @@ pub struct ConsoleReadResponse {
     pub data: Vec<u8>,
 }
 
-/// Request from the control plane for a worker to deliver a [`WardenMaintenanceNotice`]
+/// Request from the control plane for a worker to deliver a [`RuntimeMaintenanceNotice`]
 /// to a supervised running sandbox (`#2903`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaintenanceNoticeRequest {
     pub job_id: JobId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
-    pub notice: WardenMaintenanceNotice,
+    pub notice: RuntimeMaintenanceNotice,
 }
 
 /// Outcome of [`MaintenanceNoticeRequest`].
@@ -849,7 +851,7 @@ pub struct MaintenanceNoticeResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerExecHandleOp {
     /// Start a managed streaming/background guest exec session.
-    Start(WardenExecStart),
+    Start(RuntimeExecStart),
     /// Poll the current state and buffered output counters of a managed exec session.
     Poll { exec_id: u64 },
     /// Read a bounded slice of buffered stdout/stderr from a managed exec session.
@@ -886,8 +888,8 @@ pub enum WorkerExecHandleResult {
         exec_id: u64,
         pid: u32,
     },
-    Status(WardenExecStatus),
-    Output(WardenExecOutputSlice),
+    Status(RuntimeExecStatus),
+    Output(RuntimeExecOutputSlice),
     KillAck,
     /// Subscription accepted; followed by [`WorkerMessage::ExecStreamEvent`] frames until `Done`.
     Subscribed,
@@ -911,7 +913,7 @@ pub struct WorkerFsRequest {
     pub lease_term: LeaseTerm,
     pub job_id: JobId,
     pub epoch: PlacementEpoch,
-    pub request: WardenFsRequest,
+    pub request: RuntimeFsRequest,
     /// [`crate::peer_auth`] MAC over this request; zeros when the sender has no peer key.
     pub auth: PeerAuth,
 }
@@ -919,7 +921,7 @@ pub struct WorkerFsRequest {
 /// Outcome carried by [`WorkerFsResponse`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerFsOutcome {
-    Response(WardenFsResponse),
+    Response(RuntimeFsResponse),
     Error { code: i32, message: String },
 }
 
@@ -1024,7 +1026,7 @@ pub enum WorkerMessage {
     /// Worker reply to [`Self::ExecHandleRequest`] (`#2894`).
     ExecHandleResponse(WorkerExecHandleResponse),
     /// Live streaming event following [`WorkerExecHandleResult::Subscribed`] (`#2894`).
-    ExecStreamEvent(WardenExecStreamEvent),
+    ExecStreamEvent(RuntimeExecStreamEvent),
     /// Direct sandbox filesystem request (`#2893`).
     FsRequest(WorkerFsRequest),
     /// Direct sandbox filesystem response (`#2893`).
@@ -1042,7 +1044,7 @@ pub enum WorkerMessage {
         finish: bool,
     },
     /// Server-to-client notification for an active filesystem watch (`#2893`).
-    FsWatchEvent(WardenFsWatchEvent),
+    FsWatchEvent(RuntimeFsWatchEvent),
     /// Client-to-server close of an active filesystem watch (`#2893`).
     FsWatchClose {
         watch_id: u64,
@@ -2229,12 +2231,12 @@ impl WorkerMessage {
                 epoch: PlacementEpoch(cur.get_u64()?),
                 request_id: cur.get_array::<16>()?,
                 issued_unix_ms: cur.get_u64()?,
-                exec: crate::WardenExec::decode(&mut cur)?,
+                exec: crate::RuntimeExec::decode(&mut cur)?,
                 auth: cur.get_array::<PEER_AUTH_LEN>()?,
             }),
             Self::MSG_EXEC_RESP => Self::ExecResponse(crate::WorkerExecResponse {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                result: crate::WardenExecResult::decode(&mut cur)?,
+                result: crate::RuntimeExecResult::decode(&mut cur)?,
             }),
             Self::MSG_CONSOLE_ATTACH_REQ => Self::ConsoleAttachRequest(ConsoleAttachRequest {
                 leader_term: LeaderTerm(cur.get_u64()?),
@@ -2310,7 +2312,7 @@ impl WorkerMessage {
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let attempt = Attempt(cur.get_u32()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
-                let notice = WardenMaintenanceNotice::decode(&mut cur)?;
+                let notice = RuntimeMaintenanceNotice::decode(&mut cur)?;
                 Self::MaintenanceNoticeRequest(MaintenanceNoticeRequest {
                     job_id,
                     attempt,
@@ -2337,7 +2339,7 @@ impl WorkerMessage {
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
                 let op = match cur.get_u8()? {
-                    0 => WorkerExecHandleOp::Start(WardenExecStart::decode(&mut cur)?),
+                    0 => WorkerExecHandleOp::Start(RuntimeExecStart::decode(&mut cur)?),
                     1 => WorkerExecHandleOp::Poll {
                         exec_id: cur.get_u64()?,
                     },
@@ -2391,8 +2393,8 @@ impl WorkerMessage {
                         exec_id: cur.get_u64()?,
                         pid: cur.get_u32()?,
                     },
-                    1 => WorkerExecHandleResult::Status(WardenExecStatus::decode(&mut cur)?),
-                    2 => WorkerExecHandleResult::Output(WardenExecOutputSlice::decode(&mut cur)?),
+                    1 => WorkerExecHandleResult::Status(RuntimeExecStatus::decode(&mut cur)?),
+                    2 => WorkerExecHandleResult::Output(RuntimeExecOutputSlice::decode(&mut cur)?),
                     3 => WorkerExecHandleResult::KillAck,
                     4 => WorkerExecHandleResult::Subscribed,
                     5 => {
@@ -2420,20 +2422,20 @@ impl WorkerMessage {
                 Self::ExecHandleResponse(WorkerExecHandleResponse { job_id, result })
             }
             Self::MSG_EXEC_STREAM_EVENT => {
-                Self::ExecStreamEvent(WardenExecStreamEvent::decode(&mut cur)?)
+                Self::ExecStreamEvent(RuntimeExecStreamEvent::decode(&mut cur)?)
             }
             Self::MSG_FS_REQ => Self::FsRequest(WorkerFsRequest {
                 leader_term: LeaderTerm(cur.get_u64()?),
                 lease_term: LeaseTerm(cur.get_u64()?),
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 epoch: PlacementEpoch(cur.get_u64()?),
-                request: WardenFsRequest::decode(&mut cur)?,
+                request: RuntimeFsRequest::decode(&mut cur)?,
                 auth: cur.get_array::<PEER_AUTH_LEN>()?,
             }),
             Self::MSG_FS_RESP => {
                 let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let outcome = match cur.get_u8()? {
-                    0 => WorkerFsOutcome::Response(WardenFsResponse::decode(&mut cur)?),
+                    0 => WorkerFsOutcome::Response(RuntimeFsResponse::decode(&mut cur)?),
                     1 => WorkerFsOutcome::Error {
                         code: i32::from_le_bytes(cur.get_array::<4>()?),
                         message: cur.get_str("worker_fs_response.message")?,
@@ -2475,7 +2477,7 @@ impl WorkerMessage {
                     finish,
                 }
             }
-            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(WardenFsWatchEvent::decode(&mut cur)?),
+            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(RuntimeFsWatchEvent::decode(&mut cur)?),
             Self::MSG_FS_WATCH_CLOSE => Self::FsWatchClose {
                 watch_id: cur.get_u64()?,
             },

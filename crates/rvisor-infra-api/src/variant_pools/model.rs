@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rvisor_common::id::{ID_PREFIX_SNAP, validate_opaque_id};
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 /// Maximum length of a variant name (`1..=64` ASCII `[A-Za-z0-9._-]`).
 pub const MAX_VARIANT_NAME_LEN: usize = 64;
@@ -105,7 +105,7 @@ impl VariantRuleSpec {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerTemplateSpec {
     pub name: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Optional ingress `service_id` bound to this template (defaults to `name` when omitted).
     pub service_id: Option<String>,
     /// Optional base container/OCI image reference for the server shell.
@@ -197,7 +197,7 @@ impl ServerTemplateSpec {
 pub struct VariantPoolSpec {
     pub variant: String,
     pub template_name: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Backing pool/function `service_id` whose replicas serve traffic for this variant.
     pub service_id: String,
     /// Whether replicas of this variant boot from a captured per-variant init snapshot.

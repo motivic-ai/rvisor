@@ -93,13 +93,13 @@ fn resume_must_keep_the_runtime_the_job_was_created_with() {
     let mut log = ShardLog::in_memory(0, LeaderTerm(1));
     let term = LeaderTerm(1);
     let jid = stopped_job(&mut log, JobRuntime::Bare);
-    let resume = resume_of(jid, JobRuntime::Rvisor);
+    let resume = resume_of(jid, JobRuntime::Warden);
     assert!(matches!(
         log.append_create(term, resume, 3_000).unwrap_err(),
         LogError::JobRuntimeMismatch {
             job_id,
             expected: JobRuntime::Bare,
-            got: JobRuntime::Rvisor,
+            got: JobRuntime::Warden,
         } if job_id == jid
     ));
     assert_eq!(
@@ -139,8 +139,8 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
     let term = LeaderTerm(1);
     {
         let mut log = ShardLog::open(tmp.path(), 0, term).unwrap();
-        let jid = stopped_job(&mut log, JobRuntime::Rvisor);
-        let mut resume = resume_of(jid, JobRuntime::Rvisor);
+        let jid = stopped_job(&mut log, JobRuntime::Warden);
+        let mut resume = resume_of(jid, JobRuntime::Warden);
         resume.manifest_digest = [0x33; 32];
         log.append_create(term, resume, 3_000).unwrap();
         log.sync().unwrap();
@@ -159,7 +159,7 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
             .position(|w| w == request_id)
             .expect("first frame holds the create record")
         - 16;
-    assert_eq!(wal[record_start + RUNTIME_OFFSET], JobRuntime::Rvisor as u8);
+    assert_eq!(wal[record_start + RUNTIME_OFFSET], JobRuntime::Warden as u8);
     wal[record_start + RUNTIME_OFFSET] = JobRuntime::Bare as u8;
     let crc = crc32(&wal[body_start..body_end]);
     wal[WAL_HEADER_LEN + 4..body_start].copy_from_slice(&crc.to_le_bytes());

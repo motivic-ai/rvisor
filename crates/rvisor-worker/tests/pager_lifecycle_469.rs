@@ -22,8 +22,9 @@ use rvisor_blob::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, TenantId, TerminateRequest, WardenControlMessage, WorkerMessage,
+    PROTOCOL_VERSION, PlacementEpoch, ProjectId, RECORD_VERSION, ReadyOutcome,
+    RuntimeControlMessage, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    WorkerMessage,
 };
 use rvisor_worker::{JobLifecycleHook, JobSpawnContext, PagerLifecycleHook};
 use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, PagerError, VolumeRelayBackend};
@@ -105,19 +106,19 @@ fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
     (hdr, msg)
 }
 
-fn send_warden_msg(stream: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+fn send_warden_msg(stream: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
     let frame = msg.encode_frame(corr).expect("encode warden msg");
     stream.write_all(&frame).expect("write warden frame");
     stream.flush().expect("flush warden");
 }
 
-fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, WardenControlMessage)> {
+fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf)?;
     let hdr = FrameHeader::decode(&hdr_buf).map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload)?;
-    let msg = WardenControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
+    let msg = RuntimeControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     Ok((hdr, msg))
 }
@@ -158,8 +159,8 @@ fn pager_fake_warden_helper() {
     };
 
     let (job_id, worker_id, attempt, epoch) = match first {
-        WardenControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
-        WardenControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
         _ => return,
     };
 
@@ -178,7 +179,7 @@ fn pager_fake_warden_helper() {
                     if let Err(err) = client.resolve_blob(blob_id, 0, 4096) {
                         send_warden_msg(
                             &mut stream,
-                            &WardenControlMessage::Error {
+                            &RuntimeControlMessage::Error {
                                 code: 51,
                                 message: format!("pager resolve_blob failed: {err}"),
                             },
@@ -193,7 +194,7 @@ fn pager_fake_warden_helper() {
                         if let Err(err) = client.volume_relay_call(vid, idx as u64 + 1, b"ping") {
                             send_warden_msg(
                                 &mut stream,
-                                &WardenControlMessage::Error {
+                                &RuntimeControlMessage::Error {
                                     code: 52,
                                     message: format!(
                                         "allowed volume {vid} relay call failed: {err}"
@@ -211,7 +212,7 @@ fn pager_fake_warden_helper() {
                         other => {
                             send_warden_msg(
                                 &mut stream,
-                                &WardenControlMessage::Error {
+                                &RuntimeControlMessage::Error {
                                     code: 53,
                                     message: format!(
                                         "expected Unauthorized for denied volume {denied}, got {other:?}"
@@ -228,7 +229,7 @@ fn pager_fake_warden_helper() {
             Err(err) => {
                 send_warden_msg(
                     &mut stream,
-                    &WardenControlMessage::Error {
+                    &RuntimeControlMessage::Error {
                         code: 50,
                         message: format!("pager connect_unix failed: {err}"),
                     },
@@ -239,15 +240,15 @@ fn pager_fake_warden_helper() {
         }
     }
 
-    send_warden_msg(&mut stream, &WardenControlMessage::Ready, 1);
+    send_warden_msg(&mut stream, &RuntimeControlMessage::Ready, 1);
 
     // Wait for TerminateRequest from worker, then report clean exit.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     while let Ok((_, msg)) = recv_warden_msg(&mut stream) {
-        if matches!(msg, WardenControlMessage::Terminate(_)) {
+        if matches!(msg, RuntimeControlMessage::Terminate(_)) {
             send_warden_msg(
                 &mut stream,
-                &WardenControlMessage::Exited(ExitRecord {
+                &RuntimeControlMessage::Exited(ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
                     reason: ExitReason::Killed,
@@ -359,7 +360,7 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 1000,
             memory_mib: 128,
@@ -476,7 +477,7 @@ fn direct_pager_hook_so_peercred_stale_teardown_and_restart_recovery() {
         uid: my_uid,
         cpu_millis: 1000,
         memory_mib: 128,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
     hook.after_spawn(&ctx_ok)
@@ -504,7 +505,7 @@ fn direct_pager_hook_so_peercred_stale_teardown_and_restart_recovery() {
         uid: my_uid,
         cpu_millis: 1000,
         memory_mib: 128,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: true,
     };
     hook.after_spawn(&ctx_wrong)
@@ -562,7 +563,7 @@ fn direct_pager_hook_so_peercred_stale_teardown_and_restart_recovery() {
         uid: my_uid,
         cpu_millis: 1000,
         memory_mib: 128,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
     hook.after_spawn(&ctx_restart)
@@ -800,7 +801,7 @@ impl VolumeRelayBackend for EchoVolumeRelayBackend {
     fn forward(
         &self,
         _job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
         volume_id: u64,
         seq: u64,
@@ -1087,7 +1088,7 @@ fn pager_restart_with_hold_sandbox_socket_replays_live_registrations_and_sends_r
         uid: current_uid(),
         cpu_millis: 500,
         memory_mib: 128,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         is_prestarted_pool: false,
     };
     hook.after_spawn(&ctx)

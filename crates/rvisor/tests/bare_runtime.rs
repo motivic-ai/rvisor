@@ -60,7 +60,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
         Some("terminate")
     );
 
-    // 2. Create an rvisor sandbox with --runtime rvisor (human output).
+    // 2. Create a warden sandbox with --runtime warden (human output).
     let out = Command::new(rvisor_bin())
         .args([
             "--url",
@@ -70,10 +70,10 @@ fn cli_create_inspect_and_ls_expose_runtime() {
             "sandbox",
             "create",
             "--runtime",
-            "rvisor",
+            "warden",
         ])
         .output()
-        .expect("run create --runtime rvisor");
+        .expect("run create --runtime warden");
     assert!(
         out.status.success(),
         "stdout={} stderr={}",
@@ -81,7 +81,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("runtime: rvisor"), "stdout={stdout}");
+    assert!(stdout.contains("runtime: warden"), "stdout={stdout}");
 
     // 3. `rvisor sandbox get <bare_id>` human + JSON.
     let out = Command::new(rvisor_bin())
@@ -132,7 +132,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("RUNTIME"), "stdout={stdout}");
     assert!(stdout.contains("bare"), "stdout={stdout}");
-    assert!(stdout.contains("rvisor"), "stdout={stdout}");
+    assert!(stdout.contains("warden"), "stdout={stdout}");
 
     let out = Command::new(rvisor_bin())
         .args([
@@ -166,7 +166,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
         })
         .collect();
     assert!(runtimes.contains(&"bare"), "runtimes={runtimes:?}");
-    assert!(runtimes.contains(&"rvisor"), "runtimes={runtimes:?}");
+    assert!(runtimes.contains(&"warden"), "runtimes={runtimes:?}");
 }
 
 #[test]

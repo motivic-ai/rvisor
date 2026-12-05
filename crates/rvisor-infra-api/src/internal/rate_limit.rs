@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::tenancy::TokenBucket;
 
@@ -58,7 +58,7 @@ struct SignBucketEntry {
 pub(crate) struct SignRateLimiter {
     config: IngressSignRateLimit,
     max_buckets: usize,
-    buckets: Mutex<HashMap<TenantId, SignBucketEntry>>,
+    buckets: Mutex<HashMap<ProjectId, SignBucketEntry>>,
 }
 
 impl SignRateLimiter {
@@ -74,7 +74,7 @@ impl SignRateLimiter {
         }
     }
 
-    pub(crate) fn try_acquire(&self, tenant_id: TenantId, now: Instant) -> Result<(), (u64, u64)> {
+    pub(crate) fn try_acquire(&self, tenant_id: ProjectId, now: Instant) -> Result<(), (u64, u64)> {
         let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(&tenant_id) {
             entry.last_seen = now;

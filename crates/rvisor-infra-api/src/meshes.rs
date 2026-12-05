@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
-use rvisor_protocol::{MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, TenantId, canonical_mesh_ids};
+use rvisor_protocol::{MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, ProjectId, canonical_mesh_ids};
 
 /// Maximum byte length of a tenant-scoped mesh name.
 pub const MAX_MESH_NAME_LEN: usize = 63;
@@ -23,7 +23,7 @@ const MESH_STORE_VERSION: u16 = 1;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MeshRecord {
     pub mesh_id: u64,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub created_unix_ms: u64,
 }
@@ -72,7 +72,7 @@ pub fn is_valid_mesh_name(name: &str) -> bool {
 struct MeshStoreInner {
     next_seq: u64,
     by_id: HashMap<u64, MeshRecord>,
-    by_tenant_name: HashMap<(TenantId, String), u64>,
+    by_tenant_name: HashMap<(ProjectId, String), u64>,
 }
 
 /// Durable, thread-safe, tenant-scoped mesh ID registry (`#1479`).
@@ -121,7 +121,7 @@ impl MeshStore {
     /// Create a mesh for `(tenant_id, name)` or return the existing durable [`MeshRecord`].
     pub fn create_or_get(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         now_unix_ms: u64,
     ) -> Result<MeshRecord, MeshStoreError> {
@@ -171,7 +171,7 @@ impl MeshStore {
     }
 
     /// Look up a mesh by `mesh_id`, enforcing tenant isolation.
-    pub fn get_by_id(&self, tenant_id: TenantId, mesh_id: u64) -> Option<MeshRecord> {
+    pub fn get_by_id(&self, tenant_id: ProjectId, mesh_id: u64) -> Option<MeshRecord> {
         let inner = self
             .inner
             .read()
@@ -184,7 +184,7 @@ impl MeshStore {
     }
 
     /// Look up a mesh by `(tenant_id, name)`.
-    pub fn get_by_name(&self, tenant_id: TenantId, name: &str) -> Option<MeshRecord> {
+    pub fn get_by_name(&self, tenant_id: ProjectId, name: &str) -> Option<MeshRecord> {
         let inner = self
             .inner
             .read()
@@ -194,7 +194,7 @@ impl MeshStore {
     }
 
     /// List all meshes belonging to `tenant_id` in ascending `mesh_id` order.
-    pub fn list(&self, tenant_id: TenantId) -> Vec<MeshRecord> {
+    pub fn list(&self, tenant_id: ProjectId) -> Vec<MeshRecord> {
         let inner = self
             .inner
             .read()
@@ -210,7 +210,7 @@ impl MeshStore {
     }
 
     /// Delete a tenant-owned mesh by `mesh_id`. Returns `true` if removed.
-    pub fn delete(&self, tenant_id: TenantId, mesh_id: u64) -> Result<bool, MeshStoreError> {
+    pub fn delete(&self, tenant_id: ProjectId, mesh_id: u64) -> Result<bool, MeshStoreError> {
         let mut inner = self
             .inner
             .write()
@@ -237,7 +237,7 @@ impl MeshStore {
     /// Zero-lock, zero-allocation fast path when both inputs are empty.
     pub fn resolve_create_meshes(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         mesh_names: &[String],
         explicit_mesh_ids: &[u64],
         now_unix_ms: u64,

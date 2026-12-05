@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
 
 /// Maximum per-stream output ring buffer size accepted by `exec/start` (`16 MiB`).
-pub const MAX_EXEC_BUFFER_BYTES: u32 = rvisor_protocol::warden_exec_handle::MAX_EXEC_BUFFER_BYTES;
+pub const MAX_EXEC_BUFFER_BYTES: u32 = rvisor_protocol::runtime_exec_handle::MAX_EXEC_BUFFER_BYTES;
 
 /// Validate a POSIX signal number (`1..=64`).
 pub fn validate_exec_signal(signal: i32) -> Result<i32> {

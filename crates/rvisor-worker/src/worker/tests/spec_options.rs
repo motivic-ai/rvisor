@@ -4,7 +4,7 @@ use super::*;
 fn spec_options_fake_warden_helper() {
     use std::os::unix::net::UnixListener;
 
-    use rvisor_warden_control::WardenControlMessage;
+    use rvisor_warden_control::RuntimeControlMessage;
     use rvisor_worker_switch::WardenShmNicHandle;
 
     use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame};
@@ -50,11 +50,11 @@ fn spec_options_fake_warden_helper() {
     let mut started = None;
     while Instant::now() < hard_deadline {
         match reader.read_next(&mut stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::StartColdBoot(s))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::StartColdBoot(s))) => {
                 started = Some((s.job_id, s.worker_id, s.epoch, s.attempt));
                 break;
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::StartFromManifest(s))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::StartFromManifest(s))) => {
                 started = Some((s.job_id, s.worker_id, s.epoch, s.attempt));
                 break;
             }
@@ -67,14 +67,14 @@ fn spec_options_fake_warden_helper() {
         return;
     };
     let _nic_guard = nic_thread.and_then(|t| t.join().ok().flatten());
-    let _ = write_warden_frame(&mut stream, &WardenControlMessage::Ready, 1);
+    let _ = write_warden_frame(&mut stream, &RuntimeControlMessage::Ready, 1);
 
     while Instant::now() < hard_deadline {
         match reader.read_next(&mut stream) {
-            Ok(FrameRead::Frame(_, WardenControlMessage::Terminate(_))) => {
+            Ok(FrameRead::Frame(_, RuntimeControlMessage::Terminate(_))) => {
                 let _ = write_warden_frame(
                     &mut stream,
-                    &WardenControlMessage::Exited(ExitRecord {
+                    &RuntimeControlMessage::Exited(ExitRecord {
                         record_version: rvisor_protocol::RECORD_VERSION,
                         job_id,
                         reason: ExitReason::Killed,
@@ -164,7 +164,7 @@ pub(super) fn make_spec_options_launch(
     let runtime = if job_dir.is_some() {
         JobRuntime::Bare
     } else {
-        JobRuntime::Rvisor
+        JobRuntime::Warden
     };
     let control = Arc::new(SandboxControl::new());
     let req_id = [job_id.sequence as u8; 16];

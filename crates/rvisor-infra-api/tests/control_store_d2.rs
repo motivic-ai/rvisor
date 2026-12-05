@@ -9,7 +9,7 @@
 //! 3. Bounded shard outbox enforces strict entry/byte caps under flood load, flushes real
 //!    per-project Parquet history segments via `rvisor_blob::segment`, and queries seamlessly
 //!    across bounded `Dict(capacity, ttl_ms)` hot cache + cold Parquet with strict
-//!    `ProjectId` (`TenantId`) isolation.
+//!    `ProjectId` (`ProjectId`) isolation.
 
 use std::collections::BTreeMap;
 use std::fs;

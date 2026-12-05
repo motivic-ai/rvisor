@@ -1,7 +1,7 @@
 //! JSON request parsing and response rendering for `/v1/secrets*` and
 //! `/internal/v1/secrets/resolve`.
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -147,7 +147,7 @@ fn parse_secret_fields(
 
 pub(super) fn parse_internal_resolve_request(
     req: &HttpRequest,
-) -> Result<(TenantId, Vec<String>), HttpResponse> {
+) -> Result<(ProjectId, Vec<String>), HttpResponse> {
     let obj = parse_json_body_object(req).map_err(|msg| bad_request(&msg))?;
     let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
         return Err(bad_request(

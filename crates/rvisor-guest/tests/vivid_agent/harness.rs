@@ -13,7 +13,7 @@ use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rvisor_guest::BINARY_VERSION_TAG;
 use rvisor_guest::agent::{AgentConfig, AgentError, serve};
 use rvisor_protocol::{
-    FrameHeader, PROTOCOL_VERSION, WardenControlMessage, WardenExec, WardenExecResult,
+    FrameHeader, PROTOCOL_VERSION, RuntimeControlMessage, RuntimeExec, RuntimeExecResult,
 };
 
 pub(crate) const LONG_TIMEOUT_MS: u64 = 30_000;
@@ -133,7 +133,7 @@ impl AgentSession {
         send_default_frame(
             self.client(),
             correlation_id,
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
@@ -141,7 +141,7 @@ impl AgentSession {
         let (hdr, msg) = recv_frame(self.client()).expect("expected HelloAck frame");
         assert_eq!(hdr.correlation_id, correlation_id);
         let version = match msg {
-            WardenControlMessage::HelloAck {
+            RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version,
             } => {
                 assert_eq!(hdr.version, negotiated_protocol_version);
@@ -159,7 +159,7 @@ impl AgentSession {
         version
     }
 
-    pub(crate) fn send(&mut self, version: u16, corr_id: u64, msg: &WardenControlMessage) {
+    pub(crate) fn send(&mut self, version: u16, corr_id: u64, msg: &RuntimeControlMessage) {
         send_frame(self.client(), version, corr_id, msg);
     }
 
@@ -168,17 +168,22 @@ impl AgentSession {
         self.client().flush().expect("flush raw bytes");
     }
 
-    pub(crate) fn recv_exec(&mut self, corr_id: u64) -> WardenExecResult {
+    pub(crate) fn recv_exec(&mut self, corr_id: u64) -> RuntimeExecResult {
         let (hdr, msg) = recv_frame(self.client()).expect("expected ExecResult frame");
         assert_eq!(hdr.correlation_id, corr_id);
         match msg {
-            WardenControlMessage::ExecResult(res) => res,
+            RuntimeControlMessage::ExecResult(res) => res,
             other => panic!("expected ExecResult, got {other:?}"),
         }
     }
 
-    pub(crate) fn exec(&mut self, version: u16, corr_id: u64, req: WardenExec) -> WardenExecResult {
-        self.send(version, corr_id, &WardenControlMessage::Exec(req));
+    pub(crate) fn exec(
+        &mut self,
+        version: u16,
+        corr_id: u64,
+        req: RuntimeExec,
+    ) -> RuntimeExecResult {
+        self.send(version, corr_id, &RuntimeControlMessage::Exec(req));
         self.recv_exec(corr_id)
     }
 
@@ -186,7 +191,7 @@ impl AgentSession {
         let (hdr, msg) = recv_frame(self.client()).expect("expected Error frame");
         assert_eq!(hdr.correlation_id, corr_id);
         match msg {
-            WardenControlMessage::Error { code, .. } => code,
+            RuntimeControlMessage::Error { code, .. } => code,
             other => panic!("expected Error frame, got {other:?}"),
         }
     }
@@ -239,8 +244,8 @@ impl Drop for AgentSession {
     }
 }
 
-pub(crate) fn agent_info() -> WardenControlMessage {
-    WardenControlMessage::AgentInfo {
+pub(crate) fn agent_info() -> RuntimeControlMessage {
+    RuntimeControlMessage::AgentInfo {
         agent_version: BINARY_VERSION_TAG.to_owned(),
         guest_os: std::env::consts::OS.to_owned(),
         guest_arch: std::env::consts::ARCH.to_owned(),
@@ -250,7 +255,7 @@ pub(crate) fn agent_info() -> WardenControlMessage {
 pub(crate) fn send_default_frame<W: Write>(
     writer: &mut W,
     corr_id: u64,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
 ) {
     let bytes = msg.encode_frame(corr_id).expect("encode_frame");
     writer.write_all(&bytes).expect("write frame");
@@ -261,7 +266,7 @@ pub(crate) fn send_frame<W: Write>(
     writer: &mut W,
     version: u16,
     corr_id: u64,
-    msg: &WardenControlMessage,
+    msg: &RuntimeControlMessage,
 ) {
     let bytes = msg
         .encode_frame_with_version(version, corr_id)
@@ -270,7 +275,7 @@ pub(crate) fn send_frame<W: Write>(
     writer.flush().expect("flush frame");
 }
 
-pub(crate) fn recv_frame<R: Read>(reader: &mut R) -> Option<(FrameHeader, WardenControlMessage)> {
+pub(crate) fn recv_frame<R: Read>(reader: &mut R) -> Option<(FrameHeader, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     let mut read = 0usize;
     while read < FrameHeader::WIRE_LEN {
@@ -289,11 +294,11 @@ pub(crate) fn recv_frame<R: Read>(reader: &mut R) -> Option<(FrameHeader, Warden
     reader
         .read_exact(&mut full[FrameHeader::WIRE_LEN..])
         .expect("read payload");
-    Some(WardenControlMessage::decode_frame(&full).expect("decode_frame"))
+    Some(RuntimeControlMessage::decode_frame(&full).expect("decode_frame"))
 }
 
-pub(crate) fn sh_exec(script: &str, timeout_ms: u64) -> WardenExec {
-    WardenExec {
+pub(crate) fn sh_exec(script: &str, timeout_ms: u64) -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: Vec::new(),
         workdir: None,
@@ -301,17 +306,17 @@ pub(crate) fn sh_exec(script: &str, timeout_ms: u64) -> WardenExec {
     }
 }
 
-pub(crate) fn exited(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> WardenExecResult {
-    WardenExecResult::Exited {
+pub(crate) fn exited(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> RuntimeExecResult {
+    RuntimeExecResult::Exited {
         exit_code,
         stdout: stdout.to_vec(),
         stderr: stderr.to_vec(),
     }
 }
 
-pub(crate) fn assert_failed_code(res: WardenExecResult, expected: i32) {
+pub(crate) fn assert_failed_code(res: RuntimeExecResult, expected: i32) {
     assert!(
-        matches!(res, WardenExecResult::Failed { code, .. } if code == expected),
+        matches!(res, RuntimeExecResult::Failed { code, .. } if code == expected),
         "expected Failed({expected}), got {res:?}"
     );
 }

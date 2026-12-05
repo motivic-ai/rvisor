@@ -1651,9 +1651,9 @@ mod linux_x86_64_control_socket_tests {
 
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_protocol::{
-        Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
-        SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-        WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+        Attempt, BlobId, ExitReason, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage,
+        RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest, RuntimeTerminate,
+        SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
     };
     use rvisor_warden::gpu_snapshot::capture_gpu_snapshot;
     use rvisor_warden_gpu::nvidia::{MockNvidiaBroker, NvidiaProxy};
@@ -1886,7 +1886,7 @@ mod linux_x86_64_control_socket_tests {
         (guard, conn, rx)
     }
 
-    fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+    fn read_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         stream.read_exact(&mut hdr).expect("read frame header");
         let len = FrameHeader::decode(&hdr)
@@ -1897,7 +1897,7 @@ mod linux_x86_64_control_socket_tests {
         stream
             .read_exact(&mut full[FrameHeader::WIRE_LEN..])
             .expect("read frame payload");
-        WardenControlMessage::decode_frame(&full)
+        RuntimeControlMessage::decode_frame(&full)
             .expect("decode control message")
             .1
     }
@@ -1947,7 +1947,7 @@ mod linux_x86_64_control_socket_tests {
         ];
         let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
 
-        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(9, 1),
             worker_id: 1,
             attempt: Attempt(1),
@@ -1956,20 +1956,20 @@ mod linux_x86_64_control_socket_tests {
             lease_deadline_ms: 60_000,
         });
         conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
         let _ = lines_until(&lines, "held");
 
         // 1. Wave 4 opt-in GPU snapshot policy: `gpu=False` (`FS_AND_MEMORY`) on a GPU
         //    sandbox with NO active CUDA context (`nvidia-hold` closed its GPU FDs)
         //    commits cleanly as a CPU-only snapshot without `SnapshotParts::GPU`.
-        let req1 = WardenControlMessage::Snapshot(WardenSnapshot {
+        let req1 = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: ProtoParts::FS_AND_MEMORY,
         });
         conn.write_all(&req1.encode_frame(2).unwrap()).unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::SnapshotCommitted(committed) => {
+            RuntimeControlMessage::SnapshotCommitted(committed) => {
                 assert_eq!(
                     committed.captured_parts,
                     ProtoParts::FS_AND_MEMORY,
@@ -1980,7 +1980,7 @@ mod linux_x86_64_control_socket_tests {
         }
 
         // 2. Snapshot with GPU but without MEMORY -> refused at wire encoding (and by validate_control_snapshot_request).
-        let req2 = WardenControlMessage::Snapshot(WardenSnapshot {
+        let req2 = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: ProtoParts(ProtoParts::FILESYSTEM.0 | ProtoParts::GPU.0),
@@ -1991,14 +1991,14 @@ mod linux_x86_64_control_socket_tests {
         );
 
         // 3. Snapshot with GPU | MEMORY on MIG-configured sandbox -> pre-lock NotCheckpointable!
-        let req3 = WardenControlMessage::Snapshot(WardenSnapshot {
+        let req3 = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
         });
         conn.write_all(&req3.encode_frame(3).unwrap()).unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(message.contains("NotCheckpointable"), "{message}");
                 assert!(message.contains("MIG slice"), "{message}");
             }
@@ -2006,10 +2006,10 @@ mod linux_x86_64_control_socket_tests {
         }
 
         // Guest must still be running cleanly and respond to Terminate.
-        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
         let exit = loop {
-            if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+            if let RuntimeControlMessage::Exited(rec) = read_frame(&mut conn) {
                 break rec.reason;
             }
         };
@@ -2051,7 +2051,7 @@ mod linux_x86_64_control_socket_tests {
         ];
         let (mut guard, mut conn, lines) = control_warden(&tmp, &flags);
 
-        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id: JobId::new(9, 2),
             worker_id: 1,
             attempt: Attempt(1),
@@ -2060,20 +2060,20 @@ mod linux_x86_64_control_socket_tests {
             lease_deadline_ms: 60_000,
         });
         conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
         let _ = lines_until(&lines, "held");
 
         // Wave 4 opt-in GPU snapshot policy: `gpu=False` (`FS_AND_MEMORY`) while
         // `/dev/nvidia-uvm` is open (`has_active_cuda_context() == true`) MUST fail
         // closed with `ACTIVE_CUDA_CONTEXT` (`-18`, HTTP 409 Conflict).
-        let req = WardenControlMessage::Snapshot(WardenSnapshot {
+        let req = RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode: SnapshotMode::Fork,
             parts: ProtoParts::FS_AND_MEMORY,
         });
         conn.write_all(&req.encode_frame(2).unwrap()).unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { code, message } => {
+            RuntimeControlMessage::Error { code, message } => {
                 assert_eq!(
                     code,
                     rvisor_warden_control::error_codes::ACTIVE_CUDA_CONTEXT,
@@ -2085,10 +2085,10 @@ mod linux_x86_64_control_socket_tests {
         }
 
         // Guest must still be running cleanly and respond to Terminate.
-        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
         let exit = loop {
-            if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
+            if let RuntimeControlMessage::Exited(rec) = read_frame(&mut conn) {
                 break rec.reason;
             }
         };
@@ -2153,7 +2153,7 @@ mod linux_x86_64_control_socket_tests {
             .unwrap();
 
         let send_manifest = |conn: &mut UnixStream, seq: u64, manifest: BlobId| {
-            let msg = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            let msg = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::new(1, 13),
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -2165,7 +2165,7 @@ mod linux_x86_64_control_socket_tests {
             });
             conn.write_all(&msg.encode_frame(seq).unwrap()).unwrap();
             match read_frame(conn) {
-                WardenControlMessage::Error { message, .. } => message,
+                RuntimeControlMessage::Error { message, .. } => message,
                 other => panic!("expected Error, got {other:?}"),
             }
         };
@@ -2178,7 +2178,7 @@ mod linux_x86_64_control_socket_tests {
                 msg.contains("manifest contains GPU snapshot metadata"),
                 "{msg}"
             );
-            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
             conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
@@ -2211,7 +2211,7 @@ mod linux_x86_64_control_socket_tests {
             let msg3 = send_manifest(&mut conn, 3, valid_gpu_id);
             assert!(msg3.contains("PCI ID mismatch"), "{msg3}");
 
-            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
             conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
@@ -2241,7 +2241,7 @@ mod linux_x86_64_control_socket_tests {
                 "Case C must pass GPU manifest validation and proceed to restore: {msg}"
             );
 
-            let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
             conn.write_all(&kill.encode_frame(2).unwrap()).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(10)).success());
         }
@@ -2267,9 +2267,9 @@ mod linux_gpu_checkpoint_helper_tests {
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
     use rvisor_protocol::{
-        Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
-        SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-        WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+        Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch,
+        RuntimeControlMessage, RuntimeSnapshot, RuntimeStartColdBoot, RuntimeStartFromManifest,
+        RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
     };
     use rvisor_warden::runtime::RunningSandbox;
     use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args};
@@ -2661,11 +2661,11 @@ mod linux_gpu_checkpoint_helper_tests {
         (guard, conn, rx, stderr.expect("stderr captured"))
     }
 
-    fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
+    fn read_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
         read_frame_with_header(stream).1
     }
 
-    fn read_frame_with_header(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+    fn read_frame_with_header(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
         rvisor_warden_control::read_frame(
             stream,
             rvisor_warden_control::DEFAULT_MAX_FRAME_PAYLOAD_LEN,
@@ -2690,7 +2690,7 @@ mod linux_gpu_checkpoint_helper_tests {
     }
 
     fn start_cold(conn: &mut UnixStream, job_id: JobId, spec_blob: BlobId) {
-        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 1,
             attempt: Attempt(1),
@@ -2699,11 +2699,11 @@ mod linux_gpu_checkpoint_helper_tests {
             lease_deadline_ms: 60_000,
         });
         conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-        assert_eq!(read_frame(conn), WardenControlMessage::Ready);
+        assert_eq!(read_frame(conn), RuntimeControlMessage::Ready);
     }
 
-    fn gpu_snapshot_req(mode: SnapshotMode) -> WardenControlMessage {
-        WardenControlMessage::Snapshot(WardenSnapshot {
+    fn gpu_snapshot_req(mode: SnapshotMode) -> RuntimeControlMessage {
+        RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(1),
             mode,
             parts: ProtoParts(ProtoParts::FS_AND_MEMORY.0 | ProtoParts::GPU.0),
@@ -2711,10 +2711,10 @@ mod linux_gpu_checkpoint_helper_tests {
     }
 
     fn terminate_and_wait(conn: &mut UnixStream, seq: u64, guard: &mut ChildGuard, broker: Broker) {
-        let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let kill = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         conn.write_all(&kill.encode_frame(seq).unwrap()).unwrap();
         let exit = loop {
-            if let WardenControlMessage::Exited(rec) = read_frame(conn) {
+            if let RuntimeControlMessage::Exited(rec) = read_frame(conn) {
                 break rec.reason;
             }
         };
@@ -2758,7 +2758,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::SnapshotCommitted(c) => {
+            RuntimeControlMessage::SnapshotCommitted(c) => {
                 assert!(c.captured_parts.contains(ProtoParts::GPU));
                 assert!(c.captured_parts.contains(ProtoParts::MEMORY));
             }
@@ -2808,7 +2808,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(message.contains("quiesce"), "{message}");
                 assert!(message.contains("not checkpointable"), "{message}");
                 assert!(message.contains("exit 4"), "{message}");
@@ -2830,7 +2830,7 @@ mod linux_gpu_checkpoint_helper_tests {
         .unwrap();
         assert!(matches!(
             read_frame(&mut conn),
-            WardenControlMessage::Error { .. }
+            RuntimeControlMessage::Error { .. }
         ));
 
         let (q1, before1) = wait_line(&lines, |l| l.starts_with("HELPER_CALL:"));
@@ -2879,7 +2879,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(message.contains("quiesce"), "{message}");
                 assert!(message.contains("lock timeout"), "{message}");
                 assert!(message.contains("exit 3"), "{message}");
@@ -2923,7 +2923,7 @@ mod linux_gpu_checkpoint_helper_tests {
             )
             .unwrap();
             match read_frame(&mut conn) {
-                WardenControlMessage::Error { message, .. } => {
+                RuntimeControlMessage::Error { message, .. } => {
                     assert!(message.contains("quiesce"), "{message}");
                     assert!(
                         message.contains(rvisor_warden_gpu::driver_layer::CHECKPOINT_HELPER_BIN)
@@ -2976,7 +2976,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(
                     message.contains("unsupported") || message.contains("refused"),
                     "{message}"
@@ -3032,8 +3032,8 @@ mod linux_gpu_checkpoint_helper_tests {
         let mut saw_exit: Option<ExitReason> = None;
         while saw_error.is_none() || saw_exit.is_none() {
             match read_frame(&mut conn) {
-                WardenControlMessage::Error { message, .. } => saw_error = Some(message),
-                WardenControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
+                RuntimeControlMessage::Error { message, .. } => saw_error = Some(message),
+                RuntimeControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
                 other => panic!("unexpected frame after resume failure: {other:?}"),
             }
         }
@@ -3090,13 +3090,13 @@ mod linux_gpu_checkpoint_helper_tests {
             )
             .unwrap();
         let manifest = match read_frame(&mut conn1) {
-            WardenControlMessage::SnapshotCommitted(c) => c.manifest,
+            RuntimeControlMessage::SnapshotCommitted(c) => c.manifest,
             other => panic!("expected SnapshotCommitted for Stop, got {other:?}"),
         };
-        let kill1 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let kill1 = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         conn1.write_all(&kill1.encode_frame(3).unwrap()).unwrap();
         loop {
-            if let WardenControlMessage::Exited(_) = read_frame(&mut conn1) {
+            if let RuntimeControlMessage::Exited(_) = read_frame(&mut conn1) {
                 break;
             }
         }
@@ -3138,7 +3138,7 @@ mod linux_gpu_checkpoint_helper_tests {
             &dev2,
             &gpu2,
         );
-        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        let restore = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 2,
             attempt: Attempt(2),
@@ -3149,7 +3149,7 @@ mod linux_gpu_checkpoint_helper_tests {
             lease_deadline_ms: 60_000,
         });
         conn2.write_all(&restore.encode_frame(1).unwrap()).unwrap();
-        assert_eq!(read_frame(&mut conn2), WardenControlMessage::Ready);
+        assert_eq!(read_frame(&mut conn2), RuntimeControlMessage::Ready);
 
         let expected = format!("HELPER_CALL:resume --map {UUID_A}={UUID_B}");
         let (r_line, _) = wait_line(&lines2, |l| l.starts_with("HELPER_CALL:resume"));
@@ -3201,7 +3201,7 @@ mod linux_gpu_checkpoint_helper_tests {
             &dev2,
             &gpu2,
         );
-        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        let restore = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 2,
             attempt: Attempt(2),
@@ -3213,7 +3213,7 @@ mod linux_gpu_checkpoint_helper_tests {
         });
         conn2.write_all(&restore.encode_frame(1).unwrap()).unwrap();
         match read_frame(&mut conn2) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(message.contains("resume"), "{message}");
                 assert!(message.contains("exit 1"), "{message}");
                 assert!(
@@ -3226,7 +3226,7 @@ mod linux_gpu_checkpoint_helper_tests {
 
         // Warden returned to Idle (no sandbox running) and exits cleanly on Terminate
         // without emitting `Exited`.
-        let kill2 = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let kill2 = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         conn2.write_all(&kill2.encode_frame(2).unwrap()).unwrap();
         drop(conn2);
         assert!(guard2.wait_timeout(Duration::from_secs(10)).success());
@@ -3298,7 +3298,7 @@ mod linux_gpu_checkpoint_helper_tests {
         wait_line(&lines, |l| l == "READY");
         let _writer = if init_mode == "hold-gpu-fd" {
             broker.stop();
-            let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 30_000 });
+            let term = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 30_000 });
             conn.write_all(&term.encode_frame(2).unwrap()).unwrap();
             thread::sleep(Duration::from_secs(1));
             None
@@ -3308,11 +3308,11 @@ mod linux_gpu_checkpoint_helper_tests {
 
         let timeout = Duration::from_secs(5);
         conn.set_read_timeout(Some(timeout)).unwrap();
-        let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        let term = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 });
         let start = Instant::now();
         conn.write_all(&term.encode_frame(3).unwrap()).unwrap();
         let (header, reply) = read_frame_with_header(&mut conn);
-        let WardenControlMessage::Exited(record) = reply else {
+        let RuntimeControlMessage::Exited(record) = reply else {
             panic!("expected Exited after zero-grace Terminate");
         };
         assert!(start.elapsed() < timeout, "late Exited after Terminate");
@@ -3538,7 +3538,7 @@ mod linux_gpu_checkpoint_helper_tests {
             Some(stall_ms),
         );
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let restore = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        let restore = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id,
             worker_id: 2,
             attempt: Attempt(2),
@@ -3551,7 +3551,7 @@ mod linux_gpu_checkpoint_helper_tests {
         let sent = Instant::now();
         conn.write_all(&restore.encode_frame(1).unwrap()).unwrap();
         let lease = lease_ms < stall_ms;
-        let term = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+        let term = RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 })
             .encode_frame(3)
             .unwrap();
         if mode == "stopped-broker" {
@@ -3562,7 +3562,7 @@ mod linux_gpu_checkpoint_helper_tests {
             let mut stubs = descendants(guard.0.as_ref().unwrap().id());
             assert!(!stubs.is_empty(), "expected live guest stubs during resume");
             conn.set_read_timeout(Some(reply_timeout)).unwrap();
-            let WardenControlMessage::Error { message, .. } = read_frame(&mut conn) else {
+            let RuntimeControlMessage::Error { message, .. } = read_frame(&mut conn) else {
                 panic!("expected stopped-broker start failure");
             };
             assert!(
@@ -3585,11 +3585,11 @@ mod linux_gpu_checkpoint_helper_tests {
             if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
                 panic!("warden exited after failed start: {status}");
             }
-            conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(2).unwrap())
+            conn.write_all(&RuntimeControlMessage::QueryStatus.encode_frame(2).unwrap())
                 .unwrap();
             assert_eq!(
                 read_frame(&mut conn),
-                WardenControlMessage::Status(WardenStatus::Idle)
+                RuntimeControlMessage::Status(RuntimeStatus::Idle)
             );
             conn.write_all(&term).unwrap();
             assert!(guard.wait_timeout(Duration::from_secs(5)).success());
@@ -3598,7 +3598,7 @@ mod linux_gpu_checkpoint_helper_tests {
             return;
         }
         if mode == "page-in" {
-            assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+            assert_eq!(read_frame(&mut conn), RuntimeControlMessage::Ready);
             terminate_and_wait(&mut conn, 2, &mut guard, broker);
         } else {
             let warden_pid = guard.0.as_ref().unwrap().id();
@@ -3617,11 +3617,11 @@ mod linux_gpu_checkpoint_helper_tests {
             }
             if renew_ms != 0 {
                 // Renewed once the resume is running, so the start already holds the first lease.
-                let renew = WardenControlMessage::RenewLease {
+                let renew = RuntimeControlMessage::RenewLease {
                     lease_deadline_ms: renew_ms,
                 };
                 conn.write_all(&renew.encode_frame(4).unwrap()).unwrap();
-                assert_eq!(read_frame(&mut conn), WardenControlMessage::RenewLeaseAck);
+                assert_eq!(read_frame(&mut conn), RuntimeControlMessage::RenewLeaseAck);
                 assert_eq!(
                     lines
                         .recv_timeout(Duration::from_millis(renew_ms))
@@ -3633,7 +3633,7 @@ mod linux_gpu_checkpoint_helper_tests {
                 conn.set_read_timeout(Some(Duration::from_millis(renew_ms + 5_000)))
                     .unwrap();
             }
-            let WardenControlMessage::Error { message, .. } = read_frame(&mut conn) else {
+            let RuntimeControlMessage::Error { message, .. } = read_frame(&mut conn) else {
                 panic!("expected start failure before idle termination");
             };
             if renew_ms != 0 {
@@ -3742,8 +3742,8 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::SnapshotCommitted(_) => {}
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::SnapshotCommitted(_) => {}
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(
                     !message.contains("timed out") && !message.contains("timeout"),
                     "concurrent GPU open must not cause an STW timeout/deadlock: {message}"
@@ -3807,8 +3807,8 @@ mod linux_gpu_checkpoint_helper_tests {
         let mut saw_exit: Option<ExitReason> = None;
         while saw_error.is_none() || saw_exit.is_none() {
             match read_frame(&mut conn) {
-                WardenControlMessage::Error { message, .. } => saw_error = Some(message),
-                WardenControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
+                RuntimeControlMessage::Error { message, .. } => saw_error = Some(message),
+                RuntimeControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
                 other => panic!("unexpected frame after rollback failure: {other:?}"),
             }
         }
@@ -3863,7 +3863,7 @@ mod linux_gpu_checkpoint_helper_tests {
         )
         .unwrap();
         match read_frame(&mut conn) {
-            WardenControlMessage::Error { message, .. } => {
+            RuntimeControlMessage::Error { message, .. } => {
                 assert!(message.contains("quiesce"), "{message}");
                 assert!(message.contains("exit 1"), "{message}");
                 assert!(
@@ -3922,8 +3922,8 @@ mod linux_gpu_checkpoint_helper_tests {
         let mut saw_exit: Option<ExitReason> = None;
         while saw_error.is_none() || saw_exit.is_none() {
             match read_frame(&mut conn) {
-                WardenControlMessage::Error { message, .. } => saw_error = Some(message),
-                WardenControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
+                RuntimeControlMessage::Error { message, .. } => saw_error = Some(message),
+                RuntimeControlMessage::Exited(rec) => saw_exit = Some(rec.reason),
                 other => panic!("unexpected frame after quiesce+rollback failure: {other:?}"),
             }
         }

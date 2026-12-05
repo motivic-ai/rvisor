@@ -536,7 +536,7 @@ fn ami_catalog_filter_hook_filters_by_cpu_class_gpu_arch_sensitive_and_scores_de
 
     let sens_job = JobPlacementConstraints {
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         vcpus_requested_millis: 1_000,
         vcpus_limit_millis: 1_000,
         ram_requested_mib: 1_024,

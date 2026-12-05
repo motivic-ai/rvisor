@@ -22,7 +22,7 @@ use rvisor_infra_log::{
     SlowWriteTimer, VividSnapshotView, WorkerNetworks,
 };
 use rvisor_protocol::{
-    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
+    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ProjectId, ShardId,
 };
 
 use crate::router::{
@@ -408,7 +408,7 @@ impl LogBackend {
     /// Whether the log records `manifest` as a snapshot of one of `tenant_id`'s jobs.
     pub(crate) fn manifest_owned(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest: Digest,
     ) -> Result<bool, BackendError> {
         match &self.inner {
@@ -461,7 +461,7 @@ impl LogBackend {
     /// matching jobs belonging to `tenant_id`.
     pub(crate) fn remove_manifest_owner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         manifest_digest: Digest,
     ) -> Result<Result<bool, String>, BackendError> {
         self.slow
@@ -640,7 +640,7 @@ impl LogBackend {
 
     pub(crate) fn list_groups(
         &self,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Result<Vec<rvisor_infra_log::JobGroupState>, BackendError> {
         match &self.inner {
             LogBackendInner::Remote(pool) => pool.execute(|c| c.list_groups(tenant_id)),

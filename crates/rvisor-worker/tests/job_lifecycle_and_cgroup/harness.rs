@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
     JobLimits, JobRuntime, JoinResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnMode, SpawnSource, WardenControlMessage,
+    RECORD_VERSION, ReadyOutcome, RuntimeControlMessage, SpawnItem, SpawnMode, SpawnSource,
     WorkerMessage,
 };
 use rvisor_worker::{
@@ -63,19 +63,19 @@ pub(crate) fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMes
     (hdr, msg)
 }
 
-fn send_warden_msg(stream: &mut UnixStream, msg: &WardenControlMessage, corr: u64) {
+fn send_warden_msg(stream: &mut UnixStream, msg: &RuntimeControlMessage, corr: u64) {
     let frame = msg.encode_frame(corr).expect("encode warden msg");
     stream.write_all(&frame).expect("write warden frame");
     stream.flush().expect("flush warden");
 }
 
-fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, WardenControlMessage)> {
+fn recv_warden_msg(stream: &mut UnixStream) -> io::Result<(FrameHeader, RuntimeControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf)?;
     let hdr = FrameHeader::decode(&hdr_buf).map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload)?;
-    let msg = WardenControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
+    let msg = RuntimeControlMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     Ok((hdr, msg))
 }
@@ -100,8 +100,8 @@ fn lifecycle_fake_warden_helper() {
     };
 
     let (job_id, worker_id, attempt, epoch) = match first {
-        WardenControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
-        WardenControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartColdBoot(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
+        RuntimeControlMessage::StartFromManifest(s) => (s.job_id, s.worker_id, s.attempt, s.epoch),
         _ => return,
     };
 
@@ -125,7 +125,7 @@ fn lifecycle_fake_warden_helper() {
         "fail_start" => {
             send_warden_msg(
                 &mut stream,
-                &WardenControlMessage::Error {
+                &RuntimeControlMessage::Error {
                     code: 42,
                     message: "simulated start failure".into(),
                 },
@@ -133,11 +133,11 @@ fn lifecycle_fake_warden_helper() {
             );
         }
         "exit_clean" => {
-            send_warden_msg(&mut stream, &WardenControlMessage::Ready, 1);
+            send_warden_msg(&mut stream, &RuntimeControlMessage::Ready, 1);
             thread::sleep(Duration::from_millis(20));
             send_warden_msg(
                 &mut stream,
-                &WardenControlMessage::Exited(ExitRecord {
+                &RuntimeControlMessage::Exited(ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
                     reason: ExitReason::Exited,
@@ -153,13 +153,13 @@ fn lifecycle_fake_warden_helper() {
             );
         }
         "wait_terminate" => {
-            send_warden_msg(&mut stream, &WardenControlMessage::Ready, 1);
+            send_warden_msg(&mut stream, &RuntimeControlMessage::Ready, 1);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             while let Ok((_, msg)) = recv_warden_msg(&mut stream) {
-                if matches!(msg, WardenControlMessage::Terminate(_)) {
+                if matches!(msg, RuntimeControlMessage::Terminate(_)) {
                     send_warden_msg(
                         &mut stream,
-                        &WardenControlMessage::Exited(ExitRecord {
+                        &RuntimeControlMessage::Exited(ExitRecord {
                             record_version: RECORD_VERSION,
                             job_id,
                             reason: ExitReason::Killed,
@@ -321,7 +321,7 @@ pub(crate) fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> Spaw
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 1500,
             memory_mib: 128,

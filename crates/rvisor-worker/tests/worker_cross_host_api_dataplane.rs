@@ -28,7 +28,7 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, HostArch,
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm, LeaseTerm,
     MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, PlacementEpoch, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, ShardId, TenantId, WorkerId, pack_shard_id,
+    ProjectId, RECORD_VERSION, ShardId, WorkerId, pack_shard_id,
 };
 use rvisor_worker::net::{NetConfig, StandbyWorkerNet, WorkerNet};
 use rvisor_worker_switch::{
@@ -166,7 +166,7 @@ impl LiveApiFixture {
         self._tmp.path()
     }
 
-    fn worker_net_config(&self, default_tenant: TenantId) -> NetConfig {
+    fn worker_net_config(&self, default_tenant: ProjectId) -> NetConfig {
         NetConfig {
             tenant_id: default_tenant,
             api_addr: Some(self.api.internal_addr()),
@@ -196,7 +196,7 @@ impl LiveApiFixture {
 
     fn create_and_place(
         &mut self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
         worker_id: WorkerId,
@@ -208,7 +208,7 @@ impl LiveApiFixture {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 0,
             tenant_id,
             request_id: [req; 16],
@@ -258,7 +258,7 @@ impl LiveApiFixture {
         job_id
     }
 
-    fn bind_and_start_worker(&self, worker_id: WorkerId, default_tenant: TenantId) -> WorkerNet {
+    fn bind_and_start_worker(&self, worker_id: WorkerId, default_tenant: ProjectId) -> WorkerNet {
         let cfg = self.worker_net_config(default_tenant);
         let bound = WorkerNet::bind(&cfg).expect("WorkerNet::bind");
         self.register_worker(worker_id, bound.tunnel_addr());
@@ -272,7 +272,7 @@ fn attach_sandbox(
     net: &WorkerNet,
     dir: &Path,
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     environment_id: u32,
     meshes: &[(u64, &str)],
     epoch: PlacementEpoch,
@@ -478,7 +478,7 @@ fn transfer_stream(
 #[test]
 fn two_workers_live_api_cold_alias_and_cross_worker_tcp_delivery() {
     let mut fx = LiveApiFixture::new("cold-alias-tcp");
-    let tenant: TenantId = 100;
+    let tenant: ProjectId = 100;
     let env_id: u32 = 1;
     let mesh_id: u64 = MESH_ID_BIT | 10;
 
@@ -569,8 +569,8 @@ fn two_workers_live_api_cold_alias_and_cross_worker_tcp_delivery() {
 #[test]
 fn two_workers_live_api_cross_tenant_and_unshared_mesh_isolated() {
     let mut fx = LiveApiFixture::new("isolation");
-    let tenant_a: TenantId = 100;
-    let tenant_c: TenantId = 200;
+    let tenant_a: ProjectId = 100;
+    let tenant_c: ProjectId = 200;
     let env_id: u32 = 1;
     let mesh_id: u64 = MESH_ID_BIT | 20;
 
@@ -832,7 +832,7 @@ fn worker_net_rejects_bad_api_key_file_before_start() {
 #[test]
 fn standby_worker_net_preserves_api_location_and_alias_resolution_after_u5_handover() {
     let mut fx = LiveApiFixture::new("u5-handover");
-    let tenant: TenantId = 100;
+    let tenant: ProjectId = 100;
     let env_id: u32 = 1;
     let mesh_id: u64 = MESH_ID_BIT | 30;
 

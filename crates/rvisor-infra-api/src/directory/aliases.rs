@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::hostname::{normalize_dns_label, now_unix_ms};
 
 /// Default platform apps wildcard base domain.
 pub const DEFAULT_APPS_DOMAIN: &str = "apps.rvisor.local";
 /// Sentinel tenant ID owning the platform wildcard TLS certificate.
-pub const PLATFORM_WILDCARD_TENANT_ID: TenantId = 0;
+pub const PLATFORM_WILDCARD_TENANT_ID: ProjectId = 0;
 /// Sentinel certificate ID for the default platform wildcard certificate.
 pub const PLATFORM_WILDCARD_CERT_ID: u64 = 1;
 /// Maximum number of active tunnels a single sandbox job may own.
@@ -32,7 +32,7 @@ pub enum DirectoryError {
     InvalidVerificationToken,
     Forbidden(String),
     UnauthorizedSigner,
-    CertificateNotFound { tenant_id: TenantId, cert_id: u64 },
+    CertificateNotFound { tenant_id: ProjectId, cert_id: u64 },
     InvalidInput(String),
     RngFailed(String),
 }
@@ -83,7 +83,7 @@ impl std::error::Error for DirectoryError {}
 /// Single per-tenant sandbox alias binding (`(tenant_id, alias) -> JobId`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AliasBinding {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub network_id: u64,
     pub alias: String,
     pub job_id: JobId,
@@ -97,12 +97,12 @@ pub(crate) fn private_network_id(job: JobId) -> Result<u64, DirectoryError> {
 
 #[derive(Default)]
 struct AliasStoreInner {
-    by_tenant: BTreeMap<(TenantId, String), AliasBinding>,
+    by_tenant: BTreeMap<(ProjectId, String), AliasBinding>,
     by_network: HashMap<u64, NetworkAliases>,
 }
 
 struct NetworkAliases {
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     aliases: HashMap<String, JobId>,
 }
 
@@ -148,7 +148,7 @@ impl TenantAliasDirectory {
     /// claims it for the tenant given, so a wrong tenant keeps the job's owner from binding there.
     pub fn set(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         network_id: u64,
         raw_alias: &str,
         job_id: JobId,
@@ -190,14 +190,14 @@ impl TenantAliasDirectory {
     }
 
     /// Look up `(tenant_id, alias)`. Never exposes bindings from another tenant.
-    pub fn get(&self, tenant_id: TenantId, raw_alias: &str) -> Option<AliasBinding> {
+    pub fn get(&self, tenant_id: ProjectId, raw_alias: &str) -> Option<AliasBinding> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.by_tenant.get(&(tenant_id, alias)).cloned()
     }
 
     /// Delete `(tenant_id, alias)` and return the removed binding if present.
-    pub fn delete(&self, tenant_id: TenantId, raw_alias: &str) -> Option<AliasBinding> {
+    pub fn delete(&self, tenant_id: ProjectId, raw_alias: &str) -> Option<AliasBinding> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let removed = guard.by_tenant.remove(&(tenant_id, alias))?;
@@ -206,7 +206,7 @@ impl TenantAliasDirectory {
     }
 
     /// List all aliases owned by `tenant_id`.
-    pub fn list_for_tenant(&self, tenant_id: TenantId) -> Vec<AliasBinding> {
+    pub fn list_for_tenant(&self, tenant_id: ProjectId) -> Vec<AliasBinding> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .by_tenant
@@ -222,12 +222,12 @@ impl TenantAliasDirectory {
             .map(|(_, job_id)| job_id)
     }
 
-    /// Network-scoped lookup returning both the owning [`TenantId`] and [`JobId`].
+    /// Network-scoped lookup returning both the owning [`ProjectId`] and [`JobId`].
     pub fn lookup_by_network_owner(
         &self,
         network_id: u64,
         raw_alias: &str,
-    ) -> Option<(TenantId, JobId)> {
+    ) -> Option<(ProjectId, JobId)> {
         let alias = normalize_dns_label(raw_alias).ok()?;
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let network = guard.by_network.get(&network_id)?;
@@ -235,7 +235,7 @@ impl TenantAliasDirectory {
     }
 
     /// Return the first lexicographic alias bound to `(tenant_id, job_id)`, if any.
-    pub(crate) fn alias_for_job(&self, tenant_id: TenantId, job_id: JobId) -> Option<String> {
+    pub(crate) fn alias_for_job(&self, tenant_id: ProjectId, job_id: JobId) -> Option<String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         for ((tid, alias), binding) in guard.by_tenant.range((tenant_id, String::new())..) {
             if *tid != tenant_id {
@@ -248,11 +248,11 @@ impl TenantAliasDirectory {
         None
     }
 
-    /// Build a `(TenantId, JobId) -> alias` map for all aliases (or one tenant when filtered).
+    /// Build a `(ProjectId, JobId) -> alias` map for all aliases (or one tenant when filtered).
     pub(crate) fn aliases_by_job(
         &self,
-        tenant_filter: Option<TenantId>,
-    ) -> HashMap<(TenantId, JobId), String> {
+        tenant_filter: Option<ProjectId>,
+    ) -> HashMap<(ProjectId, JobId), String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
         match tenant_filter {

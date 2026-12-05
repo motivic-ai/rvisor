@@ -3,7 +3,7 @@
 
 use crate::WireError;
 use crate::gpu::GpuAffinitySpec;
-use crate::ids::TenantId;
+use crate::ids::ProjectId;
 use crate::records::MESH_ID_BIT;
 
 /// Current binary encoding version for [`JobGroupSpec`].
@@ -247,7 +247,7 @@ pub fn group_rendezvous_env(
 pub struct JobGroupSpec {
     pub group_id: u64,
     pub name: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub world_size: u16,
     pub placement: GroupPlacementMode,
     pub locality: GroupLocality,
@@ -264,7 +264,7 @@ impl JobGroupSpec {
     pub fn new(
         group_id: u64,
         name: impl Into<String>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         world_size: u16,
     ) -> Self {
         Self {

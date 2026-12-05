@@ -12,7 +12,7 @@ fn create_req(req_byte: u8) -> JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, rvisor_protocol::BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         gpu_count: 0,
         gpu_kind: GpuKind::ANY,
         shape_class: 1,

@@ -8,11 +8,11 @@ use rvisor_protocol::{
     JoinResponse, LeaderTerm, LeaseTerm, LifecycleEvent, MAX_AGENT_INFO_STRING_LEN,
     MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
-    TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError, WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, RuntimeControlMessage,
+    RuntimeSnapshot, RuntimeSnapshotCommitted, RuntimeStartColdBoot, RuntimeStartFromManifest,
+    RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
+    TerminateStatus, WireError, WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id,
     is_supported_record_version, is_supported_version, negotiate_protocol_version,
     validate_mesh_ids,
 };
@@ -42,7 +42,7 @@ fn create_record_fixed_256_bytes_and_flags() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 7,
         tenant_id: 42,
         request_id: [0xAB; 16],
@@ -116,12 +116,12 @@ fn create_record_fixed_256_bytes_and_flags() {
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
     // Byte 146 is the runtime: `rvisor` (0), `bare` (1), `vivid` (2), and anything else is refused.
-    assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
-    assert_eq!(JobRuntime::Rvisor as u8, 0);
+    assert_eq!(rbytes[146], JobRuntime::Warden as u8);
+    assert_eq!(JobRuntime::Warden as u8, 0);
     assert_eq!(JobRuntime::Bare as u8, 1);
     assert_eq!(JobRuntime::Vivid as u8, 2);
-    assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
-    assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
+    assert_eq!(JobRuntime::default(), JobRuntime::Warden);
+    assert_eq!(JobRuntime::Warden.as_str(), "warden");
     assert_eq!(JobRuntime::Bare.as_str(), "bare");
     assert_eq!(JobRuntime::Vivid.as_str(), "vivid");
     // A vivid job has a snapshot, so it round-trips as a create and as a resume.
@@ -262,7 +262,7 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
             // Hand-crafted wire bytes: encode a valid Rvisor record with the same flags and
             // patch byte 146 (runtime) to Bare.
             let mut rvisor_req = req;
-            rvisor_req.runtime = JobRuntime::Rvisor;
+            rvisor_req.runtime = JobRuntime::Warden;
             let mut wire = rvisor_req.encode().unwrap();
             assert_eq!(JobCreateRequest::decode(&wire).unwrap(), rvisor_req);
             wire[146] = JobRuntime::Bare as u8;
@@ -277,7 +277,7 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         PreemptionOutcome::Terminate,
     ] {
         let mut req = base;
-        req.runtime = JobRuntime::Rvisor;
+        req.runtime = JobRuntime::Warden;
         req.flags = CreateFlags::new(CreateMode::Create, JobTier::Spot, outcome, false);
         let bytes = req.encode().unwrap();
         assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
@@ -295,7 +295,7 @@ fn compute_request(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 3,
         tenant_id: 9,
         request_id: [0x5A; 16],
@@ -563,7 +563,7 @@ fn default_frames_use_protocol_version_7_and_refuse_older() {
     );
     assert_eq!(FrameHeader::decode(&frame).unwrap().version, 7);
 
-    let ready = WardenControlMessage::Ready;
+    let ready = RuntimeControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
     assert_eq!(
         frame,
@@ -653,7 +653,7 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 7,
@@ -807,7 +807,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0x0123_4567_89AB_CDEF,
@@ -944,7 +944,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xAA; 32]),
                     },
                     mode: SpawnMode::Clone,
-                    runtime: JobRuntime::Rvisor,
+                    runtime: JobRuntime::Warden,
                     limits: JobLimits {
                         cpu_millis: 1000,
                         memory_mib: 256,
@@ -968,7 +968,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::ZERO,
                     },
                     mode: SpawnMode::Resume,
-                    runtime: JobRuntime::Rvisor,
+                    runtime: JobRuntime::Warden,
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
@@ -1014,7 +1014,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xEE; 32]),
                     },
                     mode: SpawnMode::Clone,
-                    runtime: JobRuntime::Rvisor,
+                    runtime: JobRuntime::Warden,
                     limits: JobLimits {
                         cpu_millis: 500,
                         memory_mib: 128,
@@ -1149,14 +1149,14 @@ fn worker_and_warden_messages_roundtrip() {
     }
 
     let warden_msgs = [
-        WardenControlMessage::Hello {
+        RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
-        WardenControlMessage::HelloAck {
+        RuntimeControlMessage::HelloAck {
             negotiated_protocol_version: PROTOCOL_VERSION,
         },
-        WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+        RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
             job_id,
             worker_id: 77,
             attempt: Attempt(1),
@@ -1164,11 +1164,11 @@ fn worker_and_warden_messages_roundtrip() {
             spec_blob: BlobId::new(idx_tag, [0xAA; 32]),
             lease_deadline_ms: 12_000,
         }),
-        WardenControlMessage::Ready,
-        WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
-        WardenControlMessage::QueryStatus,
-        WardenControlMessage::Status(WardenStatus::Running),
-        WardenControlMessage::Exited(ExitRecord {
+        RuntimeControlMessage::Ready,
+        RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 5_000 }),
+        RuntimeControlMessage::QueryStatus,
+        RuntimeControlMessage::Status(RuntimeStatus::Running),
+        RuntimeControlMessage::Exited(ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
             reason: ExitReason::Exited,
@@ -1180,7 +1180,7 @@ fn worker_and_warden_messages_roundtrip() {
             cpu_usec_total: 0,
             mem_byte_ms_total: 0,
         }),
-        WardenControlMessage::Error {
+        RuntimeControlMessage::Error {
             code: -1,
             message: "failed".into(),
         },
@@ -1189,10 +1189,10 @@ fn worker_and_warden_messages_roundtrip() {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, 100 + i as u64)
             .unwrap();
-        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        let (hdr, decoded) = RuntimeControlMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, 100 + i as u64);
         assert_eq!(&decoded, msg);
-        let decoded_payload = WardenControlMessage::decode_payload(
+        let decoded_payload = RuntimeControlMessage::decode_payload(
             hdr.version,
             hdr.msg_type,
             &frame[FrameHeader::WIRE_LEN..],
@@ -1240,7 +1240,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 
     // Unsupported wire version rejected by encode_frame_with_version and decode_payload.
     assert_eq!(
-        WardenControlMessage::Ready.encode_frame_with_version(PROTOCOL_VERSION + 1, 1),
+        RuntimeControlMessage::Ready.encode_frame_with_version(PROTOCOL_VERSION + 1, 1),
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
@@ -1248,7 +1248,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION + 1, 102, &[]),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION + 1, 102, &[]),
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
 
@@ -1259,7 +1259,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id: 1,
         request_id: [1; 16],
@@ -1417,11 +1417,11 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
         [0x6D; 32],
     );
     for (i, msg) in [
-        WardenControlMessage::RenewLease {
+        RuntimeControlMessage::RenewLease {
             lease_deadline_ms: 45_000,
         },
-        WardenControlMessage::RenewLeaseAck,
-        WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        RuntimeControlMessage::RenewLeaseAck,
+        RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
             job_id: JobId::new(4, 9),
             worker_id: 77,
             attempt: Attempt(2),
@@ -1431,12 +1431,12 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
             mode: SpawnMode::Clone,
             lease_deadline_ms: 12_000,
         }),
-        WardenControlMessage::Snapshot(WardenSnapshot {
+        RuntimeControlMessage::Snapshot(RuntimeSnapshot {
             epoch: PlacementEpoch(5),
             mode: SnapshotMode::Stop,
             parts: SnapshotParts::FS_AND_MEMORY,
         }),
-        WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+        RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
             manifest,
             captured_parts: SnapshotParts::FS_AND_MEMORY,
             bytes_written: 1 << 20,
@@ -1449,7 +1449,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
             .encode_frame_with_version(PROTOCOL_VERSION, 900 + i as u64)
             .expect("encode warden message");
         let (hdr, decoded) =
-            WardenControlMessage::decode_frame(&frame).expect("decode warden message");
+            RuntimeControlMessage::decode_frame(&frame).expect("decode warden message");
         assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(&decoded, msg);
         for old_ver in 1u16..PROTOCOL_VERSION {
@@ -1458,7 +1458,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
                 Err(WireError::UnsupportedVersion(old_ver))
             );
             assert_eq!(
-                WardenControlMessage::decode_payload(
+                RuntimeControlMessage::decode_payload(
                     old_ver,
                     hdr.msg_type,
                     &frame[FrameHeader::WIRE_LEN..],
@@ -1469,7 +1469,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
     }
 
     assert_eq!(
-        WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+        RuntimeControlMessage::SnapshotCommitted(RuntimeSnapshotCommitted {
             manifest,
             captured_parts: SnapshotParts::NONE,
             bytes_written: 0,
@@ -1479,7 +1479,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
             "warden_snapshot_committed.captured_parts"
         ))
     );
-    let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+    let start = RuntimeControlMessage::StartFromManifest(RuntimeStartFromManifest {
         job_id: JobId::new(4, 9),
         worker_id: 77,
         attempt: Attempt(2),
@@ -1494,7 +1494,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
     let mut bad_mode = start.clone();
     bad_mode[FrameHeader::WIRE_LEN + 10 + 8 + 4 + 8 + 33 + 33] = 7;
     assert_eq!(
-        WardenControlMessage::decode_frame(&bad_mode),
+        RuntimeControlMessage::decode_frame(&bad_mode),
         Err(WireError::InvalidDiscriminant {
             field: "warden_start_from_manifest.mode",
             value: 7,
@@ -1504,7 +1504,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
     // Older versions (1..=4) are refused even for simple messages like Ready.
     for old_ver in 1u16..PROTOCOL_VERSION {
         assert_eq!(
-            WardenControlMessage::Ready.encode_frame_with_version(old_ver, 77),
+            RuntimeControlMessage::Ready.encode_frame_with_version(old_ver, 77),
             Err(WireError::UnsupportedVersion(old_ver))
         );
     }
@@ -1956,7 +1956,7 @@ fn peer_auth_input_and_mac_test_vector() {
 
 #[test]
 fn warden_console_resize_roundtrip_and_version_gating() {
-    let msg = WardenControlMessage::ConsoleResize {
+    let msg = RuntimeControlMessage::ConsoleResize {
         rows: 42,
         cols: 132,
     };
@@ -1965,7 +1965,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
     let frame = msg
         .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 777)
         .expect("encode ConsoleResize at v3");
-    let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).expect("decode ConsoleResize");
+    let (hdr, decoded) = RuntimeControlMessage::decode_frame(&frame).expect("decode ConsoleResize");
     assert_eq!(hdr.version, rvisor_protocol::PROTOCOL_VERSION);
     assert_eq!(hdr.msg_type, 114);
     assert_eq!(hdr.payload_len, 4);
@@ -1983,7 +1983,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             Err(WireError::UnsupportedVersion(old))
         );
         assert_eq!(
-            WardenControlMessage::decode_payload(old, 114, &frame[FrameHeader::WIRE_LEN..]),
+            RuntimeControlMessage::decode_payload(old, 114, &frame[FrameHeader::WIRE_LEN..]),
             Err(WireError::UnsupportedVersion(old))
         );
     }
@@ -1991,14 +1991,14 @@ fn warden_console_resize_roundtrip_and_version_gating() {
 
     // Truncated and oversized payloads are rejected.
     assert_eq!(
-        WardenControlMessage::decode_payload(rvisor_protocol::PROTOCOL_VERSION, 114, &[24, 0]),
+        RuntimeControlMessage::decode_payload(rvisor_protocol::PROTOCOL_VERSION, 114, &[24, 0]),
         Err(WireError::BufferTooShort {
             expected: 4,
             actual: 2,
         })
     );
     assert_eq!(
-        WardenControlMessage::decode_payload(
+        RuntimeControlMessage::decode_payload(
             rvisor_protocol::PROTOCOL_VERSION,
             114,
             &[24, 0, 80, 0, 99]
@@ -2009,7 +2009,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
 
 #[test]
 fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
-    let info = |len: usize| WardenControlMessage::AgentInfo {
+    let info = |len: usize| RuntimeControlMessage::AgentInfo {
         agent_version: "0.1.0".to_owned(),
         guest_os: "g".repeat(len),
         guest_arch: "x86_64".to_owned(),
@@ -2018,22 +2018,22 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         (118, info(MAX_AGENT_INFO_STRING_LEN)),
         (
             119,
-            WardenControlMessage::Quiesce {
+            RuntimeControlMessage::Quiesce {
                 operation_id: 1,
                 timeout_ms: 1,
             },
         ),
         (
             119,
-            WardenControlMessage::Quiesce {
+            RuntimeControlMessage::Quiesce {
                 operation_id: u64::MAX,
                 timeout_ms: MAX_QUIESCE_TIMEOUT_MS,
             },
         ),
-        (120, WardenControlMessage::Quiesced),
+        (120, RuntimeControlMessage::Quiesced),
         (
             121,
-            WardenControlMessage::Lifecycle {
+            RuntimeControlMessage::Lifecycle {
                 event: LifecycleEvent::Resumed,
                 operation_id: 0x0102_0304_0506_0708,
                 wall_time_unix_ns: 1_700_000_000_123_456_789,
@@ -2041,7 +2041,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         ),
         (
             121,
-            WardenControlMessage::Lifecycle {
+            RuntimeControlMessage::Lifecycle {
                 event: LifecycleEvent::Cloned,
                 operation_id: u64::MAX,
                 wall_time_unix_ns: u64::MAX,
@@ -2049,17 +2049,17 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         ),
         (
             121,
-            WardenControlMessage::Lifecycle {
+            RuntimeControlMessage::Lifecycle {
                 event: LifecycleEvent::Continued,
                 operation_id: 1,
                 wall_time_unix_ns: 0,
             },
         ),
-        (122, WardenControlMessage::LifecycleAck),
+        (122, RuntimeControlMessage::LifecycleAck),
     ];
     for (msg_type, msg) in &samples {
         let frame = msg.encode_frame(41).unwrap();
-        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        let (hdr, decoded) = RuntimeControlMessage::decode_frame(&frame).unwrap();
         assert_eq!(
             (hdr.version, hdr.msg_type, hdr.correlation_id),
             (PROTOCOL_VERSION, *msg_type, 41)
@@ -2069,7 +2069,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         let mut payload = frame[FrameHeader::WIRE_LEN..].to_vec();
         payload.push(0);
         assert_eq!(
-            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &payload),
+            RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &payload),
             Err(WireError::TrailingBytes(1))
         );
     }
@@ -2088,7 +2088,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         long.extend_from_slice(field.as_bytes());
     }
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 118, &long),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, 118, &long),
         Err(WireError::InvalidField("agent_info.guest_os"))
     );
 
@@ -2104,18 +2104,18 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         payload
     };
     let decode = |msg_type, payload: &[u8]| {
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, msg_type, payload)
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, msg_type, payload)
     };
     assert_eq!(
         decode(119, &quiesce(7, 250)),
-        Ok(WardenControlMessage::Quiesce {
+        Ok(RuntimeControlMessage::Quiesce {
             operation_id: 7,
             timeout_ms: 250
         })
     );
     assert_eq!(
         decode(121, &lifecycle(2, 7, 9)),
-        Ok(WardenControlMessage::Lifecycle {
+        Ok(RuntimeControlMessage::Lifecycle {
             event: LifecycleEvent::Continued,
             operation_id: 7,
             wall_time_unix_ns: 9
@@ -2124,7 +2124,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
 
     for timeout_ms in [0, MAX_QUIESCE_TIMEOUT_MS + 1] {
         let refused = WireError::InvalidField("quiesce.timeout_ms");
-        let msg = WardenControlMessage::Quiesce {
+        let msg = RuntimeControlMessage::Quiesce {
             operation_id: 7,
             timeout_ms,
         };
@@ -2135,7 +2135,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
     // Operation zero names nothing, on a quiesce and on every lifecycle event.
     let no_quiesce_operation = WireError::InvalidField("quiesce.operation_id");
     assert_eq!(
-        WardenControlMessage::Quiesce {
+        RuntimeControlMessage::Quiesce {
             operation_id: 0,
             timeout_ms: 250
         }
@@ -2150,7 +2150,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
         (2, LifecycleEvent::Continued),
     ] {
         assert_eq!(event as u8, byte);
-        let msg = WardenControlMessage::Lifecycle {
+        let msg = RuntimeControlMessage::Lifecycle {
             event,
             operation_id: 0,
             wall_time_unix_ns: 9,
@@ -2173,22 +2173,23 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
 
 #[test]
 fn warden_guest_ready_roundtrip_and_version_gating() {
-    let msg = WardenControlMessage::GuestReady;
+    let msg = RuntimeControlMessage::GuestReady;
 
     for version in [PROTOCOL_VERSION, PROTOCOL_VERSION] {
         let frame = msg
             .encode_frame_with_version(version, 0)
             .expect("encode GuestReady");
         assert_eq!(frame.len(), FrameHeader::WIRE_LEN);
-        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).expect("decode GuestReady");
+        let (hdr, decoded) =
+            RuntimeControlMessage::decode_frame(&frame).expect("decode GuestReady");
         assert_eq!(hdr.version, version);
         assert_eq!(hdr.msg_type, 117);
         assert_eq!(hdr.payload_len, 0);
         assert_eq!(hdr.correlation_id, 0);
         assert_eq!(decoded, msg);
         assert_eq!(
-            WardenControlMessage::decode_payload(version, 117, &[]),
-            Ok(WardenControlMessage::GuestReady)
+            RuntimeControlMessage::decode_payload(version, 117, &[]),
+            Ok(RuntimeControlMessage::GuestReady)
         );
     }
 
@@ -2205,18 +2206,18 @@ fn warden_guest_ready_roundtrip_and_version_gating() {
             Err(WireError::UnsupportedVersion(bad))
         );
         assert_eq!(
-            WardenControlMessage::decode_payload(bad, 117, &[]),
+            RuntimeControlMessage::decode_payload(bad, 117, &[]),
             Err(WireError::UnsupportedVersion(bad))
         );
     }
 
     // Any non-empty payload is rejected as trailing bytes.
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1]),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1]),
         Err(WireError::TrailingBytes(1))
     );
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1, 2]),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1, 2]),
         Err(WireError::TrailingBytes(2))
     );
 }
@@ -2598,7 +2599,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 9,
         request_id: [0x11; 16],
@@ -2743,7 +2744,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Function,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0x0102_0304,
         tenant_id: 0x0102_0304_0506_0708,
         request_id: [
@@ -3024,7 +3025,7 @@ fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_messa
     assert_eq!(PROTOCOL_VERSION, 7);
     assert_eq!(PROTOCOL_VERSION, 7);
 
-    // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
+    // Every WorkerMessage tag (1..=26) and RuntimeControlMessage tag (100..=116)
     // must be refused by FrameHeader::decode at versions 0..=6 and 8
     // BEFORE any payload bytes are inspected.
     let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
@@ -3048,9 +3049,9 @@ fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_messa
                 "WorkerMessage::decode_frame accepted version {version} msg_type {msg_type}"
             );
             assert_eq!(
-                WardenControlMessage::decode_frame(&hdr),
+                RuntimeControlMessage::decode_frame(&hdr),
                 Err(WireError::UnsupportedVersion(version)),
-                "WardenControlMessage::decode_frame accepted version {version} msg_type {msg_type}"
+                "RuntimeControlMessage::decode_frame accepted version {version} msg_type {msg_type}"
             );
         }
     }
@@ -3147,7 +3148,7 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0,
@@ -3209,7 +3210,7 @@ fn spawn_item_sealed_secrets_roundtrip_bounds_and_debug_redaction() {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits::default(),
         deadline_unix_ms: 999,
         tenant_id: 42,
@@ -3254,43 +3255,43 @@ fn spawn_item_sealed_secrets_roundtrip_bounds_and_debug_redaction() {
 #[test]
 fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
     use rvisor_protocol::{
-        MAX_EXEC_BUFFER_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_FS_CHUNK_BYTES, WardenExec,
-        WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
-        WardenExecStreamEvent, WardenExecStreamKind, WardenFsDirEntry, WardenFsFileKind,
-        WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
-        WardenFsWatchEventKind, WardenMaintenanceKind, WardenMaintenanceNotice,
+        MAX_EXEC_BUFFER_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_FS_CHUNK_BYTES, RuntimeExec,
+        RuntimeExecOutputSlice, RuntimeExecStart, RuntimeExecState, RuntimeExecStatus,
+        RuntimeExecStreamEvent, RuntimeExecStreamKind, RuntimeFsDirEntry, RuntimeFsFileKind,
+        RuntimeFsRequest, RuntimeFsResponse, RuntimeFsStat, RuntimeFsWatchEvent,
+        RuntimeFsWatchEventKind, RuntimeMaintenanceKind, RuntimeMaintenanceNotice,
     };
 
-    let sample_exec = WardenExec {
+    let sample_exec = RuntimeExec {
         argv: vec!["/bin/echo".into(), "hello".into()],
         env: vec![("FOO".into(), "BAR".into())],
         workdir: Some("/work".into()),
         timeout_ms: 5_000,
     };
 
-    let samples: Vec<(u16, WardenControlMessage)> = vec![
+    let samples: Vec<(u16, RuntimeControlMessage)> = vec![
         (
             123,
-            WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+            RuntimeControlMessage::NotifyMaintenance(RuntimeMaintenanceNotice {
                 id: "maint-1".into(),
-                kind: WardenMaintenanceKind::Terminate,
+                kind: RuntimeMaintenanceKind::Terminate,
                 grace_ms: 30_000,
                 reason: Some("quota_exhausted".into()),
             }),
         ),
         (
             123,
-            WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+            RuntimeControlMessage::NotifyMaintenance(RuntimeMaintenanceNotice {
                 id: "maint-2".into(),
-                kind: WardenMaintenanceKind::Migrate,
+                kind: RuntimeMaintenanceKind::Migrate,
                 grace_ms: 5_000,
                 reason: None,
             }),
         ),
-        (124, WardenControlMessage::NotifyMaintenanceAck),
+        (124, RuntimeControlMessage::NotifyMaintenanceAck),
         (
             125,
-            WardenControlMessage::ExecStart(WardenExecStart {
+            RuntimeControlMessage::ExecStart(RuntimeExecStart {
                 exec: sample_exec,
                 detached: true,
                 stream: true,
@@ -3300,17 +3301,17 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             126,
-            WardenControlMessage::ExecStarted {
+            RuntimeControlMessage::ExecStarted {
                 exec_id: 42,
                 pid: 1001,
             },
         ),
-        (127, WardenControlMessage::ExecPoll { exec_id: 42 }),
+        (127, RuntimeControlMessage::ExecPoll { exec_id: 42 }),
         (
             128,
-            WardenControlMessage::ExecStatus(WardenExecStatus {
+            RuntimeControlMessage::ExecStatus(RuntimeExecStatus {
                 exec_id: 42,
-                state: WardenExecState::Exited {
+                state: RuntimeExecState::Exited {
                     exit_code: 137,
                     signal: Some(9),
                 },
@@ -3322,7 +3323,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             129,
-            WardenControlMessage::ExecOutput {
+            RuntimeControlMessage::ExecOutput {
                 exec_id: 42,
                 stdout_offset: 0,
                 stderr_offset: 4,
@@ -3331,7 +3332,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             130,
-            WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+            RuntimeControlMessage::ExecOutputSlice(RuntimeExecOutputSlice {
                 exec_id: 42,
                 stdout: b"out".to_vec(),
                 stdout_offset: 0,
@@ -3344,15 +3345,15 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             131,
-            WardenControlMessage::ExecKill {
+            RuntimeControlMessage::ExecKill {
                 exec_id: 42,
                 signo: 15,
             },
         ),
-        (132, WardenControlMessage::ExecKillAck),
+        (132, RuntimeControlMessage::ExecKillAck),
         (
             133,
-            WardenControlMessage::ExecSubscribe {
+            RuntimeControlMessage::ExecSubscribe {
                 exec_id: 42,
                 stdout_offset: 3,
                 stderr_offset: 7,
@@ -3360,26 +3361,26 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             134,
-            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+            RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Chunk {
                 exec_id: 42,
-                stream: WardenExecStreamKind::Stdout,
+                stream: RuntimeExecStreamKind::Stdout,
                 offset: 3,
                 data: b"more".to_vec(),
             }),
         ),
         (
             134,
-            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Truncated {
+            RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Truncated {
                 exec_id: 42,
-                stream: WardenExecStreamKind::Stderr,
+                stream: RuntimeExecStreamKind::Stderr,
                 dropped_until: 128,
             }),
         ),
         (
             134,
-            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+            RuntimeControlMessage::ExecStreamEvent(RuntimeExecStreamEvent::Done {
                 exec_id: 42,
-                state: WardenExecState::Failed {
+                state: RuntimeExecState::Failed {
                     code: -2,
                     message: "not found".into(),
                 },
@@ -3387,7 +3388,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             135,
-            WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+            RuntimeControlMessage::FsRequest(RuntimeFsRequest::Stat {
                 path: "/work/a".into(),
                 follow_symlinks: false,
                 as_root: true,
@@ -3395,7 +3396,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             135,
-            WardenControlMessage::FsRequest(WardenFsRequest::WriteOpen {
+            RuntimeControlMessage::FsRequest(RuntimeFsRequest::WriteOpen {
                 path: "/work/b".into(),
                 atomic: true,
                 mode: 0o600,
@@ -3405,8 +3406,8 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             136,
-            WardenControlMessage::FsResponse(WardenFsResponse::Stat(WardenFsStat {
-                kind: WardenFsFileKind::Regular,
+            RuntimeControlMessage::FsResponse(RuntimeFsResponse::Stat(RuntimeFsStat {
+                kind: RuntimeFsFileKind::Regular,
                 size: 123,
                 mode: 0o100_644,
                 uid: 0,
@@ -3421,18 +3422,20 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             136,
-            WardenControlMessage::FsResponse(WardenFsResponse::Entries(vec![WardenFsDirEntry {
-                name: "b".into(),
-                kind: WardenFsFileKind::Regular,
-                ino: 8,
-                size: 10,
-                mode: 0o644,
-                mtime_ns: 2,
-            }])),
+            RuntimeControlMessage::FsResponse(RuntimeFsResponse::Entries(vec![
+                RuntimeFsDirEntry {
+                    name: "b".into(),
+                    kind: RuntimeFsFileKind::Regular,
+                    ino: 8,
+                    size: 10,
+                    mode: 0o644,
+                    mtime_ns: 2,
+                },
+            ])),
         ),
         (
             137,
-            WardenControlMessage::FsDataChunk {
+            RuntimeControlMessage::FsDataChunk {
                 stream_id: 9,
                 data: vec![0xAB; 64],
                 eof: true,
@@ -3440,30 +3443,30 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         ),
         (
             138,
-            WardenControlMessage::FsWriteChunk {
+            RuntimeControlMessage::FsWriteChunk {
                 stream_id: 10,
                 data: vec![0xCD; 32],
                 finish: false,
             },
         ),
-        (139, WardenControlMessage::FsWriteAbort { stream_id: 10 }),
+        (139, RuntimeControlMessage::FsWriteAbort { stream_id: 10 }),
         (
             140,
-            WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+            RuntimeControlMessage::FsWatchEvent(RuntimeFsWatchEvent {
                 watch_id: 11,
                 seq: 1,
-                kind: WardenFsWatchEventKind::Created,
+                kind: RuntimeFsWatchEventKind::Created,
                 path: "/work/b".into(),
                 old_path: None,
                 is_dir: false,
             }),
         ),
-        (141, WardenControlMessage::FsWatchClose { watch_id: 11 }),
+        (141, RuntimeControlMessage::FsWatchClose { watch_id: 11 }),
     ];
 
     for (msg_type, msg) in &samples {
         let frame = msg.encode_frame(55).unwrap();
-        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        let (hdr, decoded) = RuntimeControlMessage::decode_frame(&frame).unwrap();
         assert_eq!(
             (hdr.version, hdr.msg_type, hdr.correlation_id),
             (PROTOCOL_VERSION, *msg_type, 55)
@@ -3474,7 +3477,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         let mut with_trailing = frame[FrameHeader::WIRE_LEN..].to_vec();
         with_trailing.push(0);
         assert_eq!(
-            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &with_trailing),
+            RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &with_trailing),
             Err(WireError::TrailingBytes(1))
         );
 
@@ -3483,7 +3486,7 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
         if !payload.is_empty() {
             assert!(
                 matches!(
-                    WardenControlMessage::decode_payload(
+                    RuntimeControlMessage::decode_payload(
                         PROTOCOL_VERSION,
                         *msg_type,
                         &payload[..payload.len() - 1]
@@ -3500,11 +3503,11 @@ fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
     oversized_chunk.extend_from_slice(&1u64.to_le_bytes());
     oversized_chunk.extend_from_slice(&((MAX_FS_CHUNK_BYTES + 1) as u32).to_le_bytes());
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 137, &oversized_chunk),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, 137, &oversized_chunk),
         Err(WireError::InvalidField("fs_data_chunk.data"))
     );
     assert_eq!(
-        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 138, &oversized_chunk),
+        RuntimeControlMessage::decode_payload(PROTOCOL_VERSION, 138, &oversized_chunk),
         Err(WireError::InvalidField("fs_write_chunk.data"))
     );
 }

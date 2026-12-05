@@ -1,7 +1,7 @@
 //! Fixed-layout, versioned log records: create/resume, placement, and exit.
 
 use crate::ids::{
-    Attempt, BlobTag, Digest, JobId, PlacementEpoch, PolicyId, RequestId, ShapeClassId, TenantId,
+    Attempt, BlobTag, Digest, JobId, PlacementEpoch, PolicyId, ProjectId, RequestId, ShapeClassId,
     WorkerId,
 };
 use crate::{RECORD_VERSION, WireError, is_supported_record_version};
@@ -77,7 +77,7 @@ impl JobKind {
 pub enum JobRuntime {
     /// One sandbox under one warden.
     #[default]
-    Rvisor = 0,
+    Warden = 0,
     /// A plain process the worker supervises directly, with no isolation: for the fleet
     /// operator's own services only. The API admits it for the admin key alone. Its spec blob
     /// is a cold-boot spec whose image is a data blob holding the executable. It has no
@@ -93,7 +93,7 @@ pub enum JobRuntime {
 impl JobRuntime {
     pub const fn from_u8(value: u8) -> Result<Self, WireError> {
         match value {
-            0 => Ok(Self::Rvisor),
+            0 => Ok(Self::Warden),
             1 => Ok(Self::Bare),
             2 => Ok(Self::Vivid),
             _ => Err(WireError::InvalidDiscriminant {
@@ -106,7 +106,7 @@ impl JobRuntime {
     /// Text form used by the HTTP API, the SDK and the CLI.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Rvisor => "rvisor",
+            Self::Warden => "warden",
             Self::Bare => "bare",
             Self::Vivid => "vivid",
         }
@@ -472,7 +472,7 @@ pub struct JobCreateRequest {
     pub gpu_count: u16,
     pub gpu_kind: crate::GpuKind,
     pub shape_class: ShapeClassId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub request_id: RequestId,
     pub manifest_digest: Digest,
     pub spec_digest: Digest,
@@ -713,7 +713,7 @@ fn validate_runtime(
     manifest_digest: &Digest,
 ) -> Result<(), WireError> {
     match runtime {
-        JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
+        JobRuntime::Warden | JobRuntime::Vivid => Ok(()),
         JobRuntime::Bare => {
             match mode {
                 CreateMode::Create => {}

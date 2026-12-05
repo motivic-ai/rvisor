@@ -1,7 +1,7 @@
 //! Domain types, requests, responses, and wire error conversions for `rvisor-infra-volume`.
 
 use rvisor_blob::BlobSlice;
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, ProjectId, WireError};
 
 use super::{DirLeaseEpoch, ExtentVersion, InodeId, LeaseEpoch, SessionId, SnapshotId, VolumeId};
 use crate::error::VolumeError;
@@ -274,7 +274,7 @@ impl OwnershipMap {
 /// Per-volume configuration: tenancy, quotas, ownership mapping, and CoW flush threshold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeConfig {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Maximum total logical bytes across all files in the volume (`0` = unlimited).
     pub max_bytes: u64,
     /// Maximum total live inodes in the volume (`0` = unlimited).
@@ -517,7 +517,7 @@ pub enum VolumeRequest {
     },
     OpenSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
@@ -676,7 +676,7 @@ pub enum VolumeRequest {
     /// Open a read-only session pinned to an immutable content-addressed volume snapshot root.
     OpenSnapshotSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,

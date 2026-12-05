@@ -22,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use mio::{Poll, Token, Waker};
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 pub use admission::{Admission, Refusal, refused_range};
 
@@ -171,7 +171,7 @@ struct Counters {
 }
 
 enum Msg {
-    Frame(JobId, TenantId, NicFrame),
+    Frame(JobId, ProjectId, NicFrame),
     Removed(JobId),
     ResetFlows(JobId),
 }
@@ -325,7 +325,7 @@ impl HostSocketUplink {
 }
 
 impl EgressUplink for HostSocketUplink {
-    fn send(&self, job_id: JobId, tenant_id: TenantId, frame: NicFrame) {
+    fn send(&self, job_id: JobId, tenant_id: ProjectId, frame: NicFrame) {
         self.post(Msg::Frame(job_id, tenant_id, frame));
     }
 

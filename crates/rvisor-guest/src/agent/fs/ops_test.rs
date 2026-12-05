@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::symlink;
 
-use rvisor_protocol::WardenFsFileKind;
+use rvisor_protocol::RuntimeFsFileKind;
 use tempfile::TempDir;
 
 use super::{
@@ -47,20 +47,20 @@ fn stat_regular_dir_symlink_and_missing() {
     symlink("hello.txt", root.join("sub/link")).unwrap();
 
     let st_file = stat(Some(root), "/sub/hello.txt", true).unwrap();
-    assert_eq!(st_file.kind, WardenFsFileKind::Regular);
+    assert_eq!(st_file.kind, RuntimeFsFileKind::Regular);
     assert_eq!(st_file.size, 5);
     assert_eq!(st_file.symlink_target, None);
 
     let st_dir = stat(Some(root), "/sub", true).unwrap();
-    assert_eq!(st_dir.kind, WardenFsFileKind::Directory);
+    assert_eq!(st_dir.kind, RuntimeFsFileKind::Directory);
 
     let st_link_follow = stat(Some(root), "/sub/link", true).unwrap();
-    assert_eq!(st_link_follow.kind, WardenFsFileKind::Regular);
+    assert_eq!(st_link_follow.kind, RuntimeFsFileKind::Regular);
     assert_eq!(st_link_follow.size, 5);
     assert_eq!(st_link_follow.symlink_target, None);
 
     let st_link_nofollow = stat(Some(root), "/sub/link", false).unwrap();
-    assert_eq!(st_link_nofollow.kind, WardenFsFileKind::Symlink);
+    assert_eq!(st_link_nofollow.kind, RuntimeFsFileKind::Symlink);
     assert_eq!(
         st_link_nofollow.symlink_target.as_deref(),
         Some("hello.txt")
@@ -77,7 +77,7 @@ fn mkdir_ls_mv_rm_crud_semantics() {
 
     mkdir(Some(root), "/d1", 0o750, false).unwrap();
     let st = stat(Some(root), "/d1", true).unwrap();
-    assert_eq!(st.kind, WardenFsFileKind::Directory);
+    assert_eq!(st.kind, RuntimeFsFileKind::Directory);
     assert_eq!(st.mode & 0o777, 0o750);
 
     mkdir(Some(root), "/d1/a/b", 0o755, true).unwrap();
@@ -87,7 +87,7 @@ fn mkdir_ls_mv_rm_crud_semantics() {
     let entries = ls(Some(root), "/d1").unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["a", "m.txt", "z.txt"]);
-    assert_eq!(entries[0].kind, WardenFsFileKind::Directory);
+    assert_eq!(entries[0].kind, RuntimeFsFileKind::Directory);
     assert_eq!(entries[1].size, 2);
 
     assert_eq!(ls(Some(root), "/d1/z.txt").unwrap_err().code, ERRNO_ENOTDIR);

@@ -1600,7 +1600,7 @@ class App:
         """Create a sandbox scoped to this `App`.
 
         Accepts the same keyword arguments as `Sandbox.create`, including `runtime`
-        (`'rvisor'`, `'bare'`, or `'vivid'`; `'vivid'` runs a VM runtime with no
+        (`'warden'`, `'bare'`, or `'vivid'`; `'vivid'` runs a VM runtime with no
         network in this slice and is refused by APIs until Vivid admission lands).
         """
         kwargs.setdefault("app", self)
@@ -1691,7 +1691,7 @@ class App:
         name: str | None = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         image: Any = None,
         schedule: Cron | None = None,
         serialize: str = "pickle",
@@ -1732,7 +1732,7 @@ class App:
         name: str | None = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         image: Any = None,
         at_least_once: bool = True,
         cancel_existing_run: bool = False,
@@ -1768,7 +1768,7 @@ class App:
         *,
         name: str | None = None,
         tier: TierLiteral | JobTier = "spot",
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         image: Any = None,
         vcpus: float = 1.0,
         ram_mib: int = 512,
@@ -1806,7 +1806,7 @@ class App:
         name: str | None = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         schedule: Cron | None = None,
         serialize: str = "pickle",
     ) -> Any:
@@ -1837,7 +1837,7 @@ class App:
         name: str | None = None,
         tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         retry_policy: RetryPolicy | None = None,
         serialize: str = "pickle",
     ) -> Any:
@@ -1879,7 +1879,7 @@ class App:
         max_replicas: int = 16,
         target_in_flight: int = 32,
         tier: TierLiteral | JobTier = "on-demand",
-        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        runtime: RuntimeLiteral | JobRuntime = "warden",
         image: Any = None,
         vcpus: float = 1.0,
         ram_mib: int = 512,

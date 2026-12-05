@@ -1,10 +1,10 @@
-use crate::warden_fs::{
-    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES, WardenFsDirEntry,
-    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
-    WardenFsWatchEventKind, validate_fs_path,
+use crate::runtime_fs::{
+    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES,
+    RuntimeFsDirEntry, RuntimeFsFileKind, RuntimeFsRequest, RuntimeFsResponse, RuntimeFsStat,
+    RuntimeFsWatchEvent, RuntimeFsWatchEventKind, validate_fs_path,
 };
 use crate::worker::Cursor;
-use crate::{WardenControlMessage, WireError};
+use crate::{RuntimeControlMessage, WireError};
 
 #[test]
 fn fs_path_validation() {
@@ -24,47 +24,47 @@ fn fs_path_validation() {
 #[test]
 fn fs_request_all_variants_roundtrip_and_reject_invalid() {
     let cases = [
-        WardenFsRequest::Stat {
+        RuntimeFsRequest::Stat {
             path: "/etc/hosts".into(),
             follow_symlinks: true,
             as_root: false,
         },
-        WardenFsRequest::Ls {
+        RuntimeFsRequest::Ls {
             path: "/work".into(),
             as_root: true,
         },
-        WardenFsRequest::Mkdir {
+        RuntimeFsRequest::Mkdir {
             path: "/work/a/b".into(),
             mode: 0o755,
             parents: true,
             as_root: false,
         },
-        WardenFsRequest::Rm {
+        RuntimeFsRequest::Rm {
             path: "/work/tmp".into(),
             recursive: true,
             force: true,
             as_root: false,
         },
-        WardenFsRequest::Mv {
+        RuntimeFsRequest::Mv {
             src: "/work/old".into(),
             dst: "/work/new".into(),
             replace: true,
             as_root: false,
         },
-        WardenFsRequest::Read {
+        RuntimeFsRequest::Read {
             path: "/work/data.bin".into(),
             offset: 4096,
             max_bytes: 0,
             as_root: false,
         },
-        WardenFsRequest::WriteOpen {
+        RuntimeFsRequest::WriteOpen {
             path: "/work/out.bin".into(),
             atomic: true,
             mode: 0o644,
             create_parents: true,
             as_root: true,
         },
-        WardenFsRequest::WatchOpen {
+        RuntimeFsRequest::WatchOpen {
             path: "/work".into(),
             recursive: true,
             as_root: false,
@@ -74,13 +74,13 @@ fn fs_request_all_variants_roundtrip_and_reject_invalid() {
         let mut buf = Vec::new();
         req.encode(&mut buf).unwrap();
         let mut cur = Cursor::new(&buf);
-        assert_eq!(WardenFsRequest::decode(&mut cur).unwrap(), req);
+        assert_eq!(RuntimeFsRequest::decode(&mut cur).unwrap(), req);
         assert_eq!(cur.remaining(), 0);
     }
 
     // Empty or NUL paths fail on encode.
     assert_eq!(
-        WardenFsRequest::Ls {
+        RuntimeFsRequest::Ls {
             path: String::new(),
             as_root: false,
         }
@@ -88,7 +88,7 @@ fn fs_request_all_variants_roundtrip_and_reject_invalid() {
         Err(WireError::InvalidField("fs_request.path"))
     );
     assert_eq!(
-        WardenFsRequest::Mv {
+        RuntimeFsRequest::Mv {
             src: "/ok".into(),
             dst: "/bad\0dst".into(),
             replace: false,
@@ -100,7 +100,7 @@ fn fs_request_all_variants_roundtrip_and_reject_invalid() {
 
     // Unknown discriminant rejected.
     assert_eq!(
-        WardenFsRequest::decode(&mut Cursor::new(&[99u8])),
+        RuntimeFsRequest::decode(&mut Cursor::new(&[99u8])),
         Err(WireError::InvalidDiscriminant {
             field: "fs_request",
             value: 99,
@@ -110,8 +110,8 @@ fn fs_request_all_variants_roundtrip_and_reject_invalid() {
 
 #[test]
 fn fs_response_and_watch_event_roundtrip_and_bounds() {
-    let stat = WardenFsStat {
-        kind: WardenFsFileKind::Symlink,
+    let stat = RuntimeFsStat {
+        kind: RuntimeFsFileKind::Symlink,
         size: 12,
         mode: 0o120_777,
         uid: 1000,
@@ -123,31 +123,31 @@ fn fs_response_and_watch_event_roundtrip_and_bounds() {
         ctime_ns: -42,
         symlink_target: Some("/target/path".into()),
     };
-    let entry = WardenFsDirEntry {
+    let entry = RuntimeFsDirEntry {
         name: "README.md".into(),
-        kind: WardenFsFileKind::Regular,
+        kind: RuntimeFsFileKind::Regular,
         ino: 100,
         size: 512,
         mode: 0o644,
         mtime_ns: 123_456,
     };
     let responses = [
-        WardenFsResponse::Ok,
-        WardenFsResponse::Stat(stat.clone()),
-        WardenFsResponse::Stat(WardenFsStat {
+        RuntimeFsResponse::Ok,
+        RuntimeFsResponse::Stat(stat.clone()),
+        RuntimeFsResponse::Stat(RuntimeFsStat {
             symlink_target: None,
-            kind: WardenFsFileKind::Regular,
+            kind: RuntimeFsFileKind::Regular,
             ..stat
         }),
-        WardenFsResponse::Entries(vec![entry.clone()]),
-        WardenFsResponse::StreamOpened { stream_id: 7 },
-        WardenFsResponse::WatchOpened { watch_id: 19 },
+        RuntimeFsResponse::Entries(vec![entry.clone()]),
+        RuntimeFsResponse::StreamOpened { stream_id: 7 },
+        RuntimeFsResponse::WatchOpened { watch_id: 19 },
     ];
     for resp in responses {
         let mut buf = Vec::new();
         resp.encode(&mut buf).unwrap();
         let mut cur = Cursor::new(&buf);
-        assert_eq!(WardenFsResponse::decode(&mut cur).unwrap(), resp);
+        assert_eq!(RuntimeFsResponse::decode(&mut cur).unwrap(), resp);
         assert_eq!(cur.remaining(), 0);
     }
 
@@ -158,7 +158,7 @@ fn fs_response_and_watch_event_roundtrip_and_bounds() {
         "a\0b".into(),
         "x".repeat(MAX_FS_NAME_BYTES + 1),
     ] {
-        let bad = WardenFsDirEntry {
+        let bad = RuntimeFsDirEntry {
             name: bad_name,
             ..entry.clone()
         };
@@ -172,15 +172,15 @@ fn fs_response_and_watch_event_roundtrip_and_bounds() {
     let mut wire_too_many = vec![2u8];
     wire_too_many.extend_from_slice(&((MAX_FS_DIR_ENTRIES + 1) as u32).to_le_bytes());
     assert_eq!(
-        WardenFsResponse::decode(&mut Cursor::new(&wire_too_many)),
+        RuntimeFsResponse::decode(&mut Cursor::new(&wire_too_many)),
         Err(WireError::InvalidField("fs_response.entries"))
     );
 
     // Watch events round-trip cleanly.
-    let ev = WardenFsWatchEvent {
+    let ev = RuntimeFsWatchEvent {
         watch_id: 5,
         seq: 42,
-        kind: WardenFsWatchEventKind::Renamed,
+        kind: RuntimeFsWatchEventKind::Renamed,
         path: "/work/new".into(),
         old_path: Some("/work/old".into()),
         is_dir: false,
@@ -188,17 +188,17 @@ fn fs_response_and_watch_event_roundtrip_and_bounds() {
     let mut buf = Vec::new();
     ev.encode(&mut buf).unwrap();
     let mut cur = Cursor::new(&buf);
-    assert_eq!(WardenFsWatchEvent::decode(&mut cur).unwrap(), ev);
+    assert_eq!(RuntimeFsWatchEvent::decode(&mut cur).unwrap(), ev);
     assert_eq!(cur.remaining(), 0);
 
     // Oversized data/write chunks rejected on encode.
     for msg in [
-        WardenControlMessage::FsDataChunk {
+        RuntimeControlMessage::FsDataChunk {
             stream_id: 1,
             data: vec![0u8; MAX_FS_CHUNK_BYTES + 1],
             eof: false,
         },
-        WardenControlMessage::FsWriteChunk {
+        RuntimeControlMessage::FsWriteChunk {
             stream_id: 1,
             data: vec![0u8; MAX_FS_CHUNK_BYTES + 1],
             finish: true,

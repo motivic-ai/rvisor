@@ -242,7 +242,7 @@ impl ApiRpcHandler {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
-            runtime: rvisor_protocol::JobRuntime::Rvisor,
+            runtime: rvisor_protocol::JobRuntime::Warden,
             shape_class: 0,
             tenant_id: effective_tenant_id,
             request_id: raw_request_id,
@@ -284,7 +284,7 @@ impl ApiRpcHandler {
             normalized_name.as_ref().map(|_| ("name", None)).into_iter(),
         )
         .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
-        if job_req.runtime == rvisor_protocol::JobRuntime::Rvisor
+        if job_req.runtime == rvisor_protocol::JobRuntime::Warden
             && job_req.spec_digest != [0u8; 32]
             && let Some(spec_store) = &self.state.spec_store
         {

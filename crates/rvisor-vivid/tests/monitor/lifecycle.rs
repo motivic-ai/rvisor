@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
 use rvisor_protocol::{
-    ExitReason, PROTOCOL_VERSION, RECORD_VERSION, WardenControlMessage, WardenStatus,
-    WardenTerminate,
+    ExitReason, PROTOCOL_VERSION, RECORD_VERSION, RuntimeControlMessage, RuntimeStatus,
+    RuntimeTerminate,
 };
 use rvisor_vivid::monitor::{error_codes, probe_kvm};
 use rvisor_warden_control::ExitJournal;
@@ -102,39 +102,39 @@ fn monitor_start_to_ready() {
     send_msg(
         &mut client,
         1,
-        &WardenControlMessage::Hello {
+        &RuntimeControlMessage::Hello {
             min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 1);
-    assert!(matches!(msg, WardenControlMessage::HelloAck { .. }));
+    assert!(matches!(msg, RuntimeControlMessage::HelloAck { .. }));
 
-    send_msg(&mut client, 2, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 2, &RuntimeControlMessage::QueryStatus);
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 2);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Idle));
 
     let start = sample_cold_boot(101, 60_000);
-    send_msg(&mut client, 3, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 3, &RuntimeControlMessage::StartColdBoot(start));
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 3);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
-    send_msg(&mut client, 4, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client, 4, &RuntimeControlMessage::QueryStatus);
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 4);
-    assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+    assert_eq!(msg, RuntimeControlMessage::Status(RuntimeStatus::Running));
 
     send_msg(
         &mut client,
         5,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 }),
     );
     let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 5);
-    assert!(matches!(msg, WardenControlMessage::Exited(_)));
+    assert!(matches!(msg, RuntimeControlMessage::Exited(_)));
     drop(client);
 
     let (status, stdout, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
@@ -160,19 +160,19 @@ fn monitor_terminate_writes_journal_before_exited_and_answers_second_client() {
     send_msg(
         &mut client1,
         10,
-        &WardenControlMessage::StartColdBoot(start),
+        &RuntimeControlMessage::StartColdBoot(start),
     );
     let (_, msg) = recv_msg(&mut client1, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     send_msg(
         &mut client1,
         11,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 500 }),
+        &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 500 }),
     );
     let (hdr, msg) = recv_msg(&mut client1, CONTROL_TIMEOUT);
     assert_eq!(hdr.correlation_id, 11);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited after Terminate, got {msg:?}");
     };
 
@@ -194,16 +194,16 @@ fn monitor_terminate_writes_journal_before_exited_and_answers_second_client() {
     // while client2 connects and queries the final state.
     let mut client2 =
         UnixStream::connect(&sock_path).expect("second client must connect before monitor exits");
-    send_msg(&mut client2, 20, &WardenControlMessage::QueryStatus);
+    send_msg(&mut client2, 20, &RuntimeControlMessage::QueryStatus);
     let (hdr2, status_msg) = recv_msg(&mut client2, CONTROL_TIMEOUT);
     assert_eq!(hdr2.correlation_id, 20);
     assert_eq!(
         status_msg,
-        WardenControlMessage::Status(WardenStatus::Exited)
+        RuntimeControlMessage::Status(RuntimeStatus::Exited)
     );
     let (hdr2_ex, exited_msg2) = recv_msg(&mut client2, CONTROL_TIMEOUT);
     assert_eq!(hdr2_ex.correlation_id, 20);
-    assert_eq!(exited_msg2, WardenControlMessage::Exited(record));
+    assert_eq!(exited_msg2, RuntimeControlMessage::Exited(record));
 
     drop(client2);
     drop(client1);
@@ -231,12 +231,12 @@ fn monitor_guest_self_exit_via_reboot() {
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(303, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
-    send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
 
     let (_, msg) = recv_msg(&mut client, BOOT_EXIT_TIMEOUT);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited from guest self-exit, got {msg:?}");
     };
     let on_disk = ExitJournal::read_file(&journal_path)
@@ -584,11 +584,11 @@ fn boot_initrd(kernel: &Path, dir: &Path, mut archive: Vec<u8>, disk_args: &[&st
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(309, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
-    send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    assert_eq!(msg, WardenControlMessage::Ready);
+    assert_eq!(msg, RuntimeControlMessage::Ready);
     let (_, msg) = recv_msg(&mut client, BOOT_EXIT_TIMEOUT);
-    let WardenControlMessage::Exited(record) = msg else {
+    let RuntimeControlMessage::Exited(record) = msg else {
         panic!("expected Exited from the RAM disk's init, got {msg:?}");
     };
     assert_eq!(record.reason, ExitReason::Exited);
@@ -722,9 +722,9 @@ fn assert_initrd_refused(kernel: &Path, initrd: &Path, memory_mib: u64, code: i3
     let mut client =
         connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
     let start = sample_cold_boot(420, 60_000);
-    send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+    send_msg(&mut client, 1, &RuntimeControlMessage::StartColdBoot(start));
     let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-    let WardenControlMessage::Error { code: got, message } = msg else {
+    let RuntimeControlMessage::Error { code: got, message } = msg else {
         panic!("expected Error for {}, got {msg:?}", initrd.display());
     };
     assert_eq!(got, code, "{message}");

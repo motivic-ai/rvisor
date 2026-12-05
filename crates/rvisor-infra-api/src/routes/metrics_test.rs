@@ -97,7 +97,7 @@ fn seed_job(log: &SharedShardLog, tenant_id: u64, worker_addr: Option<SocketAddr
             rvisor_protocol::BlobClass::Index,
         ),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id,
         request_id: [0x51; 16],

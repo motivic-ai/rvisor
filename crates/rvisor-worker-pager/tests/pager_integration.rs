@@ -16,7 +16,7 @@ use rvisor_blob::{
     ExternalPin, ExternalRangeStore, IndexEnvelope, IndexKind, LeafManifest, LocalDirStore,
     MemoryStore, MockS3Server, S3Config, S3Credentials, S3Store, encode_framed, hash_data,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId};
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingPair, RingPairConfig, SpinPolicy,
 };
@@ -2603,7 +2603,7 @@ fn peer_serve_pull_release_uncached_and_tenant_isolated() {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordedRelayCall {
     job_id: JobId,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     epoch: PlacementEpoch,
     volume_id: u64,
     seq: u64,
@@ -2630,7 +2630,7 @@ impl VolumeRelayBackend for RecordingRelayBackend {
     fn forward(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         epoch: PlacementEpoch,
         volume_id: u64,
         seq: u64,
@@ -2662,7 +2662,7 @@ fn volume_relay_allowlist_and_authoritative_epoch_stamping() {
     .with_volume_relay(Arc::clone(&backend) as Arc<dyn VolumeRelayBackend>);
 
     let job = JobId::new(10, 77);
-    let tenant: TenantId = 505;
+    let tenant: ProjectId = 505;
     let epoch = PlacementEpoch(9);
     daemon
         .register_sandbox(

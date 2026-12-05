@@ -32,7 +32,7 @@ fn bare_runtime_is_skipped_without_contacting_pager() {
 fn invalid_pids_are_rejected_with_invalid_input() {
     let hook = PagerLifecycleHook::new("/nonexistent/rvisor-pager-admin.sock");
     for bad_pid in [0u32, (i32::MAX as u32) + 1, u32::MAX] {
-        let ctx = sample_ctx(JobId::new(1, 2), bad_pid, JobRuntime::Rvisor);
+        let ctx = sample_ctx(JobId::new(1, 2), bad_pid, JobRuntime::Warden);
         let err = hook
             .after_spawn(&ctx)
             .expect_err("invalid pid must be rejected");
@@ -50,7 +50,7 @@ fn volume_allowlist_staging_dedups_sorts_and_clears_on_invalid_pid() {
     assert_eq!(hook.staged_volume_allowlist_len(job_id), 3);
 
     // Invalid pid must clear staged volume allowlist as well as bucket grants.
-    let bad_ctx = sample_ctx(job_id, 0, JobRuntime::Rvisor);
+    let bad_ctx = sample_ctx(job_id, 0, JobRuntime::Warden);
     let err = hook
         .after_spawn(&bad_ctx)
         .expect_err("pid 0 must fail closed");

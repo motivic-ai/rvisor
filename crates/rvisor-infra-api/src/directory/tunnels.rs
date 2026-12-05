@@ -10,7 +10,7 @@ const TUNNEL_LABEL_LEN: usize = 20;
 const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const MAX_TUNNEL_LABEL_ATTEMPTS: usize = 8;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::service_auth::ServiceAuthMode;
 
@@ -34,7 +34,7 @@ impl IngressDirectory {
     pub(crate) fn put_job_tunnel(
         &self,
         job_id: JobId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         port: u16,
         auth_mode: ServiceAuthMode,
         has_placement: bool,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rvisor_protocol::{ExitReason, ExitRecord, PROTOCOL_VERSION};
-use rvisor_warden_control::{WardenControlMessage, WardenStatus, WardenTerminate};
+use rvisor_warden_control::{RuntimeControlMessage, RuntimeStatus, RuntimeTerminate};
 
 use crate::journal::ActiveSandboxRecord;
 use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame_with_version};
@@ -69,7 +69,7 @@ pub fn probe_and_reattach_with_version(
         if write_warden_frame_with_version(
             &mut stream,
             warden_protocol_version,
-            &WardenControlMessage::QueryStatus,
+            &RuntimeControlMessage::QueryStatus,
             1,
         )
         .is_ok()
@@ -82,10 +82,10 @@ pub fn probe_and_reattach_with_version(
                 }
                 let _ = stream.set_read_timeout(Some(rem));
                 match reader.read_next(&mut stream) {
-                    Ok(FrameRead::Frame(_, WardenControlMessage::GuestReady)) => continue,
+                    Ok(FrameRead::Frame(_, RuntimeControlMessage::GuestReady)) => continue,
                     Ok(FrameRead::Frame(
                         _,
-                        WardenControlMessage::Status(WardenStatus::Running),
+                        RuntimeControlMessage::Status(RuntimeStatus::Running),
                     )) => {
                         if let Ok(write_stream) = stream.try_clone() {
                             let _ = write_stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
@@ -109,14 +109,14 @@ pub fn probe_and_reattach_with_version(
                         }
                         break;
                     }
-                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Idle))) => {
+                    Ok(FrameRead::Frame(_, RuntimeControlMessage::Status(RuntimeStatus::Idle))) => {
                         // A warden reporting `Idle` either never started or reset to `Idle`
                         // after a failed cold boot. Never mark it `Running`; ask it to
                         // terminate cleanly and recover any exit record or synthesize `Failed`.
                         let _ = write_warden_frame_with_version(
                             &mut stream,
                             warden_protocol_version,
-                            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                            &RuntimeControlMessage::Terminate(RuntimeTerminate { grace_ms: 0 }),
                             2,
                         );
                         if let Some(rec) = try_read_followup_exited_for_active(
@@ -151,7 +151,7 @@ pub fn probe_and_reattach_with_version(
                             consume_exit_journal: false,
                         };
                     }
-                    Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
+                    Ok(FrameRead::Frame(_, RuntimeControlMessage::Exited(rec)))
                         if exit_record_matches_active(&rec, active) =>
                     {
                         return RecoveryOutcome::RecoveredExit {
@@ -159,7 +159,10 @@ pub fn probe_and_reattach_with_version(
                             consume_exit_journal: true,
                         };
                     }
-                    Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
+                    Ok(FrameRead::Frame(
+                        _,
+                        RuntimeControlMessage::Status(RuntimeStatus::Exited),
+                    )) => {
                         // Real `rvisor-warden-control` immediately sends a follow-up
                         // `Exited(ExitRecord)` frame right after `Status(Exited)`.
                         if let Some(rec) = try_read_followup_exited_for_active(

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use super::codec::{base64_decode, base64_encode, json};
 use super::config::ApiClientConfig;
@@ -53,7 +53,7 @@ impl RemoteSignScheme {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignRequest {
     pub hostname: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub cert_id: u64,
     pub scheme: RemoteSignScheme,
     /// Full RFC 8446 §4.4.3 signing input: 98-byte server context prefix + 32/48-byte transcript hash.
@@ -66,7 +66,7 @@ pub enum SignPoolError {
     /// Payload violated RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix or length rules.
     InvalidTls13ContextPrefix { reason: String },
     /// Per-tenant token-bucket rate limit exceeded (Hazard B:F4.3).
-    RateLimited { tenant_id: TenantId },
+    RateLimited { tenant_id: ProjectId },
     /// Dedicated signer work queue is full (bounded backpressure).
     QueueFull { max_queue_depth: usize },
     /// Signer pool has been shut down.
@@ -359,7 +359,7 @@ struct SignJob {
 
 struct PoolSharedState {
     queue: VecDeque<SignJob>,
-    buckets: HashMap<TenantId, TenantBucket>,
+    buckets: HashMap<ProjectId, TenantBucket>,
     shutdown: bool,
     stats: SignPoolStats,
 }

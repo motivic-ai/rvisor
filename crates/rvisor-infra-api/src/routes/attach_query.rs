@@ -646,7 +646,7 @@ pub(crate) struct ResumeTarget {
 /// Only a sandbox (`rvisor` or `vivid`) has a snapshot to come back from.
 pub(super) const fn runtime_resumable(runtime: JobRuntime) -> Result<(), &'static str> {
     match runtime {
-        JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
+        JobRuntime::Warden | JobRuntime::Vivid => Ok(()),
         JobRuntime::Bare => Err("a `bare` job has no snapshot: it cannot be resumed"),
     }
 }

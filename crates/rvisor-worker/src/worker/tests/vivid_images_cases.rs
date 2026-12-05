@@ -114,7 +114,7 @@ fn vivid_self_fence_before_the_launch_leaves_a_taken_name() {
 
 #[test]
 fn vivid_job_answers_an_exec_through_its_monitor() {
-    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult, WorkerExecRequest};
     let tmp = TestTempDir::new("vi-exec");
     let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
     let (_, source) = w.image(b"app");
@@ -128,7 +128,7 @@ fn vivid_job_answers_an_exec_through_its_monitor() {
         epoch: job.epoch,
         request_id: [id; 16],
         issued_unix_ms: now_unix_ms(),
-        exec: WardenExec {
+        exec: RuntimeExec {
             argv: vec!["/bin/echo".into(), "hi".into()],
             env: vec![],
             workdir: None,
@@ -138,7 +138,7 @@ fn vivid_job_answers_an_exec_through_its_monitor() {
     };
     assert_eq!(
         exec::run(&w.shared, request(1), true),
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 7,
             stdout: b"/bin/echo hi".to_vec(),
             stderr: Vec::new(),
@@ -150,7 +150,7 @@ fn vivid_job_answers_an_exec_through_its_monitor() {
     drop(state);
     assert!(matches!(
         exec::run(&w.shared, request(2), true),
-        WardenExecResult::Failed { code: -95, .. }
+        RuntimeExecResult::Failed { code: -95, .. }
     ));
     w.shared
         .state

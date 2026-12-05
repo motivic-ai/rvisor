@@ -25,7 +25,7 @@ use rvisor_protocol::{
     ReadyOutcome, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch,
     SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
-use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
+use rvisor_warden_control::{ControlCommand, RuntimeSnapshotCommitted, WardenControlServer};
 use rvisor_worker::{
     DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyRegistrySnapshotHook, SnapshotCommitEvent,
     SnapshotCommittedHook, WorkerConfig,
@@ -433,7 +433,7 @@ fn family_hook_warden_helper() {
                 let _ = server.notify_snapshot_result(
                     client_id,
                     correlation_id,
-                    Ok(WardenSnapshotCommitted {
+                    Ok(RuntimeSnapshotCommitted {
                         manifest,
                         captured_parts: request.parts,
                         bytes_written: 0,
@@ -561,7 +561,7 @@ fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

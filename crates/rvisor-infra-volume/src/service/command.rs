@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rvisor_blob::{BlobSlice, BlobStore};
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, ProjectId, WireError};
 
 use super::state::LockedInterval;
 use crate::bucket::ExternalObjectStore;
@@ -45,7 +45,7 @@ pub(super) enum LogCommand {
     },
     OpenSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
@@ -128,7 +128,7 @@ pub(super) enum LogCommand {
     },
     OpenSnapshotSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,

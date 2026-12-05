@@ -4,7 +4,7 @@ use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::routes::{DEFAULT_CPU_MILLIS, DEFAULT_MEMORY_MIB};
-use rvisor_protocol::{JobId, JobRuntime, JobTier, RequestId, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, JobTier, ProjectId, RequestId};
 
 use crate::function_store::{MAX_ENCODED_REPLICAS_PER_REVISION, MAX_ENCODED_STRING_LEN};
 use crate::variant_pools::{
@@ -78,7 +78,7 @@ pub struct FunctionRevision {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionPoolRecord {
     pub name: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub revision: u64,
     pub image: Option<String>,
     pub spec_digest: Option<String>,
@@ -115,8 +115,8 @@ pub struct FunctionPoolRecord {
 
 impl FunctionPoolRecord {
     /// Construct a record with default resource, tier (`JobTier::Spot`), runtime
-    /// (`JobRuntime::Rvisor`), and `PoolScalerConfig` scaling fields.
-    pub fn new(tenant_id: TenantId, name: impl Into<String>, queue_object_id: u64) -> Self {
+    /// (`JobRuntime::Warden`), and `PoolScalerConfig` scaling fields.
+    pub fn new(tenant_id: ProjectId, name: impl Into<String>, queue_object_id: u64) -> Self {
         Self {
             name: name.into(),
             tenant_id,
@@ -128,7 +128,7 @@ impl FunctionPoolRecord {
             cpu_millis: DEFAULT_CPU_MILLIS,
             memory_mib: DEFAULT_MEMORY_MIB,
             tier: JobTier::Spot,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             target_concurrency: DEFAULT_TARGET_CONCURRENCY,
             max_concurrency: DEFAULT_TARGET_CONCURRENCY,
             min_replicas: DEFAULT_MIN_REPLICAS,
@@ -367,7 +367,7 @@ pub struct FunctionPoolUpdate {
 pub enum FunctionPoolError {
     InvalidInput(String),
     AlreadyExists {
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: String,
     },
     RevisionConflict {
@@ -479,19 +479,19 @@ impl FunctionPoolEntry {
     }
 }
 
-pub(super) type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
-pub(super) type RevisionKey = (TenantId, String, u64);
+pub(super) type FunctionOpLockMap = BTreeMap<(ProjectId, String), Weak<Mutex<()>>>;
+pub(super) type RevisionKey = (ProjectId, String, u64);
 pub(super) type RevisionSampleMap = BTreeMap<RevisionKey, RevisionQueueState>;
 pub(super) type RevisionCounterMap = BTreeMap<RevisionKey, RevisionAdmissionCounters>;
 
 pub(super) struct FunctionCache {
-    pub(super) entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
-    pub(super) undecodable: BTreeMap<(TenantId, String), String>,
-    pub(super) logged_undecodable: BTreeSet<(TenantId, String)>,
+    pub(super) entries: BTreeMap<(ProjectId, String), FunctionPoolEntry>,
+    pub(super) undecodable: BTreeMap<(ProjectId, String), String>,
+    pub(super) logged_undecodable: BTreeSet<(ProjectId, String)>,
     #[cfg(test)]
     pub(super) undecodable_log_lines: usize,
     pub(super) write_epoch: u64,
-    pub(super) key_epochs: BTreeMap<(TenantId, String), u64>,
+    pub(super) key_epochs: BTreeMap<(ProjectId, String), u64>,
     pub(super) last_full_sync_epoch: u64,
     pub(super) last_sync_ok: Instant,
     pub(super) degraded: bool,
@@ -513,7 +513,7 @@ impl FunctionCache {
         }
     }
 
-    pub(super) fn effective_key_epoch(&self, key: &(TenantId, String)) -> u64 {
+    pub(super) fn effective_key_epoch(&self, key: &(ProjectId, String)) -> u64 {
         self.key_epochs
             .get(key)
             .copied()
@@ -522,7 +522,7 @@ impl FunctionCache {
 
     pub(super) fn apply_locked(
         &mut self,
-        key: (TenantId, String),
+        key: (ProjectId, String),
         entry: Option<&FunctionPoolEntry>,
     ) {
         self.write_epoch = self.write_epoch.saturating_add(1);
@@ -542,7 +542,7 @@ impl FunctionCache {
 
     pub(super) fn record_undecodable_locked(
         &mut self,
-        key: (TenantId, String),
+        key: (ProjectId, String),
         raw_key: &str,
         cause: String,
     ) {
@@ -686,18 +686,18 @@ pub(super) const fn job_tier_as_str(tier: JobTier) -> &'static str {
 
 pub(super) fn parse_job_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
+        "warden" => Ok(JobRuntime::Warden),
         "bare" => Ok(JobRuntime::Bare),
         "vivid" => Err(crate::routes::VIVID_SANDBOX_ONLY.to_owned()),
         other => Err(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
+            "invalid `runtime` `{other}`: expected `warden` or `bare`"
         )),
     }
 }
 
 pub(super) const fn job_runtime_as_str(runtime: JobRuntime) -> &'static str {
     match runtime {
-        JobRuntime::Rvisor => "rvisor",
+        JobRuntime::Warden => "warden",
         JobRuntime::Bare => "bare",
         JobRuntime::Vivid => "vivid",
     }

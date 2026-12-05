@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use rvisor_infra_scheduler::check_host_guardrails;
 use rvisor_protocol::{
     BlobId, Digest, HostProbe, JobId, JobRuntime, JobTier, LeaseTerm, PlacementEpoch,
-    PreemptionOutcome, ShapeClassId, TenantId, WorkerId, format_worker_id,
+    PreemptionOutcome, ProjectId, ShapeClassId, WorkerId, format_worker_id,
 };
 
 use crate::cloud::{CloudDriver, CloudInstanceId, NoticeSource};
@@ -125,7 +125,7 @@ pub struct CommittedPass {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostedJob {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub shape_class: ShapeClassId,
     /// Optional pool-independent hardware compatibility profile enabling `JobTier::Spot`
     /// spillover onto compatible `OnDemand` workers when spot capacity is exhausted (M4).
@@ -156,14 +156,14 @@ impl HostedJob {
     /// [`JobRuntime::Bare`] jobs cannot be checkpointed or moved and always take `Terminate`
     /// regardless of tier, and so do [`JobRuntime::Vivid`] jobs until the monitor has a
     /// snapshot: their worker answers a stop or move request `NotCheckpointable`. Under
-    /// [`JobRuntime::Rvisor`], [`JobTier::OnDemand`] jobs are never
+    /// [`JobRuntime::Warden`], [`JobTier::OnDemand`] jobs are never
     /// ended by preemption policy and always take `Move` during planned drains, while
     /// non-checkpointable reclaimable ([`JobTier::Spot`] / [`JobTier::Batch`]) jobs can only
     /// take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
         match self.runtime {
             JobRuntime::Bare | JobRuntime::Vivid => PreemptionOutcome::Terminate,
-            JobRuntime::Rvisor => match self.tier {
+            JobRuntime::Warden => match self.tier {
                 JobTier::OnDemand => PreemptionOutcome::Move,
                 JobTier::Spot | JobTier::Batch => {
                     if !self.checkpointable {

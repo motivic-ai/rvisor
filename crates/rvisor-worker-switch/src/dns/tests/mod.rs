@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use super::*;
 
@@ -436,7 +436,7 @@ impl<'a> CountingAliasDirectory<'a> {
 impl AliasDirectory for CountingAliasDirectory<'_> {
     fn resolve_alias(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         alias: &str,

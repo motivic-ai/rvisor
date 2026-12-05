@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::blackout::derive_sandbox_ipv6;
 use crate::proxy_tier::{
@@ -449,7 +449,7 @@ impl ApiIngressDirectory {
         &self,
         service_id: &str,
         job_id: JobId,
-        tenant_id: Option<TenantId>,
+        tenant_id: Option<ProjectId>,
     ) -> Result<u64, ApiClientError> {
         let service_id = service_id.trim();
         if service_id.is_empty() {
@@ -740,7 +740,7 @@ impl ApiIngressDirectory {
         &self,
         network_id: u64,
         alias: &str,
-    ) -> Result<Option<(Option<TenantId>, JobId)>, ApiClientError> {
+    ) -> Result<Option<(Option<ProjectId>, JobId)>, ApiClientError> {
         let trimmed = alias.trim();
         if trimmed.is_empty() {
             return Err(ApiClientError::InvalidInput("empty network alias".into()));

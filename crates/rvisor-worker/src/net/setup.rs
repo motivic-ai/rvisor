@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId, WorkerId};
+use rvisor_protocol::{JobId, ProjectId, WorkerId};
 use rvisor_worker_switch::{
     AliasDirectory, AliasFetch, AliasResolverConfig, ApiAliasClientConfig, ApiAliasFetch,
     ApiLocationClientConfig, ApiLocationFetch, DnsError, EgressBlock, EgressReturn,
@@ -49,7 +49,7 @@ impl EgressUplinkMode {
 pub struct NetConfig {
     /// Tenant of a sandbox whose spawn push names none (a control plane older than
     /// `PROTOCOL_VERSION`).
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     /// Egress port blocks handed out one per sandbox (single machine: no port-block group).
     pub egress_blocks: Vec<(Ipv4Addr, u16, u16)>,
     /// Internet egress uplink mode (`--egress-uplink <none|host>`).

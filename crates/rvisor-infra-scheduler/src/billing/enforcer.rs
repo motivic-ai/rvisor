@@ -10,8 +10,8 @@ use rvisor_infra_data::{
     DICT_DEBIT_FLAG_SATURATING, DictDebitItem, DictDebitOutcome, DictDebitStatus,
 };
 use rvisor_protocol::{
-    Attempt, JobId, LeaderTerm, LeaseTerm, MaintenanceNoticeRequest, PlacementEpoch, TenantId,
-    TerminateRequest, WardenMaintenanceKind, WardenMaintenanceNotice, WorkerId,
+    Attempt, JobId, LeaderTerm, LeaseTerm, MaintenanceNoticeRequest, PlacementEpoch, ProjectId,
+    RuntimeMaintenanceKind, RuntimeMaintenanceNotice, TerminateRequest, WorkerId,
 };
 
 use super::backend::{QuotaDebitBackend, QuotaDebitError};
@@ -22,7 +22,7 @@ use super::{DEFAULT_QUOTA_GRACE_MS, QUOTA_EXHAUSTED_REASON};
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ActiveBilledJob {
     pub job_id: JobId,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
@@ -69,7 +69,7 @@ impl Default for QuotaBillingConfig {
 /// Error returned when a tenant is denied new job placement due to quota exhaustion.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct QuotaAdmissionDenied {
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub balance: Option<i64>,
 }
 
@@ -93,7 +93,7 @@ impl std::error::Error for QuotaAdmissionDenied {}
 pub struct HeartbeatBillingReport {
     pub debited_jobs: usize,
     pub deduplicated_items: usize,
-    pub exhausted_tenants: Vec<TenantId>,
+    pub exhausted_tenants: Vec<ProjectId>,
     pub actions: Vec<PreemptionAction>,
 }
 
@@ -108,8 +108,8 @@ struct PendingTermination {
 #[derive(Default)]
 struct EnforcerState {
     job_watermarks: HashMap<(JobId, Attempt), u64>,
-    exhausted_tenants: HashSet<TenantId>,
-    funded_tenants: HashSet<TenantId>,
+    exhausted_tenants: HashSet<ProjectId>,
+    funded_tenants: HashSet<ProjectId>,
     notified_jobs: HashSet<(JobId, Attempt)>,
     pending_terminations: HashMap<(JobId, Attempt), PendingTermination>,
     in_flight_heartbeats: usize,
@@ -150,14 +150,14 @@ impl QuotaBillingEnforcer {
         self.config
     }
 
-    pub fn is_tenant_exhausted(&self, tenant_id: TenantId) -> bool {
+    pub fn is_tenant_exhausted(&self, tenant_id: ProjectId) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.exhausted_tenants.contains(&tenant_id)
     }
 
     /// Non-blocking in-memory admission check safe to call while holding the global
     /// scheduler state lock (never performs synchronous backend I/O).
-    pub fn check_admission_cached(&self, tenant_id: TenantId) -> Result<(), QuotaAdmissionDenied> {
+    pub fn check_admission_cached(&self, tenant_id: ProjectId) -> Result<(), QuotaAdmissionDenied> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.exhausted_tenants.contains(&tenant_id) {
             return Err(QuotaAdmissionDenied {
@@ -177,7 +177,7 @@ impl QuotaBillingEnforcer {
 
     /// Admission check refusing exhausted tenants and querying the backing ledger when
     /// not already cached as exhausted. Call outside global scheduler state locks.
-    pub fn check_admission(&self, tenant_id: TenantId) -> Result<(), QuotaAdmissionDenied> {
+    pub fn check_admission(&self, tenant_id: ProjectId) -> Result<(), QuotaAdmissionDenied> {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.exhausted_tenants.contains(&tenant_id) {
@@ -306,7 +306,7 @@ impl QuotaBillingEnforcer {
             ..HeartbeatBillingReport::default()
         };
 
-        let mut newly_exhausted: HashSet<TenantId> = HashSet::new();
+        let mut newly_exhausted: HashSet<ProjectId> = HashSet::new();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (job, outcome) in billed_jobs.iter().zip(outcomes.iter()) {
             let key = (job.job_id, job.attempt);
@@ -348,9 +348,9 @@ impl QuotaBillingEnforcer {
             if !state.notified_jobs.insert(key) {
                 continue;
             }
-            let notice = WardenMaintenanceNotice {
+            let notice = RuntimeMaintenanceNotice {
                 id: format!("quota-{}-{}", job.job_id, job.attempt.0),
-                kind: WardenMaintenanceKind::Terminate,
+                kind: RuntimeMaintenanceKind::Terminate,
                 grace_ms: self.config.grace_ms,
                 reason: Some(QUOTA_EXHAUSTED_REASON.to_owned()),
             };
@@ -408,7 +408,7 @@ impl QuotaBillingEnforcer {
     /// the resulting balance is strictly positive.
     pub fn top_up_tenant(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         amount: i64,
         credit_id: u128,
     ) -> Result<DictDebitOutcome, QuotaDebitError> {

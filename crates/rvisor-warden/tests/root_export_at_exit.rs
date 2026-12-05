@@ -25,8 +25,8 @@ use rvisor_blob::{
 use rvisor_image::{ImageConfig, ImageReader, IngestOptions, InodeKind, ingest_dir};
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, WardenControlMessage,
-    WardenStartColdBoot,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, PlacementEpoch, RuntimeControlMessage,
+    RuntimeStartColdBoot,
 };
 use rvisor_warden::DIRECT_WARDEN_FAILURE_EXIT_CODE;
 use rvisor_warden::error::WardenError;
@@ -586,7 +586,7 @@ fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
     }
 }
 
-fn read_warden_frame(stream: &mut UnixStream) -> WardenControlMessage {
+fn read_warden_frame(stream: &mut UnixStream) -> RuntimeControlMessage {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr_buf).expect("read frame header");
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
@@ -595,7 +595,7 @@ fn read_warden_frame(stream: &mut UnixStream) -> WardenControlMessage {
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload).expect("read frame payload");
     full.extend_from_slice(&payload);
-    let (_, msg) = WardenControlMessage::decode_frame(&full).expect("decode warden frame");
+    let (_, msg) = RuntimeControlMessage::decode_frame(&full).expect("decode warden frame");
     msg
 }
 
@@ -636,7 +636,7 @@ fn root_export_control_socket_writes_before_exit_journal_and_exited() {
         "stale export file should be removed at warden startup"
     );
 
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 7),
         worker_id: 1,
         attempt: Attempt(1),
@@ -648,12 +648,12 @@ fn root_export_control_socket_writes_before_exit_journal_and_exited() {
     conn.write_all(&frame).expect("send StartColdBoot");
 
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Ready => {}
+        RuntimeControlMessage::Ready => {}
         other => panic!("expected Ready, got {other:?}"),
     }
 
     let exited = match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => rec,
+        RuntimeControlMessage::Exited(rec) => rec,
         other => panic!("expected Exited, got {other:?}"),
     };
     assert_eq!(exited.reason, ExitReason::Exited);
@@ -1289,7 +1289,7 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
     );
 
     let mut conn = connect_with_retry(&layout.control_socket_path(), Duration::from_secs(10));
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 9),
         worker_id: 1,
         attempt: Attempt(1),
@@ -1301,11 +1301,11 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
         .expect("send StartColdBoot");
 
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Ready => {}
+        RuntimeControlMessage::Ready => {}
         other => panic!("expected Ready, got {other:?}"),
     }
     let exited = match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => rec,
+        RuntimeControlMessage::Exited(rec) => rec,
         other => panic!("expected Exited, got {other:?}"),
     };
     assert_eq!(exited.reason, ExitReason::Exited);
@@ -1335,7 +1335,7 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
 }
 
 fn start_cold_boot(conn: &mut UnixStream, spec_blob: BlobId) {
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 9),
         worker_id: 1,
         attempt: Attempt(1),
@@ -1379,10 +1379,10 @@ fn root_export_control_socket_follows_the_spec() {
     start_cold_boot(&mut conn, spec(false));
     assert!(matches!(
         read_warden_frame(&mut conn),
-        WardenControlMessage::Ready
+        RuntimeControlMessage::Ready
     ));
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
+        RuntimeControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
         other => panic!("expected Exited, got {other:?}"),
     }
     assert!(!layout.root_export_path().exists());
@@ -1403,7 +1403,7 @@ fn root_export_control_socket_follows_the_spec() {
     let mut conn = connect_with_retry(&sock, Duration::from_secs(10));
     start_cold_boot(&mut conn, spec(true));
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Error { message, .. } => {
+        RuntimeControlMessage::Error { message, .. } => {
             assert!(message.contains("--job-dir"), "{message}")
         }
         other => panic!("expected Error, got {other:?}"),
@@ -1449,10 +1449,10 @@ fn root_export_control_socket_follows_the_spec() {
     start_cold_boot(&mut conn, check_tmp_spec);
     assert!(matches!(
         read_warden_frame(&mut conn),
-        WardenControlMessage::Ready
+        RuntimeControlMessage::Ready
     ));
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => assert_eq!(
+        RuntimeControlMessage::Exited(rec) => assert_eq!(
             rec.exit_code, 2,
             "base /tmp/base.txt must be hidden by fresh tmpfs when export_root is false"
         ),
@@ -1480,10 +1480,10 @@ fn root_export_control_socket_follows_the_spec() {
     start_cold_boot(&mut conn, spec(false));
     assert!(matches!(
         read_warden_frame(&mut conn),
-        WardenControlMessage::Ready
+        RuntimeControlMessage::Ready
     ));
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
+        RuntimeControlMessage::Exited(rec) => assert_eq!(rec.exit_code, 0),
         other => panic!("expected Exited, got {other:?}"),
     }
     assert!(!explicit_file.exists());
@@ -1568,7 +1568,7 @@ fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
     // A spec whose `cwd` does not exist is refused at start and leaves the warden Idle.
     start_cold_boot(&mut conn, bad_cwd_spec);
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Error { message, .. } => {
+        RuntimeControlMessage::Error { message, .. } => {
             assert!(message.contains("chdir /no-such-dir"), "{message}");
         }
         other => panic!("expected Error for missing cwd, got {other:?}"),
@@ -1578,10 +1578,10 @@ fn control_socket_applies_spec_cwd_and_refuses_missing_cwd() {
     start_cold_boot(&mut conn, good_cwd_spec);
     assert!(matches!(
         read_warden_frame(&mut conn),
-        WardenControlMessage::Ready
+        RuntimeControlMessage::Ready
     ));
     match read_warden_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => {
+        RuntimeControlMessage::Exited(rec) => {
             assert_eq!(rec.reason, ExitReason::Exited);
             assert_eq!(rec.exit_code, 0, "guest check-cwd /work failed");
         }

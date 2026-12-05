@@ -178,7 +178,7 @@ class _MockWorkflowApiServer:
                             "scaledown_window_ms": 30000,
                             "stale_after_ms": 60000,
                             "tier": body.get("tier", "spot"),
-                            "runtime": body.get("runtime", "rvisor"),
+                            "runtime": body.get("runtime", "warden"),
                             "created_at_unix_ms": now_ms,
                             "updated_at_unix_ms": now_ms,
                             "command": body.get("command", []),
@@ -217,7 +217,7 @@ class _MockWorkflowApiServer:
                             "timeout_ms": int(body.get("timeout_ms", 300_000)),
                             "enabled": bool(body.get("enabled", True)),
                             "tier": body.get("tier", "on-demand"),
-                            "runtime": body.get("runtime", "rvisor"),
+                            "runtime": body.get("runtime", "warden"),
                             "created_at_unix_ms": now_ms,
                             "updated_at_unix_ms": now_ms,
                         }

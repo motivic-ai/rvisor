@@ -240,7 +240,7 @@ fn handle_create_job_group(
             },
             Err(msg) => return invalid(msg),
         },
-        None => JobRuntime::Rvisor,
+        None => JobRuntime::Warden,
     };
     if runtime == JobRuntime::Bare && !matches!(auth, AuthIdentity::Admin) {
         return HttpResponse::error(

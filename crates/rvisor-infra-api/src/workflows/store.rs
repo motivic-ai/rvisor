@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::{JobId, JobRuntime, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, ProjectId};
 
 use super::model::{
     CreateWorkflowInput, MAX_HISTORICAL_RUNS_PER_WORKFLOW, MAX_RUNS_PER_WORKFLOW,
@@ -17,13 +17,13 @@ use super::validate::{
 #[derive(Debug, Default)]
 struct WorkflowStoreInner {
     /// Workflow definitions keyed by `(tenant_id, name)`.
-    definitions: BTreeMap<(TenantId, String), WorkflowDefinition>,
+    definitions: BTreeMap<(ProjectId, String), WorkflowDefinition>,
     /// Number of definitions per tenant for O(1) quota checks.
-    tenant_workflow_counts: HashMap<TenantId, usize>,
+    tenant_workflow_counts: HashMap<ProjectId, usize>,
     /// Runs keyed by `(tenant_id, workflow_name)` -> `BTreeMap<run_id, WorkflowRun>`.
-    runs: BTreeMap<(TenantId, String), BTreeMap<String, WorkflowRun>>,
+    runs: BTreeMap<(ProjectId, String), BTreeMap<String, WorkflowRun>>,
     /// Idempotency lookup `(tenant_id, workflow_name, workflow_generation, idempotency_key) -> run_id`.
-    idempotency_index: HashMap<(TenantId, String, u64, String), String>,
+    idempotency_index: HashMap<(ProjectId, String, u64, String), String>,
     /// Monotonic counter for stamping each created workflow definition with a unique generation.
     next_workflow_generation: u64,
     /// Monotonic counter for generating unique `run_id`s.
@@ -44,7 +44,7 @@ impl WorkflowStore {
     /// Create a new workflow definition for `tenant_id`.
     pub fn create_workflow(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         input: CreateWorkflowInput,
         now_ms: u64,
     ) -> Result<WorkflowDefinition, WorkflowError> {
@@ -110,7 +110,7 @@ impl WorkflowStore {
 
     /// List workflow definitions. When `tenant_filter` is `Some(tid)`, returns only that
     /// tenant's workflows; when `None`, returns all workflows across all tenants.
-    pub fn list_workflows(&self, tenant_filter: Option<TenantId>) -> Vec<WorkflowDefinition> {
+    pub fn list_workflows(&self, tenant_filter: Option<ProjectId>) -> Vec<WorkflowDefinition> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         match tenant_filter {
             Some(tid) => guard
@@ -124,7 +124,7 @@ impl WorkflowStore {
     }
 
     /// Get a workflow definition strictly scoped to `(tenant_id, name)`.
-    pub fn get_workflow(&self, tenant_id: TenantId, name: &str) -> Option<WorkflowDefinition> {
+    pub fn get_workflow(&self, tenant_id: ProjectId, name: &str) -> Option<WorkflowDefinition> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .definitions
@@ -135,7 +135,7 @@ impl WorkflowStore {
     /// Update mutable fields on a workflow definition strictly scoped to `(tenant_id, name)`.
     pub fn patch_workflow(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         patch: PatchWorkflowInput,
         now_ms: u64,
@@ -198,7 +198,7 @@ impl WorkflowStore {
     /// cancelled.
     pub fn delete_workflow(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         now_ms: u64,
     ) -> Result<usize, WorkflowError> {
@@ -208,7 +208,7 @@ impl WorkflowStore {
 
     pub(super) fn delete_workflow_returning_id(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         now_ms: u64,
     ) -> Result<(String, usize), WorkflowError> {
@@ -260,7 +260,7 @@ impl WorkflowStore {
     /// Returns `(WorkflowRun, created: bool)` where `created` is `false` on an idempotent replay.
     pub fn start_run(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
         idempotency_key: Option<String>,
         now_ms: u64,
@@ -356,7 +356,7 @@ impl WorkflowStore {
     /// or `NotFound` if none exist (preserving zero existence oracle across tenants).
     pub fn list_runs(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
     ) -> Result<Vec<WorkflowRun>, WorkflowError> {
         validate_workflow_name(workflow_name)?;
@@ -389,7 +389,7 @@ impl WorkflowStore {
     /// Get a single run strictly scoped to `(tenant_id, workflow_name, run_id)`.
     pub fn get_run(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
         run_id: &str,
     ) -> Result<WorkflowRun, WorkflowError> {
@@ -410,7 +410,7 @@ impl WorkflowStore {
     /// - `succeeded | failed` -> `Err(Conflict)` (`409`)
     pub fn cancel_run(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
         run_id: &str,
         now_ms: u64,
@@ -451,7 +451,7 @@ impl WorkflowStore {
     /// Record or advance a durable step checkpoint on a running workflow.
     pub fn record_step(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
         run_id: &str,
         step_key: &str,
@@ -589,7 +589,7 @@ impl WorkflowStore {
     /// not looked up, and need not name a job that exists or belongs to the tenant.
     pub fn claim_runner(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         workflow_name: &str,
         run_id: &str,
         job_id: JobId,

@@ -1,6 +1,6 @@
 //! Domain types, requests, responses, and ownership mapping for `rvisor-warden-volume`.
 
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, ProjectId, WireError};
 
 use super::{
     DirLeaseEpoch, ExtentVersion, InodeId, LeaseEpoch, LockOwner, SessionId, SnapshotId, VolumeId,
@@ -445,7 +445,7 @@ pub struct VolumeRequestEnvelope {
 pub enum VolumeRequest {
     OpenSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,
@@ -579,7 +579,7 @@ pub enum VolumeRequest {
     /// Open a read-only session pinned to an immutable snapshot root (tag `33`).
     OpenSnapshotSession {
         volume_id: VolumeId,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         client_instance: u64,

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::{RequestId, TenantId, deterministic_cron_firing_id};
+use rvisor_protocol::{ProjectId, RequestId, deterministic_cron_firing_id};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -59,11 +59,11 @@ pub enum CronError {
     /// Invalid cron expression syntax, trigger name, or request field (`400`).
     InvalidInput(String),
     /// Duplicate `(tenant_id, name)` trigger already exists (`409`).
-    AlreadyExists { tenant_id: TenantId, name: String },
+    AlreadyExists { tenant_id: ProjectId, name: String },
     /// Trigger does not exist for the requested tenant (`404`).
-    NotFound { tenant_id: TenantId, name: String },
+    NotFound { tenant_id: ProjectId, name: String },
     /// The tenant already holds [`MAX_CRON_TRIGGERS_PER_TENANT`] triggers (`403 quota_exceeded`).
-    QuotaExceeded { tenant_id: TenantId, limit: usize },
+    QuotaExceeded { tenant_id: ProjectId, limit: usize },
 }
 
 impl fmt::Display for CronError {
@@ -640,7 +640,7 @@ fn utc_to_unix_sec(year: i64, month: u8, day: u8, hour: u8, minute: u8) -> Optio
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CronTriggerRecord {
     pub schedule_id: u64,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub expr: String,
     pub target_function: Option<String>,
@@ -685,7 +685,7 @@ pub struct CronTriggerPatch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedCronFiring {
     pub schedule_id: u64,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub name: String,
     pub scheduled_unix_sec: u64,
     pub firing_request_id: RequestId,
@@ -703,7 +703,7 @@ struct StoredCronTrigger {
 
 struct StoreInner {
     next_schedule_id: u64,
-    triggers: BTreeMap<(TenantId, String), StoredCronTrigger>,
+    triggers: BTreeMap<(ProjectId, String), StoredCronTrigger>,
 }
 
 impl Default for StoreInner {
@@ -739,7 +739,7 @@ impl CronTriggerStore {
     /// Create a new cron trigger for `tenant_id` using the current wall clock.
     pub fn create(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         spec: CronTriggerSpec,
     ) -> Result<CronTriggerRecord, CronError> {
         self.create_at(tenant_id, spec, now_unix_ms())
@@ -748,7 +748,7 @@ impl CronTriggerStore {
     /// Create a new cron trigger for `tenant_id` at an explicit timestamp (ms).
     pub fn create_at(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         spec: CronTriggerSpec,
         now_ms: u64,
     ) -> Result<CronTriggerRecord, CronError> {
@@ -823,7 +823,7 @@ impl CronTriggerStore {
 
     /// Look up one trigger belonging to `tenant_id`. Returns `None` if absent or owned by
     /// another tenant (zero cross-tenant existence oracle).
-    pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<CronTriggerRecord> {
+    pub fn get(&self, tenant_id: ProjectId, name: &str) -> Option<CronTriggerRecord> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .triggers
@@ -832,7 +832,7 @@ impl CronTriggerStore {
     }
 
     /// Look up one trigger belonging to `tenant_id` by its numeric `schedule_id`.
-    pub fn get_by_id(&self, tenant_id: TenantId, schedule_id: u64) -> Option<CronTriggerRecord> {
+    pub fn get_by_id(&self, tenant_id: ProjectId, schedule_id: u64) -> Option<CronTriggerRecord> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .triggers
@@ -843,7 +843,7 @@ impl CronTriggerStore {
 
     /// List triggers deterministically sorted by `(tenant_id, name)`.
     /// When `tenant_filter` is `Some(tid)`, returns only triggers owned by `tid`.
-    pub fn list(&self, tenant_filter: Option<TenantId>) -> Vec<CronTriggerRecord> {
+    pub fn list(&self, tenant_filter: Option<ProjectId>) -> Vec<CronTriggerRecord> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .triggers
@@ -856,7 +856,7 @@ impl CronTriggerStore {
     /// Atomically update a trigger belonging to `tenant_id` using the current wall clock.
     pub fn update(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         patch: CronTriggerPatch,
     ) -> Result<CronTriggerRecord, CronError> {
@@ -866,7 +866,7 @@ impl CronTriggerStore {
     /// Atomically update a trigger belonging to `tenant_id` at an explicit timestamp (ms).
     pub fn update_at(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         name: &str,
         patch: CronTriggerPatch,
         now_ms: u64,
@@ -959,7 +959,7 @@ impl CronTriggerStore {
     }
 
     /// Delete a trigger belonging to `tenant_id`. Returns `true` iff it existed.
-    pub fn delete(&self, tenant_id: TenantId, name: &str) -> bool {
+    pub fn delete(&self, tenant_id: ProjectId, name: &str) -> bool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard
             .triggers
@@ -970,7 +970,7 @@ impl CronTriggerStore {
     /// Atomically update a trigger belonging to `tenant_id` by its numeric `schedule_id`.
     pub fn update_by_id(
         &self,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         schedule_id: u64,
         patch: CronTriggerPatch,
     ) -> Result<CronTriggerRecord, CronError> {
@@ -1061,7 +1061,7 @@ impl CronTriggerStore {
     }
 
     /// Delete a trigger belonging to `tenant_id` by its numeric `schedule_id`.
-    pub fn delete_by_id(&self, tenant_id: TenantId, schedule_id: u64) -> bool {
+    pub fn delete_by_id(&self, tenant_id: ProjectId, schedule_id: u64) -> bool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = guard
             .triggers
@@ -1518,13 +1518,13 @@ fn handle_delete_cron(
     deleted_response(id_str)
 }
 
-fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResponse> {
+fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<ProjectId>, HttpResponse> {
     let Some(raw) = req.query_param("tenant_id") else {
         return Ok(None);
     };
     let tid = raw
         .trim()
-        .parse::<TenantId>()
+        .parse::<ProjectId>()
         .map_err(|_| bad_request(&format!("invalid `tenant_id` query parameter `{raw}`")))?;
     if tid == 0 {
         return Err(bad_request("`tenant_id` must be non-zero"));
@@ -1532,7 +1532,7 @@ fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResp
     Ok(Some(tid))
 }
 
-fn parse_body_tenant_id(obj: &JsonObject) -> Result<Option<TenantId>, HttpResponse> {
+fn parse_body_tenant_id(obj: &JsonObject) -> Result<Option<ProjectId>, HttpResponse> {
     let Some(v) = get_non_null(obj, "tenant_id") else {
         return Ok(None);
     };

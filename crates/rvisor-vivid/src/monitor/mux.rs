@@ -12,8 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    WardenControlMessage as Msg, WardenExec, WardenExecResult, WardenExecStart,
-    WardenExecStreamEvent, WardenFsRequest, WardenFsResponse, WardenMaintenanceNotice,
+    RuntimeControlMessage as Msg, RuntimeExec, RuntimeExecResult, RuntimeExecStart,
+    RuntimeExecStreamEvent, RuntimeFsRequest, RuntimeFsResponse, RuntimeMaintenanceNotice,
 };
 
 use super::answers::{Answers, Destination};
@@ -36,8 +36,8 @@ const ERRNO_ETIMEDOUT: i32 = -110;
 /// Guest-owned control command forwarded through [`GuestMux`] (excluding legacy `Exec`,
 /// which has its own admission deadline and serialized queue).
 pub(super) enum GuestCommand {
-    NotifyMaintenance(WardenMaintenanceNotice),
-    ExecStart(WardenExecStart),
+    NotifyMaintenance(RuntimeMaintenanceNotice),
+    ExecStart(RuntimeExecStart),
     ExecPoll {
         exec_id: u64,
     },
@@ -56,7 +56,7 @@ pub(super) enum GuestCommand {
         stdout_offset: u64,
         stderr_offset: u64,
     },
-    FsRequest(WardenFsRequest),
+    FsRequest(RuntimeFsRequest),
     FsWriteChunk {
         stream_id: u64,
         data: Vec<u8>,
@@ -80,7 +80,7 @@ impl PendingExec {
     fn timed_out(self, answers: &Answers<'_, '_>) {
         answers.exec(
             self.dest,
-            WardenExecResult::Failed {
+            RuntimeExecResult::Failed {
                 code: ERRNO_ETIMEDOUT,
                 message: "guest agent exec result timed out".into(),
             },
@@ -116,7 +116,7 @@ enum RouteKind {
 pub(super) struct GuestMux {
     outbound: OutboundSender,
     next_id: u64,
-    exec_queue: VecDeque<(PendingExec, WardenExec)>,
+    exec_queue: VecDeque<(PendingExec, RuntimeExec)>,
     active_exec: Option<ActiveExec>,
     routes: HashMap<u64, Route>,
     watches: HashMap<u64, u64>,
@@ -175,7 +175,7 @@ impl GuestMux {
     }
 
     /// Enqueue a legacy `Exec` request, preserving serialized order and per-exec timeout.
-    pub fn enqueue_exec(&mut self, dest: Destination, request: WardenExec, admitted_at: Instant) {
+    pub fn enqueue_exec(&mut self, dest: Destination, request: RuntimeExec, admitted_at: Instant) {
         let span = Duration::from_millis(request.timeout_ms).saturating_add(RESULT_MARGIN);
         let deadline = super::bounded_deadline(admitted_at, span);
         self.exec_queue
@@ -238,14 +238,14 @@ impl GuestMux {
             ),
             GuestCommand::FsRequest(req) => {
                 let kind = match &req {
-                    WardenFsRequest::Read { .. } => RouteKind::FsRead,
-                    WardenFsRequest::WatchOpen { .. } => RouteKind::FsWatchOpen,
-                    WardenFsRequest::Stat { .. }
-                    | WardenFsRequest::Ls { .. }
-                    | WardenFsRequest::Mkdir { .. }
-                    | WardenFsRequest::Rm { .. }
-                    | WardenFsRequest::Mv { .. }
-                    | WardenFsRequest::WriteOpen { .. } => RouteKind::Single,
+                    RuntimeFsRequest::Read { .. } => RouteKind::FsRead,
+                    RuntimeFsRequest::WatchOpen { .. } => RouteKind::FsWatchOpen,
+                    RuntimeFsRequest::Stat { .. }
+                    | RuntimeFsRequest::Ls { .. }
+                    | RuntimeFsRequest::Mkdir { .. }
+                    | RuntimeFsRequest::Rm { .. }
+                    | RuntimeFsRequest::Mv { .. }
+                    | RuntimeFsRequest::WriteOpen { .. } => RouteKind::Single,
                 };
                 (Priority::Normal, kind, Msg::FsRequest(req))
             }
@@ -282,7 +282,7 @@ impl GuestMux {
             }
             GuestCommand::FsWriteAbort { stream_id } => {
                 if self.remove_aborted_write_stream(stream_id) {
-                    answers.send_msg(dest, Msg::FsResponse(WardenFsResponse::Ok));
+                    answers.send_msg(dest, Msg::FsResponse(RuntimeFsResponse::Ok));
                     return;
                 }
                 (
@@ -355,7 +355,7 @@ impl GuestMux {
         {
             let result = match msg {
                 Msg::ExecResult(result) => result,
-                Msg::Error { code, message } => WardenExecResult::Failed { code, message },
+                Msg::Error { code, message } => RuntimeExecResult::Failed { code, message },
                 _ => return,
             };
             self.active_exec = None;
@@ -387,7 +387,7 @@ impl GuestMux {
             RouteKind::ExecStream => {
                 let terminal = matches!(
                     &msg,
-                    Msg::Error { .. } | Msg::ExecStreamEvent(WardenExecStreamEvent::Done { .. })
+                    Msg::Error { .. } | Msg::ExecStreamEvent(RuntimeExecStreamEvent::Done { .. })
                 );
                 if terminal {
                     self.routes.remove(&agent_id);
@@ -404,7 +404,7 @@ impl GuestMux {
             }
             RouteKind::FsWatchOpen => {
                 self.routes.remove(&agent_id);
-                if let Msg::FsResponse(WardenFsResponse::WatchOpened { watch_id }) = &msg {
+                if let Msg::FsResponse(RuntimeFsResponse::WatchOpened { watch_id }) = &msg {
                     self.watches.insert(*watch_id, route.dest.client_id);
                 }
                 answers.send_msg(route.dest, msg);
@@ -421,7 +421,7 @@ impl GuestMux {
             }
             RouteKind::FsWatchClose { watch_id } => {
                 self.routes.remove(&agent_id);
-                if matches!(&msg, Msg::FsResponse(WardenFsResponse::Ok))
+                if matches!(&msg, Msg::FsResponse(RuntimeFsResponse::Ok))
                     || self.watches.get(&watch_id) == Some(&route.dest.client_id)
                 {
                     self.watches.remove(&watch_id);

@@ -294,7 +294,7 @@ pub fn item(
         epoch,
         source,
         mode,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,

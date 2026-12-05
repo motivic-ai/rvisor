@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
 
 /// Maximum UTF-8 byte length of a guest filesystem path (`4096` bytes).
-pub const MAX_FS_PATH_BYTES: usize = rvisor_protocol::warden_fs::MAX_FS_PATH_BYTES;
+pub const MAX_FS_PATH_BYTES: usize = rvisor_protocol::runtime_fs::MAX_FS_PATH_BYTES;
 
 /// Validate a non-empty guest filesystem path (`1..=MAX_FS_PATH_BYTES`, no interior NUL).
 pub fn validate_fs_path(path: &str, field: &str) -> Result<()> {
@@ -24,7 +24,7 @@ pub fn validate_fs_path(path: &str, field: &str) -> Result<()> {
             "{field} must not contain NUL bytes"
         )));
     }
-    rvisor_protocol::warden_fs::validate_fs_path(path, "path")
+    rvisor_protocol::runtime_fs::validate_fs_path(path, "path")
         .map_err(|_| Error::InvalidInput(format!("invalid {field}")))
 }
 

@@ -71,7 +71,7 @@ fn run_on_exit_committed_hooks_isolates_panics_and_preserves_lifo_order() {
 
 #[test]
 fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
-    use rvisor_warden_control::WardenControlMessage;
+    use rvisor_warden_control::RuntimeControlMessage;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -143,7 +143,7 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
         let listener = UnixListener::bind(&sock_for_server).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = crate::wire::WardenFrameReader::new();
-        let crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(s)) =
+        let crate::wire::FrameRead::Frame(_, RuntimeControlMessage::StartColdBoot(s)) =
             reader.read_next(&mut stream).unwrap()
         else {
             panic!("expected StartColdBoot");
@@ -151,14 +151,14 @@ fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
         crate::wire::write_warden_frame_with_version(
             &mut stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Ready,
+            &RuntimeControlMessage::Ready,
             1,
         )
         .unwrap();
         crate::wire::write_warden_frame_with_version(
             &mut stream,
             PROTOCOL_VERSION,
-            &WardenControlMessage::Exited(ExitRecord {
+            &RuntimeControlMessage::Exited(ExitRecord {
                 record_version: rvisor_protocol::RECORD_VERSION,
                 job_id: s.job_id,
                 reason: ExitReason::Exited,
@@ -338,7 +338,7 @@ fn gpu_scrub_scanner_panic_refuses_gpu_item() {
     ))));
     inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
     let mut item = vivid_item(job, VIVID_COLD_BOOT);
-    item.runtime = JobRuntime::Rvisor;
+    item.runtime = JobRuntime::Warden;
     item.gpu_count = 1;
     spawn_one(&shared, &writer, item);
     let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
@@ -384,7 +384,7 @@ fn gpu_scrub_no_attempt_is_admitted_during_the_jobs_gpu_cleanup() {
     for cleaning in cleanings {
         assert_eq!(hook.clean_slot_count(rvisor_protocol::GpuKind::ANY), 1);
         let mut item = vivid_item(job, VIVID_COLD_BOOT);
-        item.runtime = JobRuntime::Rvisor;
+        item.runtime = JobRuntime::Warden;
         item.gpu_count = 1;
         spawn_one(&shared, &writer, item);
         let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();

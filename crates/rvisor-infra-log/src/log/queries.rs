@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use rvisor_protocol::{
-    BlobId, Digest, ExitReason, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, RequestId,
-    ShardId, TenantId,
+    BlobId, Digest, ExitReason, JobId, LeaderTerm, PlacementEpoch, PlacementRecord, ProjectId,
+    RequestId, ShardId,
 };
 
 use crate::util::FastBuildHasher;
@@ -200,7 +200,7 @@ impl ShardLog {
     }
 
     /// Whether `manifest` is recorded as a snapshot of one of `tenant_id`'s jobs.
-    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+    pub fn manifest_owned(&self, tenant_id: ProjectId, manifest: &Digest) -> bool {
         self.manifest_owners.contains(&(tenant_id, *manifest))
     }
 

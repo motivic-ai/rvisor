@@ -118,7 +118,7 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
         record_version: RECORD_VERSION,
         blob_tag: spec_id.tag,
         kind: JobKind::ImageBuild,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 1,
         tenant_id: 9,
         request_id: [0x9A; 16],

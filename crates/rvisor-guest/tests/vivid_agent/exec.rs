@@ -8,8 +8,8 @@ use std::time::Duration;
 use rustix::process::{Pid, Signal, getpgid, kill_process, test_kill_process};
 use rvisor_guest::agent::AgentConfig;
 use rvisor_protocol::{
-    DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_OUTPUT_BYTES, WardenControlMessage, WardenExec,
-    WardenExecResult,
+    DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_OUTPUT_BYTES, RuntimeControlMessage, RuntimeExec,
+    RuntimeExecResult,
 };
 
 use crate::harness::{
@@ -109,7 +109,7 @@ fn workdir_env_overrides_and_failure_codes() {
         session.exec(
             ver,
             2,
-            WardenExec {
+            RuntimeExec {
                 argv: vec![
                     "sh".into(),
                     "-c".into(),
@@ -131,7 +131,7 @@ fn workdir_env_overrides_and_failure_codes() {
     let cases = [
         (
             3,
-            WardenExec {
+            RuntimeExec {
                 workdir: Some(tmp.path().join("does-not-exist").to_str().unwrap().into()),
                 ..sh_exec("true", LONG_TIMEOUT_MS)
             },
@@ -139,7 +139,7 @@ fn workdir_env_overrides_and_failure_codes() {
         ),
         (
             4,
-            WardenExec {
+            RuntimeExec {
                 workdir: Some(regular_file.to_str().unwrap().into()),
                 ..sh_exec("true", LONG_TIMEOUT_MS)
             },
@@ -147,7 +147,7 @@ fn workdir_env_overrides_and_failure_codes() {
         ),
         (
             5,
-            WardenExec {
+            RuntimeExec {
                 argv: vec![tmp.path().join("no-such-binary").to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
@@ -157,7 +157,7 @@ fn workdir_env_overrides_and_failure_codes() {
         ),
         (
             6,
-            WardenExec {
+            RuntimeExec {
                 argv: vec![non_exec.to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
@@ -167,7 +167,7 @@ fn workdir_env_overrides_and_failure_codes() {
         ),
         (
             7,
-            WardenExec {
+            RuntimeExec {
                 argv: vec![bad_elf.to_str().unwrap().into()],
                 env: Vec::new(),
                 workdir: None,
@@ -185,7 +185,7 @@ fn workdir_env_overrides_and_failure_codes() {
         session.exec(
             ver,
             8,
-            WardenExec {
+            RuntimeExec {
                 argv: vec!["vivid-test-tool".into()],
                 env: vec![("PATH".into(), custom_bin.to_str().unwrap().into())],
                 workdir: None,
@@ -281,7 +281,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             2,
-            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
         // Track daemon PID before waiting for the reply so it is cleaned up if the test fails.
         let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
@@ -347,7 +347,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             11,
-            &WardenControlMessage::Exec(sh_exec(&script, SHORT_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, SHORT_TIMEOUT_MS)),
         );
         // Track daemon PID before waiting for the timeout reply.
         let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
@@ -406,7 +406,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         session.send(
             ver,
             21,
-            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
 
         let parent_pid = parse_pid(&wait_for_file(&parent_pid_file, WAIT_DEADLINE));
@@ -450,7 +450,7 @@ fn post_exit_drain_returns_all_buffered_output_over_50_runs() {
     let ver = session.handshake(1);
 
     for i in 0..ITERATIONS {
-        let req = WardenExec {
+        let req = RuntimeExec {
             argv: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -464,7 +464,7 @@ fn post_exit_drain_returns_all_buffered_output_over_50_runs() {
             timeout_ms: LONG_TIMEOUT_MS,
         };
         match session.exec(ver, 100 + i as u64, req) {
-            WardenExecResult::Exited {
+            RuntimeExecResult::Exited {
                 exit_code,
                 stdout,
                 stderr,
@@ -520,7 +520,7 @@ fn normal_exit_long_after_closing_both_pipes() {
     session.send(
         ver,
         2,
-        &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+        &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
     );
 
     let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
@@ -564,7 +564,7 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
             LONG_TIMEOUT_MS,
         ),
     ) {
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 0,
             stdout,
             stderr,
@@ -651,7 +651,7 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
         session.send(
             ver,
             101 + i as u64,
-            &WardenControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
+            &RuntimeControlMessage::Exec(sh_exec(&script, LONG_TIMEOUT_MS)),
         );
     }
 

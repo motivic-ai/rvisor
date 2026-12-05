@@ -342,7 +342,7 @@ fn worker_runtime_drain_and_uncordon_updates_telemetry_and_refuses_spawns() {
             ),
         },
         mode: SpawnMode::Clone,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,

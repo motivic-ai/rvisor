@@ -12,7 +12,7 @@ use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{LeaderTerm, TenantId, deterministic_cron_firing_id};
+use rvisor_protocol::{LeaderTerm, ProjectId, deterministic_cron_firing_id};
 
 const ADMIN_KEY: &str = "cron-admin-secret";
 const ADMIN_AUTH: &str = "Bearer cron-admin-secret";
@@ -603,7 +603,7 @@ fn cron_all_four_flag_combinations_roundtrip_and_plan_deterministic_ids() {
     for (name, sid, at_least_once, cancel_existing_run) in schedule_ids {
         let next_ts = srv
             .cron_triggers()
-            .get(10 as TenantId, &name)
+            .get(10 as ProjectId, &name)
             .expect("trigger exists")
             .next_firing_unix_sec
             .expect("next_firing");

@@ -7,7 +7,7 @@ use std::fmt;
 use rvisor_common::id::{ID_PREFIX_SECRET, format_opaque_id_from_bytes};
 pub use rvisor_infra_data::SecretMountMode;
 use rvisor_infra_data::SecretRecord;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::tenancy::fill_random_bytes;
 
@@ -220,7 +220,7 @@ impl CreateOrUpdateSecretRequest {
     pub fn to_record(
         &self,
         secret_id: String,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         version: u64,
         created_at_unix_ms: u64,
         updated_at_unix_ms: u64,

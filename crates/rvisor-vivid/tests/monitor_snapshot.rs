@@ -17,9 +17,10 @@ mod linux {
     use rvisor_blob::{BlobStore, LocalDirStore, hash_index};
     use rvisor_kernel_core::PlatformError;
     use rvisor_protocol::{
-        Attempt, BlobId, FrameHeader, JobId, PlacementEpoch, SnapshotMode, SnapshotParts,
-        SpawnMode, WardenControlMessage as Msg, WardenExec, WardenExecResult, WardenSnapshot,
-        WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+        Attempt, BlobId, FrameHeader, JobId, PlacementEpoch, RuntimeControlMessage as Msg,
+        RuntimeExec, RuntimeExecResult, RuntimeSnapshot, RuntimeStartColdBoot,
+        RuntimeStartFromManifest, RuntimeStatus, RuntimeTerminate, SnapshotMode, SnapshotParts,
+        SpawnMode,
     };
     use rvisor_vivid::monitor::{
         DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, MonitorOutcome, error_codes, probe_kvm,
@@ -128,7 +129,7 @@ mod linux {
         send(
             stream,
             corr_id,
-            &Msg::Exec(WardenExec {
+            &Msg::Exec(RuntimeExec {
                 argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                 env: vec![],
                 workdir: None,
@@ -138,7 +139,7 @@ mod linux {
         let (hdr, msg) = recv(stream, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, corr_id);
         match msg {
-            Msg::ExecResult(WardenExecResult::Exited {
+            Msg::ExecResult(RuntimeExecResult::Exited {
                 exit_code: 0,
                 stdout,
                 ..
@@ -197,7 +198,7 @@ mod linux {
         send(
             &mut client1,
             1,
-            &Msg::StartColdBoot(WardenStartColdBoot {
+            &Msg::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(1, 1001),
                 worker_id: 7,
                 attempt: Attempt(1),
@@ -220,7 +221,7 @@ mod linux {
         send(
             &mut client1,
             3,
-            &Msg::Snapshot(WardenSnapshot {
+            &Msg::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Fork,
                 parts: SnapshotParts::FS_AND_MEMORY,
@@ -245,7 +246,7 @@ mod linux {
         } else {
             send(&mut client1, 4, &Msg::QueryStatus);
             let (_, status) = recv(&mut client1, CONTROL_TIMEOUT);
-            assert_eq!(status, Msg::Status(WardenStatus::Running));
+            assert_eq!(status, Msg::Status(RuntimeStatus::Running));
         }
 
         // 2. Restore VM2 via StartFromManifest (Clone) and verify state + isolation.
@@ -259,7 +260,7 @@ mod linux {
         send(
             &mut client2,
             10,
-            &Msg::StartFromManifest(WardenStartFromManifest {
+            &Msg::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::new(1, 1002),
                 worker_id: 7,
                 attempt: Attempt(1),
@@ -281,14 +282,14 @@ mod linux {
         } else {
             send(&mut client2, 11, &Msg::QueryStatus);
             let (_, status) = recv(&mut client2, CONTROL_TIMEOUT);
-            assert_eq!(status, Msg::Status(WardenStatus::Running));
+            assert_eq!(status, Msg::Status(RuntimeStatus::Running));
         }
 
         // Cleanly shut down VM1 and VM2.
         send(
             &mut client1,
             5,
-            &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+            &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let (_, msg) = recv(&mut client1, CONTROL_TIMEOUT);
         assert!(matches!(msg, Msg::Exited(_)));
@@ -299,7 +300,7 @@ mod linux {
         send(
             &mut client2,
             13,
-            &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
+            &Msg::Terminate(RuntimeTerminate { grace_ms: 0 }),
         );
         let (_, msg) = recv(&mut client2, CONTROL_TIMEOUT);
         assert!(matches!(msg, Msg::Exited(_)));
@@ -329,7 +330,7 @@ mod linux {
         send(
             &mut client3,
             20,
-            &Msg::StartFromManifest(WardenStartFromManifest {
+            &Msg::StartFromManifest(RuntimeStartFromManifest {
                 job_id: JobId::new(1, 1003),
                 worker_id: 7,
                 attempt: Attempt(1),
@@ -379,7 +380,7 @@ mod linux {
         send(
             &mut client,
             1,
-            &Msg::StartColdBoot(WardenStartColdBoot {
+            &Msg::StartColdBoot(RuntimeStartColdBoot {
                 job_id: JobId::new(1, 2001),
                 worker_id: 7,
                 attempt: Attempt(1),
@@ -394,7 +395,7 @@ mod linux {
         send(
             &mut client,
             2,
-            &Msg::Snapshot(WardenSnapshot {
+            &Msg::Snapshot(RuntimeSnapshot {
                 epoch: PlacementEpoch(1),
                 mode: SnapshotMode::Stop,
                 parts: SnapshotParts::FS_AND_MEMORY,

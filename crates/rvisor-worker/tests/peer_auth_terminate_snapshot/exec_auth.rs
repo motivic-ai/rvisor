@@ -16,7 +16,7 @@ use crate::harness::{
 
 #[test]
 fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch() {
-    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult, WorkerExecRequest};
 
     let tmp = TempDir::new("rv-exec");
     let key_file = tmp.0.join("peer.key");
@@ -39,7 +39,7 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
         request_id: fresh_request_id(&seq),
         issued_unix_ms: now_unix_ms(),
         auth: [0; 32],
-        exec: WardenExec {
+        exec: RuntimeExec {
             argv: vec!["/bin/sh".into(), "arg".into()],
             env: vec![("X".into(), "value".into())],
             workdir: Some("/chosen".into()),
@@ -52,7 +52,7 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
         other => panic!("expected exec response, got {other:?}"),
     };
     let failure = |msg, expected| {
-        assert!(matches!(result(msg), WardenExecResult::Failed { code, .. } if code == expected));
+        assert!(matches!(result(msg), RuntimeExecResult::Failed { code, .. } if code == expected));
     };
     failure(WorkerMessage::ExecRequest(make_req()), -3);
     let mut forged = sign(make_req());
@@ -90,7 +90,7 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
     );
     assert_eq!(
         result(sign(make_req())),
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 17,
             stdout: b"/bin/sh arg".to_vec(),
             stderr: b"/chosen".to_vec(),
@@ -104,7 +104,7 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
     };
     failure(exec_command("disconnect-after-dispatch"), -5);
     assert!(
-        matches!(result(exec_command("dispatch-count")), WardenExecResult::Exited { stdout, .. } if stdout == b"1")
+        matches!(result(exec_command("dispatch-count")), RuntimeExecResult::Exited { stdout, .. } if stdout == b"1")
     );
 
     let terminate = WorkerMessage::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest {
@@ -124,14 +124,14 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
     w.wait_exit(job);
     assert!(
         matches!(w.rpc(sign(make_req())), WorkerMessage::ExecResponse(r)
-        if matches!(r.result, WardenExecResult::Failed {code: -3, ..}))
+        if matches!(r.result, RuntimeExecResult::Failed {code: -3, ..}))
     );
 }
 
 #[test]
 fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac() {
     use rvisor_protocol::{
-        EXEC_REQUEST_WINDOW_MS, WardenExec, WardenExecResult, WorkerExecRequest,
+        EXEC_REQUEST_WINDOW_MS, RuntimeExec, RuntimeExecResult, WorkerExecRequest,
     };
 
     let tmp = TempDir::new("rv-exec-replay");
@@ -156,7 +156,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
         request_id: id,
         issued_unix_ms: issued,
         auth: [0; 32],
-        exec: WardenExec {
+        exec: RuntimeExec {
             argv: vec![cmd.into()],
             env: vec![],
             workdir: None,
@@ -185,7 +185,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
     assert!(matches!(
         first_reply,
         WorkerMessage::ExecResponse(r)
-            if matches!(r.result, WardenExecResult::Exited { ref stdout, .. } if stdout == b"1")
+            if matches!(r.result, RuntimeExecResult::Exited { ref stdout, .. } if stdout == b"1")
     ));
     // (a) Same connection: resending the exact frame must not run a second time.
     let _ = conn.write_all(&wire_bytes);
@@ -203,7 +203,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
         WorkerMessage::ExecResponse(r)
             if matches!(
                 r.result,
-                WardenExecResult::Failed { code: -74, ref message }
+                RuntimeExecResult::Failed { code: -74, ref message }
                     if message == "duplicate exec request"
             )
     ));
@@ -214,7 +214,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
         fresh_request_id(&seq),
         now_unix_ms(),
     )));
-    assert!(matches!(count, WardenExecResult::Exited { ref stdout, .. } if stdout == b"1"));
+    assert!(matches!(count, RuntimeExecResult::Exited { ref stdout, .. } if stdout == b"1"));
 
     // 2. Out-of-window issued_unix_ms (both too old and too far in the future) is refused (-74).
     let now = now_unix_ms();
@@ -225,7 +225,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
         let res = exec_result(sign(make_req("bump", fresh_request_id(&seq), bad_ts)));
         assert!(matches!(
             res,
-            WardenExecResult::Failed { code: -74, ref message }
+            RuntimeExecResult::Failed { code: -74, ref message }
                 if message == "exec request outside the accepted time window"
         ));
     }
@@ -239,11 +239,11 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
     });
     assert!(matches!(
         exec_result(bad_mac_req),
-        WardenExecResult::Failed { code: -3, .. }
+        RuntimeExecResult::Failed { code: -3, .. }
     ));
     let good_mac_res = exec_result(sign(make_req("bump", id_reuse, ts)));
     assert!(
-        matches!(good_mac_res, WardenExecResult::Exited { ref stdout, .. } if stdout == b"2"),
+        matches!(good_mac_res, RuntimeExecResult::Exited { ref stdout, .. } if stdout == b"2"),
         "bad MAC must not consume request_id; got {good_mac_res:?}"
     );
 }
@@ -307,7 +307,7 @@ fn exec_replay_cache_full_refuses_busy_without_evicting_and_admits_after_expiry(
 
 #[test]
 fn exec_refuses_older_warden_at_hello_v2_without_sending_exec_payload() {
-    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult, WorkerExecRequest};
 
     let tmp = TempDir::new("rv-exec-v2-warden");
     let key_file = tmp.0.join("peer.key");
@@ -341,7 +341,7 @@ fn exec_refuses_older_warden_at_hello_v2_without_sending_exec_payload() {
         request_id: [0x5A; 16],
         issued_unix_ms: now_unix_ms(),
         auth: [0; 32],
-        exec: WardenExec {
+        exec: RuntimeExec {
             argv: vec!["/bin/true".into()],
             env: vec![],
             workdir: None,
@@ -353,7 +353,7 @@ fn exec_refuses_older_warden_at_hello_v2_without_sending_exec_payload() {
         matches!(
             reply,
             WorkerMessage::ExecResponse(ref r)
-                if matches!(r.result, WardenExecResult::Failed { code: -95, .. })
+                if matches!(r.result, RuntimeExecResult::Failed { code: -95, .. })
         ),
         "expected -95 for v2 warden, got {reply:?}"
     );
@@ -370,7 +370,7 @@ fn exec_refuses_older_warden_at_hello_v2_without_sending_exec_payload() {
 
 #[test]
 fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
-    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult, WorkerExecRequest};
 
     let tmp = TempDir::new("rv-exec-per-job");
     let key_file = tmp.0.join("peer.key");
@@ -398,7 +398,7 @@ fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
             request_id: fresh_request_id(&seq),
             issued_unix_ms: now_unix_ms(),
             auth: [0; 32],
-            exec: WardenExec {
+            exec: RuntimeExec {
                 argv,
                 env: vec![],
                 workdir: None,
@@ -431,7 +431,7 @@ fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
             request_id: id,
             issued_unix_ms: now_unix_ms(),
             auth: [0; 32],
-            exec: WardenExec {
+            exec: RuntimeExec {
                 argv: vec![
                     "hold-exec".into(),
                     ready.to_str().unwrap().into(),
@@ -468,14 +468,14 @@ fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
     // 5th exec on job1 is refused with -16 (per-job cap = 4).
     let fifth = send_exec(job1, vec!["bump".into()], 2000);
     assert!(
-        matches!(fifth, WardenExecResult::Failed { code: -16, .. }),
+        matches!(fifth, RuntimeExecResult::Failed { code: -16, .. }),
         "expected -16 on 5th concurrent exec for job1, got {fifth:?}"
     );
 
     // Another job on the same worker still gets a slot.
     let other = send_exec(job2, vec!["bump".into()], 2000);
     assert!(
-        matches!(other, WardenExecResult::Exited { exit_code: 17, ref stdout, .. } if stdout == b"1"),
+        matches!(other, RuntimeExecResult::Exited { exit_code: 17, ref stdout, .. } if stdout == b"1"),
         "expected job2 exec to succeed while job1 holds 4 slots, got {other:?}"
     );
 
@@ -484,20 +484,20 @@ fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
     for h in holders {
         let res = h.join().unwrap();
         assert!(
-            matches!(res, WardenExecResult::Exited { exit_code: 0, .. }),
+            matches!(res, RuntimeExecResult::Exited { exit_code: 0, .. }),
             "expected held exec to complete, got {res:?}"
         );
     }
     let after = send_exec(job1, vec!["bump".into()], 2000);
     assert!(
-        matches!(after, WardenExecResult::Exited { exit_code: 17, .. }),
+        matches!(after, RuntimeExecResult::Exited { exit_code: 17, .. }),
         "expected job1 slot to be reusable after release, got {after:?}"
     );
 }
 
 #[test]
 fn exec_timeout_releases_worker_slots_and_mid_exec_exit_maps_to_esrch() {
-    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+    use rvisor_protocol::{RuntimeExec, RuntimeExecResult, WorkerExecRequest};
 
     let tmp = TempDir::new("rv-exec-slots");
     let key_file = tmp.0.join("peer.key");
@@ -522,7 +522,7 @@ fn exec_timeout_releases_worker_slots_and_mid_exec_exit_maps_to_esrch() {
             request_id: fresh_request_id(&seq),
             issued_unix_ms: now_unix_ms(),
             auth: [0; 32],
-            exec: WardenExec {
+            exec: RuntimeExec {
                 argv: vec![cmd.into()],
                 env: vec![],
                 workdir: None,
@@ -539,23 +539,23 @@ fn exec_timeout_releases_worker_slots_and_mid_exec_exit_maps_to_esrch() {
     for _ in 0..10 {
         assert!(matches!(
             run_cmd("timeout-now", 200),
-            WardenExecResult::Failed { code: -110, .. }
+            RuntimeExecResult::Failed { code: -110, .. }
         ));
     }
     assert!(matches!(
         run_cmd("hang-exec", 50),
-        WardenExecResult::Failed { code: -110, .. }
+        RuntimeExecResult::Failed { code: -110, .. }
     ));
     // All slots must be released: a normal exec still succeeds.
     assert!(matches!(
         run_cmd("bump", 2000),
-        WardenExecResult::Exited { exit_code: 17, .. }
+        RuntimeExecResult::Exited { exit_code: 17, .. }
     ));
 
     // When the warden exits in the middle of an exec, worker maps disconnect to -3 (not -5).
     let mid_exit = run_cmd("exit-mid-exec", 2000);
     assert!(
-        matches!(mid_exit, WardenExecResult::Failed { code: -3, .. }),
+        matches!(mid_exit, RuntimeExecResult::Failed { code: -3, .. }),
         "expected -3 when sandbox exits mid-exec, got {mid_exit:?}"
     );
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use rvisor_ring::MemfdRegion;
 use rvisor_worker_pager::error::{ErrorCode, PagerError};
 use rvisor_worker_pager::peer::{
@@ -46,7 +46,7 @@ fn localhost_ephemeral() -> SocketAddr {
 #[test]
 fn cross_worker_precopy_and_final_dirty_extent_stream() {
     const TOTAL_BYTES: usize = 4 * 1024 * 1024; // 4 MiB (1024 pages)
-    let tenant: TenantId = 42;
+    let tenant: ProjectId = 42;
     let job_a = JobId::new(1, 100);
     let transfer_key = "move-job-100-round";
     let token = test_token(1);
@@ -148,8 +148,8 @@ fn cross_worker_precopy_and_final_dirty_extent_stream() {
 #[test]
 fn peer_stream_rejects_bad_auth_cross_tenant_and_oob_ranges() {
     const TOTAL_BYTES: usize = 64 * 1024;
-    let tenant_a: TenantId = 100;
-    let tenant_b: TenantId = 200;
+    let tenant_a: ProjectId = 100;
+    let tenant_b: ProjectId = 200;
     let job_a = JobId::new(1, 200);
     let token_good = test_token(9);
     let token_bad = test_token(10);
@@ -352,7 +352,7 @@ fn peer_stream_detects_wire_corruption() {
 #[test]
 fn peer_stream_concurrent_pulls_and_clean_drop() {
     const TOTAL_BYTES: usize = 512 * 1024; // 512 KiB (128 pages)
-    let tenant: TenantId = 77;
+    let tenant: ProjectId = 77;
     let job_id = JobId::new(2, 300);
     let transfer_key = "move-concurrent";
     let token = test_token(5);
@@ -476,7 +476,7 @@ fn peer_stream_rejects_zero_io_timeout() {
 
 #[test]
 fn peer_stream_max_concurrent_conns_saturation_and_recovery() {
-    let tenant: TenantId = 55;
+    let tenant: ProjectId = 55;
     let job_id = JobId::new(1, 550);
     let transfer_key = "move-saturation";
     let token = test_token(12);
@@ -546,8 +546,8 @@ fn peer_stream_max_concurrent_conns_saturation_and_recovery() {
 
 #[test]
 fn peer_stream_unauthorized_release_preserves_entries() {
-    let tenant_a: TenantId = 301;
-    let tenant_b: TenantId = 302;
+    let tenant_a: ProjectId = 301;
+    let tenant_b: ProjectId = 302;
     let job_a = JobId::new(1, 301);
     let token_good = test_token(21);
     let token_bad = test_token(22);
@@ -653,7 +653,7 @@ fn peer_stream_unauthorized_release_preserves_entries() {
 
 #[test]
 fn peer_stream_zero_range_and_zero_length_extent_succeed() {
-    let tenant: TenantId = 404;
+    let tenant: ProjectId = 404;
     let job_id = JobId::new(1, 404);
     let transfer_key = "move-zero-len";
     let token = test_token(31);

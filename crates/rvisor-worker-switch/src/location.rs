@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 
 /// Maximum number of private meshes a sandbox may belong to simultaneously.
 pub const MAX_MESH_MEMBERSHIPS: usize = 4;
@@ -254,7 +254,7 @@ pub struct LocationEntry {
     pub worker_addr: SocketAddr,
     pub region_id: u16,
     pub epoch: PlacementEpoch,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub environment_id: u32,
     pub network_id: u64,
     pub mesh_ids: MeshSet,

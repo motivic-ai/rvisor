@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, ProjectId, WorkerId};
 use rvisor_worker_switch::{
     ApiLocationClientConfig, ApiLocationFetch, EgressPolicy, InMemoryAliasDirectory,
     InMemoryLocationDirectory, InMemoryNicPort, LocationAnswer, LocationEntry, LocationFetch,
@@ -153,7 +153,7 @@ fn location_json(
     tunnel_addr: &str,
     region_id: u16,
     epoch: u64,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     environment_id: u32,
     network_id: u64,
     mesh_ids: &[u64],
@@ -685,7 +685,7 @@ fn prompt_cancellation_unblocks_resolver_and_rejects_subsequent_fetches() {
 #[test]
 fn end_to_end_two_switch_mesh_delivery_via_api_location_fetch() {
     let region_id: u16 = 1;
-    let tenant_id: TenantId = 77;
+    let tenant_id: ProjectId = 77;
     let environment_id: u32 = 3;
     let mesh_id: u64 = MESH_ID_BIT | 0xCAFE;
     let shared_mesh = MeshSet::new(&[mesh_id]).unwrap();

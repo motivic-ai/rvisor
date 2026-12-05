@@ -186,7 +186,7 @@ fn create(
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
-        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        runtime: rvisor_protocol::JobRuntime::Warden,
         batch_start_deadline_unix_ms: start_deadline_unix_ms,
         expected_incarnation: 0,
         environment_id: 0,

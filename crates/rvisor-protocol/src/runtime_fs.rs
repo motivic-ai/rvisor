@@ -12,13 +12,13 @@ pub const MAX_FS_NAME_BYTES: usize = 255;
 /// Maximum byte payload carried by a single `FsDataChunk` or `FsWriteChunk`.
 pub const MAX_FS_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Maximum directory entries returned in a single [`WardenFsResponse::Entries`] message.
+/// Maximum directory entries returned in a single [`RuntimeFsResponse::Entries`] message.
 ///
 /// Bounded so even worst-case 255-byte names (`5 + 4096 * 286 = 1,171,461` bytes) stay
 /// comfortably within the 2 MiB control-socket and Vivid guest-agent frame payload limit.
 pub const MAX_FS_DIR_ENTRIES: usize = 4_096;
 
-/// Minimum encoded byte size of a valid [`WardenFsDirEntry`] (used to bound pre-allocation).
+/// Minimum encoded byte size of a valid [`RuntimeFsDirEntry`] (used to bound pre-allocation).
 const MIN_DIR_ENTRY_WIRE_LEN: usize = 2 + 1 + 1 + 8 + 8 + 4 + 8;
 
 /// Validate a non-empty guest filesystem path (`1..=MAX_FS_PATH_BYTES`, no interior NUL).
@@ -66,7 +66,7 @@ fn get_fs_path(cur: &mut Cursor<'_>, field: &'static str) -> Result<String, Wire
 /// Guest filesystem object kind.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub enum WardenFsFileKind {
+pub enum RuntimeFsFileKind {
     Regular = 0,
     Directory = 1,
     Symlink = 2,
@@ -77,7 +77,7 @@ pub enum WardenFsFileKind {
     Other = 7,
 }
 
-impl WardenFsFileKind {
+impl RuntimeFsFileKind {
     fn decode(cur: &mut Cursor<'_>, field: &'static str) -> Result<Self, WireError> {
         match cur.get_u8()? {
             0 => Ok(Self::Regular),
@@ -96,10 +96,10 @@ impl WardenFsFileKind {
     }
 }
 
-/// Metadata returned by [`WardenFsRequest::Stat`].
+/// Metadata returned by [`RuntimeFsRequest::Stat`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenFsStat {
-    pub kind: WardenFsFileKind,
+pub struct RuntimeFsStat {
+    pub kind: RuntimeFsFileKind,
     pub size: u64,
     pub mode: u32,
     pub uid: u32,
@@ -112,7 +112,7 @@ pub struct WardenFsStat {
     pub symlink_target: Option<String>,
 }
 
-impl WardenFsStat {
+impl RuntimeFsStat {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         if let Some(target) = &self.symlink_target {
             validate_symlink_target(target)?;
@@ -138,7 +138,7 @@ impl WardenFsStat {
     }
 
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
-        let kind = WardenFsFileKind::decode(cur, "fs_stat.kind")?;
+        let kind = RuntimeFsFileKind::decode(cur, "fs_stat.kind")?;
         let size = cur.get_u64()?;
         let mode = cur.get_u32()?;
         let uid = cur.get_u32()?;
@@ -177,18 +177,18 @@ impl WardenFsStat {
     }
 }
 
-/// Directory entry returned by [`WardenFsRequest::Ls`].
+/// Directory entry returned by [`RuntimeFsRequest::Ls`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenFsDirEntry {
+pub struct RuntimeFsDirEntry {
     pub name: String,
-    pub kind: WardenFsFileKind,
+    pub kind: RuntimeFsFileKind,
     pub ino: u64,
     pub size: u64,
     pub mode: u32,
     pub mtime_ns: i64,
 }
 
-impl WardenFsDirEntry {
+impl RuntimeFsDirEntry {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         validate_fs_entry_name(&self.name)?;
         put_str(out, &self.name)?;
@@ -209,7 +209,7 @@ impl WardenFsDirEntry {
             .map(ToOwned::to_owned)
             .map_err(|_| WireError::InvalidField("fs_dir_entry.name"))?;
         validate_fs_entry_name(&name)?;
-        let kind = WardenFsFileKind::decode(cur, "fs_dir_entry.kind")?;
+        let kind = RuntimeFsFileKind::decode(cur, "fs_dir_entry.kind")?;
         let ino = cur.get_u64()?;
         let size = cur.get_u64()?;
         let mode = cur.get_u32()?;
@@ -228,7 +228,7 @@ impl WardenFsDirEntry {
 /// Filesystem watch event kind.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub enum WardenFsWatchEventKind {
+pub enum RuntimeFsWatchEventKind {
     Created = 0,
     Modified = 1,
     Deleted = 2,
@@ -237,7 +237,7 @@ pub enum WardenFsWatchEventKind {
     Overflow = 5,
 }
 
-impl WardenFsWatchEventKind {
+impl RuntimeFsWatchEventKind {
     fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         match cur.get_u8()? {
             0 => Ok(Self::Created),
@@ -256,16 +256,16 @@ impl WardenFsWatchEventKind {
 
 /// Server-to-client notification for an active filesystem watch.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WardenFsWatchEvent {
+pub struct RuntimeFsWatchEvent {
     pub watch_id: u64,
     pub seq: u64,
-    pub kind: WardenFsWatchEventKind,
+    pub kind: RuntimeFsWatchEventKind,
     pub path: String,
     pub old_path: Option<String>,
     pub is_dir: bool,
 }
 
-impl WardenFsWatchEvent {
+impl RuntimeFsWatchEvent {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         validate_fs_path(&self.path, "fs_watch_event.path")?;
         if let Some(old_path) = &self.old_path {
@@ -289,7 +289,7 @@ impl WardenFsWatchEvent {
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         let watch_id = cur.get_u64()?;
         let seq = cur.get_u64()?;
-        let kind = WardenFsWatchEventKind::decode(cur)?;
+        let kind = RuntimeFsWatchEventKind::decode(cur)?;
         let path = get_fs_path(cur, "fs_watch_event.path")?;
         let old_path = if cur.get_bool("fs_watch_event.has_old_path")? {
             Some(get_fs_path(cur, "fs_watch_event.old_path")?)
@@ -310,7 +310,7 @@ impl WardenFsWatchEvent {
 
 /// Direct sandbox filesystem request sent by a control client.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WardenFsRequest {
+pub enum RuntimeFsRequest {
     Stat {
         path: String,
         follow_symlinks: bool,
@@ -359,7 +359,7 @@ pub enum WardenFsRequest {
     },
 }
 
-impl WardenFsRequest {
+impl RuntimeFsRequest {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         match self {
             Self::Stat {
@@ -510,15 +510,15 @@ impl WardenFsRequest {
 
 /// Direct sandbox filesystem response sent by the warden.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WardenFsResponse {
+pub enum RuntimeFsResponse {
     Ok,
-    Stat(WardenFsStat),
-    Entries(Vec<WardenFsDirEntry>),
+    Stat(RuntimeFsStat),
+    Entries(Vec<RuntimeFsDirEntry>),
     StreamOpened { stream_id: u64 },
     WatchOpened { watch_id: u64 },
 }
 
-impl WardenFsResponse {
+impl RuntimeFsResponse {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
         match self {
             Self::Ok => out.push(0),
@@ -551,7 +551,7 @@ impl WardenFsResponse {
     pub(crate) fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
         match cur.get_u8()? {
             0 => Ok(Self::Ok),
-            1 => Ok(Self::Stat(WardenFsStat::decode(cur)?)),
+            1 => Ok(Self::Stat(RuntimeFsStat::decode(cur)?)),
             2 => {
                 let count = cur.get_u32()? as usize;
                 if count > MAX_FS_DIR_ENTRIES {
@@ -560,7 +560,7 @@ impl WardenFsResponse {
                 let cap = count.min(cur.remaining() / MIN_DIR_ENTRY_WIRE_LEN);
                 let mut entries = Vec::with_capacity(cap);
                 for _ in 0..count {
-                    entries.push(WardenFsDirEntry::decode(cur)?);
+                    entries.push(RuntimeFsDirEntry::decode(cur)?);
                 }
                 Ok(Self::Entries(entries))
             }
@@ -579,5 +579,5 @@ impl WardenFsResponse {
 }
 
 #[cfg(test)]
-#[path = "warden_fs_test.rs"]
+#[path = "runtime_fs_test.rs"]
 mod tests;

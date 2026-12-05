@@ -256,7 +256,7 @@ fn an_older_worker_cannot_join_and_a_v5_worker_receives_bare_jobs() {
     let sandbox = log
         .append_create(
             None,
-            create(JobRuntime::Rvisor, 0xB2, JobTier::OnDemand),
+            create(JobRuntime::Warden, 0xB2, JobTier::OnDemand),
             now_unix_ms(),
         )
         .expect("append sandbox create")

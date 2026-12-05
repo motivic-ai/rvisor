@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 
 use crate::address::{
     TransportMeta, build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_tcp_packet,
@@ -105,7 +105,7 @@ impl TcpDnsTable {
         parsed: &crate::address::ParsedIpPacket,
         raw_pkt: &[u8],
         proxy: &DnsProxy<'_>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
@@ -115,7 +115,7 @@ impl TcpDnsTable {
         resolve_sandbox_network: F,
     ) -> TcpDnsOutcome
     where
-        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(ProjectId, u32, u64, MeshSet)>,
     {
         self.handle_tcp_packet_with_pending(
             parsed,
@@ -147,7 +147,7 @@ impl TcpDnsTable {
         raw_pkt: &[u8],
         proxy: &DnsProxy<'_>,
         requester: Option<JobId>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
@@ -160,7 +160,7 @@ impl TcpDnsTable {
         mut take_pending: P,
     ) -> TcpDnsOutcome
     where
-        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(ProjectId, u32, u64, MeshSet)>,
         A: Fn(u64, &str),
         P: FnMut() -> bool,
     {

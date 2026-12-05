@@ -211,7 +211,7 @@ fn create(log: &SharedShardLog, tenant_id: u64, request: u8) -> JobId {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         shape_class: 0,
         tenant_id,
         request_id: [request; 16],

@@ -27,7 +27,7 @@ pub(crate) fn check_runtime(
         JobRuntime::Vivid if !vivid_partial_restore => {
             Err(FilterReject::VividLazyMemoryUnavailable)
         }
-        JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => Ok(()),
+        JobRuntime::Warden | JobRuntime::Bare | JobRuntime::Vivid => Ok(()),
     }
 }
 

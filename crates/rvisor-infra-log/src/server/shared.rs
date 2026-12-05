@@ -1301,7 +1301,7 @@ impl SharedShardLog {
     }
 
     /// List registered `JobGroup`s, optionally filtered by `tenant_id`.
-    pub fn list_groups(&self, tenant_id: Option<rvisor_protocol::TenantId>) -> Vec<JobGroupState> {
+    pub fn list_groups(&self, tenant_id: Option<rvisor_protocol::ProjectId>) -> Vec<JobGroupState> {
         self.lock_state().log.list_groups(tenant_id)
     }
 

@@ -42,7 +42,7 @@ fn on_demand_job(
 ) -> JobPlacementConstraints {
     JobPlacementConstraints {
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         vcpus_requested_millis: cpu_req,
         vcpus_limit_millis: cpu_lim,
         ram_requested_mib: ram_req,
@@ -325,7 +325,7 @@ fn bursting_fallback_selects_the_vivid_worker_before_comparing_headroom() {
     assert_eq!(fallback.evaluate(&ctx), None);
     ctx.workers[1].profile.vivid_partial_restore = true;
     assert_eq!(fallback.evaluate(&ctx), Some(2));
-    ctx.constraints.runtime = JobRuntime::Rvisor;
+    ctx.constraints.runtime = JobRuntime::Warden;
     assert_eq!(fallback.evaluate(&ctx), Some(1));
 }
 
@@ -443,7 +443,7 @@ fn worker_oom_core_tier_weighted_excess_and_non_overridable_on_demand_guardrail(
     let protected_od = OomCandidate {
         job_id: JobId::new(0, 1),
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 4_096,
         ram_limit_mib: 4_096,
         current_rss_mib: 4_096, // non-bursting (<= requested) -> strictly protected
@@ -454,7 +454,7 @@ fn worker_oom_core_tier_weighted_excess_and_non_overridable_on_demand_guardrail(
     let bursting_od = OomCandidate {
         job_id: JobId::new(0, 2),
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 256,
         ram_limit_mib: 4_096,
         current_rss_mib: 4_096, // excess = 3840 MiB!
@@ -465,7 +465,7 @@ fn worker_oom_core_tier_weighted_excess_and_non_overridable_on_demand_guardrail(
     let well_behaved_spot = OomCandidate {
         job_id: JobId::new(0, 3),
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 512,
         ram_limit_mib: 1_024,
         current_rss_mib: 512, // excess = 0 MiB
@@ -869,7 +869,7 @@ fn hook_chain_arc_rollback_and_multi_victim_oom_reclaim() {
     let protected_od = OomCandidate {
         job_id: JobId::new(0, 1),
         tier: JobTier::OnDemand,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 2_048,
         ram_limit_mib: 2_048,
         current_rss_mib: 2_048,
@@ -880,7 +880,7 @@ fn hook_chain_arc_rollback_and_multi_victim_oom_reclaim() {
     let batch1 = OomCandidate {
         job_id: JobId::new(0, 2),
         tier: JobTier::Batch,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 256,
         ram_limit_mib: 1_024,
         current_rss_mib: 768,
@@ -891,7 +891,7 @@ fn hook_chain_arc_rollback_and_multi_victim_oom_reclaim() {
     let spot1 = OomCandidate {
         job_id: JobId::new(0, 3),
         tier: JobTier::Spot,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         ram_requested_mib: 256,
         ram_limit_mib: 1_024,
         current_rss_mib: 512,

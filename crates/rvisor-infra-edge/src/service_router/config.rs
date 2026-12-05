@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::api_client::AsyncRemoteSignerPool;
 use crate::proxy_tier::{
@@ -31,7 +31,7 @@ pub enum TlsKeySource {
     RemoteSigner {
         cert_chain_der: Vec<Vec<u8>>,
         signer_pool: Arc<AsyncRemoteSignerPool>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         hostname: String,
         cert_id: u64,
     },
@@ -110,7 +110,7 @@ impl ServiceTlsConfig {
     pub fn remote_signer(
         cert_chain_der: Vec<Vec<u8>>,
         signer_pool: Arc<AsyncRemoteSignerPool>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         hostname: impl Into<String>,
         cert_id: u64,
     ) -> Self {
@@ -152,7 +152,7 @@ impl ServiceTlsConfig {
 #[derive(Clone)]
 pub struct ServiceRouterConfig {
     pub service_id: String,
-    pub tenant_id: TenantId,
+    pub tenant_id: ProjectId,
     pub listen_addr: SocketAddr,
     /// Number of dedicated Tokio worker threads for this router instance (default: `1`).
     pub worker_threads: usize,

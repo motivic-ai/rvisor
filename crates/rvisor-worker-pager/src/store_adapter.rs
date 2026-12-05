@@ -29,7 +29,7 @@ use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_LEAF_SIZE, ExtentSource, ExtentTree,
     LeafManifest,
 };
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, ProjectId};
 use rvisor_ring::MemfdRegion;
 
 use crate::cache::{PagerBlobStore, PagerCache};
@@ -886,7 +886,7 @@ impl<S> ProfileRecordingBlobStore<S> {
         inner: S,
         target_blob: BlobId,
         workload_key: impl Into<String>,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
     ) -> Self {
         Self::new(
             inner,

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use rvisor_blob::BlobStore;
-use rvisor_protocol::{BlobId, JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{BlobId, JobId, PlacementEpoch, ProjectId};
 
 use super::apply::take_inode;
 use super::command::validate_name;
@@ -58,7 +58,7 @@ pub(super) struct LockedInterval {
 #[derive(Clone, Debug)]
 pub(super) struct SessionState {
     pub(super) session_id: SessionId,
-    pub(super) tenant_id: TenantId,
+    pub(super) tenant_id: ProjectId,
     pub(super) placement_epoch: PlacementEpoch,
     pub(super) client_instance: u64,
     pub(super) snapshot_root: Option<BlobId>,

@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_protocol::{WardenControlMessage as Msg, WardenExecResult, WardenSnapshotCommitted};
+use rvisor_protocol::{RuntimeControlMessage as Msg, RuntimeExecResult, RuntimeSnapshotCommitted};
 use rvisor_warden_control::{ControlHandle, WardenControlServer};
 
 use crate::output::lock_unpoison;
@@ -66,7 +66,7 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         }
     }
 
-    /// Forward an arbitrary [`WardenControlMessage`] to `dest`, reporting client disconnects
+    /// Forward an arbitrary [`RuntimeControlMessage`] to `dest`, reporting client disconnects
     /// via [`Self::try_recv_disconnected`] so streaming/watch routes can be torn down.
     pub fn send_msg(&self, dest: Destination, msg: Msg) {
         let disconnected_tx = self.disconnected_tx.clone();
@@ -91,7 +91,7 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         );
     }
 
-    pub fn exec(&self, dest: Destination, result: WardenExecResult) {
+    pub fn exec(&self, dest: Destination, result: RuntimeExecResult) {
         self.send(dest.client_id, move |control| {
             let _ = control.notify_exec_result(dest.client_id, dest.correlation_id, result);
         });
@@ -100,7 +100,7 @@ impl<'scope, 'env> Answers<'scope, 'env> {
     pub fn fail_exec(&self, dest: Destination, message: &str) {
         self.exec(
             dest,
-            WardenExecResult::Failed {
+            RuntimeExecResult::Failed {
                 code: -5,
                 message: message.into(),
             },
@@ -116,7 +116,7 @@ impl<'scope, 'env> Answers<'scope, 'env> {
     pub fn snapshot(
         &self,
         dest: Destination,
-        result: Result<WardenSnapshotCommitted, (i32, String)>,
+        result: Result<RuntimeSnapshotCommitted, (i32, String)>,
     ) {
         self.send(dest.client_id, move |control| {
             let _ = control.notify_snapshot_result(dest.client_id, dest.correlation_id, result);

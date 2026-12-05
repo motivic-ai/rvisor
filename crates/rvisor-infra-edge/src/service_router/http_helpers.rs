@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri, Version};
 use hyper::body::Incoming;
-use rvisor_protocol::TenantId;
+use rvisor_protocol::ProjectId;
 
 use crate::proxy_tier::{
     BalancingPolicy, ClientIpForwardingConfig, HashKeySource, IngressDirectory,
@@ -61,7 +61,7 @@ pub(super) fn check_request_domain(
 pub(super) fn resolve_service_host(
     hosts: &dyn IngressDirectory,
     service_id: &str,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     host: &str,
 ) -> Result<ResolvedService, IngressResolveError> {
     let resolved = match hosts.resolve_hostname_cached(host) {
@@ -174,7 +174,7 @@ pub(super) struct HostLookup {
 pub(super) struct GatedHosts {
     inner: Arc<dyn IngressDirectory>,
     service_id: String,
-    tenant_id: TenantId,
+    tenant_id: ProjectId,
     pub(super) in_flight: Mutex<HashMap<String, Arc<HostLookup>>>,
     pub(super) known: Mutex<HashMap<String, KnownHostState>>,
     known_budget: TokenBucket,
@@ -189,7 +189,7 @@ impl GatedHosts {
         inner: Arc<dyn IngressDirectory>,
         per_sec: u32,
         service_id: String,
-        tenant_id: TenantId,
+        tenant_id: ProjectId,
         seeded_hosts: &[String],
     ) -> Self {
         let mut known = HashMap::new();

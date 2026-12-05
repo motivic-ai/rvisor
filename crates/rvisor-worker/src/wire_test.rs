@@ -28,10 +28,10 @@ impl Read for ChunkedReader {
 #[test]
 fn warden_frame_reader_survives_partial_reads_and_timeouts() {
     let mut wire = Vec::new();
-    write_warden_frame(&mut wire, &WardenControlMessage::Ready, 7).unwrap();
+    write_warden_frame(&mut wire, &RuntimeControlMessage::Ready, 7).unwrap();
     write_warden_frame(
         &mut wire,
-        &WardenControlMessage::Error {
+        &RuntimeControlMessage::Error {
             code: 42,
             message: "boom".into(),
         },
@@ -58,10 +58,10 @@ fn warden_frame_reader_survives_partial_reads_and_timeouts() {
     assert_eq!(
         frames,
         vec![
-            (7, WardenControlMessage::Ready),
+            (7, RuntimeControlMessage::Ready),
             (
                 8,
-                WardenControlMessage::Error {
+                RuntimeControlMessage::Error {
                     code: 42,
                     message: "boom".into()
                 }
@@ -73,8 +73,8 @@ fn warden_frame_reader_survives_partial_reads_and_timeouts() {
 #[test]
 fn warden_frame_reader_read_once_returns_after_partial_read_and_preserves_bytes() {
     let mut wire = Vec::new();
-    write_warden_frame(&mut wire, &WardenControlMessage::Ready, 11).unwrap();
-    write_warden_frame(&mut wire, &WardenControlMessage::RenewLeaseAck, 12).unwrap();
+    write_warden_frame(&mut wire, &RuntimeControlMessage::Ready, 11).unwrap();
+    write_warden_frame(&mut wire, &RuntimeControlMessage::RenewLeaseAck, 12).unwrap();
 
     let mut src = ChunkedReader {
         data: wire,
@@ -114,8 +114,8 @@ fn warden_frame_reader_read_once_returns_after_partial_read_and_preserves_bytes(
     assert_eq!(
         frames,
         vec![
-            (11, WardenControlMessage::Ready),
-            (12, WardenControlMessage::RenewLeaseAck),
+            (11, RuntimeControlMessage::Ready),
+            (12, RuntimeControlMessage::RenewLeaseAck),
         ]
     );
 }

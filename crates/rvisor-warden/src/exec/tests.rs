@@ -30,8 +30,8 @@ fn sandbox(init: &str) -> Option<(RunningSandbox, busybox::RootDir)> {
     Some((sandbox, root))
 }
 
-fn cmd(script: &str, timeout_ms: u64) -> WardenExec {
-    WardenExec {
+fn cmd(script: &str, timeout_ms: u64) -> RuntimeExec {
+    RuntimeExec {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![],
         workdir: None,
@@ -39,9 +39,9 @@ fn cmd(script: &str, timeout_ms: u64) -> WardenExec {
     }
 }
 
-fn assert_timeout(result: WardenExecResult) {
+fn assert_timeout(result: RuntimeExecResult) {
     assert!(
-        matches!(result, WardenExecResult::Failed { code: -110, .. }),
+        matches!(result, RuntimeExecResult::Failed { code: -110, .. }),
         "{result:?}"
     );
 }
@@ -82,7 +82,7 @@ fn exec_watch_progress_extends_deadline() {
     );
     assert_eq!(
         result,
-        WardenExecResult::Exited {
+        RuntimeExecResult::Exited {
             exit_code: 23,
             stdout: b"out\n".to_vec(),
             stderr: b"err\n".to_vec()
@@ -105,7 +105,7 @@ fn exec_watch_samples_progress_before_timing_out() {
         },
     );
     assert!(
-        matches!(result, WardenExecResult::Exited { exit_code: 0, .. }),
+        matches!(result, RuntimeExecResult::Exited { exit_code: 0, .. }),
         "{result:?}"
     );
 }
@@ -173,12 +173,12 @@ fn exec_watch_cancellation_reaps_command() {
         },
     );
     assert!(
-        matches!(result, WardenExecResult::Failed { code: -125, .. }),
+        matches!(result, RuntimeExecResult::Failed { code: -125, .. }),
         "{result:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(3));
     let result = sandbox.exec(cmd("ps", 5000));
-    let WardenExecResult::Exited {
+    let RuntimeExecResult::Exited {
         exit_code: 0,
         stdout,
         ..
@@ -205,7 +205,7 @@ fn exec_watch_cancelled_on_entry_starts_nothing() {
         },
     );
     assert!(
-        matches!(result, WardenExecResult::Failed { code: -125, .. }),
+        matches!(result, RuntimeExecResult::Failed { code: -125, .. }),
         "{result:?}"
     );
 }
@@ -218,7 +218,7 @@ fn exec_watch_plain_exec_keeps_fixed_deadline() {
     };
     let read_progress = || {
         let result = sandbox.exec(cmd("cat /progress", 5000));
-        let WardenExecResult::Exited {
+        let RuntimeExecResult::Exited {
             exit_code: 0,
             stdout,
             ..
@@ -230,7 +230,7 @@ fn exec_watch_plain_exec_keeps_fixed_deadline() {
     };
     let ready = sandbox.exec(cmd("while [ ! -s /progress ]; do sleep 0.01; done", 5000));
     assert!(
-        matches!(ready, WardenExecResult::Exited { exit_code: 0, .. }),
+        matches!(ready, RuntimeExecResult::Exited { exit_code: 0, .. }),
         "{ready:?}"
     );
     let before = read_progress();

@@ -460,7 +460,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_protocol::{
         Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-        RECORD_VERSION, WardenControlMessage, WardenStartColdBoot, negotiate_protocol_version,
+        RECORD_VERSION, RuntimeControlMessage, RuntimeStartColdBoot, negotiate_protocol_version,
     };
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -490,7 +490,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     let sock = tmp.path().join("mock-warden.sock");
     let listener = UnixListener::bind(&sock).expect("bind mock warden socket");
 
-    fn read_warden_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+    fn read_warden_frame(stream: &mut UnixStream) -> (FrameHeader, RuntimeControlMessage) {
         let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
         stream.read_exact(&mut hdr_buf).expect("read hdr");
         let hdr = FrameHeader::decode(&hdr_buf).expect("decode hdr");
@@ -498,7 +498,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         let mut payload = vec![0u8; hdr.payload_len as usize];
         stream.read_exact(&mut payload).expect("read payload");
         full.extend_from_slice(&payload);
-        WardenControlMessage::decode_frame(&full).expect("decode msg")
+        RuntimeControlMessage::decode_frame(&full).expect("decode msg")
     }
 
     let server = std::thread::spawn(move || {
@@ -507,7 +507,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         // 1. Handshake (Hello -> HelloAck)
         let (hello_hdr, hello_msg) = read_warden_frame(&mut conn);
         let negotiated = match hello_msg {
-            WardenControlMessage::Hello {
+            RuntimeControlMessage::Hello {
                 min_protocol_version,
                 max_protocol_version,
             } => negotiate_protocol_version(min_protocol_version, max_protocol_version)
@@ -515,7 +515,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
             other => panic!("expected Hello, got {other:?}"),
         };
         conn.write_all(
-            &WardenControlMessage::HelloAck {
+            &RuntimeControlMessage::HelloAck {
                 negotiated_protocol_version: negotiated,
             }
             .encode_frame_with_version(negotiated, hello_hdr.correlation_id)
@@ -526,12 +526,12 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         // 2. Spec-only StartColdBoot -> Ready -> Exited
         let (start_hdr, start_msg) = read_warden_frame(&mut conn);
         let start = match start_msg {
-            WardenControlMessage::StartColdBoot(s) => s,
+            RuntimeControlMessage::StartColdBoot(s) => s,
             other => panic!("expected StartColdBoot, got {other:?}"),
         };
         assert_eq!(start.spec_blob, spec_blob);
         conn.write_all(
-            &WardenControlMessage::Ready
+            &RuntimeControlMessage::Ready
                 .encode_frame_with_version(negotiated, start_hdr.correlation_id)
                 .unwrap(),
         )
@@ -549,7 +549,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
             mem_byte_ms_total: 0,
         };
         conn.write_all(
-            &WardenControlMessage::Exited(exit)
+            &RuntimeControlMessage::Exited(exit)
                 .encode_frame_with_version(negotiated, start_hdr.correlation_id)
                 .unwrap(),
         )
@@ -559,7 +559,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     let mut client = UnixStream::connect(&sock).expect("connect");
     client
         .write_all(
-            &WardenControlMessage::Hello {
+            &RuntimeControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             }
@@ -569,14 +569,14 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         .expect("send Hello");
 
     let negotiated = match read_warden_frame(&mut client).1 {
-        WardenControlMessage::HelloAck {
+        RuntimeControlMessage::HelloAck {
             negotiated_protocol_version,
         } => negotiated_protocol_version,
         other => panic!("expected HelloAck, got {other:?}"),
     };
     assert_eq!(negotiated, PROTOCOL_VERSION);
 
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+    let start = RuntimeControlMessage::StartColdBoot(RuntimeStartColdBoot {
         job_id: JobId::new(1, 7),
         worker_id: 1,
         attempt: Attempt(1),
@@ -590,10 +590,10 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
 
     assert_eq!(
         read_warden_frame(&mut client).1,
-        WardenControlMessage::Ready
+        RuntimeControlMessage::Ready
     );
     match read_warden_frame(&mut client).1 {
-        WardenControlMessage::Exited(rec) => {
+        RuntimeControlMessage::Exited(rec) => {
             assert_eq!(rec.reason, ExitReason::Exited);
             assert_eq!(rec.exit_code, 0);
             assert_eq!(rec.job_id, JobId::new(1, 7));

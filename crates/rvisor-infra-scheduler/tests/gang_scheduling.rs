@@ -31,7 +31,7 @@ fn create_request(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Rvisor,
+        runtime: JobRuntime::Warden,
         gpu_count,
         gpu_kind: if gpu_count > 0 {
             GpuKind::new("h100").unwrap()
@@ -152,7 +152,7 @@ fn same_host_pod_colocation_succeeds_on_big_worker_and_refuses_split_capacity() 
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         },
         GangMemberReq {
@@ -163,7 +163,7 @@ fn same_host_pod_colocation_succeeds_on_big_worker_and_refuses_split_capacity() 
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         },
     ];
@@ -261,7 +261,7 @@ fn same_az_nvlink_fabric_4x8_gpu_gang_places_and_refuses_3_node_partial() {
             gpu_count: 8,
             gpu_kind: GpuKind::new("h100").unwrap(),
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         })
         .collect();
@@ -387,7 +387,7 @@ fn spread_ha_placement_distributes_across_three_azs_and_distinct_workers() {
             gpu_count: 0,
             gpu_kind: GpuKind::ANY,
             tier: JobTier::OnDemand,
-            runtime: JobRuntime::Rvisor,
+            runtime: JobRuntime::Warden,
             shape_class: 1,
         })
         .collect();
