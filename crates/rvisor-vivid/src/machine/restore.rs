@@ -88,8 +88,9 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
         mapped_end(start, len, limit)?;
     }
 
+    let expected_vm_cfg = A::vm_config(config.extra.cpu_tag.as_deref()).map_err(Error::Platform)?;
     let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
-    if vm_cfg != A::vm_config() {
+    if vm_cfg != expected_vm_cfg {
         return Err(Error::SnapshotConfigMismatch {
             field: "platform_config.vm",
         });

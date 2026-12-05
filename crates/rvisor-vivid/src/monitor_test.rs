@@ -45,6 +45,7 @@ fn invalid_overlay_fails_before_opening_the_kernel() {
             memory_mib: DEFAULT_MEMORY_MIB,
             cmdline: String::new(),
             agent_timeout: None,
+            cpu_tag: None,
         };
         let Err(failure) = open_and_start_machine(&config) else {
             panic!("expected invalid overlay to fail");
@@ -77,6 +78,7 @@ fn one_file_as_lower_and_upper_fails_before_opening_the_kernel() {
             memory_mib: DEFAULT_MEMORY_MIB,
             cmdline: String::new(),
             agent_timeout: None,
+            cpu_tag: None,
         }) else {
             panic!("{upper} as both disks must fail the start");
         };
@@ -197,6 +199,7 @@ fn validate_start_cold_boot_checks_lease_and_spec_blob() {
         memory_mib: DEFAULT_MEMORY_MIB,
         cmdline: String::new(),
         agent_timeout: None,
+        cpu_tag: None,
     };
     let req = WardenStartColdBoot {
         job_id: JobId::new(1, 1),

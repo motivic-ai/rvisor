@@ -550,7 +550,8 @@ mod bench {
             _ => unreachable!(),
         };
 
-        let machine = X86_64::build(&ctx.kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+        let machine = X86_64::build(&ctx.kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build");
         machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
         X86_64::set_boot_state(
             &machine,

@@ -3,7 +3,9 @@
 use std::io::{Read, Seek};
 
 use rvisor_kernel_core::PlatformError;
-use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64BootState, Arm64VcpuConfig, Arm64VmConfig};
+use rvisor_kernel_platform::kvm::arm64::{
+    Arm64, Arm64BootState, Arm64CpuTag, Arm64VcpuConfig, Arm64VmConfig,
+};
 use rvisor_kernel_platform::{Kvm, Machine as KvmMachine, MachineArch, SystemEvent, VmExit};
 
 use crate::arm64::boot::{BootConfig, write_boot_data};
@@ -188,18 +190,33 @@ impl VividArch for Arm64 {
         ram_regions(ram_bytes)
     }
 
-    fn vm_config() -> Self::VmConfig {
-        Arm64VmConfig {
+    fn vm_config(cpu_tag: Option<&str>) -> Result<Self::VmConfig, PlatformError> {
+        let parsed = match cpu_tag {
+            Some(tag) => Some(Arm64CpuTag::parse(tag).ok_or(PlatformError::InvalidArgument)?),
+            None => None,
+        };
+        Ok(Arm64VmConfig {
             ipa_bits: IPA_BITS,
             gic_dist_addr: GIC_DIST_ADDR.raw(),
             gic_redist_addr: GIC_REDIST_ADDR.raw(),
-            cpu_tag: None,
-        }
+            cpu_tag: parsed,
+        })
     }
 
-    fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError> {
+    fn probe_cpu_tags(kvm: &Kvm) -> Result<Vec<&'static str>, PlatformError> {
+        Ok(Arm64::probe_cpu_tags(kvm)?
+            .into_iter()
+            .map(Arm64CpuTag::as_str)
+            .collect())
+    }
+
+    fn build_kvm(
+        kvm: &Kvm,
+        vcpus: u8,
+        vm_cfg: &Self::VmConfig,
+    ) -> Result<KvmMachine<Self>, PlatformError> {
         let vcpu_cfgs = vec![Arm64VcpuConfig; usize::from(vcpus)];
-        Arm64::build(kvm, &Self::vm_config(), &vcpu_cfgs)
+        Arm64::build(kvm, vm_cfg, &vcpu_cfgs)
     }
 
     fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {

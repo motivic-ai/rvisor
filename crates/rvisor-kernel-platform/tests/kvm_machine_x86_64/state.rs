@@ -903,9 +903,14 @@ fn machine_x86_64_restore_refuses_a_different_vcpu_count() {
     };
     run_bounded(Duration::from_secs(10), move |note| {
         note("build 1-vcpu and 2-vcpu machines".into());
-        let m1 = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build 1");
-        let m2 = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-            .expect("build 2");
+        let m1 =
+            X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).expect("build 1");
+        let m2 = X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .expect("build 2");
 
         let mut s1 = Vec::new();
         X86_64::save(&m1, &mut s1).expect("save 1");
@@ -999,12 +1004,14 @@ fn machine_x86_64_restore_refuses_malformed_state() {
     };
     run_bounded(Duration::from_secs(10), move |note| {
         note("capture valid state".into());
-        let src = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build src");
+        let src = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build src");
         let mut state = Vec::new();
         X86_64::save(&src, &mut state).expect("save src");
         drop(src);
 
-        let dest = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build dest");
+        let dest = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build dest");
 
         note("check empty and partial magic".into());
         for trunc in 0..8 {

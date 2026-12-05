@@ -12,6 +12,7 @@ use super::super::sys::{
     E2BIG, EIO, KVM_GET_MP_STATE, KVM_SET_MP_STATE, KvmMpState, errno_to_platform_error, kvm_ioctl,
 };
 use super::super::vm::Vm;
+use super::cpu_profile::{CpuGenTag, tag_save_msrs};
 use super::machine::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
 use super::uapi::{
     KVM_CAP_XSAVE2, KVM_GET_CLOCK, KVM_GET_DEBUGREGS, KVM_GET_IRQCHIP, KVM_GET_LAPIC,
@@ -24,7 +25,7 @@ use super::uapi::{
     KvmRegs, KvmSregs, KvmVcpuEvents, KvmXcrs,
 };
 
-const CONFIG_MAGIC: &[u8; 8] = b"RVXC0001";
+const CONFIG_MAGIC: &[u8; 8] = b"RVXC0002";
 const STATE_MAGIC: &[u8; 8] = b"RVVX0002";
 const MAX_VCPUS: usize = 255;
 
@@ -38,13 +39,13 @@ const WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
 const SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
 
 // MSR_KVM_ASYNC_PF_ACK (0x4b56_4d07) and IA32_UCODE_REV (0x8b) are omitted: neither holds guest state.
+// MSRs for stripped features (IA32_UMWAIT_CONTROL, IA32_TSX_CTRL, IA32_XFD, IA32_XFD_ERR,
+// MSR_KVM_ASYNC_PF_EN, MSR_KVM_ASYNC_PF_INT, MSR_KVM_POLL_CONTROL) are also excluded (#1938).
 const LISTED_MSRS: &[u32] = &[
     0x0000_0010, // IA32_TSC
     0x0000_003a, // IA32_FEATURE_CONTROL
     0x0000_003b, // IA32_TSC_ADJUST
     0x0000_0048, // IA32_SPEC_CTRL
-    0x0000_00e1, // IA32_UMWAIT_CONTROL
-    0x0000_0122, // IA32_TSX_CTRL
     0x0000_0140, // MISC_FEATURES_ENABLES
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
@@ -52,8 +53,6 @@ const LISTED_MSRS: &[u32] = &[
     0x0000_017a, // IA32_MCG_STATUS
     0x0000_017b, // IA32_MCG_CTL
     0x0000_01a0, // IA32_MISC_ENABLE
-    0x0000_01c4, // IA32_XFD
-    0x0000_01c5, // IA32_XFD_ERR
     0x0000_01d9, // IA32_DEBUGCTL
     0x0000_0277, // IA32_PAT
     0x0000_06e0, // IA32_TSC_DEADLINE
@@ -66,16 +65,9 @@ const LISTED_MSRS: &[u32] = &[
     0xc000_0103, // TSC_AUX
     WALL_CLOCK_NEW,
     SYSTEM_TIME_NEW,
-    0x4b56_4d06, // MSR_KVM_ASYNC_PF_INT
-    0x4b56_4d02, // MSR_KVM_ASYNC_PF_EN
     0x4b56_4d03, // MSR_KVM_STEAL_TIME
     0x4b56_4d04, // MSR_KVM_PV_EOI_EN
-    0x4b56_4d05, // MSR_KVM_POLL_CONTROL
 ];
-
-// KVM in Linux 6.1 lets a guest write IA32_TSX_CTRL where the host has it and leaves it out of
-// its index list, so it is saved wherever a vCPU holds it. Beside each index, a bit to try.
-const UNLISTED_MSRS: &[(u32, u64)] = &[(0x0000_0122, 1)];
 
 const ALWAYS_SAVED_MSRS: &[u32] = &[
     0x0000_02ff, // MTRRdefType
@@ -166,8 +158,11 @@ fn uapi_from_bytes<T: UapiPod>(bytes: &[u8]) -> Result<T, PlatformError> {
     Ok(out)
 }
 
-/// The MSRs a save carries for the machine whose first vCPU is `vcpu_fd`, in a fixed order.
-pub(super) fn query_save_msrs(kvm_fd: RawFd, vcpu_fd: RawFd) -> Result<Vec<u32>, PlatformError> {
+/// The MSRs a save carries for a machine with `cpu_tag`, in a fixed order.
+pub(super) fn query_save_msrs(
+    kvm_fd: RawFd,
+    cpu_tag: Option<CpuGenTag>,
+) -> Result<Vec<u32>, PlatformError> {
     let mut hdr = [0u32; 1];
     let nmsrs = match kvm_ioctl(kvm_fd, KVM_GET_MSR_INDEX_LIST, hdr.as_mut_ptr() as c_long) {
         Ok(_) | Err(E2BIG) => hdr[0] as usize,
@@ -180,61 +175,22 @@ pub(super) fn query_save_msrs(kvm_fd: RawFd, vcpu_fd: RawFd) -> Result<Vec<u32>,
             .map_err(errno_to_platform_error)?;
     }
     let actual = (buf[0] as usize).min(nmsrs);
-    select_save_msrs(&buf[1..1 + actual], |msr, bit| {
-        vcpu_holds_msr(vcpu_fd, msr, bit)
+    let listed = &buf[1..1 + actual];
+    Ok(match cpu_tag {
+        Some(tag) => tag_save_msrs(tag, listed, ALWAYS_SAVED_MSRS),
+        None => select_save_msrs(listed),
     })
 }
 
-fn select_save_msrs(
-    listed: &[u32],
-    vcpu_holds: impl Fn(u32, u64) -> Result<bool, PlatformError>,
-) -> Result<Vec<u32>, PlatformError> {
+fn select_save_msrs(listed: &[u32]) -> Vec<u32> {
     let mut msrs = Vec::with_capacity(LISTED_MSRS.len() + ALWAYS_SAVED_MSRS.len());
     for &msr in LISTED_MSRS {
-        let unlisted = UNLISTED_MSRS.iter().find(|&&(index, _)| index == msr);
-        if listed.contains(&msr) || matches!(unlisted, Some(&(_, bit)) if vcpu_holds(msr, bit)?) {
+        if listed.contains(&msr) {
             msrs.push(msr);
         }
     }
     msrs.extend_from_slice(ALWAYS_SAVED_MSRS);
-    Ok(msrs)
-}
-
-/// Whether the vCPU keeps a value written to `msr`. A read alone also succeeds where KVM answers
-/// for registers it does not have (`ignore_msrs`), and such a write is dropped. A register that
-/// answers the first read and not every call after it is an error: the vCPU may be left changed.
-fn vcpu_holds_msr(vcpu_fd: RawFd, msr: u32, bit: u64) -> Result<bool, PlatformError> {
-    let get = || {
-        let mut one = [1u64, u64::from(msr), 0];
-        kvm_ioctl(vcpu_fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long)
-            .map(|count| (count == 1).then_some(one[2]))
-            .map_err(errno_to_platform_error)
-    };
-    let set = |value: u64| {
-        let one = [1u64, u64::from(msr), value];
-        kvm_ioctl(vcpu_fd, KVM_SET_MSRS, one.as_ptr() as c_long)
-            .map(|count| count == 1)
-            .map_err(errno_to_platform_error)
-    };
-    keeps_a_written_bit(get, set, bit)
-}
-
-/// `get` is `None` and `set` is `false` where KVM completed no entry.
-fn keeps_a_written_bit(
-    get: impl Fn() -> Result<Option<u64>, PlatformError>,
-    set: impl Fn(u64) -> Result<bool, PlatformError>,
-    bit: u64,
-) -> Result<bool, PlatformError> {
-    let Some(value) = get()? else {
-        return Ok(false);
-    };
-    let written = set(value ^ bit)?;
-    let read = get()?;
-    let put_back = set(value)?;
-    match read {
-        Some(read) if written && put_back => Ok(read == value ^ bit),
-        _ => Err(PlatformError::Backend(EIO)),
-    }
+    msrs
 }
 
 pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
@@ -250,23 +206,28 @@ pub(super) fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
     }
 }
 
-pub(super) fn encode_config(_vm: &X86_64VmConfig, vcpus: &[X86_64VcpuConfig], out: &mut Vec<u8>) {
+pub(super) fn encode_config(vm: &X86_64VmConfig, vcpus: &[X86_64VcpuConfig], out: &mut Vec<u8>) {
     out.extend_from_slice(CONFIG_MAGIC);
     let count = u32::try_from(vcpus.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
+    out.push(vm.cpu_tag.map_or(0, CpuGenTag::wire_id));
 }
 
 pub(super) fn decode_config(
     bytes: &[u8],
 ) -> Result<(X86_64VmConfig, Vec<X86_64VcpuConfig>), PlatformError> {
-    if bytes.len() != 12 || &bytes[0..8] != CONFIG_MAGIC {
+    if bytes.len() != 13 || &bytes[0..8] != CONFIG_MAGIC {
         return Err(PlatformError::InvalidArgument);
     }
     let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if count == 0 || count > MAX_VCPUS {
         return Err(PlatformError::InvalidArgument);
     }
-    Ok((X86_64VmConfig, vec![X86_64VcpuConfig; count]))
+    let cpu_tag = match bytes[12] {
+        0 => None,
+        id => Some(CpuGenTag::from_wire_id(id).ok_or(PlatformError::InvalidArgument)?),
+    };
+    Ok((X86_64VmConfig { cpu_tag }, vec![X86_64VcpuConfig; count]))
 }
 
 pub(super) fn flush_to_guest_ram(m: &Machine<X86_64>) -> Result<(), PlatformError> {
@@ -339,7 +300,7 @@ fn save_locked(
 
     out.extend_from_slice(STATE_MAGIC);
 
-    let mut cfg_bytes = Vec::with_capacity(12);
+    let mut cfg_bytes = Vec::with_capacity(13);
     encode_config(&m.config.0, &m.config.1, &mut cfg_bytes);
     push_section(out, &cfg_bytes)?;
 

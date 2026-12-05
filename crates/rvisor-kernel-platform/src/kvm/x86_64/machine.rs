@@ -11,6 +11,7 @@ use super::super::dirty_ring::VcpuDirtyRing;
 use super::super::machine::{Machine, MachineArch, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
+use super::cpu_profile::{CpuGenTag, build_vcpu_cpuid, host_satisfies_tag, supported_cpu_tags};
 use super::cpuid::{query_supported_cpuid, set_vcpu_cpuid};
 use super::machine_state::{
     decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save, vm_xsave_size,
@@ -18,15 +19,10 @@ use super::machine_state::{
 use super::uapi::{
     KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
     KVM_PIT_SPEAKER_DUMMY, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_TSS_ADDR, KvmCpuidEntry2, KvmDtable, KvmPitConfig, KvmRegs, KvmSegment, KvmSregs,
+    KVM_SET_TSS_ADDR, KvmDtable, KvmPitConfig, KvmRegs, KvmSegment, KvmSregs,
 };
 
-const CPUID_1_ECX_PDCM: u32 = 1 << 15;
 const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
-const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
-/// AMD extended performance-monitoring feature bits in `CPUID.80000001H:ECX`:
-/// `PerfCtrExtCore` (23), `PerfCtrExtNB` (24), and `PerfCtrExtL2I` (28).
-const CPUID_EXT1_ECX_PMU_MASK: u32 = (1 << 23) | (1 << 24) | (1 << 28);
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
@@ -48,8 +44,16 @@ const LONG_MODE_DATA_SELECTOR: u16 = 0x18;
 pub struct X86_64;
 
 /// VM-wide configuration for an x86-64 KVM machine.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct X86_64VmConfig;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86_64VmConfig {
+    /// Optional curated CPU generation tag.
+    ///
+    /// - `None`: sanitized native host CPUID (retains host ISA while stripping
+    ///   broken/unemulated/volatile leaves and bits per `#1938`).
+    /// - `Some(tag)`: deterministic CPUID, `MAXPHYADDR`, and MSR allowlists
+    ///   governed strictly by `tag` for host-kernel-upgrade-resilient snapshots.
+    pub cpu_tag: Option<CpuGenTag>,
+}
 
 /// Per-vCPU configuration for an x86-64 KVM machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,35 +164,12 @@ const fn long_mode_tr_segment() -> KvmSegment {
     }
 }
 
-/// Adjust a Vivid x86-64 vCPU's CPUID table from `KVM_GET_SUPPORTED_CPUID`:
-/// - set per-vCPU APIC IDs (`0x0000_0001`, `0x0000_000b`, `0x0000_001f`) and hypervisor /
-///   TSC-deadline bits;
-/// - mask hardware PMU advertisement (Intel `0x0000_0001.ECX[PDCM]` + leaf `0x0000_000a`, AMD
-///   `0x8000_0001.ECX[PerfCtrExt*]` + leaf `0x8000_0022`) so guests do not program unsaved,
-///   host-dependent PMU MSRs across snapshots (#2847).
-fn configure_vcpu_cpuid(cpuid: &mut [KvmCpuidEntry2], vcpu_idx: u32, tsc_deadline: u32) {
-    for entry in cpuid {
-        match entry.function {
-            0x0000_0001 => {
-                entry.ebx = (entry.ebx & 0x00ff_ffff) | ((vcpu_idx & 0xff) << 24);
-                // KVM in Linux 6.1 and 6.6 leaves the hypervisor bit out of its supported
-                // set; without it a guest never looks for the KVM leaves.
-                entry.ecx = (entry.ecx & !CPUID_1_ECX_PDCM) | tsc_deadline | CPUID_1_ECX_HYPERVISOR;
-            }
-            0x0000_000a | 0x8000_0022 => {
-                entry.eax = 0;
-                entry.ebx = 0;
-                entry.ecx = 0;
-                entry.edx = 0;
-            }
-            0x0000_000b | 0x0000_001f => {
-                entry.edx = vcpu_idx;
-            }
-            0x8000_0001 => {
-                entry.ecx &= !CPUID_EXT1_ECX_PMU_MASK;
-            }
-            _ => {}
-        }
+impl X86_64 {
+    /// Returns all curated [`CpuGenTag`]s strictly supported by `kvm` on this host,
+    /// in canonical order.
+    pub fn probe_supported_cpu_tags(kvm: &Kvm) -> Result<Vec<CpuGenTag>, PlatformError> {
+        let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
+        Ok(supported_cpu_tags(&supported_cpuid))
     }
 }
 
@@ -297,6 +278,11 @@ impl MachineArch for X86_64 {
 
         let mmap_size = kvm.vcpu_mmap_size()?;
         let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
+        if let Some(tag) = vm_cfg.cpu_tag
+            && !host_satisfies_tag(&supported_cpuid, tag)
+        {
+            return Err(PlatformError::Unsupported);
+        }
         // KVM_GET_SUPPORTED_CPUID leaves this bit out because it depends on the in-kernel LAPIC.
         let tsc_deadline = if kvm.check_extension(KVM_CAP_TSC_DEADLINE_TIMER) > 0 {
             CPUID_1_ECX_TSC_DEADLINE
@@ -307,6 +293,7 @@ impl MachineArch for X86_64 {
         let mut bsp_cpuid = Vec::new();
         let mut save_msrs = Vec::new();
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
+        let vcpu_count = u32::try_from(vcpus.len()).map_err(|_| PlatformError::InvalidArgument)?;
         for idx in 0..vcpus.len() {
             let i = u32::try_from(idx).map_err(|_| PlatformError::InvalidArgument)?;
             let vcpu_fd = vm.create_vcpu(i).map_err(errno_to_platform_error)?;
@@ -315,14 +302,19 @@ impl MachineArch for X86_64 {
             let dirty_ring = VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), dirty_ring_bytes)
                 .map_err(errno_to_platform_error)?;
 
-            let mut cpuid = supported_cpuid.clone();
-            configure_vcpu_cpuid(&mut cpuid, i, tsc_deadline);
+            let cpuid = build_vcpu_cpuid(
+                &supported_cpuid,
+                vm_cfg.cpu_tag,
+                i,
+                vcpu_count,
+                tsc_deadline,
+            )?;
             set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid)?;
 
             if i == 0 {
-                // vCPU 0 already has both per-vCPU APIC ID fields cleared.
+                // vCPU 0 already has per-vCPU APIC ID fields set to 0.
                 bsp_cpuid = cpuid;
-                save_msrs = query_save_msrs(kvm.as_raw_fd(), vcpu_fd.as_raw_fd())?;
+                save_msrs = query_save_msrs(kvm.as_raw_fd(), vm_cfg.cpu_tag)?;
             }
 
             vcpu_fds.push(VcpuFd::new(
@@ -345,7 +337,7 @@ impl MachineArch for X86_64 {
                 machine_view,
                 boot_state_set: AtomicBool::new(false),
             },
-            config: (vm_cfg.clone(), vcpus.to_vec()),
+            config: (*vm_cfg, vcpus.to_vec()),
             vm,
         })
     }

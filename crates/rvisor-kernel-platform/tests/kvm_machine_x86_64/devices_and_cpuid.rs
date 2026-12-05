@@ -556,12 +556,12 @@ fn machine_x86_64_build_rejects_invalid_vcpu_count() {
         return;
     };
     assert_eq!(
-        X86_64::build(&kvm, &X86_64VmConfig, &[]).err(),
+        X86_64::build(&kvm, &X86_64VmConfig::default(), &[]).err(),
         Some(PlatformError::InvalidArgument)
     );
     let too_many = vec![X86_64VcpuConfig; 256];
     assert_eq!(
-        X86_64::build(&kvm, &X86_64VmConfig, &too_many).err(),
+        X86_64::build(&kvm, &X86_64VmConfig::default(), &too_many).err(),
         Some(PlatformError::InvalidArgument)
     );
 }
@@ -633,14 +633,21 @@ fn machine_x86_64_builds_two_vcpus_and_boots_only_the_first() {
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let region = host.alloc_backing(2 * PAGE).expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-            .expect("X86_64::build");
+        let machine = X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .expect("X86_64::build");
         assert_eq!(machine.vcpus.len(), 2);
         assert_eq!(machine.vcpus[0].index(), 0);
         assert_eq!(machine.vcpus[1].index(), 1);
         assert_eq!(
             machine.config,
-            (X86_64VmConfig, vec![X86_64VcpuConfig, X86_64VcpuConfig])
+            (
+                X86_64VmConfig::default(),
+                vec![X86_64VcpuConfig, X86_64VcpuConfig]
+            )
         );
         machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
 
@@ -696,8 +703,8 @@ fn machine_x86_64_read_only_ram_turns_guest_writes_into_mmio_exits() {
         let rw_ram = GuestRam::map(&registry, rw_region.id).expect("map rw");
         let ro_ram = GuestRam::map(&registry, ro_region.id).expect("map ro");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine
             .vm
             .set_ram(0, 0, &rw_ram, false)
@@ -774,8 +781,8 @@ fn vm_set_ram_rejects_unaligned_and_overlapping_ranges() {
         let ram0 = GuestRam::map(&registry, region0.id).expect("map ram0");
         let ram1 = GuestRam::map(&registry, region1.id).expect("map ram1");
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
 
         assert_eq!(
             machine.vm.set_ram(0, 1, &ram0, false),

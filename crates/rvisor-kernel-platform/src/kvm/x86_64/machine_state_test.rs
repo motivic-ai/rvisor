@@ -2,99 +2,47 @@ use super::*;
 use crate::{Kvm, MachineArch};
 
 #[test]
-fn an_msr_kvm_does_not_list_is_saved_where_a_vcpu_holds_it() {
-    const TSX_CTRL: u32 = 0x122;
-    let listed = [0x10, 0xe1, TSX_CTRL, 0x140];
-    let unlisted = [0x10, 0xe1, 0x140];
-    let with = select_save_msrs(&listed, |_, _| Ok(false)).unwrap();
-    assert_eq!(with[..4], listed);
-    assert_eq!(with[4..], *ALWAYS_SAVED_MSRS);
-    let held = |msr, bit| Ok(msr == TSX_CTRL && bit == 1);
-    assert_eq!(select_save_msrs(&unlisted, held).unwrap(), with);
-    let without = select_save_msrs(&unlisted, |_, _| Ok(false)).unwrap();
-    assert_eq!(without[..3], unlisted);
-    // Only the MSRs named as possibly unlisted are tried, and a failed try fails the build.
-    let all = select_save_msrs(&[], |_, _| Ok(true)).unwrap();
-    assert_eq!(all[0], TSX_CTRL);
-    assert_eq!(all[1..], *ALWAYS_SAVED_MSRS);
-    assert_eq!(
-        select_save_msrs(&unlisted, |_, _| Err(PlatformError::OutOfMemory)),
-        Err(PlatformError::OutOfMemory)
-    );
+fn select_save_msrs_excludes_stripped_feature_msrs() {
+    let listed = [
+        0x0000_0010,
+        0x0000_00e1, // IA32_UMWAIT_CONTROL (stripped)
+        0x0000_0122, // IA32_TSX_CTRL (stripped)
+        0x0000_0140,
+        0x0000_01c4, // IA32_XFD (stripped)
+        0x0000_01c5, // IA32_XFD_ERR (stripped)
+        0x4b56_4d02, // MSR_KVM_ASYNC_PF_EN (stripped)
+        0x4b56_4d05, // MSR_KVM_POLL_CONTROL (stripped)
+        0x4b56_4d06, // MSR_KVM_ASYNC_PF_INT (stripped)
+    ];
+    let selected = select_save_msrs(&listed);
+    assert_eq!(selected[..2], [0x0000_0010, 0x0000_0140]);
+    assert_eq!(selected[2..], *ALWAYS_SAVED_MSRS);
 }
 
 #[test]
-fn a_vcpu_holds_an_msr_it_keeps_and_not_one_it_lacks() {
-    let kvm = match Kvm::open() {
-        Ok(kvm) => kvm,
-        Err(PlatformError::Unsupported) => {
-            eprintln!("skipping MSR test: /dev/kvm unavailable");
-            return;
-        }
-        Err(e) => panic!("open KVM: {e}"),
-    };
-    let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
-    let vcpu = machine.vcpus[0].lock().unwrap();
-    let fd = vcpu.as_raw_fd();
-    const SYSENTER_CS: u32 = 0x174;
-    let read = || {
-        let mut one = [1u64, u64::from(SYSENTER_CS), 0];
-        kvm_ioctl(fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long).unwrap();
-        one[2]
-    };
-    let before = read();
-    assert_eq!(vcpu_holds_msr(fd, SYSENTER_CS, 8), Ok(true));
-    assert_eq!(read(), before);
-    // No register is defined at this index.
-    assert_eq!(vcpu_holds_msr(fd, 0x9999_9999, 1), Ok(false));
-    // KVM reads IA32_EFER and completes no entry for a write with a reserved bit set.
-    let short = Err(PlatformError::Backend(EIO));
-    assert_eq!(vcpu_holds_msr(fd, 0xC000_0080, 2), short);
-}
-
-#[test]
-fn a_register_that_drops_its_writes_is_not_held() {
-    use std::cell::Cell;
-    let kept = Cell::new(2u64);
-    let read = || Ok(Some(kept.get()));
-    let keep = |value| {
-        kept.set(value);
-        Ok(true)
-    };
-    assert_eq!(keeps_a_written_bit(read, keep, 1), Ok(true));
-    assert_eq!(kept.get(), 2);
-    assert_eq!(keeps_a_written_bit(read, |_| Ok(true), 1), Ok(false));
-    assert_eq!(keeps_a_written_bit(|| Ok(None), keep, 1), Ok(false));
-    let oom = PlatformError::OutOfMemory;
-    assert_eq!(keeps_a_written_bit(|| Err(oom), keep, 1), Err(oom));
-    assert_eq!(keeps_a_written_bit(read, |_| Err(oom), 1), Err(oom));
-    assert_eq!(kept.get(), 2);
-}
-
-#[test]
-fn a_register_that_stops_answering_fails_discovery() {
-    use std::cell::Cell;
-    let short = Err(PlatformError::Backend(EIO));
-    for skipped in 1..=3 {
-        let kept = Cell::new(2u64);
-        let calls = Cell::new(0);
-        let answers = || calls.replace(calls.get() + 1) != skipped;
-        let read = || Ok(answers().then(|| kept.get()));
-        let keep = |value| {
-            let done = answers();
-            if done {
-                kept.set(value);
-            }
-            Ok(done)
-        };
-        assert_eq!(keeps_a_written_bit(read, keep, 1), short, "call {skipped}");
-        assert_eq!(calls.get(), 4, "call {skipped}");
-        assert_eq!(
-            kept.get(),
-            if skipped == 3 { 3 } else { 2 },
-            "call {skipped}"
-        );
+fn encode_and_decode_config_round_trip_with_cpu_tags() {
+    for tag in [
+        None,
+        Some(CpuGenTag::IntelIceLake),
+        Some(CpuGenTag::IntelSapphireRapids),
+        Some(CpuGenTag::AmdZen4),
+        Some(CpuGenTag::AmdZen5),
+    ] {
+        let vm_cfg = X86_64VmConfig { cpu_tag: tag };
+        let vcpus = vec![X86_64VcpuConfig; 2];
+        let mut buf = Vec::new();
+        encode_config(&vm_cfg, &vcpus, &mut buf);
+        assert_eq!(buf.len(), 13);
+        assert_eq!(decode_config(&buf), Ok((vm_cfg, vcpus)));
     }
+    let mut bad_tag = Vec::new();
+    encode_config(
+        &X86_64VmConfig::default(),
+        &[X86_64VcpuConfig],
+        &mut bad_tag,
+    );
+    bad_tag[12] = 99;
+    assert_eq!(decode_config(&bad_tag), Err(PlatformError::InvalidArgument));
 }
 
 #[test]
@@ -107,10 +55,10 @@ fn machine_view_is_the_same_for_any_number_of_vcpus() {
         }
         Err(e) => panic!("open KVM: {e}"),
     };
-    let one = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+    let one = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).unwrap();
     let three = X86_64::build(
         &kvm,
-        &X86_64VmConfig,
+        &X86_64VmConfig::default(),
         &[X86_64VcpuConfig, X86_64VcpuConfig, X86_64VcpuConfig],
     )
     .unwrap();
@@ -120,7 +68,7 @@ fn machine_view_is_the_same_for_any_number_of_vcpus() {
 
 #[test]
 fn decoder_refuses_unreadable_tsc_frequencies() {
-    let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+    let config = (X86_64VmConfig::default(), vec![X86_64VcpuConfig]);
     let mut bytes = STATE_MAGIC.to_vec();
     let mut cfg = Vec::new();
     encode_config(&config.0, &config.1, &mut cfg);
@@ -185,7 +133,7 @@ fn refused_tsc_frequency_reports_the_host_frequency() {
     let Some(kvm) = kvm_with_tsc_control() else {
         return;
     };
-    let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+    let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).unwrap();
     let vcpu = machine.vcpus[0].lock().unwrap();
     let fd = vcpu.as_raw_fd();
     let host = tsc_khz(fd).unwrap();
@@ -205,8 +153,14 @@ fn restore_scales_every_vcpu_to_the_saved_frequency() {
     let Some(kvm) = kvm_with_tsc_control() else {
         return;
     };
-    let build =
-        || X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig]).unwrap();
+    let build = || {
+        X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .unwrap()
+    };
     let src = build();
     let scaled = tsc_khz(src.vcpus[0].lock().unwrap().as_raw_fd()).unwrap() / 2;
     for vcpu in &src.vcpus {
@@ -258,11 +212,11 @@ fn mce_control_msrs_are_selected_when_kvm_lists_them() {
     const MCG_STATUS: u32 = 0x0000_017a;
     const MCG_CTL: u32 = 0x0000_017b;
     let listed = [0x10, 0x176, MCG_STATUS, MCG_CTL, 0x1a0];
-    let selected = select_save_msrs(&listed, |_, _| Ok(false)).unwrap();
+    let selected = select_save_msrs(&listed);
     assert_eq!(selected[..5], listed);
     assert_eq!(selected[5..], *ALWAYS_SAVED_MSRS);
 
-    let without_mce = select_save_msrs(&[0x10, 0x176, 0x1a0], |_, _| Ok(false)).unwrap();
+    let without_mce = select_save_msrs(&[0x10, 0x176, 0x1a0]);
     assert!(!without_mce.contains(&MCG_STATUS));
     assert!(!without_mce.contains(&MCG_CTL));
 }
@@ -279,7 +233,7 @@ fn restore_preserves_listed_mce_control_msrs() {
         }
         Err(e) => panic!("open KVM: {e}"),
     };
-    let src = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+    let src = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).unwrap();
     if !src.irqchip.save_msrs.contains(&MCG_STATUS) {
         eprintln!("skipping MCE MSR test: KVM does not list IA32_MCG_STATUS");
         return;
@@ -313,7 +267,7 @@ fn restore_preserves_listed_mce_control_msrs() {
     let mut state = Vec::new();
     save(&src, &mut state).unwrap();
 
-    let dest = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+    let dest = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).unwrap();
     X86_64::prepare_restore(&dest, X86_64::machine_view(&src), &state).unwrap();
     X86_64::restore_state(&dest, &state).unwrap();
 
@@ -329,7 +283,10 @@ fn build_synthetic_state(
     xsave_size: usize,
     tsc_khz_val: u32,
 ) -> Vec<u8> {
-    let config = (X86_64VmConfig, vec![X86_64VcpuConfig; vcpu_count]);
+    let config = (
+        X86_64VmConfig::default(),
+        vec![X86_64VcpuConfig; vcpu_count],
+    );
     let mut bytes = STATE_MAGIC.to_vec();
     let mut cfg = Vec::new();
     encode_config(&config.0, &config.1, &mut cfg);
@@ -369,7 +326,7 @@ fn build_synthetic_state(
 
 #[test]
 fn decode_state_rejects_malformed_blobs() {
-    let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+    let config = (X86_64VmConfig::default(), vec![X86_64VcpuConfig]);
     let expected_msrs = [WALL_CLOCK_NEW, SYSTEM_TIME_NEW];
     let valid = build_synthetic_state(
         1,
@@ -450,7 +407,7 @@ fn decode_state_rejects_malformed_blobs() {
 fn restore_guest_ranges_reports_pae_and_pvclock_pages() {
     use super::super::machine::{CR0_PG, CR4_PAE, EFER_LMA};
 
-    let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+    let config = (X86_64VmConfig::default(), vec![X86_64VcpuConfig]);
     let msr_list = [WALL_CLOCK_NEW, SYSTEM_TIME_NEW];
     let view = super::super::machine_view::encode(&mut [], &msr_list, KVM_XSAVE_MAX_SIZE as u32);
 

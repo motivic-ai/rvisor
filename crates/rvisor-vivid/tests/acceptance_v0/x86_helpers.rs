@@ -519,8 +519,8 @@ pub(crate) fn query_irq_line(slot: u32) -> Option<u32> {
         }
         Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
     };
-    let probe =
-        X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("probe X86_64::build");
+    let probe = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+        .expect("probe X86_64::build");
     Some(X86_64::irq_line(&probe.irqchip, slot).expect("IRQ line for slot"))
 }
 

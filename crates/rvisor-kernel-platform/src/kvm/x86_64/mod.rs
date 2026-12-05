@@ -44,6 +44,7 @@
 //!   MUST leave `SIGUSR1` unblocked so cross-thread `kick` and TLB shootdowns
 //!   interrupt `KVM_RUN` promptly (together with mandatory `KVM_CAP_IMMEDIATE_EXIT`).
 
+mod cpu_profile;
 mod cpuid;
 mod dirty;
 pub mod machine;
@@ -61,6 +62,7 @@ mod vcpu_ops;
 #[cfg(test)]
 mod tests;
 
+pub use cpu_profile::{CpuGenTag, CpuVendor};
 pub use machine::{
     X86_64, X86_64BootState, X86_64IrqChip, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
 };

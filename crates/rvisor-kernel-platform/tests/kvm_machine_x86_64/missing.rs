@@ -71,8 +71,8 @@ fn machine_x86_64_missing_guest_read_and_write_fill_and_map_piece_dirty_tracking
             return;
         };
 
-        let machine =
-            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("X86_64::build");
         machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
         X86_64::set_boot_state(
             &machine,
@@ -242,9 +242,12 @@ fn machine_x86_64_missing_two_vcpus_fault_one_range_single_supply() {
                 return;
             };
 
-            let machine =
-                X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-                    .expect("X86_64::build");
+            let machine = X86_64::build(
+                &kvm,
+                &X86_64VmConfig::default(),
+                &[X86_64VcpuConfig, X86_64VcpuConfig],
+            )
+            .expect("X86_64::build");
             machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
             X86_64::set_boot_state(
                 &machine,
@@ -328,7 +331,8 @@ fn machine_x86_64_missing_failing_resolver_unblocks_vcpu_and_reports_error() {
                 return;
             };
 
-            let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+            let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+                .expect("build");
             machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
             X86_64::set_boot_state(
                 &machine,
@@ -370,7 +374,8 @@ fn machine_x86_64_missing_panicking_resolver_unblocks_vcpu_and_reports_error() {
             return;
         };
 
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).expect("build");
         machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
         X86_64::set_boot_state(
             &machine,
@@ -421,7 +426,8 @@ fn machine_x86_64_missing_resolver_panicking_during_stop_reports_error() {
             return;
         };
 
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build");
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig]).expect("build");
         machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
         X86_64::set_boot_state(
             &machine,

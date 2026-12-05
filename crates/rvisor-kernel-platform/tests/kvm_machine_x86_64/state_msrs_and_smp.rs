@@ -5,25 +5,25 @@ fn machine_x86_64_config_encoding_round_trips() {
     for count in [1usize, 2, 4, 255] {
         let vcpus = vec![X86_64VcpuConfig; count];
         let mut buf = Vec::new();
-        X86_64::encode_config(&X86_64VmConfig, &vcpus, &mut buf);
+        X86_64::encode_config(&X86_64VmConfig::default(), &vcpus, &mut buf);
         let decoded = X86_64::decode_config(&buf).expect("decode_config");
-        assert_eq!(decoded, (X86_64VmConfig, vcpus));
+        assert_eq!(decoded, (X86_64VmConfig::default(), vcpus));
     }
 
     let mut prefixed = vec![0xde, 0xad];
     X86_64::encode_config(
-        &X86_64VmConfig,
+        &X86_64VmConfig::default(),
         &[X86_64VcpuConfig, X86_64VcpuConfig],
         &mut prefixed,
     );
     assert_eq!(&prefixed[..2], &[0xde, 0xad]);
     assert_eq!(
         X86_64::decode_config(&prefixed[2..]),
-        Ok((X86_64VmConfig, vec![X86_64VcpuConfig; 2]))
+        Ok((X86_64VmConfig::default(), vec![X86_64VcpuConfig; 2]))
     );
 
     let mut valid = Vec::new();
-    X86_64::encode_config(&X86_64VmConfig, &[X86_64VcpuConfig], &mut valid);
+    X86_64::encode_config(&X86_64VmConfig::default(), &[X86_64VcpuConfig], &mut valid);
     for trunc in 0..valid.len() {
         assert_eq!(
             X86_64::decode_config(&valid[..trunc]),
@@ -32,7 +32,7 @@ fn machine_x86_64_config_encoding_round_trips() {
     }
 
     let mut wrong_version = valid.clone();
-    wrong_version[..8].copy_from_slice(b"RVXC0002");
+    wrong_version[..8].copy_from_slice(b"RVXC0001");
     assert_eq!(
         X86_64::decode_config(&wrong_version),
         Err(PlatformError::InvalidArgument)
@@ -168,7 +168,6 @@ fn machine_x86_64_save_restore_keeps_every_saved_msr() {
         ram.write(0x0800, &[0u8; 2]).expect("zero cpuid markers");
 
         let written: &[(u32, u64)] = &[
-            (MSR_KVM_ASYNC_PF_INT, 0x0000_0000_0000_00f2),
             (IA32_PAT, 0x0007_0106_0007_0406),
             (MSR_STAR, 0x001b_0008_0000_0000),
             (MSR_LSTAR, 0xffff_ffff_8100_1234),
@@ -302,17 +301,15 @@ fn machine_x86_64_save_restore_keeps_every_saved_msr() {
             assert_eq!(saved_msr(&state2, 0, IA32_SPEC_CTRL), Some(1));
         }
 
-        let pos_int = msrs1
-            .iter()
-            .position(|&(i, _)| i == MSR_KVM_ASYNC_PF_INT)
-            .expect("MSR_KVM_ASYNC_PF_INT present");
-        let pos_en = msrs1
-            .iter()
-            .position(|&(i, _)| i == MSR_KVM_ASYNC_PF_EN)
-            .expect("MSR_KVM_ASYNC_PF_EN present");
+        // KVM async-PF features are stripped from guest CPUID (#1938 / D11), so their MSRs are
+        // not part of the saved MSR list.
         assert!(
-            pos_int < pos_en,
-            "MSR_KVM_ASYNC_PF_INT ({pos_int}) must precede MSR_KVM_ASYNC_PF_EN ({pos_en})"
+            !msrs1.iter().any(|&(i, _)| i == MSR_KVM_ASYNC_PF_INT),
+            "MSR_KVM_ASYNC_PF_INT should not be saved when async-PF is masked"
+        );
+        assert!(
+            !msrs1.iter().any(|&(i, _)| i == MSR_KVM_ASYNC_PF_EN),
+            "MSR_KVM_ASYNC_PF_EN should not be saved when async-PF is masked"
         );
 
         drop(machine2);
@@ -328,12 +325,14 @@ fn machine_x86_64_restore_refuses_an_altered_msr_list() {
     };
     run_bounded(Duration::from_secs(10), move |note| {
         note("capture valid state".into());
-        let src = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build src");
+        let src = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build src");
         let mut state = Vec::new();
         X86_64::save(&src, &mut state).expect("save src");
         drop(src);
 
-        let dest = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("build dest");
+        let dest = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+            .expect("build dest");
         let sections = split_state_sections(&state);
         let (msr_section, msr_payload) = sections[14];
         let count = u32::from_le_bytes(msr_payload[0..4].try_into().unwrap()) as usize;
@@ -384,8 +383,12 @@ fn machine_x86_64_save_restore_two_running_vcpus() {
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let region = host.alloc_backing(3 * PAGE).expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
-        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
-            .expect("X86_64::build");
+        let machine = X86_64::build(
+            &kvm,
+            &X86_64VmConfig::default(),
+            &[X86_64VcpuConfig, X86_64VcpuConfig],
+        )
+        .expect("X86_64::build");
         machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
         ram.write(0x0500, &[0u8; 12]).expect("zero counters");
 

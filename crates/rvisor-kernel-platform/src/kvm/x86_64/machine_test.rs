@@ -92,7 +92,8 @@ fn kicker_keeps_ram_mapping_alive_until_dropped() {
     let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
     let weak = ram.downgrade_mapping();
 
-    let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+    let machine = X86_64::build(&kvm, &X86_64VmConfig::default(), &[X86_64VcpuConfig])
+        .expect("X86_64::build");
     machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
     let kicker = machine.vcpus[0].kicker();
 
@@ -115,8 +116,14 @@ fn kicker_keeps_ram_mapping_alive_until_dropped() {
 }
 
 #[test]
-fn configure_vcpu_cpuid_masks_pmu_and_sets_vcpu_fields() {
-    let mut entries = [
+fn build_vcpu_cpuid_sanitized_masks_pmu_and_sets_vcpu_fields() {
+    use super::super::cpu_profile::CPUID_1_ECX_HYPERVISOR;
+    use super::super::uapi::KvmCpuidEntry2;
+
+    const CPUID_1_ECX_PDCM: u32 = 1 << 15;
+    const CPUID_EXT1_ECX_PMU_MASK: u32 = (1 << 23) | (1 << 24) | (1 << 28);
+
+    let entries = [
         KvmCpuidEntry2 {
             function: 0x0000_0001,
             ebx: 0xff12_3456,
@@ -158,34 +165,22 @@ fn configure_vcpu_cpuid_masks_pmu_and_sets_vcpu_fields() {
         },
     ];
 
-    configure_vcpu_cpuid(&mut entries, 3, CPUID_1_ECX_TSC_DEADLINE);
+    let out = build_vcpu_cpuid(&entries, None, 3, 4, CPUID_1_ECX_TSC_DEADLINE).unwrap();
+    let find = |func: u32| out.iter().find(|e| e.function == func);
 
-    assert_eq!(entries[0].ebx, 0x0312_3456);
+    let l1 = find(0x0000_0001).unwrap();
+    assert_eq!(l1.ebx, 0x0312_3456);
     assert_eq!(
-        entries[0].ecx,
+        l1.ecx,
         (1 << 20) | CPUID_1_ECX_TSC_DEADLINE | CPUID_1_ECX_HYPERVISOR
     );
-    assert_eq!(entries[0].ecx & CPUID_1_ECX_PDCM, 0);
-    assert_eq!(
-        (
-            entries[1].eax,
-            entries[1].ebx,
-            entries[1].ecx,
-            entries[1].edx
-        ),
-        (0, 0, 0, 0)
-    );
-    assert_eq!(entries[2].edx, 3);
-    assert_eq!(entries[3].edx, 3);
-    assert_eq!(entries[4].ecx, (1 << 22) | (1 << 0));
-    assert_eq!(entries[4].edx, 0x2fd3_fbff);
-    assert_eq!(
-        (
-            entries[5].eax,
-            entries[5].ebx,
-            entries[5].ecx,
-            entries[5].edx
-        ),
-        (0, 0, 0, 0)
-    );
+    assert_eq!(l1.ecx & CPUID_1_ECX_PDCM, 0);
+    // PMU leaves (0x0a, 0x8000_0022) and basic leaves > 0x0d (0x1f) are stripped.
+    assert!(find(0x0000_000a).is_none());
+    assert!(find(0x0000_001f).is_none());
+    assert!(find(0x8000_0022).is_none());
+    assert_eq!(find(0x0000_000b).unwrap().edx, 3);
+    let ext1 = find(0x8000_0001).unwrap();
+    assert_eq!(ext1.ecx, (1 << 22) | (1 << 0));
+    assert_eq!(ext1.edx, 0x2fd3_fbff);
 }

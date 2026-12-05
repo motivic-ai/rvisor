@@ -109,6 +109,9 @@ pub struct ExtraDevices {
     pub mapped: Vec<Mapped>,
     /// Optional virtio-net device (`eth0`), attached after any mapped devices.
     pub net: Option<Net<Box<dyn NetBackend>>>,
+    /// Optional curated CPU generation tag (for example `intel-sapphire-rapids`, `amd-zen4`).
+    /// `None` selects sanitized native host CPUID.
+    pub cpu_tag: Option<String>,
 }
 
 /// Configuration for building a Vivid machine.
