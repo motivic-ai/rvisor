@@ -12,7 +12,7 @@ use crate::proxy_tier::{
 };
 
 use super::auth::ServiceAuthConfig;
-use super::variant::VariantRoutingConfig;
+use super::variant::{VariantRoutingConfig, VariantRoutingSource};
 
 /// Boxed error type returned by streaming HTTP bodies.
 pub type RouterError = Box<dyn std::error::Error + Send + Sync>;
@@ -205,6 +205,10 @@ pub struct ServiceRouterConfig {
     /// Optional declarative multi-variant pool routing (`ServerTemplate.pool(...)`, Issue #2900).
     /// When `None`, all requests route directly to the router's primary `ServicePool`.
     pub variant_routing: Option<VariantRoutingConfig>,
+    /// Optional live source of per-service [`VariantRoutingConfig`] (for example
+    /// [`crate::api_client::ApiIngressDirectory`]). Synchronized at startup and whenever the
+    /// source's monotonic generation changes, with a lock-free fast path on steady-state requests.
+    pub variant_source: Option<Arc<dyn VariantRoutingSource>>,
 }
 
 impl ServiceRouterConfig {
@@ -244,6 +248,12 @@ impl ServiceRouterConfig {
         self.variant_routing = Some(cfg);
         self
     }
+
+    /// Attach a live [`VariantRoutingSource`] for automatic variant routing hot-reload.
+    pub fn with_variant_source(mut self, source: Arc<dyn VariantRoutingSource>) -> Self {
+        self.variant_source = Some(source);
+        self
+    }
 }
 
 impl Default for ServiceRouterConfig {
@@ -267,6 +277,7 @@ impl Default for ServiceRouterConfig {
             host_lookups_per_sec: 50,
             known_hosts: Vec::new(),
             variant_routing: None,
+            variant_source: None,
         }
     }
 }
@@ -295,6 +306,7 @@ impl fmt::Debug for ServiceRouterConfig {
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .field("known_hosts", &self.known_hosts)
             .field("variant_routing", &self.variant_routing)
+            .field("variant_source_enabled", &self.variant_source.is_some())
             .finish()
     }
 }

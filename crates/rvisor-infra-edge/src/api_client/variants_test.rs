@@ -5,7 +5,7 @@ use rvisor_protocol::JobId;
 
 use crate::blackout::DEFAULT_DATA_PREFIX_48;
 use crate::proxy_tier::{IngressDirectory, RequestContext};
-use crate::service_router::VariantRule;
+use crate::service_router::{VariantRoutingSource, VariantRule};
 
 use super::super::config::{ApiClientConfig, ApiIngressDirectoryConfig};
 use super::super::directory::ApiIngressDirectory;
@@ -354,5 +354,98 @@ fn directory_does_not_downgrade_variant_pool_with_newer_applied_version() {
     assert_eq!(
         lease.addr(),
         "127.0.0.1:9200".parse::<SocketAddr>().unwrap()
+    );
+}
+
+#[test]
+fn directory_variant_routing_source_tracks_generation_on_insert_update_remove_and_epoch_restart() {
+    let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+        "127.0.0.1:9".parse().unwrap(),
+    )));
+
+    let gen0 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert_eq!(gen0, 1);
+    assert!(VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm").is_none());
+
+    // 1. Insert multi-variant config -> generation bumps.
+    let lookup_v1 = parse_ingress_lookup(
+        multi_variant_lookup_json(10, 9101, true).as_bytes(),
+        30_000,
+        30_000,
+        DEFAULT_DATA_PREFIX_48,
+    )
+    .unwrap();
+    dir.apply_lookup_to_cache("llm.apps.rvisor.local", lookup_v1)
+        .expect("apply v1");
+    let gen1 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert!(gen1 > gen0, "insert must bump variant_routing_gen");
+    let vr1 = VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm")
+        .expect("variant routing present after v1");
+    assert_eq!(vr1.variants.len(), 2);
+
+    // 2. Update multi-variant config -> generation bumps again.
+    let lookup_v2 = parse_ingress_lookup(
+        multi_variant_lookup_json(11, 9101, false).as_bytes(),
+        30_000,
+        30_000,
+        DEFAULT_DATA_PREFIX_48,
+    )
+    .unwrap();
+    dir.apply_lookup_to_cache("llm.apps.rvisor.local", lookup_v2)
+        .expect("apply v2");
+    let gen2 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert!(gen2 > gen1, "update must bump variant_routing_gen");
+    let vr2 = VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm")
+        .expect("variant routing present after v2");
+    assert_eq!(vr2.variants.len(), 1);
+
+    // 3. Remove variant_routing (plain replica_pool lookup) -> clears config and bumps gen.
+    let plain_v3 = br#"{
+        "routable": true,
+        "hostname": "llm.apps.rvisor.local",
+        "directory_epoch": "0123456789abcdef",
+        "directory_version": 12,
+        "tenant_id": 42,
+        "domain_kind": "platform_wildcard",
+        "exposure_mode": "shared_proxy",
+        "ownership_state": "platform_wildcard",
+        "target": {
+            "kind": "replica_pool",
+            "service_id": "svc-llm",
+            "tenant_id": 42,
+            "balancing_policy": "round_robin",
+            "scale_from_zero": false,
+            "drain_timeout_ms": 5000,
+            "replicas": []
+        }
+    }"#;
+    let lookup_v3 = parse_ingress_lookup(plain_v3, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
+    dir.apply_lookup_to_cache("llm.apps.rvisor.local", lookup_v3)
+        .expect("apply v3");
+    let gen3 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert!(gen3 > gen2, "removal must bump variant_routing_gen");
+    assert!(VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm").is_none());
+
+    // 4. Re-insert, then trigger directory_epoch restart -> clears variant_routing and bumps gen.
+    let lookup_v4 = parse_ingress_lookup(
+        multi_variant_lookup_json(13, 9101, true).as_bytes(),
+        30_000,
+        30_000,
+        DEFAULT_DATA_PREFIX_48,
+    )
+    .unwrap();
+    dir.apply_lookup_to_cache("llm.apps.rvisor.local", lookup_v4)
+        .expect("apply v4");
+    let gen4 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert!(gen4 > gen3);
+    assert!(VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm").is_some());
+
+    let restarted = dir.observe_directory_version(0xfedc_ba98_7654_3210, 1);
+    assert!(restarted, "new epoch must report restart");
+    let gen5 = VariantRoutingSource::variant_routing_gen(&dir);
+    assert!(gen5 > gen4, "epoch restart must bump variant_routing_gen");
+    assert!(
+        VariantRoutingSource::variant_routing_for_service(&dir, "svc-llm").is_none(),
+        "epoch restart must clear stale variant_routing_by_service"
     );
 }

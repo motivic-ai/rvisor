@@ -28,6 +28,7 @@ use crate::router::{
 };
 use crate::service_router::{
     ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, ServiceTlsConfig, TlsKeySource,
+    VariantRoutingSource,
 };
 use crate::service_router_tun;
 use crate::sni_proxy::{InMemorySniDirectory, SniProxyConfig, SniProxyServer};
@@ -676,6 +677,12 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let service_hosts = api_directory
         .as_ref()
         .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>);
+    let variant_routing = api_directory
+        .as_ref()
+        .and_then(|dir| dir.variant_routing_for_service(&service_id));
+    let variant_source = api_directory
+        .as_ref()
+        .map(|dir| Arc::clone(dir) as Arc<dyn VariantRoutingSource>);
 
     let (scale_from_zero_cfg, load_reporter) = if scale_from_zero {
         let dir = Arc::clone(
@@ -788,6 +795,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         load_reporter,
         load_ttl: Duration::from_millis(load_ttl_ms),
         known_hosts,
+        variant_routing,
+        variant_source,
         ..ServiceRouterConfig::default()
     };
 

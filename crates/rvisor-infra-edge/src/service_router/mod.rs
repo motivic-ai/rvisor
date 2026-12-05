@@ -51,4 +51,4 @@ pub use config::{
     ServiceTlsConfig, TlsKeySource,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, ServiceRouter};
-pub use variant::{VariantRoutingConfig, VariantRule, VariantSignals};
+pub use variant::{VariantRoutingConfig, VariantRoutingSource, VariantRule, VariantSignals};

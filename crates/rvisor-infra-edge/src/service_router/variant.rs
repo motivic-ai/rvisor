@@ -9,6 +9,18 @@ use rvisor_protocol::TenantId;
 
 use crate::proxy_tier::ServicePool;
 
+/// Live source of per-service [`VariantRoutingConfig`] reconciled from an ingress directory
+/// (e.g. [`crate::api_client::ApiIngressDirectory`]).
+pub trait VariantRoutingSource: Send + Sync {
+    /// Monotonic generation counter bumped whenever any service's variant routing config
+    /// changes or is cleared. Used by [`super::ServiceRouter`] for a lock-free fast path
+    /// on steady-state requests.
+    fn variant_routing_gen(&self) -> u64;
+
+    /// Return the current [`VariantRoutingConfig`] for `service_id`, if any.
+    fn variant_routing_for_service(&self, service_id: &str) -> Option<VariantRoutingConfig>;
+}
+
 /// Declarative, ordered variant routing rule evaluated against incoming HTTP requests.
 ///
 /// Rules are evaluated in order; the first matching rule wins.
@@ -320,6 +332,45 @@ impl VariantRouterState {
         }
 
         Err(VariantResolveError::UnknownVariant)
+    }
+
+    pub(super) fn apply_config(
+        &self,
+        cfg: &VariantRoutingConfig,
+        expected_tenant_id: TenantId,
+    ) -> Result<(), String> {
+        cfg.validate(expected_tenant_id)?;
+        let mut rules = Vec::with_capacity(cfg.rules.len());
+        for rule in &cfg.rules {
+            rules.push(compile_rule(rule)?);
+        }
+        let mut table = self.table.write().unwrap();
+        let mut variants = BTreeMap::new();
+        for (name, pool) in &cfg.variants {
+            let counters = table.variants.get(name).map_or_else(
+                || Arc::new(VariantCounters::new()),
+                |existing| Arc::clone(&existing.counters),
+            );
+            variants.insert(
+                name.clone(),
+                VariantEntry {
+                    pool: Arc::clone(pool),
+                    counters,
+                },
+            );
+        }
+        table.rules = rules;
+        table.variants = variants;
+        table.default_variant = cfg.default_variant.clone();
+        table.fallback_to_primary_pool = cfg.fallback_to_primary_pool;
+        self.enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn disable(&self) {
+        let mut table = self.table.write().unwrap();
+        *table = VariantTable::empty();
+        self.enabled.store(false, Ordering::Release);
     }
 
     pub(super) fn upsert_variant(
