@@ -5263,7 +5263,7 @@ fn gpu_class_and_worker_networks_rpc_roundtrip_and_queries() {
 
     // End-to-end SharedShardLog + LogServer + LogClient verification.
     let shared = SharedShardLog::new(ShardLog::in_memory(1, LeaderTerm(1)));
-    let server = LogServer::start("127.0.0.1:0", shared).expect("start log server");
+    let mut server = LogServer::bind("127.0.0.1:0", shared).expect("start log server");
     let mut client =
         LogClient::connect(server.local_addr(), Duration::from_secs(5)).expect("connect");
 
@@ -5281,7 +5281,8 @@ fn gpu_class_and_worker_networks_rpc_roundtrip_and_queries() {
         epoch: PlacementEpoch(1),
         placed_at_unix_ms: 1_000,
         network_id: created.job_id.private_network_id().unwrap(),
-        kind: PlacementKind::Normal,
+        kind: PlacementKind::Assigned,
+        egress_block: None,
     };
     client
         .append_placement(LeaderTerm(1), placement)
