@@ -226,6 +226,7 @@ impl Stack {
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         }
     }
 
@@ -250,23 +251,23 @@ impl Stack {
     }
 
     /// Spawn `item` as a bare job, wait for it to be ready, and return the job's PID.
-    fn spawn_ready(&self, conn: &mut TcpStream, item: SpawnItem, lease_term: u64) -> u32 {
+    fn spawn_ready(&self, conn: &mut TcpStream, item: &SpawnItem, lease_term: u64) -> u32 {
         let outcome = spawn_admitted(conn, item, lease_term);
         assert!(matches!(outcome, ReadyOutcome::Ready { .. }), "{outcome:?}");
-        let pid = read_pid(&self.paths(&item).0.join("pid"));
+        let pid = read_pid(&self.paths(item).0.join("pid"));
         assert!(alive(pid));
         pid
     }
 }
 
 /// Send `item` at leader term 1, require its admission, and return how its start ended.
-fn spawn_admitted(conn: &mut TcpStream, item: SpawnItem, lease_term: u64) -> ReadyOutcome {
+fn spawn_admitted(conn: &mut TcpStream, item: &SpawnItem, lease_term: u64) -> ReadyOutcome {
     send(
         conn,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(lease_term),
-            items: vec![item],
+            items: vec![item.clone()],
         }),
         11,
     );
@@ -437,7 +438,7 @@ fn bare_job_runs_without_warden_and_terminate_delivers_sigterm_with_one_exit() {
     stack.start_worker();
     let mut conn = stack.join(1, 30_000, 5_000);
     let item = stack.item(1);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
     let (job_dir, _, _) = stack.paths(&item);
     assert!(job_dir.join(".rvisor-bare-exe").is_file());
     let helper = read_pid(&job_dir.join("helper"));
@@ -504,7 +505,7 @@ fn worker_lease_expiry_kills_bare_job() {
     // The mock control plane never answers lease renewals.
     let mut conn = stack.join(1, 5_000, 1_000);
     let item = stack.item(2);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
     assert!(
         wait_dead(pid, Duration::from_secs(10)),
@@ -531,7 +532,7 @@ fn worker_self_fence_kills_the_whole_process_group_of_a_bare_job() {
     let mut conn = stack.join(1, LEASE_MS, MARGIN_MS);
     let granted = Instant::now();
     let item = stack.item(8);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
 
     let (renew, _) = expect_frame(&mut conn, |m| {
@@ -571,7 +572,7 @@ fn bare_job_dies_with_its_supervisor() {
     stack.start_worker();
     let mut conn = stack.join(1, 30_000, 5_000);
     let item = stack.item(5);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
 
     // The job's parent is the supervisor the worker started for it (not a process found by name).
     let supervisor = Pid::from_raw(parent_of(pid) as i32).unwrap();
@@ -592,7 +593,7 @@ fn bare_job_fences_itself_when_its_worker_dies() {
     stack.start_worker();
     let mut conn = stack.join(1, 5_000, 1_000);
     let item = stack.item(3);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
 
     stack.crash_worker();
@@ -621,7 +622,7 @@ fn restarted_worker_reattaches_bare_job_and_terminates_it() {
     stack.start_worker();
     let mut conn = stack.join(1, 30_000, 5_000);
     let item = stack.item(4);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
 
     stack.crash_worker();
     drop(conn);
@@ -677,7 +678,7 @@ fn inbound_listen_peer_cannot_spawn_cold_boot_or_bare_jobs() {
     );
 
     // The same batch on the worker's own control-plane session is admitted.
-    let pid = stack.spawn_ready(&mut conn, bare, 1);
+    let pid = stack.spawn_ready(&mut conn, &bare, 1);
     assert!(alive(pid));
 }
 
@@ -694,7 +695,7 @@ fn inbound_terminate_cannot_raise_the_leader_term_or_probe_the_lease_term() {
     let mut conn = stack.join(LEASE_TERM, 30_000, 5_000);
     let addr = stack.listen_addr();
     let item = stack.item(9);
-    let pid = stack.spawn_ready(&mut conn, item, LEASE_TERM);
+    let pid = stack.spawn_ready(&mut conn, &item, LEASE_TERM);
     let unknown = stack.item(10);
 
     // A wrong lease term is answered like an unknown job, so the answer is no oracle.
@@ -710,7 +711,7 @@ fn inbound_terminate_cannot_raise_the_leader_term_or_probe_the_lease_term() {
 
     // The control plane, still at leader term 1, is not stale: it can place and terminate.
     let second = stack.item(11);
-    stack.spawn_ready(&mut conn, second, LEASE_TERM);
+    stack.spawn_ready(&mut conn, &second, LEASE_TERM);
     terminate(&mut conn, &second, LEASE_TERM);
     let rec = expect_exit(&mut conn);
     assert_eq!(rec.job_id, second.job_id);
@@ -732,7 +733,7 @@ fn inbound_terminate_cannot_raise_the_leader_term_or_probe_the_lease_term() {
     drop(conn);
     stack.start_worker();
     let mut conn = stack.join(LEASE_TERM + 1, 30_000, 5_000);
-    stack.spawn_ready(&mut conn, stack.item(12), LEASE_TERM + 1);
+    stack.spawn_ready(&mut conn, &stack.item(12), LEASE_TERM + 1);
 }
 
 /// The API's direct `SnapshotRequest` reaches a worker from this host through `--listen`: the
@@ -747,7 +748,7 @@ fn inbound_loopback_snapshot_is_looked_up_and_cannot_raise_the_leader_term() {
     let mut conn = stack.join(LEASE_TERM, 30_000, 5_000);
     let addr = stack.listen_addr();
     let item = stack.item(14);
-    let pid = stack.spawn_ready(&mut conn, item, LEASE_TERM);
+    let pid = stack.spawn_ready(&mut conn, &item, LEASE_TERM);
 
     let snapshot = |job_id, lease_term| {
         let mut peer = TcpStream::connect(addr).expect("connect to worker --listen");
@@ -821,7 +822,7 @@ fn an_item_whose_runtime_and_source_disagree_or_is_not_run_here_is_refused() {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             12,
         );
@@ -843,7 +844,7 @@ fn an_item_whose_runtime_and_source_disagree_or_is_not_run_here_is_refused() {
         assert!(!job_dir.exists() && !warden_sock.exists());
     }
 
-    let pid = stack.spawn_ready(&mut conn, stack.item(34), 1);
+    let pid = stack.spawn_ready(&mut conn, &stack.item(34), 1);
     assert!(alive(pid));
 }
 
@@ -917,7 +918,7 @@ fn bare_specs_that_cannot_start_fail_with_a_reason_and_leave_nothing() {
     for (seq, (spec, reason)) in (20u64..).zip(cases) {
         let mut item = stack.item(seq);
         item.source = SpawnSource::Bare { spec };
-        match spawn_admitted(&mut conn, item, 1) {
+        match spawn_admitted(&mut conn, &item, 1) {
             ReadyOutcome::Failed { message, .. } => {
                 assert!(message.contains(reason), "{reason}: {message}")
             }
@@ -930,7 +931,7 @@ fn bare_specs_that_cannot_start_fail_with_a_reason_and_leave_nothing() {
     }
 
     // The worker is unharmed and its capacity was given back.
-    stack.spawn_ready(&mut conn, stack.item(30), 1);
+    stack.spawn_ready(&mut conn, &stack.item(30), 1);
 }
 
 /// The guard every test relies on: dropping the stack leaves no worker, supervisor, job or
@@ -941,7 +942,7 @@ fn dropping_the_stack_leaves_no_process_behind() {
     stack.start_worker();
     let mut conn = stack.join(1, 30_000, 5_000);
     let item = stack.item(13);
-    let pid = stack.spawn_ready(&mut conn, item, 1);
+    let pid = stack.spawn_ready(&mut conn, &item, 1);
     let helper = read_pid(&stack.paths(&item).0.join("helper"));
     let supervisor = parent_of(pid);
     let worker = stack.worker.as_ref().unwrap().id();

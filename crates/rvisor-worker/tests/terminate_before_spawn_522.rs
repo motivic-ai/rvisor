@@ -287,6 +287,7 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
         deadline_unix_ms: now_unix_ms() + 60_000,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 
@@ -297,6 +298,7 @@ fn send_spawn_item(
     item: SpawnItem,
     corr: u64,
 ) -> AdmitDecision {
+    let job_id = item.job_id;
     write_worker_msg(
         cp_stream,
         &WorkerMessage::SpawnBatch(SpawnBatch {
@@ -309,7 +311,7 @@ fn send_spawn_item(
     let (_, ack) = read_worker_frame(cp_stream);
     match ack {
         WorkerMessage::SpawnAdmitReply(r) => {
-            assert_eq!(r.job_id, item.job_id);
+            assert_eq!(r.job_id, job_id);
             r.decision
         }
         other => panic!("expected SpawnAdmitReply, got {other:?}"),

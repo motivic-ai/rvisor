@@ -16,6 +16,7 @@ pub mod gcp_attest;
 pub mod identity;
 pub mod pem;
 pub mod revocation;
+pub mod sealed_secrets;
 pub mod service;
 pub mod ticket;
 pub mod tls;
@@ -60,6 +61,12 @@ pub use pem::{
 pub use revocation::{
     FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
     RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,
+};
+pub use sealed_secrets::{
+    MAX_SEALED_ALLOW_HOSTS, MAX_SEALED_EGRESS_SECRETS, MAX_SEALED_ENV_SECRETS, SEALED_SCOPE_BODY,
+    SEALED_SCOPE_HEADERS, SEALED_SCOPE_KNOWN_MASK, SEALED_SECRETS_KEY_LEN, SEALED_SECRETS_VERSION,
+    SealedEgressSecret, SealedSecretsError, SpawnSecretsAad, SpawnSecretsBundle,
+    parse_secrets_seal_key, read_secrets_seal_key_file, seal_spawn_secrets, unseal_spawn_secrets,
 };
 pub use service::{
     DEFAULT_SERVICE_MTLS_TIMEOUT, LoadedServicePem, PeerValidator, ServiceMtlsClientConfig,

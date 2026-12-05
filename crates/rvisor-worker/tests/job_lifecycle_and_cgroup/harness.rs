@@ -262,6 +262,9 @@ pub(crate) fn make_worker_config(
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     }
 }
 
@@ -326,6 +329,7 @@ pub(crate) fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> Spaw
         tenant_id,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 

@@ -61,9 +61,15 @@ exec sleep 20"#,
     let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
     let dir = bare::job_dir(&journal);
     thread::scope(|scope| {
-        if let Some(handle) =
-            process_single_spawn_item(&shared, &writer, 9, LeaderTerm(1), LeaseTerm(1), item)
-                .unwrap()
+        if let Some(handle) = process_single_spawn_item(
+            &shared,
+            &writer,
+            9,
+            LeaderTerm(1),
+            LeaseTerm(1),
+            item.clone(),
+        )
+        .unwrap()
         {
             scope.spawn(move || handle.join().unwrap());
         }

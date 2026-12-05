@@ -245,6 +245,7 @@ fn spawn_phase_check_refuses_with_draining_during_shutdown() {
         tenant_id: 0,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     let mut guard = shared.state.lock().unwrap();
     let resolved = check_locked_fence_or_existing(

@@ -224,6 +224,7 @@ pub(super) fn make_spec_options_launch(
             runtime,
             gpu_count: 0,
             gpu_kind: rvisor_protocol::GpuKind::ANY,
+            sealed_secrets: Vec::new(),
         },
         worker_id: 1,
         correlation_id: 1,

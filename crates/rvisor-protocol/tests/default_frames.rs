@@ -105,6 +105,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         tenant_id: 9,
                         environment_id: 0,
                         mesh_ids: [0; 4],
+                        sealed_secrets: Vec::new(),
                     },
                     SpawnItem {
                         gpu_count: 0,
@@ -127,6 +128,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         tenant_id: 9,
                         environment_id: 0,
                         mesh_ids: [0; 4],
+                        sealed_secrets: Vec::new(),
                     },
                 ],
             }),

@@ -285,6 +285,7 @@ pub(crate) fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         tenant_id: 7,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 
@@ -292,14 +293,14 @@ pub(crate) fn spawn_and_wait_ready(
     conn: &mut TcpStream,
     lease_term: u64,
     corr: u64,
-    item: SpawnItem,
+    item: &SpawnItem,
 ) -> ReadyOutcome {
     send_frame(
         conn,
         &WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(lease_term),
-            items: vec![item],
+            items: vec![item.clone()],
         }),
         corr,
     );

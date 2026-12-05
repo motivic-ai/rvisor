@@ -202,6 +202,7 @@ pub(super) fn run_mock_drain_cp(
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         });
     }
     send_worker_frame(
@@ -327,6 +328,7 @@ pub(super) fn run_mock_drain_cp(
                 tenant_id: 0,
                 environment_id: 0,
                 mesh_ids: [0; 4],
+                sealed_secrets: Vec::new(),
             }],
         }),
     )?;

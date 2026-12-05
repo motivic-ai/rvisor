@@ -392,6 +392,7 @@ fn bare_job_has_no_console_on_attach_or_output() {
         tenant_id: 1,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     send_msg(
         &mut w.cp,

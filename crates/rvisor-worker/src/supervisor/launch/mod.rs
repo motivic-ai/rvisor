@@ -17,6 +17,7 @@ use rvisor_protocol::{
 };
 
 use crate::console::Console;
+use crate::hooks::prepare_sealed_spawn_secrets;
 use crate::journal::{ActiveSandboxRecord, now_unix_ms};
 use crate::net;
 use crate::pool::PrestartedWarden;
@@ -234,6 +235,21 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             SPEC_LOAD_FAILED,
             "cold boot needs a spec: the create carried no `spec_digest`".into(),
         );
+        return;
+    }
+
+    // Option B: unseal `SpawnItem::sealed_secrets` (zero-tax when empty) and register
+    // switch-hosted MITM egress proxy rules + stage ephemeral CA PEM only when
+    // `egress_secrets` are present.
+    if !spec.item.sealed_secrets.is_empty()
+        && let Err(err) = prepare_sealed_spawn_secrets(
+            &spec.item,
+            shared.secrets_seal_key(),
+            shared.egress_secret_hook(),
+        )
+    {
+        drop(spec.prestarted.take());
+        fail_startup(&shared, &spec, None, SPEC_LOAD_FAILED, err.to_string());
         return;
     }
 
@@ -482,6 +498,9 @@ fn fail_startup(
     }
 
     shared.clear_job_volume_allowlist(spec.item.job_id);
+    if let Some(hook) = shared.egress_secret_hook() {
+        hook.teardown_sandbox(spec.item.job_id, spec.item.attempt.0, spec.item.epoch);
+    }
     shared.record_startup_failure(
         &spec.reply_writer,
         spec.correlation_id,

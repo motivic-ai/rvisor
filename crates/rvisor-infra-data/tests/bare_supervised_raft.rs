@@ -340,6 +340,7 @@ impl BareRaftStack {
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         }
     }
 
@@ -352,7 +353,7 @@ impl BareRaftStack {
             &WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
-                items: vec![item],
+                items: vec![item.clone()],
             }),
             corr,
         );

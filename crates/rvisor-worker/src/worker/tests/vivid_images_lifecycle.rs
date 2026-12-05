@@ -97,9 +97,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images_lifecycle::vivid_image_m
 
     /// The job's directory, or `None` for an item the worker refused.
     pub(super) fn try_start(&mut self, item: SpawnItem) -> Option<PathBuf> {
-        let (_, journal) = self
-            .shared
-            .sandbox_paths(item.job_id, item.attempt, item.epoch);
+        let job_id = item.job_id;
+        let (_, journal) = self.shared.sandbox_paths(job_id, item.attempt, item.epoch);
         let thread = process_single_spawn_item(
             &self.shared,
             &self.writer,
@@ -110,7 +109,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images_lifecycle::vivid_image_m
         )
         .unwrap();
         assert!(
-            matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
+            matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
         );
         self.supervisors.push(thread?);
         Some(bare::job_dir(&journal))

@@ -6,8 +6,8 @@ use std::fmt;
 use std::io;
 
 use rvisor_worker_switch::egress_proxy::{
-    AllowHostPattern, EgressProxyError, EgressSecretRule, SecretInjectionScope,
-    generate_placeholder,
+    AllowHostPattern, EgressProxyAdminError, EgressProxyError, EgressSecretRule,
+    SecretInjectionScope, generate_placeholder,
 };
 
 /// Default path inside the guest filesystem where the sandbox's ephemeral CA
@@ -34,6 +34,8 @@ pub enum EgressSecretHookError {
     EmptyAllowHosts { env_name: String },
     /// Underlying egress proxy registration or placeholder generation error.
     Proxy(EgressProxyError),
+    /// Switch-hosted egress proxy Unix-socket admin RPC error.
+    Admin(EgressProxyAdminError),
     /// Host-side ephemeral CA PEM staging I/O error.
     CaStage(io::Error),
 }
@@ -66,6 +68,7 @@ impl fmt::Display for EgressSecretHookError {
                 )
             }
             Self::Proxy(err) => write!(f, "egress proxy error: {err}"),
+            Self::Admin(err) => write!(f, "egress proxy admin RPC error: {err}"),
             Self::CaStage(err) => write!(f, "egress CA staging error: {err}"),
         }
     }
@@ -75,6 +78,7 @@ impl std::error::Error for EgressSecretHookError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Proxy(err) => Some(err),
+            Self::Admin(err) => Some(err),
             Self::CaStage(err) => Some(err),
             _ => None,
         }
@@ -84,6 +88,12 @@ impl std::error::Error for EgressSecretHookError {
 impl From<EgressProxyError> for EgressSecretHookError {
     fn from(err: EgressProxyError) -> Self {
         Self::Proxy(err)
+    }
+}
+
+impl From<EgressProxyAdminError> for EgressSecretHookError {
+    fn from(err: EgressProxyAdminError) -> Self {
+        Self::Admin(err)
     }
 }
 

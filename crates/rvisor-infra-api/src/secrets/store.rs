@@ -6,9 +6,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, OBJ_FLAG_ENCRYPTED, ObjectKind, SecretRecord,
+    CreateOrOpenReq, DataClient, OBJ_FLAG_ENCRYPTED, ObjectKind, SecretMountMode, SecretRecord,
 };
-use rvisor_protocol::TenantId;
+use rvisor_infra_svid::{
+    SEALED_SCOPE_BODY, SEALED_SCOPE_HEADERS, SEALED_SECRETS_KEY_LEN, SealedEgressSecret,
+    SpawnSecretsAad, SpawnSecretsBundle, seal_spawn_secrets,
+};
+use rvisor_protocol::{Attempt, JobId, PlacementEpoch, TenantId};
 
 use super::model::{
     CreateOrUpdateSecretRequest, ResolvedSecretEntry, SecretMetadata, generate_secret_id,
@@ -177,6 +181,59 @@ impl SecretStoreHandle {
         names: &[String],
     ) -> Result<Vec<ResolvedSecretEntry>, SecretStoreError> {
         self.backend.resolve_for_worker(tenant_id, names)
+    }
+
+    /// Resolve tenant-scoped secret `names` and AEAD-seal them into an Option B
+    /// `SpawnItem::sealed_secrets` payload bound to `(job_id, tenant_id, attempt, epoch)`.
+    ///
+    /// Option B zero-tax invariant: when `names` is empty, returns `Ok(Vec::new())`
+    /// without touching the backend.
+    pub fn seal_secrets_for_spawn(
+        &self,
+        seal_key: &[u8; SEALED_SECRETS_KEY_LEN],
+        job_id: JobId,
+        tenant_id: TenantId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        names: &[String],
+    ) -> Result<Vec<u8>, SecretStoreError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolved = self.resolve_for_worker(tenant_id, names)?;
+        let mut bundle = SpawnSecretsBundle::default();
+        for entry in &resolved {
+            match entry.mode {
+                SecretMountMode::Env => {
+                    bundle
+                        .env_secrets
+                        .push((entry.name.clone(), entry.value.clone()));
+                }
+                SecretMountMode::Egress => {
+                    let mut scope = 0u8;
+                    if entry.inject_headers {
+                        scope |= SEALED_SCOPE_HEADERS;
+                    }
+                    if entry.inject_body {
+                        scope |= SEALED_SCOPE_BODY;
+                    }
+                    bundle.egress_secrets.push(SealedEgressSecret {
+                        env_name: entry.name.clone(),
+                        value: entry.value.clone(),
+                        allow_hosts: entry.allow_hosts.clone(),
+                        scope,
+                    });
+                }
+            }
+        }
+        let aad = SpawnSecretsAad {
+            job_id,
+            tenant_id,
+            attempt,
+            epoch,
+        };
+        seal_spawn_secrets(seal_key, &aad, &bundle)
+            .map_err(|e| SecretStoreError::InvalidArgument(e.to_string()))
     }
 }
 

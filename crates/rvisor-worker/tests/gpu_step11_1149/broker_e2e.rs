@@ -213,6 +213,9 @@ fn run_broker_job(case: BrokerJob) {
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: Some(Arc::clone(&broker_mgr)),
         gpu_scrub_adapter: Some(Arc::clone(&scrub_adapter) as Arc<dyn GpuScrubAdapter>),
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     };
 
     let job_id = JobId::new(3, 42);

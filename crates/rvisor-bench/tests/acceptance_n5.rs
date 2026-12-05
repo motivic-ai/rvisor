@@ -138,6 +138,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         }],
     });
     conn.write_all(&batch.encode_frame(2).unwrap()).unwrap();
@@ -221,6 +222,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
             tenant_id: 0,
             environment_id: 0,
             mesh_ids: [0; 4],
+            sealed_secrets: Vec::new(),
         }],
     });
     conn.write_all(&refused_batch.encode_frame(6).unwrap())

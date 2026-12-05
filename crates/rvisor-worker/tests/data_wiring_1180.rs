@@ -125,6 +125,9 @@ fn make_base_worker_config(
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        egress_proxy_admin_socket: None,
+        egress_proxy_gateway_addr: None,
+        secrets_seal_key_file: None,
     }
 }
 
@@ -212,6 +215,7 @@ fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> Spaw
         tenant_id,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 
@@ -801,6 +805,7 @@ fn bare_runtime_receives_no_data_flags() {
         tenant_id: 303,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     send_worker_msg(
         &mut cp,

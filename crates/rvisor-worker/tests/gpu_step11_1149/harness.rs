@@ -403,6 +403,7 @@ pub(crate) fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> Spaw
         tenant_id,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     }
 }
 

@@ -14,6 +14,7 @@ use rvisor_protocol::{
 
 use crate::bare;
 use crate::console::Console;
+use crate::hooks::validate_sealed_spawn_secrets;
 use crate::journal::{ActiveSandboxRecord, now_unix_ms};
 use crate::supervisor::{FreshLaunchSpec, SandboxControl, spawn_fresh_supervisor};
 use crate::wire::FrameWriter;
@@ -163,6 +164,9 @@ pub(super) fn process_single_spawn_item(
     lease_term: LeaseTerm,
     item: SpawnItem,
 ) -> io::Result<Option<JoinHandle<()>>> {
+    let request_id = item.request_id;
+    let job_id = item.job_id;
+    let attempt = item.attempt;
     let admission = if let Some(ref validator) = shared.spec_validator {
         // Phase 1: check fencing, tombstones, idempotency, deadline, and draining
         // before performing any spec lookup outside the worker state mutex.
@@ -270,18 +274,18 @@ pub(super) fn process_single_spawn_item(
     match admission {
         ItemAdmission::Refuse(reason) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-                request_id: item.request_id,
-                job_id: item.job_id,
-                attempt: item.attempt,
+                request_id,
+                job_id,
+                attempt,
                 decision: AdmitDecision::Refused(reason),
             });
             let _ = writer.send(&reply, correlation_id);
         }
         ItemAdmission::IdempotentAdmitted(ready_replay) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-                request_id: item.request_id,
-                job_id: item.job_id,
-                attempt: item.attempt,
+                request_id,
+                job_id,
+                attempt,
                 decision: AdmitDecision::Admitted,
             });
             let _ = writer.send(&reply, correlation_id);
@@ -291,9 +295,9 @@ pub(super) fn process_single_spawn_item(
         }
         ItemAdmission::Launch(launch_spec) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-                request_id: item.request_id,
-                job_id: item.job_id,
-                attempt: item.attempt,
+                request_id,
+                job_id,
+                attempt,
                 decision: AdmitDecision::Admitted,
             });
             let _ = writer.send(&reply, correlation_id);
@@ -355,6 +359,12 @@ pub(super) fn admit_fresh_item(
     } else if bare != (item.runtime == JobRuntime::Bare)
         || (is_image_build && vivid)
         || (gpu_count > 0 && !warden)
+        || validate_sealed_spawn_secrets(
+            &item,
+            shared.secrets_seal_key.as_ref(),
+            shared.egress_secret_hook.is_some(),
+        )
+        .is_err()
     {
         Some(RefusalReason::InvalidSpec)
     } else if (self_supervised && self_bin.is_none()) || (vivid && shared.vivid.is_none()) {

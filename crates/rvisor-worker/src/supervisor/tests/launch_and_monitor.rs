@@ -73,6 +73,7 @@ fn make_test_launch_spec(
         deadline_unix_ms: now_unix_ms() + 30_000,
         environment_id: 0,
         mesh_ids: [0; 4],
+        sealed_secrets: Vec::new(),
     };
     let prestarted = PrestartedWarden::for_test(
         child,

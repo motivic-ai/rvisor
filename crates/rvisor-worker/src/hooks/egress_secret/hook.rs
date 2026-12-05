@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
-use rvisor_worker_switch::egress_proxy::EgressProxyServer;
+use rvisor_worker_switch::egress_proxy::{
+    AdminRuleSpec, EgressProxyAdminClient, EgressProxyServer, PROXY_AUTH_USERNAME,
+};
 
 use crate::hooks::{JobLifecycleHook, JobSpawnContext};
 
@@ -17,6 +19,38 @@ use super::env::{
     DEFAULT_GUEST_CA_BUNDLE_PATH, EgressSecretBinding, EgressSecretHookError,
     build_guest_proxy_env, prepare_sandbox_secrets,
 };
+
+/// Backend backing [`EgressSecretProxyHook`]: either an embedded in-process
+/// [`EgressProxyServer`] (for unit tests) or a switch-hosted proxy controlled over
+/// [`EgressProxyAdminClient`] (Option B production path).
+pub enum EgressProxyBackend {
+    /// Embedded in-process MITM egress proxy server.
+    InProcess(Arc<EgressProxyServer>),
+    /// Switch-hosted MITM egress proxy managed over the worker-local Unix-socket admin RPC.
+    SwitchAdmin {
+        client: EgressProxyAdminClient,
+        gateway_addr: SocketAddr,
+    },
+}
+
+impl fmt::Debug for EgressProxyBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InProcess(proxy) => f
+                .debug_tuple("InProcess")
+                .field(&proxy.local_addr())
+                .finish(),
+            Self::SwitchAdmin {
+                client,
+                gateway_addr,
+            } => f
+                .debug_struct("SwitchAdmin")
+                .field("client", client)
+                .field("gateway_addr", gateway_addr)
+                .finish(),
+        }
+    }
+}
 
 /// Result of preparing egress secret injection and guest environment staging
 /// for a single sandbox placement.
@@ -68,7 +102,7 @@ struct TrackedSandbox {
 /// registration, per-sandbox ephemeral CA PEM staging, and `(attempt, epoch)`-fenced
 /// teardown on exit commit.
 pub struct EgressSecretProxyHook {
-    proxy: Arc<EgressProxyServer>,
+    backend: EgressProxyBackend,
     ca_stage: CaStageDir,
     guest_ca_path: String,
     proxy_listen_override: Option<SocketAddr>,
@@ -79,6 +113,7 @@ pub struct EgressSecretProxyHook {
 impl fmt::Debug for EgressSecretProxyHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EgressSecretProxyHook")
+            .field("backend", &self.backend)
             .field("proxy_addr", &self.proxy_addr())
             .field("ca_stage_root", &self.ca_stage.root())
             .field("guest_ca_path", &self.guest_ca_path)
@@ -89,11 +124,33 @@ impl fmt::Debug for EgressSecretProxyHook {
 }
 
 impl EgressSecretProxyHook {
-    /// Construct a new hook backed by `proxy`, staging ephemeral CA PEM files
-    /// under `ca_stage_root`.
+    /// Construct a new hook backed by an in-process [`EgressProxyServer`], staging
+    /// ephemeral CA PEM files under `ca_stage_root`.
     pub fn new(proxy: Arc<EgressProxyServer>, ca_stage_root: impl Into<PathBuf>) -> Self {
+        Self::with_backend(EgressProxyBackend::InProcess(proxy), ca_stage_root)
+    }
+
+    /// Construct a new Option B hook backed by a switch-hosted egress proxy accessed
+    /// over `client`, advertising `gateway_addr` inside guest proxy URLs and staging
+    /// ephemeral CA PEM files under `ca_stage_root`.
+    pub fn with_switch_admin(
+        client: EgressProxyAdminClient,
+        gateway_addr: SocketAddr,
+        ca_stage_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self::with_backend(
+            EgressProxyBackend::SwitchAdmin {
+                client,
+                gateway_addr,
+            },
+            ca_stage_root,
+        )
+    }
+
+    /// Construct a new hook backed by an explicit [`EgressProxyBackend`].
+    pub fn with_backend(backend: EgressProxyBackend, ca_stage_root: impl Into<PathBuf>) -> Self {
         Self {
-            proxy,
+            backend,
             ca_stage: CaStageDir::new(ca_stage_root),
             guest_ca_path: DEFAULT_GUEST_CA_BUNDLE_PATH.to_owned(),
             proxy_listen_override: None,
@@ -131,7 +188,10 @@ impl EgressSecretProxyHook {
     /// Return the proxy socket address advertised to guests.
     pub fn proxy_addr(&self) -> SocketAddr {
         self.proxy_listen_override
-            .unwrap_or_else(|| self.proxy.local_addr())
+            .unwrap_or_else(|| match &self.backend {
+                EgressProxyBackend::InProcess(proxy) => proxy.local_addr(),
+                EgressProxyBackend::SwitchAdmin { gateway_addr, .. } => *gateway_addr,
+            })
     }
 
     /// Return the number of currently tracked live sandbox proxy registrations.
@@ -139,15 +199,28 @@ impl EgressSecretProxyHook {
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    fn unregister_backend(&self, job_id: JobId) {
+        match &self.backend {
+            EgressProxyBackend::InProcess(proxy) => {
+                proxy.unregister_sandbox(job_id);
+            }
+            EgressProxyBackend::SwitchAdmin { client, .. } => {
+                let _ = client.unregister_sandbox(job_id);
+            }
+        }
+    }
+
     /// Validate `bindings` and prepare egress secret injection for `(job_id, attempt, epoch)`.
     ///
+    /// Option B zero-tax invariant:
+    /// - When `bindings` is empty or contains ONLY [`super::EgressSecretMode::DirectEnv`]
+    ///   entries: issues **ZERO** proxy/admin RPCs and **ZERO** CA staging, returning only
+    ///   the direct environment pairs.
     /// - When one or more [`super::EgressSecretMode::ProxyInjected`] bindings are present:
-    ///   registers rules with [`EgressProxyServer`], atomically stages the sandbox's
-    ///   ephemeral CA PEM on disk, and returns guest env containing proxy URLs, CA paths,
-    ///   placeholders (`rvsec_ph_...`), and any direct-env bindings.
-    /// - When only [`super::EgressSecretMode::DirectEnv`] bindings (or no bindings) are
-    ///   present: skips proxy registration and CA staging and returns only the direct env
-    ///   pairs.
+    ///   registers rules with the configured backend (`InProcess` or `SwitchAdmin`),
+    ///   atomically stages the sandbox's ephemeral CA PEM (`0o600`), and returns guest env
+    ///   containing proxy URLs, CA paths, placeholders (`rvsec_ph_...`), and any direct-env
+    ///   bindings.
     /// - If CA staging or env construction fails after proxy registration, rolls back
     ///   the proxy registration and any partial CA file so nothing leaks.
     pub fn prepare_sandbox(
@@ -161,13 +234,13 @@ impl EgressSecretProxyHook {
         let prepared = prepare_sandbox_secrets(bindings)?;
 
         if prepared.proxy_rules.is_empty() {
-            // If an older placement of this job had proxy state, unregister atomically
-            // under `self.tracked` so a concurrent prepare cannot be clobbered.
+            // Option B zero-tax path: never invoke admin RPCs or create CA directories
+            // unless an older placement of this exact `job_id` previously had proxy state.
             let prev_ca = {
                 let mut map = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(&job_id).and_then(|prev| {
                     if prev.proxy_registered {
-                        self.proxy.unregister_sandbox(job_id);
+                        self.unregister_backend(job_id);
                     }
                     prev.ca_path
                 })
@@ -188,22 +261,58 @@ impl EgressSecretProxyHook {
             });
         }
 
-        // Hold `self.tracked` across `register_sandbox`, rollback, and map update so
-        // `EgressProxyServer` (keyed only by `JobId`) and `(attempt, epoch)` fencing stay
+        // Hold `self.tracked` across registration, rollback, and map update so
+        // the backend (keyed only by `JobId`) and `(attempt, epoch)` fencing stay
         // strictly atomic against concurrent `teardown_sandbox` or rollback calls.
         let (ca_path, guest_env, prev_ca) = {
             let mut map = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let handle = self
-                .proxy
-                .register_sandbox(job_id, tenant_id, prepared.proxy_rules)?;
+            let (ca_cert_pem, proxy_url) = match &self.backend {
+                EgressProxyBackend::InProcess(proxy) => {
+                    let handle = proxy.register_sandbox(job_id, tenant_id, prepared.proxy_rules)?;
+                    let url = handle.proxy_url(self.proxy_addr());
+                    (handle.ca_cert_pem().to_owned(), url)
+                }
+                EgressProxyBackend::SwitchAdmin { client, .. } => {
+                    // `POST /sandboxes` uses exclusive registration (409 on existing `job_id`);
+                    // unregister any superseded placement for this `job_id` first.
+                    if map.get(&job_id).is_some_and(|prev| prev.proxy_registered) {
+                        let _ = client.unregister_sandbox(job_id);
+                    }
+                    let admin_rules: Vec<AdminRuleSpec> = prepared
+                        .proxy_rules
+                        .iter()
+                        .map(|r| AdminRuleSpec {
+                            name: r.name.clone(),
+                            env_name: r.env_name.clone(),
+                            placeholder: Some(r.placeholder.clone()),
+                            value: r.value.clone(),
+                            allow_hosts: r
+                                .allow_hosts
+                                .iter()
+                                .map(|h| h.as_str().to_owned())
+                                .collect(),
+                            scope: Some(r.scope),
+                        })
+                        .collect();
+                    let registered = client.register_sandbox(
+                        job_id,
+                        tenant_id,
+                        Some(&self.guest_ca_path),
+                        &admin_rules,
+                    )?;
+                    let url = format!(
+                        "http://{PROXY_AUTH_USERNAME}:{}@{}",
+                        registered.proxy_token,
+                        self.proxy_addr()
+                    );
+                    (registered.ca_cert_pem, url)
+                }
+            };
 
-            let ca_path = match self
-                .ca_stage
-                .stage(job_id, attempt, epoch, handle.ca_cert_pem())
-            {
+            let ca_path = match self.ca_stage.stage(job_id, attempt, epoch, &ca_cert_pem) {
                 Ok(path) => path,
                 Err(err) => {
-                    self.proxy.unregister_sandbox(job_id);
+                    self.unregister_backend(job_id);
                     if let Some(prev) = map.remove(&job_id)
                         && let Some(old_ca) = prev.ca_path
                     {
@@ -213,7 +322,6 @@ impl EgressSecretProxyHook {
                 }
             };
 
-            let proxy_url = handle.proxy_url(self.proxy_addr());
             let guest_env = match build_guest_proxy_env(
                 &proxy_url,
                 &self.guest_ca_path,
@@ -222,7 +330,7 @@ impl EgressSecretProxyHook {
             ) {
                 Ok(env) => env,
                 Err(err) => {
-                    self.proxy.unregister_sandbox(job_id);
+                    self.unregister_backend(job_id);
                     remove_sandbox_ca(&ca_path);
                     if let Some(prev) = map.remove(&job_id)
                         && let Some(old_ca) = prev.ca_path
@@ -278,7 +386,7 @@ impl EgressSecretProxyHook {
             if matches {
                 map.remove(&job_id).and_then(|entry| {
                     if entry.proxy_registered {
-                        self.proxy.unregister_sandbox(job_id);
+                        self.unregister_backend(job_id);
                     }
                     entry.ca_path
                 })
@@ -308,7 +416,7 @@ impl Drop for EgressSecretProxyHook {
         let tracked = std::mem::take(self.tracked.get_mut().unwrap_or_else(|e| e.into_inner()));
         for (job_id, entry) in tracked {
             if entry.proxy_registered {
-                self.proxy.unregister_sandbox(job_id);
+                self.unregister_backend(job_id);
             }
             if let Some(ca_path) = entry.ca_path {
                 remove_sandbox_ca(&ca_path);
