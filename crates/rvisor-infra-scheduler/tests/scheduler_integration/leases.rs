@@ -41,7 +41,7 @@ fn departure_sweep_waits_for_the_latest_session_of_a_flapping_worker() {
         .expect("create")
         .job_id;
     let item = match read_frame(&mut first) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -246,7 +246,7 @@ fn departure_sweep_waits_for_the_renewed_lease_of_a_dropped_session() {
         .expect("create")
         .job_id;
     let item = match read_frame(&mut w) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     send_frame(
@@ -336,7 +336,7 @@ fn lapsed_connected_session_is_closed_and_placements_reach_terminal_state() {
         .expect("create ready job")
         .job_id;
     let item_ready = match read_frame(&mut w) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch for job_ready, got {other:?}"),
     };
     send_frame(
@@ -363,7 +363,7 @@ fn lapsed_connected_session_is_closed_and_placements_reach_terminal_state() {
         .expect("create unready job")
         .job_id;
     let _item_unready = match read_frame(&mut w) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch for job_unready, got {other:?}"),
     };
 
@@ -422,7 +422,7 @@ fn late_renewal_accepted_before_lapse_keeps_session_open() {
         .expect("create job")
         .job_id;
     let _ = match read_frame(&mut w) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
 

@@ -87,7 +87,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
     let item = match read_frame(&mut new_conn) {
         WorkerMessage::SpawnBatch(b) => {
             assert_eq!(b.lease_term, new_join.lease_term);
-            b.items[0]
+            b.items[0].clone()
         }
         other => panic!("expected SpawnBatch on superseding connection, got {other:?}"),
     };
@@ -203,7 +203,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
         .expect("create")
         .job_id;
     let item = match read_frame(&mut victim) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on victim, got {other:?}"),
     };
     send_frame(

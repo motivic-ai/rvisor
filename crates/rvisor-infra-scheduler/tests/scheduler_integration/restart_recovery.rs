@@ -124,7 +124,7 @@ fn restart_and_report_exit(request: JobCreateRequest, reason: ExitReason, fault:
         .expect("create image build")
         .job_id;
     let item = match read_frame(&mut w1) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(item.job_id, job_id);
@@ -348,7 +348,7 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
             .expect("create image build")
             .job_id;
         let build_item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for build, got {other:?}"),
         };
         let (_, term, _) = shared_log.ping();
@@ -408,7 +408,7 @@ fn repeat_exit_with_unusable_result_acks_for_image_build_and_untracked_sandbox()
             .expect("create sandbox")
             .job_id;
         let sb_item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for sandbox, got {other:?}"),
         };
         let sb_killed = ExitRecord {

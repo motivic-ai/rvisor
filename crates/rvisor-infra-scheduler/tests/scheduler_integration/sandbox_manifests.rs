@@ -37,7 +37,7 @@ fn sandbox_moved_exit_report_with_stop_manifest_records_owner_and_last_snapshot(
             .expect("create sandbox")
             .job_id;
         let item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch, got {other:?}"),
         };
         assert_eq!(item.job_id, job_id);
@@ -117,7 +117,7 @@ fn sandbox_moved_exit_report_with_stop_manifest_records_owner_and_last_snapshot(
             .unwrap()
             .job_id;
         let item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch, got {other:?}"),
         };
 
@@ -209,7 +209,7 @@ fn sandbox_exit_after_api_stop_and_manifest_delete_acks_without_resurrecting_man
             .expect("create sandbox")
             .job_id;
         let item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch, got {other:?}"),
         };
         assert_eq!(item.job_id, job_id);
@@ -359,7 +359,7 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
                 .expect("create sandbox")
                 .job_id;
             let item = match read_frame(&mut w) {
-                WorkerMessage::SpawnBatch(b) => b.items[0],
+                WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
                 other => panic!("expected SpawnBatch, got {other:?}"),
             };
             send_frame(
@@ -406,7 +406,7 @@ fn sandbox_exit_with_invalid_or_unexpected_result_is_recorded_without_result_and
             .expect("create image build")
             .job_id;
         let build_item = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for build, got {other:?}"),
         };
         send_frame(
@@ -488,7 +488,7 @@ fn stale_sandbox_moved_exit_report_with_manifest_acks_without_recording_manifest
             .expect("create sandbox")
             .job_id;
         let item1 = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch 1, got {other:?}"),
         };
 
@@ -536,7 +536,7 @@ fn stale_sandbox_moved_exit_report_with_manifest_acks_without_recording_manifest
             .append_create(None, resume_req, now + 60)
             .expect("resume sandbox");
         let item2 = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch 2, got {other:?}"),
         };
         assert!(item2.epoch > item1.epoch);

@@ -75,7 +75,7 @@ fn standalone_remote_log_mode_end_to_end() {
             assert_eq!(batch.lease_term, w_join.lease_term);
             assert_eq!(batch.items.len(), 1);
             assert_eq!(batch.items[0].job_id, create.job_id);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
@@ -244,8 +244,16 @@ fn no_head_of_line_blocking_for_independent_admitted_jobs() {
         assert_eq!(Some(network_id), job_id.private_network_id());
         assert_ne!(network_id, status.create_request.unwrap().tenant_id);
     }
-    let item1 = *items.iter().find(|i| i.job_id == job1).expect("job1 item");
-    let item2 = *items.iter().find(|i| i.job_id == job2).expect("job2 item");
+    let item1 = items
+        .iter()
+        .find(|i| i.job_id == job1)
+        .expect("job1 item")
+        .clone();
+    let item2 = items
+        .iter()
+        .find(|i| i.job_id == job2)
+        .expect("job2 item")
+        .clone();
 
     send_frame(
         &mut w_stream,
@@ -403,7 +411,7 @@ fn spawn_batch_chunking_and_stale_leader_term_no_wal_spin() {
         .expect("create")
         .job_id;
     let first = match read_frame(&mut wa) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on A, got {other:?}"),
     };
 
@@ -421,7 +429,7 @@ fn spawn_batch_chunking_and_stale_leader_term_no_wal_spin() {
 
     // Worker B must receive the job after backoff, and Worker A must NOT get hammered.
     let second = match read_frame(&mut wb) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on B after A's StaleLeaderTerm, got {other:?}"),
     };
     assert_eq!(second.job_id, job_id);
@@ -470,7 +478,7 @@ fn scheduler_sets_placed_at_unix_ms_and_forwards_environment_and_mesh_ids() {
     let item = match read_frame(&mut w) {
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.items.len(), 1);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
@@ -549,7 +557,7 @@ fn gpu_request_placement_tracks_models_until_exit() {
                 panic!("expected spawn")
             };
             assert_eq!(batch.items.len(), 1);
-            let item = batch.items[0];
+            let item = batch.items[0].clone();
             assert_eq!(item.job_id, id);
             assert_eq!(item.gpu_count, u16::from(!kind.is_empty()));
             assert_eq!(item.gpu_kind.as_str(), kind);

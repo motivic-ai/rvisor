@@ -41,7 +41,7 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
             .expect("create job_a")
             .job_id;
         let item_a = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for job_a, got {other:?}"),
         };
         assert_eq!(item_a.job_id, job_a);
@@ -102,7 +102,7 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
             .expect("create job_b")
             .job_id;
         let item_b = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for job_b, got {other:?}"),
         };
         assert_eq!(item_b.job_id, job_b);
@@ -164,7 +164,7 @@ fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_r
             .unwrap()
             .job_id;
         let item_r = match read_frame(&mut w) {
-            WorkerMessage::SpawnBatch(b) => b.items[0],
+            WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
             other => panic!("expected SpawnBatch for job_r, got {other:?}"),
         };
         assert_eq!(item_r.job_id, job_r);
@@ -227,7 +227,7 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
         .expect("create job")
         .job_id;
     let item_old = match read_frame(&mut w_old) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch on worker A, got {other:?}"),
     };
     assert_eq!(item_old.job_id, job_id);
@@ -264,7 +264,7 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
     responder.join().unwrap();
     assert_eq!(cancel_res, CancelPlacementOutcome::CancelledAndRequeued);
     let item_cur = match read_frame(&mut w_cur) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected re-placed SpawnBatch on worker B, got {other:?}"),
     };
     assert_eq!(item_cur.job_id, job_id);
@@ -472,7 +472,7 @@ fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_re
         .expect("create job")
         .job_id;
     let item = match read_frame(&mut w) {
-        WorkerMessage::SpawnBatch(b) => b.items[0],
+        WorkerMessage::SpawnBatch(b) => b.items[0].clone(),
         other => panic!("expected SpawnBatch, got {other:?}"),
     };
     assert_eq!(item.job_id, job_id);

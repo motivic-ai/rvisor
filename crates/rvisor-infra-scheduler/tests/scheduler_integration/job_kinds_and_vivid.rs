@@ -49,7 +49,7 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.lease_term, w_join.lease_term);
             assert_eq!(batch.items.len(), 1);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch for build_job, got {other:?}"),
     };
@@ -155,7 +155,7 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     let moved_build_item = match read_frame(&mut w_stream) {
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.items.len(), 1);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch for moved_build_job, got {other:?}"),
     };
@@ -240,7 +240,7 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
             WorkerMessage::SpawnBatch(batch) => {
                 assert_eq!(batch.items.len(), 1);
                 assert_eq!(batch.items[0].job_id, waiting_job);
-                waiting_item = Some(batch.items[0]);
+                waiting_item = Some(batch.items[0].clone());
             }
             other => panic!("unexpected frame after Moved ImageBuild exit: {other:?}"),
         }
@@ -587,7 +587,7 @@ fn place_vivid_with_disagreeing_session(restore: bool) {
     let WorkerMessage::SpawnBatch(batch) = read_frame(&mut other) else {
         panic!("expected spawn on capable session")
     };
-    let item = batch.items[0];
+    let item = batch.items[0].clone();
     assert_eq!((item.job_id, item.runtime), (id, req.runtime));
     assert_eq!(matches!(item.source, SpawnSource::Manifest { .. }), restore);
     assert_eq!(log.placement(id).unwrap().worker_id, other_join.worker_id);
@@ -625,7 +625,7 @@ fn vivid_sandbox_waits_for_capable_worker_and_cannot_report_a_checkpointed_move(
     let WorkerMessage::SpawnBatch(batch) = read_frame(&mut worker) else {
         panic!("expected spawn");
     };
-    let item = batch.items[0];
+    let item = batch.items[0].clone();
     assert_eq!(item.job_id, id);
     assert_eq!(item.runtime, req.runtime);
     let manifest = BlobId::new(req.blob_tag, [42; 32]);
@@ -692,7 +692,7 @@ fn places_function_job_as_cold_boot_with_spec_and_tenant() {
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.lease_term, w_join.lease_term);
             assert_eq!(batch.items.len(), 1);
-            batch.items[0]
+            batch.items[0].clone()
         }
         other => panic!("expected SpawnBatch for function job, got {other:?}"),
     };
