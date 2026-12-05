@@ -260,6 +260,26 @@ impl TestHarness {
                 can_push: true,
             },
         );
+        auth.register_workspace_token(
+            "t1-team-a-token",
+            WorkspaceTokenGrant {
+                tenant_id: 101,
+                workspace_id: "ws-t1-team-a".into(),
+                allowed_repo_prefixes: vec!["team-a".into()],
+                can_pull: true,
+                can_push: true,
+            },
+        );
+        auth.register_workspace_token(
+            "t1-team-b-token",
+            WorkspaceTokenGrant {
+                tenant_id: 101,
+                workspace_id: "ws-t1-team-b".into(),
+                allowed_repo_prefixes: vec!["team-b".into()],
+                can_pull: true,
+                can_push: true,
+            },
+        );
 
         let mut cfg = OciRegistryConfig::new(
             Arc::clone(&blob_store) as Arc<dyn BlobStore>,
@@ -973,4 +993,130 @@ fn gc_rooting_retains_ingested_image_and_oci_blobs() {
     assert_eq!(report2.deleted_count, 1);
     assert!(harness.blob_store.head(&orphan_id).expect("head").is_none());
     assert!(harness.blob_store.head(&image_id).expect("head").is_some());
+}
+
+#[test]
+fn manifest_rejects_unmounted_blobs_from_other_repo_in_same_tenant() {
+    let harness = TestHarness::new();
+    let addr = harness.addr();
+    let team_a = "Bearer t1-team-a-token";
+    let team_b = "Bearer t1-team-b-token";
+    let t1_all = "Bearer t1-rw-token";
+
+    // Team B uploads config + secret layer strictly into `team-b/secret`.
+    let cfg = br#"{"architecture":"amd64","os":"linux","config":{}}"#;
+    let cfg_digest = sha256_str(cfg);
+    let secret_layer = gzip_stored(&build_tar_archive(&[("secret.txt", b"top-secret\n")]));
+    let secret_layer_digest = sha256_str(&secret_layer);
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/v2/team-b/secret/blobs/uploads/?digest={cfg_digest}"),
+            &[("Authorization", team_b)],
+            cfg,
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/v2/team-b/secret/blobs/uploads/?digest={secret_layer_digest}"),
+            &[("Authorization", team_b)],
+            &secret_layer,
+        )
+        .status,
+        201
+    );
+
+    // Team A uploads its own config to `team-a/app`, then tries to smuggle Team B's secret layer
+    // (or config) via a manifest PUT in `team-a/app` without an authorized mount.
+    let manifest_steal = format!(
+        "{{\"schemaVersion\":2,\"mediaType\":\"{MEDIA_TYPE_OCI_MANIFEST}\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{cfg_digest}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"{secret_layer_digest}\",\"size\":{}}}]}}",
+        cfg.len(),
+        secret_layer.len(),
+    );
+
+    // 1. Neither config nor layer exists in `team-a/app` -> MUST fail with 400 MANIFEST_BLOB_UNKNOWN.
+    let steal_resp1 = send_http(
+        addr,
+        "PUT",
+        "/v2/team-a/app/manifests/v1",
+        &[
+            ("Authorization", team_a),
+            ("Content-Type", MEDIA_TYPE_OCI_MANIFEST),
+        ],
+        manifest_steal.as_bytes(),
+    );
+    assert_eq!(steal_resp1.status, 400);
+    assert!(
+        String::from_utf8_lossy(&steal_resp1.body).contains("MANIFEST_BLOB_UNKNOWN"),
+        "expected MANIFEST_BLOB_UNKNOWN when config is only in team-b/secret, got: {}",
+        String::from_utf8_lossy(&steal_resp1.body)
+    );
+
+    // 2. Upload config to `team-a/app`, still missing layer in `team-a/app` -> MUST still fail.
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/v2/team-a/app/blobs/uploads/?digest={cfg_digest}"),
+            &[("Authorization", team_a)],
+            cfg,
+        )
+        .status,
+        201
+    );
+    let steal_resp2 = send_http(
+        addr,
+        "PUT",
+        "/v2/team-a/app/manifests/v1",
+        &[
+            ("Authorization", team_a),
+            ("Content-Type", MEDIA_TYPE_OCI_MANIFEST),
+        ],
+        manifest_steal.as_bytes(),
+    );
+    assert_eq!(steal_resp2.status, 400);
+    assert!(
+        String::from_utf8_lossy(&steal_resp2.body).contains("MANIFEST_BLOB_UNKNOWN"),
+        "expected MANIFEST_BLOB_UNKNOWN when layer is only in team-b/secret, got: {}",
+        String::from_utf8_lossy(&steal_resp2.body)
+    );
+
+    // 3. Team A also cannot cross-repo mount from `team-b/secret` (falls back to 202 upload session).
+    let denied_mount = send_http(
+        addr,
+        "POST",
+        &format!("/v2/team-a/app/blobs/uploads/?mount={secret_layer_digest}&from=team-b/secret"),
+        &[("Authorization", team_a)],
+        b"",
+    );
+    assert_eq!(denied_mount.status, 202);
+
+    // 4. Once a token authorized for both repos explicitly mounts the layer into `team-a/app`,
+    //    Team A's manifest PUT succeeds with 201 Created.
+    let ok_mount = send_http(
+        addr,
+        "POST",
+        &format!("/v2/team-a/app/blobs/uploads/?mount={secret_layer_digest}&from=team-b/secret"),
+        &[("Authorization", t1_all)],
+        b"",
+    );
+    assert_eq!(ok_mount.status, 201);
+
+    let ok_put = send_http(
+        addr,
+        "PUT",
+        "/v2/team-a/app/manifests/v1",
+        &[
+            ("Authorization", team_a),
+            ("Content-Type", MEDIA_TYPE_OCI_MANIFEST),
+        ],
+        manifest_steal.as_bytes(),
+    );
+    assert_eq!(ok_put.status, 201);
 }

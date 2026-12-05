@@ -14,6 +14,7 @@ use super::{HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES};
 const MAX_SEGMENT_LEN: usize = 256;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_TRAILER_LINES: usize = 64;
+const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 
 pub(crate) fn read_http_request_with_limit<R: Read>(
     stream: &mut R,
@@ -141,7 +142,7 @@ pub(crate) fn read_http_request_with_limit<R: Read>(
                 format!("request body exceeds {max_body_bytes} bytes"),
             ));
         }
-        let mut body = Vec::with_capacity(len);
+        let mut body = Vec::with_capacity(len.min(MAX_INITIAL_BODY_CAPACITY));
         if buf.len() > body_start {
             let already = &buf[body_start..];
             let take = already.len().min(len);
@@ -245,7 +246,7 @@ fn read_chunked_body<R: Read>(
                 format!("request body exceeds {max_body_bytes} bytes"),
             ));
         }
-        body.reserve(chunk_size);
+        body.reserve(chunk_size.min(MAX_INITIAL_BODY_CAPACITY));
         let mut remaining = chunk_size;
         while remaining > 0 {
             let to_read = remaining.min(buf.len());

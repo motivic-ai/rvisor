@@ -254,7 +254,7 @@ pub(crate) fn put_and_ingest_manifest(
         (img, None, Vec::new())
     } else {
         let (cfg_digest, layers, cfg_blob_id, layer_blob_ids) =
-            verify_image_manifest_blobs(registry, tenant_id, &obj)?;
+            verify_image_manifest_blobs(registry, tenant_id, repo, &obj)?;
         let ingested_id = ingest_single_manifest_into_rvisor(
             registry,
             &manifest_digest,
@@ -490,6 +490,7 @@ fn verify_and_resolve_index(
 fn verify_image_manifest_blobs(
     registry: &OciRegistry,
     tenant_id: TenantId,
+    repo: &str,
     obj: &JsonMap<String, JsonValue>,
 ) -> Result<(String, Vec<String>, BlobId, Vec<BlobId>), OciError> {
     let config_digest = obj
@@ -537,6 +538,16 @@ fn verify_image_manifest_blobs(
     }
 
     let guard = registry.store.read().unwrap_or_else(|e| e.into_inner());
+    let repo_key = repo.to_owned();
+    if !guard
+        .repo_blobs
+        .contains(&(tenant_id, repo_key.clone(), config_digest.to_owned()))
+    {
+        return Err(OciError::new(
+            OciErrorCode::ManifestBlobUnknown,
+            format!("config blob '{config_digest}' not found in repository '{repo}'"),
+        ));
+    }
     let cfg_blob_id = guard
         .blobs
         .get(&(tenant_id, config_digest.to_owned()))
@@ -544,12 +555,21 @@ fn verify_image_manifest_blobs(
         .ok_or_else(|| {
             OciError::new(
                 OciErrorCode::ManifestBlobUnknown,
-                format!("config blob '{config_digest}' not found for tenant"),
+                format!("config blob '{config_digest}' not found in repository '{repo}'"),
             )
         })?;
 
     let mut layer_blob_ids = Vec::with_capacity(layer_digests.len());
     for digest in &layer_digests {
+        if !guard
+            .repo_blobs
+            .contains(&(tenant_id, repo_key.clone(), digest.clone()))
+        {
+            return Err(OciError::new(
+                OciErrorCode::ManifestBlobUnknown,
+                format!("layer blob '{digest}' not found in repository '{repo}'"),
+            ));
+        }
         let blob_id = guard
             .blobs
             .get(&(tenant_id, digest.clone()))
@@ -557,7 +577,7 @@ fn verify_image_manifest_blobs(
             .ok_or_else(|| {
                 OciError::new(
                     OciErrorCode::ManifestBlobUnknown,
-                    format!("layer blob '{digest}' not found for tenant"),
+                    format!("layer blob '{digest}' not found in repository '{repo}'"),
                 )
             })?;
         layer_blob_ids.push(blob_id);
