@@ -84,6 +84,7 @@ pub(super) fn handle_terminate(
 
     match execute_terminate(job_id, grace_ms, auth, state, None) {
         Ok(success) => {
+            state.bucket_mounts.remove(job_id);
             let status_str = match success.status {
                 TerminateStatus::Delivered => "delivered",
                 TerminateStatus::AlreadyExited => "already_exited",
@@ -116,7 +117,10 @@ pub(super) fn handle_delete_sandbox(
     };
 
     match execute_terminate(job_id, grace_ms, auth, state, None) {
-        Ok(_) => deleted_response(&job_id.to_string()),
+        Ok(_) => {
+            state.bucket_mounts.remove(job_id);
+            deleted_response(&job_id.to_string())
+        }
         Err(err) => terminate_error_response(err, job_id, true),
     }
 }

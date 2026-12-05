@@ -19,6 +19,7 @@
 
 mod backend;
 pub mod billing;
+pub mod bucket_mounts;
 mod console;
 pub mod constraints;
 pub mod cron;
@@ -68,6 +69,7 @@ pub use billing::{
     DEFAULT_MAX_LEDGER_ENTRIES_PER_TENANT, DataClientBillingStore, InMemoryBillingStore,
     MAX_LEDGER_LIMIT, tenant_account_key,
 };
+pub use bucket_mounts::{ApiCloudBucketMount, BucketMountRegistry, MAX_BUCKET_MOUNTS_PER_SANDBOX};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -995,6 +997,7 @@ impl ApiServer {
             idle_tracker: Arc::new(IdleActivityTracker::with_clock(config.clock.clone())),
             clock: config.clock,
             snapshots: routes::SnapshotIdMap::new(),
+            bucket_mounts: bucket_mounts::BucketMountRegistry::new(),
         });
 
         if start_function_poll {

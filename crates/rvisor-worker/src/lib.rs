@@ -17,6 +17,7 @@ use rvisor_ring as _;
 
 pub mod attach_ticket;
 pub mod bare;
+pub mod bucket_mounts;
 pub mod cgroup;
 pub mod cli;
 pub mod console;
@@ -43,6 +44,11 @@ pub mod vivid;
 pub mod wire;
 pub mod worker;
 
+pub use bucket_mounts::{
+    BucketCredentialResolver, BucketMountError, CloudBucketCredentials, CloudBucketMountSpec,
+    MAX_MOUNT_PATH_BYTES, MAX_SECRET_NAME_LEN, StaticBucketCredentialResolver,
+    resolve_bucket_grant, resolve_bucket_grants, validate_mount_path,
+};
 pub use cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupTelemetrySample, CgroupV2Hook,
     DEFAULT_WARDEN_MEMORY_RESERVE_MIB, EnabledControllers, PsiLine, PsiMetrics,

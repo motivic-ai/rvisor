@@ -293,7 +293,8 @@ pub(super) fn handle_get_sandbox(
         state.snapshots.register(cr.tenant_id, snap_digest);
     }
     let view = SandboxView::from_query_status(&status)
-        .with_idle_policy(state.idle_tracker.policy_for(job_id));
+        .with_idle_policy(state.idle_tracker.policy_for(job_id))
+        .with_bucket_mounts(state.bucket_mounts.get(job_id));
     format_sandbox_response(&view, 200, "OK")
 }
 

@@ -62,6 +62,7 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         snapshots: crate::routes::SnapshotIdMap::new(),
         idle_tracker: Arc::new(crate::idle_pause::IdleActivityTracker::new()),
         named_registry: crate::named_registry::NamedRegistryHandle::in_memory(),
+        bucket_mounts: crate::bucket_mounts::BucketMountRegistry::new(),
     }
 }
 

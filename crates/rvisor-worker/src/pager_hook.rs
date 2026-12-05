@@ -14,6 +14,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rvisor_blob::BucketMountGrant;
 use rvisor_protocol::{JobId, JobRuntime, PlacementEpoch};
 use rvisor_worker_pager::{PagerAdminClient, PagerError, SandboxRegistration};
 
@@ -22,6 +23,7 @@ use crate::hooks::{JobLifecycleHook, JobSpawnContext};
 struct PagerHookState {
     client: Option<PagerAdminClient>,
     registered: HashMap<JobId, (u32, PlacementEpoch)>,
+    staged_grants: HashMap<JobId, Vec<BucketMountGrant>>,
 }
 
 /// [`JobLifecycleHook`] that registers and unregisters `JobRuntime::Rvisor` sandboxes
@@ -48,6 +50,7 @@ impl fmt::Debug for PagerLifecycleHook {
             .field("admin_sock", &self.admin_sock)
             .field("connected", &guard.client.is_some())
             .field("tracked_jobs", &guard.registered.len())
+            .field("staged_grant_jobs", &guard.staged_grants.len())
             .finish()
     }
 }
@@ -61,8 +64,52 @@ impl PagerLifecycleHook {
             state: Mutex::new(PagerHookState {
                 client: None,
                 registered: HashMap::new(),
+                staged_grants: HashMap::new(),
             }),
         }
+    }
+
+    /// Stage external [`BucketMountGrant`]s to attach when `job_id` is registered in
+    /// [`JobLifecycleHook::after_spawn`]. Passing an empty `Vec` clears any staged grants.
+    pub fn set_job_bucket_grants(&self, job_id: JobId, grants: Vec<BucketMountGrant>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if grants.is_empty() {
+            state.staged_grants.remove(&job_id);
+        } else {
+            state.staged_grants.insert(job_id, grants);
+        }
+    }
+
+    /// Clear any staged external bucket grants for `job_id`.
+    pub fn clear_job_bucket_grants(&self, job_id: JobId) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged_grants
+            .remove(&job_id);
+    }
+
+    /// Number of staged external bucket grants currently queued for `job_id`.
+    pub fn staged_grant_count(&self, job_id: JobId) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged_grants
+            .get(&job_id)
+            .map_or(0, Vec::len)
+    }
+
+    /// Dynamically attach (or replace) an external [`BucketMountGrant`] on an already-registered
+    /// sandbox over the pager admin Unix socket.
+    pub fn add_live_bucket_grant(&self, job_id: JobId, grant: &BucketMountGrant) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_client(&mut state, |client| client.add_bucket_grant(job_id, grant))
+            .map_err(|err| {
+                io::Error::other(format!(
+                    "pager add_bucket_grant failed for {} (grant_id={}): {err}",
+                    job_id, grant.grant_id
+                ))
+            })
     }
 
     /// Path to the pager admin Unix socket.
@@ -117,25 +164,32 @@ impl JobLifecycleHook for PagerLifecycleHook {
         }
 
         if ctx.pid == 0 {
+            self.clear_job_bucket_grants(ctx.job_id);
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("invalid warden pid 0 for job {}", ctx.job_id),
             ));
         }
-        let pid = i32::try_from(ctx.pid).map_err(|_| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "warden pid {} exceeds i32::MAX for job {}",
-                    ctx.pid, ctx.job_id
-                ),
-            )
-        })?;
-
-        let reg = SandboxRegistration::new(ctx.job_id, ctx.tenant_id, ctx.epoch)
-            .with_expected_peer_cred(Some(ctx.uid), Some(pid));
+        let pid = match i32::try_from(ctx.pid) {
+            Ok(pid) => pid,
+            Err(_) => {
+                self.clear_job_bucket_grants(ctx.job_id);
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "warden pid {} exceeds i32::MAX for job {}",
+                        ctx.pid, ctx.job_id
+                    ),
+                ));
+            }
+        };
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let grants = state.staged_grants.remove(&ctx.job_id).unwrap_or_default();
+        let reg = SandboxRegistration::new(ctx.job_id, ctx.tenant_id, ctx.epoch)
+            .with_expected_peer_cred(Some(ctx.uid), Some(pid))
+            .with_bucket_grants(grants);
+
         self.with_client(&mut state, |client| client.register(&reg))
             .map_err(|err| {
                 io::Error::other(format!(
@@ -155,6 +209,7 @@ impl JobLifecycleHook for PagerLifecycleHook {
             return;
         }
         state.registered.remove(&job_id);
+        state.staged_grants.remove(&job_id);
         if let Err(err) = self.with_client(&mut state, |client| client.unregister_sandbox(job_id)) {
             eprintln!(
                 "rvisor-worker: pager unregister failed for {job_id} \
