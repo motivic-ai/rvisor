@@ -41,3 +41,7 @@ workspace = true
 [[bench]]
 name = "local_dir_lock"
 harness = false
+
+[[bench]]
+name = "segment_bench"
+harness = false
