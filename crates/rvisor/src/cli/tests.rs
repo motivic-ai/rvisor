@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    BINARY_VERSION, BINARY_VERSION_TAG, GpuRequirement, GuestArch, GuestOs, ResourceRange,
+    BINARY_VERSION, BINARY_VERSION_TAG, GpuInterconnectTier, GpuRequirement, GroupFateSharing,
+    GroupLocality, GroupPlacementMode, GuestArch, GuestOs, JobTier, ResourceRange,
     SchedulingConstraints, SnapshotMode, VersionInfo,
 };
 
 use super::args::{EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE, GlobalOpts};
 use super::duration::{parse_cpu_millis, parse_duration, parse_duration_ms, parse_size_mib};
+use super::group::parse_group_create_args;
 use super::local_cmd::{parse_dashboard_args_with_env, parse_local_opts};
 use super::run;
 use super::sandbox::parse_create_args;
@@ -246,4 +248,110 @@ fn create_args_rejects_conflicting_disk_flags() {
         let mut g = GlobalOpts::default();
         assert!(parse_create_args(&mut g, &args(bad)).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn create_args_parses_regions_and_region_fallback() {
+    let mut g = GlobalOpts::default();
+    let req = parse_create_args(
+        &mut g,
+        &args(&[
+            "--image",
+            "alpine:3.20",
+            "--regions",
+            "us-east-1,us-west-2,eu-central-1",
+            "--region-fallback",
+        ]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(req.regions, vec!["us-east-1", "us-west-2", "eu-central-1"]);
+    assert_eq!(req.region_fallback, Some(true));
+
+    // Duplicate region rejected.
+    let mut g2 = GlobalOpts::default();
+    assert!(
+        parse_create_args(
+            &mut g2,
+            &args(&["--image", "alpine", "--regions", "us-east-1,us-east-1"]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn group_create_args_parses_all_flags_and_rejects_conflicts() {
+    let mut g = GlobalOpts::default();
+    let req = parse_group_create_args(
+        &mut g,
+        &args(&[
+            "train-8x-h100",
+            "--world-size",
+            "4",
+            "--image",
+            "pytorch:2.5",
+            "--placement",
+            "gang",
+            "--locality",
+            "same_az",
+            "--anti-affinity-host",
+            "--fate-sharing",
+            "terminate_group",
+            "--gpu",
+            "h100:4",
+            "--gpu-interconnect",
+            "nvlink",
+            "--regions",
+            "us-east-1,us-west-2",
+            "--region-fallback",
+            "--tier",
+            "spot",
+            "--vcpus",
+            "8",
+            "--ram-mib",
+            "32768",
+            "--",
+            "torchrun",
+            "train.py",
+        ]),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(req.name, "train-8x-h100");
+    assert_eq!(req.world_size, 4);
+    assert_eq!(req.placement, GroupPlacementMode::Gang);
+    assert_eq!(req.locality, GroupLocality::SameAz);
+    assert!(req.anti_affinity_host);
+    assert_eq!(req.fate_sharing, GroupFateSharing::TerminateGroup);
+    assert_eq!(
+        req.gpu_affinity.unwrap().min_interconnect,
+        GpuInterconnectTier::NvLink
+    );
+    assert_eq!(req.sandbox.tier, JobTier::Spot);
+    assert_eq!(req.sandbox.regions, vec!["us-east-1", "us-west-2"]);
+    assert_eq!(req.sandbox.region_fallback, Some(true));
+    assert_eq!(
+        req.sandbox.command,
+        Some(vec!["torchrun".to_owned(), "train.py".to_owned()])
+    );
+
+    // same_host + anti_affinity_host conflict rejected.
+    let mut g2 = GlobalOpts::default();
+    assert!(
+        parse_group_create_args(
+            &mut g2,
+            &args(&[
+                "conflict",
+                "--world-size",
+                "2",
+                "--image",
+                "alpine",
+                "--locality",
+                "same_host",
+                "--anti-affinity-host",
+            ]),
+        )
+        .is_err()
+    );
 }

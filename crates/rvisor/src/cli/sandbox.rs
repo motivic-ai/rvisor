@@ -70,7 +70,7 @@ struct CreateConstraintFlags {
     sensitive: bool,
 }
 
-fn parse_vcpus_millis(raw: &str, flag: &str) -> Result<u32, CliExit> {
+pub(crate) fn parse_vcpus_millis(raw: &str, flag: &str) -> Result<u32, CliExit> {
     let val = parse_f64(raw, flag)?;
     if !val.is_finite() || val <= 0.0 {
         return Err(CliExit::usage(format!(
@@ -92,7 +92,7 @@ fn parse_cpu_score_hundredths(raw: &str, flag: &str) -> Result<u32, CliExit> {
         .map_err(|e| CliExit::usage(format!("invalid {flag} `{raw}`: {e}")))
 }
 
-fn parse_gpu_spec(raw: &str) -> Result<GpuRequirement, CliExit> {
+pub(crate) fn parse_gpu_spec(raw: &str) -> Result<GpuRequirement, CliExit> {
     let (kind, count) = match raw.split_once(':') {
         Some((k, c)) => {
             let count = c.parse::<u16>().map_err(|_| {
@@ -107,6 +107,23 @@ fn parse_gpu_spec(raw: &str) -> Result<GpuRequirement, CliExit> {
     let gpu = GpuRequirement { kind, count };
     gpu.validate().map_err(|e| CliExit::usage(e.to_string()))?;
     Ok(gpu)
+}
+
+pub(crate) fn parse_regions_csv(raw: &str) -> Result<Vec<String>, CliExit> {
+    if raw.trim().is_empty() {
+        return Err(CliExit::usage("`--regions` must not be empty"));
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let region = part.trim();
+        if region.is_empty() {
+            return Err(CliExit::usage(format!(
+                "invalid --regions `{raw}`: empty region entry"
+            )));
+        }
+        out.push(region.to_owned());
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_create_args(
@@ -243,6 +260,13 @@ pub(crate) fn parse_create_args(
                 let raw = next_value(args, &mut i, "--region")?;
                 cf.region = Some(raw);
                 cf.any_set = true;
+            }
+            "--regions" => {
+                let raw = next_value(args, &mut i, "--regions")?;
+                req.regions = parse_regions_csv(&raw)?;
+            }
+            "--region-fallback" => {
+                req.region_fallback = Some(true);
             }
             "--vcpus" => {
                 if cpu_set_by_uniform {
@@ -965,6 +989,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     }
     if let Some(ref region) = info.region {
         println!("region: {region}");
+    }
+    if let Some(ref placed_region) = info.placed_region {
+        println!("placed_region: {placed_region}");
     }
     if let Some(ref snap) = info.last_snapshot_id {
         println!("last_snapshot_id: {snap}");

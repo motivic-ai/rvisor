@@ -38,6 +38,7 @@ MIN_VCPU_MILLIS: int = 125
 MIN_RAM_MIB: int = 256
 MIN_DISK_MIB: int = 10_240
 MAX_REGION_NAME_LEN: int = 32
+MAX_FALLBACK_REGIONS: int = 16
 MAX_CPU_CAPS: int = 64
 MAX_CPU_TOKEN_LEN: int = 64
 ATTACH_SESSION_ID_HEX_LEN: int = 32
@@ -248,6 +249,32 @@ def validate_cron_id(trigger_id: str, label: str = "trigger_id") -> str:
     if not isinstance(trigger_id, str):
         raise ValueError(f"invalid {label} {trigger_id!r} (expected cron-* string)")
     return validate_opaque_id(ID_PREFIX_CRON, trigger_id)
+
+
+def validate_regions(regions: Sequence[str]) -> list[str]:
+    """Validate an ordered multi-region preference list (`#2902`)."""
+    if isinstance(regions, (str, bytes)):
+        raise ValueError("regions must be a sequence of region strings, not a bare string")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in regions:
+        if not isinstance(raw, str) or not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+            raise ValueError(
+                f"invalid region {raw!r}: must be a non-empty string without whitespace or control chars"
+            )
+        if not _REGION_RE.match(raw):
+            raise ValueError(
+                f"invalid region {raw!r}: must be 1..={MAX_REGION_NAME_LEN} lowercase [a-z0-9-] without leading/trailing '-'"
+            )
+        if raw in seen:
+            raise ValueError(f"duplicate region {raw!r} in regions")
+        seen.add(raw)
+        out.append(raw)
+    if len(out) > MAX_FALLBACK_REGIONS:
+        raise ValueError(
+            f"regions may contain at most {MAX_FALLBACK_REGIONS} entries, got {len(out)}"
+        )
+    return out
 
 
 def parse_kv_lines(text: str) -> dict[str, str]:
@@ -718,6 +745,7 @@ class SandboxInfo:
     exit: SandboxExit | None = None
     batch_start_deadline_unix_ms: int | None = None
     region: str | None = None
+    placed_region: str | None = None
     last_snapshot: str | None = None
 
     @property
@@ -820,6 +848,7 @@ class SandboxInfo:
             exit=exit_info,
             batch_start_deadline_unix_ms=_opt_int(data, "batch_start_deadline_unix_ms"),
             region=_opt_str(data, "region"),
+            placed_region=_opt_str(data, "placed_region"),
             last_snapshot=last_snapshot,
         )
 
@@ -848,6 +877,8 @@ class SandboxInfo:
             out["tier"] = self.tier.value
         if self.batch_start_deadline_unix_ms is not None:
             out["batch_start_deadline_unix_ms"] = self.batch_start_deadline_unix_ms
+        if self.placed_region is not None:
+            out["placed_region"] = self.placed_region
         if self.preemption_outcome is not None:
             out["preemption_outcome"] = self.preemption_outcome.value
         if self.image is not None:

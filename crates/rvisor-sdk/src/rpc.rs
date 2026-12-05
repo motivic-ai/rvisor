@@ -381,6 +381,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
         preemption_outcome: None,
         image: None,
         region: None,
+        placed_region: None,
         spec_digest: None,
         last_snapshot_id: None,
         exit: None,

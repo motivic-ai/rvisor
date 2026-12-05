@@ -26,6 +26,7 @@ from .data_client import DataClient
 from .desktop import DesktopSandbox
 from .exec_handle import ExecHandle
 from .fs import SandboxFs
+from .groups import JobGroup
 from .errors import (
     ApiError,
     DataError,
