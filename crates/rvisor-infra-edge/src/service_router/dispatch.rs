@@ -67,7 +67,7 @@ pub(super) struct RouterCore {
     pub(super) pool: Arc<ServicePool>,
     pub(super) variants: VariantRouterState,
     pub(super) last_variant_gen: AtomicU64,
-    pub(super) variant_sync_lock: Mutex<()>,
+    pub(super) variant_sync_lock: Mutex<bool>,
     pub(super) upstream: Arc<UpstreamPool>,
     pub(super) active: Arc<ActiveRegistry>,
     pub(super) counters: RouterCounters,
@@ -82,10 +82,9 @@ impl RouterCore {
         if cur_gen == self.last_variant_gen.load(Ordering::Acquire) {
             return;
         }
-        let _guard = self.variant_sync_lock.lock().unwrap();
+        let mut synced_from_source = self.variant_sync_lock.lock().unwrap();
         let cur_gen = source.variant_routing_gen();
-        let prev = self.last_variant_gen.load(Ordering::Acquire);
-        if cur_gen == prev {
+        if cur_gen == self.last_variant_gen.load(Ordering::Acquire) {
             return;
         }
         match source.variant_routing_for_service(&self.config.service_id) {
@@ -95,16 +94,17 @@ impl RouterCore {
                     .apply_config(&cfg, self.config.tenant_id)
                     .is_ok()
                 {
-                    self.last_variant_gen.store(cur_gen, Ordering::Release);
+                    *synced_from_source = true;
                 }
             }
             None => {
-                if self.config.variant_routing.is_none() || prev != 0 {
+                if *synced_from_source || self.config.variant_routing.is_none() {
                     self.variants.disable();
+                    *synced_from_source = false;
                 }
-                self.last_variant_gen.store(cur_gen, Ordering::Release);
             }
         }
+        self.last_variant_gen.store(cur_gen, Ordering::Release);
     }
 
     pub(super) fn all_unique_pools(&self) -> Vec<Arc<ServicePool>> {
@@ -200,9 +200,6 @@ impl RouterCore {
             }
         }
 
-        // Sync live variant routing config (lock-free fast path when generation is unchanged).
-        self.sync_variant_source();
-
         // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
         let ws_upgrade = is_websocket_upgrade(&req);
         let ws_auth_watch = if ws_upgrade {
@@ -236,7 +233,9 @@ impl RouterCore {
             req.headers_mut().remove(header::AUTHORIZATION);
         }
 
-        // 2. Variant selection (when configured) — AFTER auth, BEFORE pool acquisition or wakeup!
+        // 2. Sync live variant routing config (lock-free fast path when generation is unchanged)
+        //    and select target variant — AFTER auth, BEFORE pool acquisition or wakeup!
+        self.sync_variant_source();
         let (target_pool, variant_counters) = if self.variants.is_enabled() {
             match self.variants.resolve(req.headers(), req.uri(), &self.pool) {
                 Ok(resolved) => {

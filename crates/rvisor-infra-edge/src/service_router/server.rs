@@ -101,7 +101,7 @@ impl ServiceRouter {
             pool,
             variants,
             last_variant_gen: AtomicU64::new(0),
-            variant_sync_lock: Mutex::new(()),
+            variant_sync_lock: Mutex::new(false),
             upstream: Arc::new(UpstreamPool::new(connect_timeout)),
             active: Arc::new(ActiveRegistry::new()),
             counters: RouterCounters::new(),

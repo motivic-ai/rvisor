@@ -131,8 +131,10 @@ fn record_epoch_version(
             st.directory_version = version;
             st.applied_version_by_service.clear();
             st.by_host.clear();
-            st.variant_routing_by_service.clear();
-            variant_routing_gen.fetch_add(1, Ordering::AcqRel);
+            if !st.variant_routing_by_service.is_empty() {
+                st.variant_routing_by_service.clear();
+                variant_routing_gen.fetch_add(1, Ordering::AcqRel);
+            }
             st.directory_restarts_observed += 1;
             let new_gen = st.directory_restarts_observed;
             let mut listeners = Vec::new();
