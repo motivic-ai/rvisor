@@ -35,8 +35,22 @@ impl DataService {
         } else {
             false
         };
-        if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
-            if can_read_reserved(caller) {
+        if let Err(unauth) = authorize_reserved_object(
+            caller,
+            entry.meta.reserved_namespace,
+            &entry.meta.namespace,
+            &entry.meta.name,
+            entry.meta.kind,
+            opcode,
+        ) {
+            if can_read_reserved(caller)
+                || (caller == Caller::Role(SvidRoleKind::Scheduler)
+                    && is_scheduler_billing_quota_target(
+                        &entry.meta.namespace,
+                        &entry.meta.name,
+                        entry.meta.kind,
+                    ))
+            {
                 return Err(unauth);
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
@@ -185,7 +199,14 @@ impl DataService {
         let mut r = BinReader::new(payload);
         let req = CreateOrOpenReq::decode(&mut r)?;
         r.finish()?;
-        authorize(caller, &req.namespace, Opcode::CreateOrOpenObject)?;
+        authorize_reserved_object(
+            caller,
+            is_reserved_namespace(&req.namespace),
+            &req.namespace,
+            &req.name,
+            req.kind,
+            Opcode::CreateOrOpenObject,
+        )?;
         if let Caller::Job(grant) = caller {
             // A job opens what its grant names and creates nothing.
             if req.name.is_empty() {
@@ -902,7 +923,7 @@ impl DataService {
         let kind_raw = r.read_u8()?;
         r.finish()?;
 
-        authorize(caller, namespace, Opcode::OpenObject)?;
+        authorize_open_object(caller, namespace, name, kind_raw)?;
 
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
@@ -943,6 +964,13 @@ impl DataService {
                     Caller::Job(grant) => {
                         grant.names_object(e.grant_object_id(), e.meta.kind, &e.meta.namespace)
                     }
+                    Caller::Role(SvidRoleKind::Scheduler) if e.meta.reserved_namespace => {
+                        is_scheduler_billing_quota_target(
+                            &e.meta.namespace,
+                            &e.meta.name,
+                            e.meta.kind,
+                        )
+                    }
                     _ => true,
                 })
                 .cloned()
@@ -967,6 +995,16 @@ impl DataService {
                     entry.grant_object_id(),
                     entry.meta.kind,
                     &entry.meta.namespace,
+                )
+            {
+                return Err(not_found());
+            }
+            if caller == Caller::Role(SvidRoleKind::Scheduler)
+                && entry.meta.reserved_namespace
+                && !is_scheduler_billing_quota_target(
+                    &entry.meta.namespace,
+                    &entry.meta.name,
+                    entry.meta.kind,
                 )
             {
                 return Err(not_found());

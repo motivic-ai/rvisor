@@ -25,6 +25,12 @@ use crate::proto::{ObjectKind, Opcode};
 /// Namespace prefix reserved for control-plane state (`"rvisor."`).
 pub const RESERVED_NAMESPACE_PREFIX: &str = "rvisor.";
 
+/// Control-plane reserved namespace (`"rvisor.control"`).
+pub const CONTROL_NAMESPACE: &str = "rvisor.control";
+
+/// Billing quota balances dict name inside [`CONTROL_NAMESPACE`] (`"rvisor.billing.quotas"`).
+pub const BILLING_QUOTAS_DICT_NAME: &str = "rvisor.billing.quotas";
+
 /// Counts the times a job's fence has risen, so a handle reads the fence again only then.
 #[derive(Debug, Default)]
 pub struct FenceCell {
@@ -418,6 +424,13 @@ pub fn is_reserved_namespace(namespace: &str) -> bool {
     namespace.starts_with(RESERVED_NAMESPACE_PREFIX)
 }
 
+/// Returns `true` iff `(namespace, name, kind)` names the single billing quota `Dict`
+/// (`rvisor.control` / `rvisor.billing.quotas`) that `SvidRoleKind::Scheduler` may open and debit.
+#[inline]
+pub fn is_scheduler_billing_quota_target(namespace: &str, name: &str, kind: ObjectKind) -> bool {
+    kind == ObjectKind::Dict && namespace == CONTROL_NAMESPACE && name == BILLING_QUOTAS_DICT_NAME
+}
+
 /// Returns `true` if `caller` is permitted to read objects in a reserved namespace.
 #[inline]
 pub const fn can_read_reserved(caller: Caller<'_>) -> bool {
@@ -509,6 +522,61 @@ pub fn authorize_reserved(
         return Ok(());
     }
     authorize_reserved_slow(caller, opcode)
+}
+
+/// Object-scoped reserved-namespace check.
+///
+/// Identical to [`authorize_reserved`], except `SvidRoleKind::Scheduler` is permitted
+/// `CreateOrOpenObject`, `OpenObject`, and `DictDebit` on the single billing quota `Dict`
+/// (`rvisor.control` / `rvisor.billing.quotas`). Every other namespace, object, kind, and opcode
+/// stays fail-closed via [`RESERVED_ROLE_RULES`].
+#[inline]
+pub fn authorize_reserved_object(
+    caller: Caller<'_>,
+    is_reserved: bool,
+    namespace: &str,
+    name: &str,
+    kind: ObjectKind,
+    opcode: Opcode,
+) -> Result<(), DataError> {
+    if !is_reserved {
+        return Ok(());
+    }
+    if caller == Caller::Role(SvidRoleKind::Scheduler)
+        && is_scheduler_billing_quota_target(namespace, name, kind)
+        && matches!(
+            opcode,
+            Opcode::CreateOrOpenObject | Opcode::OpenObject | Opcode::DictDebit
+        )
+    {
+        return Ok(());
+    }
+    authorize_reserved_slow(caller, opcode)
+}
+
+/// Reserved-namespace check for `Opcode::OpenObject` where `kind_raw == 0` means "any kind".
+///
+/// Permits `SvidRoleKind::Scheduler` only on `rvisor.control` / `rvisor.billing.quotas` when
+/// `kind_raw` is `0` (unspecified; the catalog lookup then hides non-`Dict` objects as `NotFound`)
+/// or `ObjectKind::Dict as u8`. Every other reserved target delegates to [`authorize_reserved_slow`].
+#[inline]
+pub fn authorize_open_object(
+    caller: Caller<'_>,
+    namespace: &str,
+    name: &str,
+    kind_raw: u8,
+) -> Result<(), DataError> {
+    if !is_reserved_namespace(namespace) {
+        return Ok(());
+    }
+    if caller == Caller::Role(SvidRoleKind::Scheduler)
+        && namespace == CONTROL_NAMESPACE
+        && name == BILLING_QUOTAS_DICT_NAME
+        && (kind_raw == 0 || kind_raw == ObjectKind::Dict as u8)
+    {
+        return Ok(());
+    }
+    authorize_reserved_slow(caller, Opcode::OpenObject)
 }
 
 /// Check whether `caller` may modify state in a reserved namespace (used when a read opcode

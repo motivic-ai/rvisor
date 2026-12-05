@@ -379,3 +379,343 @@ fn authorize_sync_allows_only_none_and_data_node() {
         );
     }
 }
+
+#[test]
+fn scheduler_billing_quota_target_and_scoped_auth_exhaustive() {
+    use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+    let all_kinds = [
+        ObjectKind::Ring,
+        ObjectKind::Queue,
+        ObjectKind::Dict,
+        ObjectKind::Counter,
+        ObjectKind::Lock,
+        ObjectKind::RLock,
+        ObjectKind::RWLock,
+        ObjectKind::Future,
+    ];
+    let known_kinds = (0..=u8::MAX).filter_map(ObjectKind::from_u8).count();
+    assert_eq!(all_kinds.len(), known_kinds);
+
+    let all_opcodes: Vec<Opcode> = (0..=u16::MAX).filter_map(Opcode::from_u16).collect();
+    assert!(!all_opcodes.is_empty());
+
+    // 1. `is_scheduler_billing_quota_target`: true iff exact (rvisor.control, rvisor.billing.quotas, Dict).
+    assert!(is_scheduler_billing_quota_target(
+        CONTROL_NAMESPACE,
+        BILLING_QUOTAS_DICT_NAME,
+        ObjectKind::Dict,
+    ));
+    for kind in all_kinds {
+        assert_eq!(
+            is_scheduler_billing_quota_target(CONTROL_NAMESPACE, BILLING_QUOTAS_DICT_NAME, kind),
+            kind == ObjectKind::Dict,
+            "kind={kind:?}"
+        );
+    }
+    for bad_name in [
+        "",
+        "other",
+        "rvisor.billing.quotas2",
+        "rvisor.billing.quota",
+        "RVISOR.BILLING.QUOTAS",
+    ] {
+        assert!(!is_scheduler_billing_quota_target(
+            CONTROL_NAMESPACE,
+            bad_name,
+            ObjectKind::Dict,
+        ));
+    }
+    for bad_ns in [
+        "",
+        "tenant-a",
+        "rvisor.other",
+        "rvisor.billing",
+        "rvisor.control.sub",
+        "RVISOR.CONTROL",
+    ] {
+        assert!(!is_scheduler_billing_quota_target(
+            bad_ns,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict,
+        ));
+    }
+
+    let scheduler = Caller::Role(SvidRoleKind::Scheduler);
+    let job_grant = JobGrant::new(DataGrant {
+        kid: 1,
+        job_id: JobId::new(0, 99),
+        incarnation: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        worker_id: 1,
+        not_after_unix_ms: u64::MAX,
+        ephemeral_kinds: 0,
+        audience: "rvisor.test/data".into(),
+        namespace: "tenant-a".into(),
+        holder: "spiffe://rvisor.test/role/worker/region/us-west/id/w-1".into(),
+        entries: Vec::new(),
+    });
+
+    // 2. `authorize_reserved_object`: Scheduler allowed ONLY for
+    //    (CreateOrOpenObject | OpenObject | DictDebit) on (rvisor.control, rvisor.billing.quotas, Dict).
+    for &opcode in &all_opcodes {
+        let expect_scheduler_ok = matches!(
+            opcode,
+            Opcode::CreateOrOpenObject | Opcode::OpenObject | Opcode::DictDebit
+        );
+        let res = authorize_reserved_object(
+            scheduler,
+            true,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict,
+            opcode,
+        );
+        if expect_scheduler_ok {
+            assert!(
+                res.is_ok(),
+                "scheduler must be allowed {opcode:?} on billing quota dict"
+            );
+        } else {
+            let err = res.expect_err("scheduler must be refused non-allowed opcode");
+            assert_eq!(err.status_code(), StatusCode::Unauthorized);
+            let msg = err.to_string();
+            assert!(msg.contains("scheduler"), "msg missing role: {msg}");
+            assert!(msg.contains("reserved"), "msg missing reserved: {msg}");
+            assert!(
+                !msg.contains(BILLING_QUOTAS_DICT_NAME),
+                "msg leaked object name: {msg}"
+            );
+        }
+
+        // Non-Dict kinds under the same name are always refused for Scheduler.
+        for kind in all_kinds.into_iter().filter(|k| *k != ObjectKind::Dict) {
+            let err = authorize_reserved_object(
+                scheduler,
+                true,
+                CONTROL_NAMESPACE,
+                BILLING_QUOTAS_DICT_NAME,
+                kind,
+                opcode,
+            )
+            .expect_err("scheduler must be refused non-Dict kind");
+            assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        }
+
+        // Other names in rvisor.control are always refused for Scheduler.
+        for bad_name in ["", "rvisor.billing.quotas2", "other"] {
+            let err = authorize_reserved_object(
+                scheduler,
+                true,
+                CONTROL_NAMESPACE,
+                bad_name,
+                ObjectKind::Dict,
+                opcode,
+            )
+            .expect_err("scheduler must be refused other names in rvisor.control");
+            assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        }
+
+        // Other reserved namespaces are always refused for Scheduler.
+        for bad_ns in ["rvisor.other", "rvisor.billing"] {
+            let err = authorize_reserved_object(
+                scheduler,
+                true,
+                bad_ns,
+                BILLING_QUOTAS_DICT_NAME,
+                ObjectKind::Dict,
+                opcode,
+            )
+            .expect_err("scheduler must be refused other reserved namespaces");
+            assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        }
+
+        // Non-reserved objects remain allowed for Scheduler.
+        assert!(
+            authorize_reserved_object(
+                scheduler,
+                false,
+                "tenant-a",
+                BILLING_QUOTAS_DICT_NAME,
+                ObjectKind::Dict,
+                opcode,
+            )
+            .is_ok()
+        );
+
+        // Every other role (including Job) is completely unchanged on the billing quota dict.
+        for role in DEFAULT_DATA_CLIENT_ROLES
+            .into_iter()
+            .filter(|r| *r != SvidRoleKind::Scheduler)
+        {
+            let scoped = authorize_reserved_object(
+                Caller::Role(role),
+                true,
+                CONTROL_NAMESPACE,
+                BILLING_QUOTAS_DICT_NAME,
+                ObjectKind::Dict,
+                opcode,
+            );
+            let baseline = authorize(Caller::Role(role), CONTROL_NAMESPACE, opcode);
+            assert_eq!(
+                scoped.is_ok(),
+                baseline.is_ok(),
+                "role {role:?} changed for {opcode:?}"
+            );
+        }
+        let job_res = authorize_reserved_object(
+            Caller::Job(&job_grant),
+            true,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict,
+            opcode,
+        );
+        assert_eq!(
+            job_res.unwrap_err().status_code(),
+            StatusCode::Unauthorized,
+            "Caller::Job must stay refused on reserved billing dict for {opcode:?}"
+        );
+    }
+
+    // 3. `authorize_open_object`: Scheduler allowed ONLY on (rvisor.control, rvisor.billing.quotas)
+    //    with kind_raw == 0 or ObjectKind::Dict as u8.
+    assert!(
+        authorize_open_object(scheduler, CONTROL_NAMESPACE, BILLING_QUOTAS_DICT_NAME, 0).is_ok()
+    );
+    assert!(
+        authorize_open_object(
+            scheduler,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict as u8,
+        )
+        .is_ok()
+    );
+    for kind in all_kinds.into_iter().filter(|k| *k != ObjectKind::Dict) {
+        let err = authorize_open_object(
+            scheduler,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            kind as u8,
+        )
+        .expect_err("scheduler open_object must refuse non-Dict kind");
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+    }
+    assert_eq!(
+        authorize_open_object(scheduler, CONTROL_NAMESPACE, BILLING_QUOTAS_DICT_NAME, 99)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Unauthorized
+    );
+    for bad_name in ["", "rvisor.billing.quotas2", "other"] {
+        assert_eq!(
+            authorize_open_object(scheduler, CONTROL_NAMESPACE, bad_name, 0)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Unauthorized
+        );
+        assert_eq!(
+            authorize_open_object(
+                scheduler,
+                CONTROL_NAMESPACE,
+                bad_name,
+                ObjectKind::Dict as u8,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::Unauthorized
+        );
+    }
+    for bad_ns in ["rvisor.other", "rvisor.billing"] {
+        assert_eq!(
+            authorize_open_object(scheduler, bad_ns, BILLING_QUOTAS_DICT_NAME, 0)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Unauthorized
+        );
+        assert_eq!(
+            authorize_open_object(
+                scheduler,
+                bad_ns,
+                BILLING_QUOTAS_DICT_NAME,
+                ObjectKind::Dict as u8,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::Unauthorized
+        );
+    }
+    // Ordinary namespaces stay allowed for Scheduler regardless of kind_raw.
+    assert!(authorize_open_object(scheduler, "tenant-a", "any", 0).is_ok());
+    assert!(authorize_open_object(scheduler, "tenant-a", "any", ObjectKind::Counter as u8).is_ok());
+
+    // Other roles on authorize_open_object for billing quota dict match authorize(..., OpenObject).
+    assert!(
+        authorize_open_object(
+            Caller::None,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict as u8,
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_open_object(
+            Caller::DataNode,
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict as u8,
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_open_object(
+            Caller::Role(SvidRoleKind::Api),
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            0,
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_open_object(
+            Caller::Role(SvidRoleKind::Autoscaler),
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            0,
+        )
+        .is_ok()
+    );
+    for role in [
+        SvidRoleKind::Worker,
+        SvidRoleKind::Switch,
+        SvidRoleKind::Edge,
+        SvidRoleKind::Log,
+        SvidRoleKind::Membership,
+    ] {
+        assert_eq!(
+            authorize_open_object(
+                Caller::Role(role),
+                CONTROL_NAMESPACE,
+                BILLING_QUOTAS_DICT_NAME,
+                ObjectKind::Dict as u8,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::Unauthorized
+        );
+    }
+    assert_eq!(
+        authorize_open_object(
+            Caller::Job(&job_grant),
+            CONTROL_NAMESPACE,
+            BILLING_QUOTAS_DICT_NAME,
+            ObjectKind::Dict as u8,
+        )
+        .unwrap_err()
+        .status_code(),
+        StatusCode::Unauthorized
+    );
+}

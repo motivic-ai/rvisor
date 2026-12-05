@@ -36,10 +36,11 @@ pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
 pub use auth::{
-    Caller, FenceCell, GrantRule, JobGrant, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES,
-    ReservedAccess, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
-    authorize_session_op, can_read_reserved, grant_rule, is_read_opcode, is_reserved_namespace,
-    role_name,
+    BILLING_QUOTAS_DICT_NAME, CONTROL_NAMESPACE, Caller, FenceCell, GrantRule, JobGrant,
+    RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES, ReservedAccess, authorize,
+    authorize_blob_roots, authorize_open_object, authorize_reserved, authorize_reserved_object,
+    authorize_reserved_write, authorize_session_op, can_read_reserved, grant_rule, is_read_opcode,
+    is_reserved_namespace, is_scheduler_billing_quota_target, role_name,
 };
 pub use catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, JobFence, ObjectMeta, StoredValue,

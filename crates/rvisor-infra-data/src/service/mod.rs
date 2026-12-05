@@ -15,13 +15,13 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
-use rvisor_infra_svid::{DataGrantError, DataGrantVerifier};
+use rvisor_infra_svid::{DataGrantError, DataGrantVerifier, SvidRoleKind};
 use rvisor_protocol::{DataGrant, JobId, LeaderTerm};
 
 use crate::auth::{
-    Caller, FenceCell, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
-    authorize_reserved_write, authorize_session_op, authorize_sync, can_read_reserved, grant_rule,
-    is_reserved_namespace,
+    Caller, FenceCell, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_open_object,
+    authorize_reserved_object, authorize_reserved_write, authorize_session_op, authorize_sync,
+    can_read_reserved, grant_rule, is_reserved_namespace, is_scheduler_billing_quota_target,
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, JobFence, ObjectMeta,
