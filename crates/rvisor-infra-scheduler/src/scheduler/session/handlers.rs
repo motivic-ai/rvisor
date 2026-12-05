@@ -144,7 +144,11 @@ pub(in crate::scheduler) fn handle_spawn_admit_reply(
                     active.admitted = true;
                 }
                 job.all_excluded_since = None;
-                job.excluded_workers.clear();
+                // Keep permanent InvalidSpec / GPU_HARDWARE_MISMATCH exclusions until Ready so a
+                // post-admission ReadyOutcome::Failed(-17) does not ping-pong back to an excluded
+                // worker.
+                job.excluded_workers
+                    .retain(|_, e| e.kind == ExclusionKind::InvalidSpec);
             }
             // No worker will start it: every live worker has refused its spec (a worker also
             // says `InvalidSpec` for a local read error), or the worker tombstoned the placement
