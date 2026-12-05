@@ -1287,11 +1287,13 @@ dependencies = [
  "rustls-pki-types",
  "rvisor-blob",
  "rvisor-common",
+ "rvisor-image",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-svid",
  "rvisor-infra-volume",
  "rvisor-protocol",
+ "sha2 0.11.2",
  "signal-hook",
  "tempfile",
 ]

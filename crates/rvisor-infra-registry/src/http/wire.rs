@@ -1,6 +1,6 @@
 //! HTTP/1.1 wire parsing, URL/query decoding, error mapping, and flat JSON parsing helpers.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, parse_blob_id_hex, parse_key};
 use rvisor_common::json::{Map as JsonMap, Value as JsonValue};
@@ -12,9 +12,13 @@ use crate::state::validate_blob_id;
 use super::{HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES};
 
 const MAX_SEGMENT_LEN: usize = 256;
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const MAX_TRAILER_LINES: usize = 64;
+const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 
-pub(crate) fn read_http_request<R: Read>(
+pub(crate) fn read_http_request_with_limit<R: Read>(
     stream: &mut R,
+    max_oci_body_bytes: usize,
 ) -> Result<HttpRequest, (u16, &'static str, String)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
@@ -76,7 +80,14 @@ pub(crate) fn read_http_request<R: Read>(
         ));
     }
 
-    let mut content_length: usize = 0;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (target.to_owned(), None),
+    };
+
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -84,57 +95,190 @@ pub(crate) fn read_http_request<R: Read>(
         let Some((name, val)) = line.split_once(':') else {
             return Err((400, "Bad Request", "malformed HTTP header line".into()));
         };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            content_length = val
-                .trim()
+        let trimmed_name = name.trim();
+        let trimmed_val = val.trim();
+        headers.push((trimmed_name.to_owned(), trimmed_val.to_owned()));
+        if trimmed_name.eq_ignore_ascii_case("content-length") {
+            let parsed = trimmed_val
                 .parse::<usize>()
                 .map_err(|_| (400, "Bad Request", "invalid Content-Length header".into()))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "conflicting Content-Length headers".into(),
+                ));
+            }
+            content_length = Some(parsed);
+        } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding")
+            && trimmed_val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            is_chunked = true;
         }
     }
 
-    if content_length > MAX_BODY_BYTES {
-        return Err((
-            413,
-            "Payload Too Large",
-            format!("request body exceeds {MAX_BODY_BYTES} bytes"),
-        ));
-    }
+    let is_oci_upload_path = (path == "/v2" || path.starts_with("/v2/"))
+        && matches!(method.as_str(), "POST" | "PATCH" | "PUT");
+    let max_body_bytes = if is_oci_upload_path {
+        max_oci_body_bytes
+    } else {
+        MAX_BODY_BYTES
+    };
 
     let body_start = header_end + 4;
-    let mut body = Vec::with_capacity(content_length);
-    if buf.len() > body_start {
-        let already = &buf[body_start..];
-        let take = already.len().min(content_length);
-        body.extend_from_slice(&already[..take]);
-    }
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(chunk.len());
-        let n = stream
-            .read(&mut chunk[..to_read])
-            .map_err(|e| (400, "Bad Request", format!("body read error: {e}")))?;
-        if n == 0 {
+    let body = if is_chunked {
+        let mut reader = Cursor::new(&buf[body_start..]).chain(stream);
+        read_chunked_body(&mut reader, max_body_bytes)?
+    } else {
+        let len = content_length.unwrap_or(0);
+        if len > max_body_bytes {
             return Err((
-                400,
-                "Bad Request",
-                "unexpected EOF while reading body".into(),
+                413,
+                "Payload Too Large",
+                format!("request body exceeds {max_body_bytes} bytes"),
             ));
         }
-        body.extend_from_slice(&chunk[..n]);
-    }
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
-        None => (target.to_owned(), None),
+        let mut body = Vec::with_capacity(len.min(MAX_INITIAL_BODY_CAPACITY));
+        if buf.len() > body_start {
+            let already = &buf[body_start..];
+            let take = already.len().min(len);
+            body.extend_from_slice(&already[..take]);
+        }
+        while body.len() < len {
+            let remaining = len - body.len();
+            let to_read = remaining.min(chunk.len());
+            let n = stream
+                .read(&mut chunk[..to_read])
+                .map_err(|e| (400, "Bad Request", format!("body read error: {e}")))?;
+            if n == 0 {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "unexpected EOF while reading body".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body
     };
 
     Ok(HttpRequest {
         method,
         path,
         query,
+        headers,
         body,
         peer_role: None,
     })
+}
+
+fn read_crlf_line<R: Read>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, (u16, &'static str, String)> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if line.len() > max_len {
+            return Err((
+                400,
+                "Bad Request",
+                "chunked transfer line exceeds limit".into(),
+            ));
+        }
+        let n = reader
+            .read(&mut byte)
+            .map_err(|e| (400, "Bad Request", format!("chunked read error: {e}")))?;
+        if n == 0 {
+            return Err((
+                400,
+                "Bad Request",
+                "unexpected EOF in chunked transfer encoding".into(),
+            ));
+        }
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            line.truncate(line.len() - 2);
+            return String::from_utf8(line)
+                .map_err(|_| (400, "Bad Request", "non-UTF-8 chunked framing line".into()));
+        }
+    }
+}
+
+fn read_chunked_body<R: Read>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, (u16, &'static str, String)> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let size_line = read_crlf_line(reader, MAX_CHUNK_LINE_BYTES)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err((400, "Bad Request", "empty chunk size line".into()));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| (400, "Bad Request", "invalid hex chunk size".into()))?;
+        if chunk_size == 0 {
+            for _ in 0..MAX_TRAILER_LINES {
+                let trailer = read_crlf_line(reader, MAX_CHUNK_LINE_BYTES)?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+            }
+            return Err((400, "Bad Request", "too many chunked trailer lines".into()));
+        }
+        let new_len = body.len().checked_add(chunk_size).ok_or_else(|| {
+            (
+                413,
+                "Payload Too Large",
+                "chunked body size overflow".into(),
+            )
+        })?;
+        if new_len > max_body_bytes {
+            return Err((
+                413,
+                "Payload Too Large",
+                format!("request body exceeds {max_body_bytes} bytes"),
+            ));
+        }
+        body.reserve(chunk_size.min(MAX_INITIAL_BODY_CAPACITY));
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            let n = reader
+                .read(&mut buf[..to_read])
+                .map_err(|e| (400, "Bad Request", format!("chunk data read error: {e}")))?;
+            if n == 0 {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "unexpected EOF inside chunk payload".into(),
+                ));
+            }
+            body.extend_from_slice(&buf[..n]);
+            remaining -= n;
+        }
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|_| {
+            (
+                400,
+                "Bad Request",
+                "unexpected EOF after chunk payload".into(),
+            )
+        })?;
+        if &crlf != b"\r\n" {
+            return Err((
+                400,
+                "Bad Request",
+                "missing CRLF terminator after chunk payload".into(),
+            ));
+        }
+    }
 }
 
 pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {

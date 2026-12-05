@@ -64,6 +64,7 @@ use rvisor_protocol::{BINARY_VERSION_TAG, X_RVISOR_BINARY_VERSION_HEADER};
 use crate::error::RegistryError;
 use crate::family::{FamilyCollector, FamilyRegistry};
 use crate::gc::GarbageCollector;
+use crate::oci::OciRegistry;
 use crate::region::RegionReplicationController;
 use crate::registry::ManifestRegistry;
 
@@ -72,6 +73,8 @@ pub use client::{MtlsHttpResponse, RegistryMtlsClient, send_mtls_http_request};
 
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum HTTP request body size for `/v2/` OCI blob upload requests (`64 MiB`).
+pub const MAX_OCI_BODY_BYTES: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -84,10 +87,21 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub query: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Verified peer X.509-SVID role extracted from the mTLS connection (`None` on plaintext
     /// connections). When `Some`, per-endpoint RBAC is enforced in [`RegistryHttpHandler::handle`].
     pub peer_role: Option<SvidRoleKind>,
+}
+
+impl HttpRequest {
+    /// Return the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Serialized HTTP/1.1 response.
@@ -97,25 +111,43 @@ pub struct HttpResponse {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub extra_headers: Vec<(String, String)>,
+    pub suppress_body: bool,
 }
 
 impl HttpResponse {
-    pub(crate) fn text(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn new(
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
         Self {
             status,
             reason,
-            content_type: "text/plain; charset=utf-8",
+            content_type,
             body: body.into(),
+            extra_headers: Vec::new(),
+            suppress_body: false,
         }
     }
 
+    pub(crate) fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub(crate) fn with_suppress_body(mut self, suppress: bool) -> Self {
+        self.suppress_body = suppress;
+        self
+    }
+
+    pub(crate) fn text(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self::new(status, reason, "text/plain; charset=utf-8", body)
+    }
+
     pub(crate) fn json(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self {
-            status,
-            reason,
-            content_type: "application/json",
-            body: body.into(),
-        }
+        Self::new(status, reason, "application/json", body)
     }
 
     pub(crate) fn json_error(status: u16, reason: &'static str, message: &str) -> Self {
@@ -123,18 +155,38 @@ impl HttpResponse {
         Self::json(status, reason, format!("{{\"error\":\"{escaped}\"}}\n"))
     }
 
+    /// Return the first extra header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     fn write_to<W: Write>(&self, stream: &mut W) -> io::Result<()> {
-        let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
-            self.status,
-            self.reason,
-            self.content_type,
-            self.body.len(),
-            X_RVISOR_BINARY_VERSION_HEADER,
-            BINARY_VERSION_TAG,
-        );
+        let has_explicit_content_length = self
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        let mut header = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason);
+        if !self.content_type.is_empty() {
+            header.push_str(&format!("Content-Type: {}\r\n", self.content_type));
+        }
+        if !has_explicit_content_length {
+            header.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        header.push_str(&format!(
+            "{}: {}\r\n",
+            X_RVISOR_BINARY_VERSION_HEADER, BINARY_VERSION_TAG
+        ));
+        for (name, value) in &self.extra_headers {
+            header.push_str(&format!("{name}: {value}\r\n"));
+        }
+        header.push_str("Connection: close\r\n\r\n");
         stream.write_all(header.as_bytes())?;
-        stream.write_all(&self.body)?;
+        if !self.suppress_body && !self.body.is_empty() {
+            stream.write_all(&self.body)?;
+        }
         stream.flush()
     }
 }
@@ -146,6 +198,7 @@ pub struct RegistryHttpHandler {
     pub(super) families: Option<Arc<FamilyRegistry>>,
     pub(super) family_collector: Option<Arc<FamilyCollector>>,
     pub(super) replication: Option<Arc<RegionReplicationController>>,
+    pub(super) oci: Option<Arc<OciRegistry>>,
 }
 
 impl RegistryHttpHandler {
@@ -157,7 +210,14 @@ impl RegistryHttpHandler {
             families: None,
             family_collector: None,
             replication: None,
+            oci: None,
         }
+    }
+
+    /// Attach an [`OciRegistry`] to serve the OCI Distribution v2 endpoints under `/v2/`.
+    pub fn with_oci(mut self, oci: Arc<OciRegistry>) -> Self {
+        self.oci = Some(oci);
+        self
     }
 
     /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
@@ -196,6 +256,13 @@ impl RegistryHttpHandler {
     pub fn handle(&self, req: &HttpRequest) -> HttpResponse {
         if let Err(resp) = auth::authorize_request(req) {
             return resp;
+        }
+
+        if req.path == "/v2" || req.path.starts_with("/v2/") {
+            return match &self.oci {
+                Some(oci) => oci.handle_request(req),
+                None => HttpResponse::json_error(404, "Not Found", "OCI registry not enabled"),
+            };
         }
 
         match (req.method.as_str(), req.path.as_str()) {
@@ -410,6 +477,7 @@ pub struct RegistryHttpServer {
     handler: RegistryHttpHandler,
     tls_config: Option<Arc<rustls::ServerConfig>>,
     max_connections: usize,
+    max_oci_body_bytes: usize,
 }
 
 /// Handle for a background [`RegistryHttpServer`] that shuts down cleanly on [`Self::stop`]
@@ -458,7 +526,21 @@ impl RegistryHttpServer {
             handler,
             tls_config: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_oci_body_bytes: MAX_OCI_BODY_BYTES,
         })
+    }
+
+    /// Attach an [`OciRegistry`] to serve the OCI Distribution v2 endpoints under `/v2/`.
+    pub fn with_oci(mut self, oci: Arc<OciRegistry>) -> Self {
+        self.handler = self.handler.with_oci(oci);
+        self
+    }
+
+    /// Configure the maximum request body size accepted for `/v2/` OCI upload endpoints
+    /// (default [`MAX_OCI_BODY_BYTES`], 64 MiB).
+    pub fn with_max_oci_body_bytes(mut self, max_oci_body_bytes: usize) -> Self {
+        self.max_oci_body_bytes = max_oci_body_bytes.max(MAX_BODY_BYTES);
+        self
     }
 
     /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
@@ -530,6 +612,7 @@ impl RegistryHttpServer {
     pub fn serve_until_shutdown(self, shutdown: Arc<AtomicBool>) -> Result<(), RegistryError> {
         let handler = Arc::new(self.handler);
         let tls_config = self.tls_config;
+        let max_oci_body_bytes = self.max_oci_body_bytes;
         let limiter = Arc::new(ConnectionLimiter::new(self.max_connections));
 
         let mut accept_err = None;
@@ -539,7 +622,13 @@ impl RegistryHttpServer {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    dispatch_accepted_stream(stream, &handler, &tls_config, &limiter);
+                    dispatch_accepted_stream(
+                        stream,
+                        &handler,
+                        &tls_config,
+                        &limiter,
+                        max_oci_body_bytes,
+                    );
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
@@ -580,6 +669,7 @@ fn dispatch_accepted_stream(
     handler: &Arc<RegistryHttpHandler>,
     tls_config: &Option<Arc<rustls::ServerConfig>>,
     limiter: &Arc<ConnectionLimiter>,
+    max_oci_body_bytes: usize,
 ) {
     let Some(permit) = limiter.try_acquire() else {
         if tls_config.is_none() {
@@ -600,7 +690,7 @@ fn dispatch_accepted_stream(
         .name("registry-http-conn".into())
         .spawn(move || {
             let _permit = permit;
-            handle_connection(stream, &handler, tls_config);
+            handle_connection(stream, &handler, tls_config, max_oci_body_bytes);
         });
     if spawn_res.is_err() {
         // `_permit` is dropped automatically if thread creation fails.
@@ -611,12 +701,13 @@ fn handle_connection(
     mut stream: TcpStream,
     handler: &RegistryHttpHandler,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    max_oci_body_bytes: usize,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
     let Some(tls_config) = tls_config else {
-        let response = match wire::read_http_request(&mut stream) {
+        let response = match wire::read_http_request_with_limit(&mut stream, max_oci_body_bytes) {
             Ok(req) => handler.handle(&req),
             Err((status, reason, msg)) => HttpResponse::json_error(status, reason, &msg),
         };
@@ -676,7 +767,7 @@ fn handle_connection(
         }
     };
 
-    let response = match wire::read_http_request(&mut tls_stream) {
+    let response = match wire::read_http_request_with_limit(&mut tls_stream, max_oci_body_bytes) {
         Ok(mut req) => {
             req.peer_role = Some(peer_role);
             handler.handle(&req)

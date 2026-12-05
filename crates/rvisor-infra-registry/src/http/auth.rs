@@ -46,10 +46,15 @@ pub(crate) fn extract_peer_role(
 
 /// Enforce per-endpoint RBAC on `req`.
 ///
-/// Returns `Ok(())` when `req.peer_role` is `None` (plaintext mode) or when the verified mTLS
-/// peer role is authorized for `(req.method, req.path)`. Otherwise returns a `403 Forbidden`
-/// JSON [`HttpResponse`].
+/// Returns `Ok(())` when `req.peer_role` is `None` (plaintext mode), when the request targets the
+/// OCI Distribution v2 surface (`/v2` or `/v2/...`, which is authenticated via OCI Bearer tokens),
+/// or when the verified mTLS peer role is authorized for `(req.method, req.path)`. Otherwise
+/// returns a `403 Forbidden` JSON [`HttpResponse`].
 pub fn authorize_request(req: &HttpRequest) -> Result<(), HttpResponse> {
+    if req.path == "/v2" || req.path.starts_with("/v2/") {
+        return Ok(());
+    }
+
     let Some(role) = req.peer_role else {
         return Ok(());
     };
