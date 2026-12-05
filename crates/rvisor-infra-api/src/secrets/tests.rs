@@ -372,7 +372,10 @@ fn seal_secrets_for_spawn_enforces_tenant_isolation_aad_binding_and_redaction() 
     assert_eq!(bundle.egress_secrets.len(), 1);
     assert_eq!(bundle.egress_secrets[0].env_name, "OPENAI_API_KEY");
     assert_eq!(bundle.egress_secrets[0].value, api_secret);
-    assert_eq!(bundle.egress_secrets[0].allow_hosts, vec!["api.openai.com"]);
+    assert_eq!(
+        bundle.egress_secrets[0].allow_hosts,
+        vec!["api.openai.com", "*.anthropic.com"]
+    );
     assert_eq!(bundle.egress_secrets[0].scope, SEALED_SCOPE_HEADERS);
 
     // Debug representation never leaks secret values.
