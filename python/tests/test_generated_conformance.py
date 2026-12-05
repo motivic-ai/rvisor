@@ -144,6 +144,16 @@ class GeneratedConformanceTest(unittest.TestCase):
                 elif case.get("request_body") is not None:
                     self.assertEqual(json.loads(cap["raw_body"]), case["request_body"])
 
+    def test_build_url_uses_rfc3986_percent_encoding_for_spaces(self) -> None:
+        client = gen.GeneratedHttpClient(self.server.base_url, api_key="test-api-key")
+        url = client._build_url(
+            "/v1/sandboxes/sbx-1/fs/file",
+            {"path": "/workspace/my file.txt", "as_root": True},
+        )
+        self.assertIn("path=%2Fworkspace%2Fmy%20file.txt", url)
+        self.assertIn("as_root=true", url)
+        self.assertNotIn("+", url)
+
 
 if __name__ == "__main__":
     unittest.main()

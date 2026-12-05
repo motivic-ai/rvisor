@@ -3258,7 +3258,7 @@ class GeneratedHttpClient:
                 else:
                     pairs.append((k, str(v)))
             if pairs:
-                url = f"{url}?{urllib.parse.urlencode(pairs)}"
+                url = f"{url}?{urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote)}"
         return url
 
     def _base_headers(

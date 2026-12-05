@@ -173,7 +173,9 @@ fn emit_python_client_boilerplate(out: &mut String) {
     out.push_str("                else:\n");
     out.push_str("                    pairs.append((k, str(v)))\n");
     out.push_str("            if pairs:\n");
-    out.push_str("                url = f\"{url}?{urllib.parse.urlencode(pairs)}\"\n");
+    out.push_str(
+        "                url = f\"{url}?{urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote)}\"\n",
+    );
     out.push_str("        return url\n\n");
 
     out.push_str("    def _base_headers(\n");
