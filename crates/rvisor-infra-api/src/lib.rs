@@ -18,6 +18,7 @@
 //!   serving `/internal/v1/*` routes separately from the public listener.
 
 mod backend;
+pub mod billing;
 mod console;
 pub mod constraints;
 pub mod cron;
@@ -58,6 +59,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use backend::{ApiBackend, BackendError, probe_remote_log, probe_remote_log_with_mtls};
+pub use billing::{
+    BillingDebitEntry, BillingDebitInput, BillingLedgerResponse, BillingStoreBackend,
+    BillingStoreConfig, BillingStoreError, BillingStoreHandle, BillingUsageSummary,
+    DEFAULT_BILLING_DICT, DEFAULT_BILLING_NAMESPACE, DEFAULT_LEDGER_LIMIT,
+    DEFAULT_MAX_LEDGER_ENTRIES_PER_TENANT, DataClientBillingStore, InMemoryBillingStore,
+    MAX_LEDGER_LIMIT, tenant_account_key,
+};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -221,6 +229,8 @@ pub struct ApiConfig {
     pub workflows: WorkflowStore,
     /// Tenant-scoped encrypted secrets store (`/v1/secrets`, `/internal/v1/secrets/resolve`).
     pub secrets: SecretStoreHandle,
+    /// Tenant billing usage/ledger store and live credit-balance admission gate.
+    pub billing: BillingStoreHandle,
     /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
     pub image_builds: ImageBuildStore,
     /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
@@ -336,6 +346,7 @@ impl fmt::Debug for ApiConfig {
             .field("cron_triggers", &self.cron_triggers)
             .field("workflows", &self.workflows)
             .field("secrets", &self.secrets)
+            .field("billing", &self.billing)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -410,6 +421,7 @@ impl ApiConfig {
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
             secrets: SecretStoreHandle::in_memory(),
+            billing: BillingStoreHandle::in_memory(),
             image_builds: ImageBuildStore::new(),
             context_upload_limits: ContextUploadLimits::default(),
             context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
@@ -589,6 +601,26 @@ impl ApiConfig {
     /// Supply a custom [`SecretStoreHandle`] for `/v1/secrets` and `/internal/v1/secrets/resolve`.
     pub fn with_secrets(mut self, secrets: SecretStoreHandle) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    /// Supply a [`BillingStoreHandle`] and enable live `402 quota_exhausted` credit admission
+    /// enforcement on sandbox creation.
+    pub fn with_billing(mut self, billing: BillingStoreHandle) -> Self {
+        self.billing = billing.with_enforce_credit_admission(true);
+        self
+    }
+
+    /// Supply a [`BillingStoreHandle`] with live `402 quota_exhausted` credit admission
+    /// enforcement explicitly enabled.
+    pub fn with_billing_enforced(mut self, billing: BillingStoreHandle) -> Self {
+        self.billing = billing.with_enforce_credit_admission(true);
+        self
+    }
+
+    /// Supply a [`BillingStoreHandle`] preserving its existing [`BillingStoreConfig`].
+    pub fn with_billing_handle(mut self, billing: BillingStoreHandle) -> Self {
+        self.billing = billing;
         self
     }
 
@@ -888,6 +920,7 @@ impl ApiServer {
             functions,
             workflows: config.workflows,
             secrets: config.secrets,
+            billing: config.billing,
             image_builds: config.image_builds,
             context_upload_limits: config.context_upload_limits,
             context_upload_slots: image_build_contexts::ContextUploadSlots::new(

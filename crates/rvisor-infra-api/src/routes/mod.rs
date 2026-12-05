@@ -146,6 +146,7 @@ pub(crate) struct ApiState {
     pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
     pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) secrets: crate::secrets::SecretStoreHandle,
+    pub(crate) billing: crate::billing::BillingStoreHandle,
     pub(crate) image_builds: crate::image_builds::ImageBuildStore,
     pub(crate) context_upload_limits: crate::image_build_contexts::ContextUploadLimits,
     pub(crate) context_upload_slots: crate::image_build_contexts::ContextUploadSlots,
@@ -259,6 +260,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/secrets" || req.path.starts_with("/v1/secrets/") {
         return crate::secrets::dispatch_secrets(req, auth, state);
+    }
+
+    if req.path == "/v1/billing" || req.path.starts_with("/v1/billing/") {
+        return crate::billing::dispatch_billing(req, auth, state);
     }
 
     if req.path == "/v1/image-builds" || req.path.starts_with("/v1/image-builds/") {
@@ -502,6 +507,8 @@ fn dispatch_internal_listener_inner(
         || rest == "functions/scale"
         || rest == "workflows"
         || rest == "secrets/resolve"
+        || rest == "billing/credits"
+        || rest == "billing/debits"
         || rest.starts_with("locations/")
         || rest.starts_with("services/")
     {
