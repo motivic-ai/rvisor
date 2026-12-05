@@ -118,7 +118,7 @@ fn gpu_snapshot_captures_exact_class_and_enforces_default_off_cross_driver_resum
     cold_req.job_id = JobId::ZERO;
     cold_req.spec_digest = [0xA1; 32];
     cold_req.gpu_count = 1;
-    cold_req.gpu_kind = GpuKind::parse("h100").expect("h100 kind");
+    cold_req.gpu_kind = GpuKind::new("h100").expect("h100 kind");
 
     let created = client
         .append_create(Some(LeaderTerm(1)), cold_req, 1_000)
@@ -193,7 +193,7 @@ fn gpu_snapshot_captures_exact_class_and_enforces_default_off_cross_driver_resum
     strict_restore.job_id = JobId::ZERO;
     strict_restore.manifest_digest = snap_manifest;
     strict_restore.gpu_count = 1;
-    strict_restore.gpu_kind = GpuKind::parse("h100").expect("h100 kind");
+    strict_restore.gpu_kind = GpuKind::new("h100").expect("h100 kind");
     assert!(!strict_restore.flags.allow_gpu_cross_driver_resume());
 
     let strict_job = client
@@ -268,7 +268,7 @@ fn gpu_hardware_mismatch_minus_17_retries_other_worker_then_reports_error() {
     req.job_id = JobId::ZERO;
     req.manifest_digest = [0x66; 32];
     req.gpu_count = 1;
-    req.gpu_kind = GpuKind::parse("h100").expect("h100 kind");
+    req.gpu_kind = GpuKind::new("h100").expect("h100 kind");
 
     let created = client
         .append_create(Some(LeaderTerm(1)), req, 1_000)

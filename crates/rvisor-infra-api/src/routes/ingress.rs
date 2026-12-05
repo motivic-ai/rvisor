@@ -809,10 +809,10 @@ pub(super) fn handle_ingress_upsert_route(
                     match state.ingress.upsert_route_patch_replacing(
                         tenant_id,
                         is_admin,
-                        host.clone(),
+                        host,
                         exposure_mode,
                         patch.clone(),
-                        cert_id.clone(),
+                        cert_id,
                         Some(pool_version),
                     ) {
                         Ok(PatchUpsertOutcome::Committed(rec, replaced)) => {
