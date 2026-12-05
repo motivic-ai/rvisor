@@ -61,7 +61,7 @@ use crate::supervisor::{
     FreshLaunchSpec, RecoveryOutcome, SandboxControl, spawn_fresh_supervisor,
     spawn_reattached_supervisor,
 };
-use crate::telemetry::{WatermarkTracker, WorkerLocality};
+use crate::telemetry::{JobActivityTracker, WatermarkTracker, WorkerLocality};
 use crate::vivid::Monitor;
 use crate::wire::{FrameWriter, read_worker_frame};
 
@@ -125,6 +125,7 @@ pub(super) fn test_worker_state(lease_duration_ms: u64, fence_margin_ms: u64) ->
         rewritten_exit_min_corr: HashMap::new(),
         outbox_flush_gen: 0,
         watermarks: WatermarkTracker::new(),
+        job_activity: JobActivityTracker::new(),
         exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
     }
 }

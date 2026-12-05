@@ -235,6 +235,7 @@ impl SchedulerServer {
             admission_policy: config.admission_policy,
             worker_catalog: config.worker_catalog,
             billing: config.billing,
+            job_activity_sink: Mutex::new(None),
             state: Mutex::new(initial_state),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),

@@ -250,7 +250,7 @@ fn map_create_parse_error(err: CreateParseError) -> HttpResponse {
 ///
 /// Accepts an optional JSON body `{snapshot_id, wait, wait_timeout_ms}` and optional
 /// `Idempotency-Key` header.
-pub(super) fn handle_resume(
+pub(crate) fn handle_resume(
     id_str: &str,
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1010,6 +1010,10 @@ fn execute_create_sandbox(
             );
         }
 
+        if parsed.mode == CreateMode::Resume && ready_status.ready {
+            state.ingress.sync_job_tunnel_members(outcome.job_id, true);
+        }
+
         let (runtime, tier, preemption, batch_deadline) = if outcome.deduplicated {
             let dedup_create_req = verified_dedup_status
                 .and_then(|q| q.create_request)
@@ -1049,6 +1053,17 @@ fn execute_create_sandbox(
         return format_sandbox_response(&view, status_code, reason);
     }
 
+    if parsed.mode == CreateMode::Resume && state.ingress.has_job_tunnels(outcome.job_id) {
+        if verified_dedup_status
+            .as_ref()
+            .is_some_and(|q| q.ready && q.placement.is_some())
+        {
+            state.ingress.sync_job_tunnel_members(outcome.job_id, true);
+        } else {
+            spawn_resume_ready_tunnel_push(state, outcome.job_id, wait_timeout_ms);
+        }
+    }
+
     let view = if outcome.deduplicated {
         if let Some(q) = verified_dedup_status {
             SandboxView::from_query_status(&q)
@@ -1067,6 +1082,70 @@ fn execute_create_sandbox(
     .with_bucket_mounts(state.bucket_mounts.get(outcome.job_id));
 
     format_sandbox_response(&view, status_code, reason)
+}
+
+const MAX_RESUME_READY_WAITERS: usize = 1024;
+
+/// Watch a resumed sandbox with job tunnels and immediately re-activate its tunnel routes
+/// (bumping `directory_version` and waking edge version long-pollers) the moment it reaches
+/// `Ready`, instead of waiting for the periodic tunnel watcher poll interval.
+fn spawn_resume_ready_tunnel_push(state: &ApiState, job_id: JobId, timeout_ms: u64) {
+    let Some(arc_state) = state.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+        if let Ok(q) = state.backend.query_job(job_id)
+            && q.ready
+            && q.placement.is_some()
+        {
+            state.ingress.sync_job_tunnel_members(job_id, true);
+        }
+        return;
+    };
+    {
+        let mut in_flight = arc_state
+            .resume_ready_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if in_flight.len() >= MAX_RESUME_READY_WAITERS || !in_flight.insert(job_id) {
+            return;
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rvisor-api-resume-push".to_owned())
+        .spawn(move || {
+            struct Guard {
+                state: std::sync::Arc<ApiState>,
+                job_id: JobId,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let mut in_flight = self
+                        .state
+                        .resume_ready_in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    in_flight.remove(&self.job_id);
+                }
+            }
+            let guard = Guard {
+                state: arc_state,
+                job_id,
+            };
+            if let Ok(ready_status) =
+                guard
+                    .state
+                    .backend
+                    .wait_ready(job_id, timeout_ms, &guard.state.stop)
+                && ready_status.ready
+            {
+                guard.state.ingress.sync_job_tunnel_members(job_id, true);
+            }
+        });
+    if spawned.is_err() {
+        let mut in_flight = state
+            .resume_ready_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        in_flight.remove(&job_id);
+    }
 }
 
 /// Both a recorded create and its retry name a spec, and not the same one.

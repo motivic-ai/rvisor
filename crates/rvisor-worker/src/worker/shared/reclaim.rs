@@ -23,7 +23,7 @@ use crate::job_series::JobSeriesStore;
 use crate::journal::{ActiveSandboxRecord, JournalStore};
 use crate::pool::WardenPool;
 use crate::supervisor::SandboxControl;
-use crate::telemetry::{WatermarkTracker, WorkerLocality};
+use crate::telemetry::{JobActivityTracker, WatermarkTracker, WorkerLocality};
 use crate::worker::console_cache::ExitedConsoleCache;
 use crate::worker::exec;
 use crate::worker::inbound::Peer;
@@ -177,6 +177,7 @@ impl WorkerShared {
             rewritten_exit_min_corr: HashMap::new(),
             outbox_flush_gen: 0,
             watermarks: WatermarkTracker::new(),
+            job_activity: JobActivityTracker::new(),
             exposure: ExposureTracker::new(exposure_config),
         };
         Ok(Arc::new(Self {

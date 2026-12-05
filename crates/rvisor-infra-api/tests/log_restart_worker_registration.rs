@@ -239,6 +239,7 @@ impl LiveTestWorker {
                         exposure_bytes: 0,
                         drain_rate_bps: 0,
                         watermarks: Vec::new(),
+                        job_activity: Vec::new(),
                     };
                     if send_worker_frame(&mut cp, &WorkerMessage::TelemetryBatch(batch), next_corr)
                         .is_err()

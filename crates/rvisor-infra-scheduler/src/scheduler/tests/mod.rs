@@ -321,6 +321,7 @@ fn test_shared(state: SchedulerState, log: LogHandle) -> SchedulerShared {
         admission_policy: None,
         worker_catalog: None,
         billing: None,
+        job_activity_sink: Mutex::new(None),
         state: Mutex::new(state),
         placement_cv: Condvar::new(),
         commit_cv: Condvar::new(),
@@ -667,6 +668,164 @@ fn untracked_image_build_exit_report_preserves_receipt_embedded() {
         q.result,
         Some(receipt),
         "embedded untracked image-build exit must preserve its receipt"
+    );
+
+    drop(worker);
+    drop(sched);
+}
+
+#[test]
+fn telemetry_ingests_monotonic_job_activity_and_notifies_sink() {
+    use rvisor_protocol::{
+        FrameHeader, HostArch, HostProbe, JobActivitySample, JoinRequest, PROTOCOL_VERSION,
+        TelemetryBatch,
+    };
+    use std::io::{Read as _, Write as _};
+
+    let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read payload");
+        full.extend_from_slice(&payload);
+        WorkerMessage::decode_frame(&full)
+            .expect("decode WorkerMessage")
+            .1
+    };
+
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start embedded scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let observed = Arc::new(Mutex::new(Vec::<JobActivitySample>::new()));
+    let obs_clone = Arc::clone(&observed);
+    sched.set_job_activity_sink(Some(Arc::new(move |samples| {
+        obs_clone.lock().unwrap().extend_from_slice(samples);
+    })));
+
+    let mut worker = TcpStream::connect(sched.local_addr()).expect("connect worker");
+    worker
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    worker
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+
+    let join_req = JoinRequest {
+        min_protocol_version: PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "worker-act-1".to_string(),
+        listen_addr: "127.0.0.1:0".to_string(),
+        probe: HostProbe {
+            arch: HostArch::Arm64,
+            total_cpu_millis: 4_000,
+            total_memory_mib: 8_192,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count: 0,
+            has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
+            kernel_major: 6,
+            kernel_minor: 10,
+            page_size_bytes: 4096,
+            user_va_bits: 48,
+            cpu_feature_fingerprint: [0x22; 32],
+            warden_build_digest: [0x11; 32],
+            gpu_classes: Vec::new(),
+        },
+        tunnel_addr: String::new(),
+    };
+    worker
+        .write_all(
+            &WorkerMessage::JoinRequest(join_req)
+                .encode_frame(1)
+                .expect("encode join"),
+        )
+        .expect("write join");
+    let join = match read_msg(&mut worker) {
+        WorkerMessage::JoinResponse(r) => r,
+        other => panic!("expected JoinResponse, got {other:?}"),
+    };
+
+    let now = unix_now_ms();
+    let req = JobCreateRequest {
+        request_id: [0xA7; 16],
+        deadline_unix_ms: now + 60_000,
+        manifest_digest: [0u8; 32],
+        spec_digest: [0x42; 32],
+        ..sample_create_request(JobKind::Sandbox)
+    };
+    let job_id = shared_log
+        .append_create(None, req, now)
+        .expect("create job")
+        .job_id;
+
+    let item = match read_msg(&mut worker) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    assert_eq!(item.job_id, job_id);
+
+    // Send TelemetryBatch with authoritative dataplane activity for `job_id` + an unknown job.
+    let unknown_job = JobId::new(0, 999_999);
+    worker
+        .write_all(
+            &WorkerMessage::TelemetryBatch(TelemetryBatch {
+                worker_id: join.worker_id,
+                lease_term: join.lease_term,
+                region_id: 0,
+                az_id: 0,
+                vpc_id: 0,
+                free_cpu_millis: 3_500,
+                free_memory_mib: 7_936,
+                active_jobs: 1,
+                pending_exits: 0,
+                draining: false,
+                drain_deadline_ms: 0,
+                reclaim_notice_received: false,
+                reclaim_deadline_ms: 0,
+                exposure_bytes: 0,
+                drain_rate_bps: 0,
+                watermarks: Vec::new(),
+                job_activity: vec![
+                    JobActivitySample {
+                        job_id,
+                        last_active_ms: now + 5_000,
+                    },
+                    JobActivitySample {
+                        job_id: unknown_job,
+                        last_active_ms: now + 9_000,
+                    },
+                ],
+            })
+            .encode_frame(10)
+            .expect("encode telemetry"),
+        )
+        .expect("write telemetry");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sched.job_last_active_ms(job_id) != Some(now + 5_000) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sched.job_last_active_ms(job_id), Some(now + 5_000));
+    assert_eq!(sched.job_last_active_ms(unknown_job), None);
+    assert_eq!(
+        sched.snapshot_job_activity(),
+        vec![JobActivitySample {
+            job_id,
+            last_active_ms: now + 5_000,
+        }]
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![JobActivitySample {
+            job_id,
+            last_active_ms: now + 5_000,
+        }]
     );
 
     drop(worker);

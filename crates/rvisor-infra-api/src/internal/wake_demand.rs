@@ -656,15 +656,23 @@ pub(super) fn apply_wake_demand(
                 request.timeout,
                 Instant::now(),
             );
-            let final_ver = if outcome.delta_to_start > 0
-                && let Some(ref handler) = state.ingress_wakeup_handler
-            {
-                match handler.scale_service(
-                    request,
-                    outcome.desired_replicas,
-                    outcome.delta_to_start,
-                    &state.ingress,
-                ) {
+            let final_ver = if outcome.delta_to_start > 0 {
+                let scale_res = if let Some(ref handler) = state.ingress_wakeup_handler {
+                    handler.scale_service(
+                        request,
+                        outcome.desired_replicas,
+                        outcome.delta_to_start,
+                        &state.ingress,
+                    )
+                } else {
+                    crate::functions::scale_function_pool_for_wakeup(
+                        state,
+                        tenant_id,
+                        &request.service_id,
+                        outcome.desired_replicas,
+                    )
+                };
+                match scale_res {
                     Ok(v) => v,
                     Err(err) => {
                         if let Some(undo) = outcome.undo {

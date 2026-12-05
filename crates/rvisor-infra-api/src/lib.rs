@@ -999,7 +999,10 @@ impl ApiServer {
             clock: config.clock,
             snapshots: routes::SnapshotIdMap::new(),
             bucket_mounts: bucket_mounts::BucketMountRegistry::new(),
+            self_weak: std::sync::OnceLock::new(),
+            resume_ready_in_flight: Mutex::new(std::collections::HashSet::new()),
         });
+        let _ = state.self_weak.set(Arc::downgrade(&state));
 
         if start_function_poll {
             state

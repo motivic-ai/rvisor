@@ -521,3 +521,257 @@ fn idle_auto_pause_activity_guard_ingress_lookup_and_resume_lifecycle() {
         "DELETE must unregister idle policy"
     );
 }
+
+#[test]
+fn dataplane_activity_endpoint_prevents_idle_pause() {
+    let stack = TestStack::start(100_000);
+    let pub_addr = stack.api.local_addr();
+    let int_addr = stack.api.internal_addr();
+
+    let (status, body) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "POST",
+        "/v1/sandboxes",
+        r#"{"auto_pause":true,"idle_timeout_ms":2000}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let job_id_str = extract_json_str(&body, "job_id");
+    let job_id: JobId = job_id_str.parse().expect("parse job_id");
+    stack.run_job(job_id, 1);
+
+    // Push authoritative worker dataplane activity at t=101_500 via internal admin route.
+    let (status, act_body) = http_req(
+        int_addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/internal/v1/sandboxes/activity",
+        &format!(r#"{{"samples":[{{"job_id":"{job_id}","last_active_ms":101500}}]}}"#),
+    );
+    assert_eq!(status, 200, "{act_body}");
+    assert!(act_body.contains(r#""updated":1"#), "{act_body}");
+
+    // At t=102_500 (2.5s after create, only 1.0s after dataplane activity) it must NOT pause.
+    assert_eq!(stack.api.sweep_idle_pauses_once(102_500), 0);
+    // At t=103_500 (2.0s after dataplane activity) it pauses cleanly.
+    assert_eq!(stack.api.sweep_idle_pauses_once(103_500), 1);
+}
+
+#[test]
+fn internal_sandbox_resume_enforces_router_token_scope_and_pushes_ready_tunnel_immediately() {
+    let stack = TestStack::start(200_000);
+    let pub_addr = stack.api.local_addr();
+    let int_addr = stack.api.internal_addr();
+
+    // Create sandbox with auto_pause + auto_resume and attach a tunnel on port 8080.
+    let (status, body) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "POST",
+        "/v1/sandboxes",
+        r#"{"auto_pause":true,"idle_timeout_ms":1000,"auto_resume":true}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let job_id_str = extract_json_str(&body, "job_id");
+    let job_id: JobId = job_id_str.parse().expect("parse job_id");
+    stack.run_job(job_id, 1);
+
+    let (status, tunnel_body) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "PUT",
+        &format!("/v1/sandboxes/{job_id}/tunnels/8080"),
+        r#"{"auth":"public"}"#,
+    );
+    assert_eq!(status, 201, "{tunnel_body}");
+    let tunnel_host = extract_json_str(&tunnel_body, "hostname");
+    let label = tunnel_host.split('.').next().expect("tunnel label");
+    let service_id = format!("tunnel-{label}");
+
+    // Idle-pause the sandbox so its tunnel has zero active replicas.
+    assert_eq!(stack.api.sweep_idle_pauses_once(201_000), 1);
+    let ver_while_paused = stack.api.ingress().directory_version();
+
+    // Issue scoped router tokens: one for this tunnel's `(TENANT_ID, service_id)`,
+    // one for a different service on the same tenant, and one for a different tenant.
+    let good_tok = stack
+        .api
+        .router_tokens()
+        .issue(TENANT_ID, &service_id, "edge-good", 201_000)
+        .expect("issue good router token");
+    let wrong_svc_tok = stack
+        .api
+        .router_tokens()
+        .issue(TENANT_ID, "other-service", "edge-wrong-svc", 201_000)
+        .expect("issue wrong service token");
+    let wrong_tenant_tok = stack
+        .api
+        .router_tokens()
+        .issue(TENANT_ID + 1, &service_id, "edge-wrong-tenant", 201_000)
+        .expect("issue wrong tenant token");
+
+    // Out-of-scope router tokens must receive 403 Forbidden.
+    let (status, body) = http_req(
+        int_addr,
+        Some(&wrong_svc_tok.token),
+        "POST",
+        &format!("/internal/v1/sandboxes/{job_id}/resume?wait=false"),
+        r#"{"wait":false}"#,
+    );
+    assert_eq!(status, 403, "{body}");
+
+    let (status, body) = http_req(
+        int_addr,
+        Some(&wrong_tenant_tok.token),
+        "POST",
+        &format!("/internal/v1/sandboxes/{job_id}/resume?wait=false"),
+        r#"{"wait":false}"#,
+    );
+    assert_eq!(status, 403, "{body}");
+
+    // Non-POST with a valid router token returns 405 Method Not Allowed.
+    let (status, body) = http_req(
+        int_addr,
+        Some(&good_tok.token),
+        "GET",
+        &format!("/internal/v1/sandboxes/{job_id}/resume"),
+        "",
+    );
+    assert_eq!(status, 405, "{body}");
+
+    // Authorized scoped router token succeeds on POST /internal/v1/sandboxes/<id>/resume?wait=false.
+    stack.set_now_ms(202_000);
+    let (status, resume_body) = http_req(
+        int_addr,
+        Some(&good_tok.token),
+        "POST",
+        &format!("/internal/v1/sandboxes/{job_id}/resume?wait=false"),
+        r#"{"wait":false}"#,
+    );
+    assert!(
+        matches!(status, 200..=202),
+        "expected 200..=202 from scoped router resume, got {status}: {resume_body}"
+    );
+
+    // Mark the resumed sandbox Ready on the shard log; the immediate ready-push watcher
+    // must bump `directory_version` and restore the Ready tunnel replica promptly without
+    // waiting for a 1s periodic tunnel-watcher tick.
+    stack.run_job(job_id, 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while stack.api.ingress().directory_version() <= ver_while_paused
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        stack.api.ingress().directory_version() > ver_while_paused,
+        "immediate ready-push must bump directory_version once resumed sandbox reaches Ready"
+    );
+    let (status, lookup_body) = http_req(
+        int_addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/internal/v1/ingress/lookup?host={tunnel_host}"),
+        "",
+    );
+    assert_eq!(status, 200, "{lookup_body}");
+    assert!(
+        lookup_body.contains(r#""state":"ready""#),
+        "expected tunnel replica to be re-activated as ready: {lookup_body}"
+    );
+}
+
+#[test]
+fn wake_on_demand_scales_function_pool_from_zero_to_one() {
+    let stack = TestStack::start(300_000);
+    let pub_addr = stack.api.local_addr();
+    let int_addr = stack.api.internal_addr();
+
+    // Create a 0..=4 scale-from-zero function pool.
+    let create_body = format!(
+        r#"{{"name":"svc-wake","spec_digest":"{}","min_replicas":0,"max_replicas":4,"target_concurrency":2}}"#,
+        "ab".repeat(32)
+    );
+    let (status, body) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "POST",
+        "/v1/functions",
+        &create_body,
+    );
+    assert_eq!(status, 201, "{body}");
+
+    // Register a scale_from_zero ReplicaPool ingress route for `svc-wake` with zero replicas.
+    stack
+        .api
+        .ingress()
+        .upsert_route(
+            TENANT_ID,
+            true,
+            "svc-wake.apps.rvisor.local",
+            rvisor_infra_api::ExposureMode::SharedProxy,
+            rvisor_infra_api::IngressTarget::ReplicaPool {
+                service_id: "svc-wake".to_owned(),
+                tenant_id: TENANT_ID,
+                balancing_policy: rvisor_infra_api::BalancingPolicy::RoundRobin,
+                scale_from_zero: true,
+                drain_timeout_ms: 10_000,
+                hold_timeout_ms: None,
+                max_held: None,
+                replicas: Vec::new(),
+                auth_mode: rvisor_infra_api::ServiceAuthMode::Public,
+            },
+            None,
+        )
+        .expect("register svc-wake ingress route");
+
+    // Non-blocking wake-on-demand (`wait: false`) must invoke live `scale_function_pool_for_wakeup`
+    // and bump desired from 0 -> 1, spawning 1 replica job in the log.
+    let (status, wake_body) = http_req(
+        int_addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/internal/v1/ingress/wakeup",
+        r#"{"service_id":"svc-wake","queued":1,"in_flight":0,"wait":false,"timeout_ms":5000}"#,
+    );
+    assert_eq!(status, 202, "{wake_body}");
+
+    let (status, fn_status) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "GET",
+        "/v1/functions/svc-wake/status",
+        "",
+    );
+    assert_eq!(status, 200, "{fn_status}");
+    assert!(
+        fn_status.contains(r#""desired":1"#),
+        "expected 0->1 wake scale-up in function status: {fn_status}"
+    );
+    assert!(
+        fn_status.contains(r#""starting":1"#),
+        "expected 1 starting replica after wake scale-up: {fn_status}"
+    );
+
+    // A second identical wake post while 1 replica is already starting must be idempotent.
+    let (status, wake_body2) = http_req(
+        int_addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/internal/v1/ingress/wakeup",
+        r#"{"service_id":"svc-wake","queued":1,"in_flight":0,"wait":false,"timeout_ms":5000}"#,
+    );
+    assert_eq!(status, 202, "{wake_body2}");
+    let (status, fn_status2) = http_req(
+        pub_addr,
+        Some(TENANT_KEY),
+        "GET",
+        "/v1/functions/svc-wake/status",
+        "",
+    );
+    assert_eq!(status, 200, "{fn_status2}");
+    assert!(
+        fn_status2.contains(r#""desired":1"#),
+        "expected idempotent desired=1: {fn_status2}"
+    );
+}

@@ -36,6 +36,7 @@ const SANDBOX_LOCAL_IPV4: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 
 struct Attached {
     egress_blocks: Vec<EgressBlock>,
+    port: Option<Arc<SharedMemNicPort>>,
 }
 
 /// Bound UDP tunnel socket for a worker's virtual switch, created before the
@@ -184,6 +185,23 @@ impl WorkerNet {
         self.lock_blocks().len()
     }
 
+    /// Sample cumulative `(rx_enqueued_frames + tx_dequeued_frames)` for every attached sandbox
+    /// with a locally held [`SharedMemNicPort`].
+    pub fn sample_port_frame_totals(&self) -> Vec<(JobId, u64)> {
+        let guard = self.lock_attached();
+        let mut out = Vec::with_capacity(guard.len());
+        for (&job_id, attached) in guard.iter() {
+            if let Some(ref port) = attached.port {
+                let st = port.stats();
+                out.push((
+                    job_id,
+                    st.rx_enqueued_frames.saturating_add(st.tx_dequeued_frames),
+                ));
+            }
+        }
+        out
+    }
+
     /// The tenant the control plane named for the job, or `--net-tenant` on a session
     /// older than `PROTOCOL_VERSION`, which names none.
     fn tenant_of(&self, pushed: Option<TenantId>) -> TenantId {
@@ -292,14 +310,15 @@ impl WorkerNet {
                 self.switch.close_and_unregister_sandbox(job_id);
                 return Err(format!("set mesh memberships on switch: {e}"));
             }
-            Ok(())
+            Ok(port)
         })();
         match registered {
-            Ok(()) => {
+            Ok(port) => {
                 self.lock_attached().insert(
                     job_id,
                     Attached {
                         egress_blocks: block.into_iter().collect(),
+                        port: Some(port),
                     },
                 );
                 Ok(())
@@ -641,7 +660,13 @@ impl StandbyWorkerNet {
             for blk in &egress_blocks {
                 used_blocks.insert(*blk);
             }
-            attached.insert(job_id, Attached { egress_blocks });
+            attached.insert(
+                job_id,
+                Attached {
+                    egress_blocks,
+                    port: None,
+                },
+            );
         }
         let free_blocks: Vec<EgressBlock> = std::mem::take(&mut self.configured_blocks)
             .into_iter()

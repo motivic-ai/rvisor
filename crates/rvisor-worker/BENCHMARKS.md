@@ -405,4 +405,34 @@ Pre-preparing the standby egress uplink (`DeferredEgressReturn` + `prepare_uplin
 - Bare-metal Linux arm64 handover latency (covered on the integration train).
 - Active heavy packet forwarding across live KVM/warden guests during cutover (this benchmark exercises real `WorkerNet` / `StandbyWorkerNet` `SharedMemNicPort` rings and two-phase socket handover without external guest traffic load).
 
+---
 
+## Dataplane Idle Telemetry (`dataplane_idle_telemetry`, Wave 3B D3 / `#2891` + `#3119`)
+
+Measures `TelemetryBatch` build, wire encode, and wire decode latency across `0`, `64`, `512`, and `2,048` active jobs (comparing empty vs populated `job_activity` in the same run), plus `JobActivityTracker::observe_network_frames` throughput.
+
+- **Command:** `cargo bench -p rvisor-worker --bench dataplane_idle_telemetry`
+- **Commit:** `cb456561c` (branch `contract/w3b-d3-dataplane-idle-2891`, identical `rvisor-worker` code to tip)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` optimized)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`
+
+### Raw Output (Verbatim)
+
+```text
+== rvisor-worker dataplane_idle_telemetry benchmark ==
+empty_job_activity     jobs=   0 wire_bytes=   102 | build p50=     30ns p95=     40ns mean=     34ns | encode p50=     70ns p95=     91ns mean=     76ns | decode p50=     40ns p95=     50ns mean=     43ns
+empty_job_activity     jobs=  64 wire_bytes=   182 | build p50=     40ns p95=     41ns mean=     39ns | encode p50=     91ns p95=    161ns mean=    242ns | decode p50=     50ns p95=     61ns mean=     53ns
+populated_job_activity jobs=  64 wire_bytes=  1334 | build p50=    100ns p95=    101ns mean=     97ns | encode p50=    181ns p95=    201ns mean=    188ns | decode p50=    130ns p95=    140ns mean=    130ns
+net_delta_observe      jobs=  64 | p50=   1493ns p95=   1503ns mean=   1537ns
+empty_job_activity     jobs= 512 wire_bytes=   182 | build p50=     40ns p95=     41ns mean=     39ns | encode p50=    100ns p95=    120ns mean=    103ns | decode p50=     50ns p95=     61ns mean=     54ns
+populated_job_activity jobs= 512 wire_bytes=  9398 | build p50=    481ns p95=    491ns mean=    500ns | encode p50=    802ns p95=   1162ns mean=    886ns | decode p50=    581ns p95=    591ns mean=    579ns
+net_delta_observe      jobs= 512 | p50=  14097ns p95=  23234ns mean=  15380ns
+empty_job_activity     jobs=2048 wire_bytes=   182 | build p50=     40ns p95=     41ns mean=     39ns | encode p50=    101ns p95=    120ns mean=    103ns | decode p50=     50ns p95=     70ns mean=     55ns
+populated_job_activity jobs=2048 wire_bytes= 37046 | build p50=   1944ns p95=   1964ns mean=   1941ns | encode p50=   2896ns p95=   2966ns mean=   2976ns | decode p50=   2234ns p95=   2254ns mean=   2271ns
+net_delta_observe      jobs=2048 | p50= 114356ns p95= 145865ns mean= 117115ns
+```
+
+### Decision Settled
+
+Carrying compact 18-byte `JobActivitySample` (`JobId` + `last_active_ms`) entries inline on `TelemetryBatch` keeps build + encode + decode total overhead under **0.41 µs** at 64 active sandboxes, **1.86 µs** at 512 sandboxes, and **7.07 µs** at 2,048 sandboxes (~3.5 ns/job), with `net_delta_observe` at **114.4 µs** p50 for 2,048 active jobs (~56 ns/job) — negligible at multi-second telemetry intervals. Not measured here: arm64 Linux (covered by the integration train).

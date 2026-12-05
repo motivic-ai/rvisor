@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobActivitySample, JobId, TenantId};
 
 use super::policy::IdlePausePolicy;
 use crate::routes::now_unix_ms;
 
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Thread-safe callback receiving accepted worker dataplane activity samples.
+pub type JobActivitySinkFn = Arc<dyn Fn(&[JobActivitySample]) + Send + Sync>;
 
 #[derive(Copy, Clone, Debug)]
 struct IdleEntry {
@@ -111,6 +114,55 @@ impl IdleActivityTracker {
     pub fn policy_for(&self, job_id: JobId) -> Option<IdlePausePolicy> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.get(&job_id).map(|e| e.policy)
+    }
+
+    /// Return the current monotonic `last_activity_ms` for `job_id`, if tracked.
+    pub fn last_activity_ms(&self, job_id: JobId) -> Option<u64> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.get(&job_id).map(|e| e.last_activity_ms)
+    }
+
+    /// Record authoritative worker-reported dataplane activity (network, console I/O, exec, FS)
+    /// for `job_id`, advancing `last_activity_ms` monotonically to `max(local, dataplane)`
+    /// without clearing `paused` on an already-paused sandbox.
+    pub fn observe_dataplane_activity(&self, job_id: JobId, last_active_ms: u64) {
+        if last_active_ms == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(&job_id) {
+            entry.last_activity_ms = entry.last_activity_ms.max(last_active_ms);
+        }
+    }
+
+    /// Record a batch of worker-reported dataplane activity samples under a single lock.
+    pub fn observe_dataplane_activity_batch(&self, samples: &[JobActivitySample]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut updated = 0usize;
+        for sample in samples {
+            if sample.last_active_ms == 0 {
+                continue;
+            }
+            if let Some(entry) = entries.get_mut(&sample.job_id)
+                && sample.last_active_ms > entry.last_activity_ms
+            {
+                entry.last_activity_ms = sample.last_active_ms;
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Build a callback suitable for `SchedulerServer::set_job_activity_sink` that feeds
+    /// accepted worker telemetry directly into this tracker.
+    pub fn as_activity_sink(self: &Arc<Self>) -> JobActivitySinkFn {
+        let tracker = Arc::clone(self);
+        Arc::new(move |samples: &[JobActivitySample]| {
+            let _ = tracker.observe_dataplane_activity_batch(samples);
+        })
     }
 
     /// Record instantaneous activity on `job_id`, refreshing `last_activity_ms` monotonically

@@ -242,6 +242,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                     shard_id: 7,
                     last_applied_sequence: 55_432,
                 }],
+                job_activity: Vec::new(),
             }),
         ),
         (

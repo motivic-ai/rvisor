@@ -211,6 +211,7 @@ impl WorkerShared {
                 deadline_unix_ms
             };
             state.exposure.unregister_job(job_id);
+            state.job_activity.unregister(job_id);
             let now_ms = now_unix_ms();
             if effective_deadline > now_ms {
                 state.request_index.insert(
@@ -282,6 +283,7 @@ impl WorkerShared {
                 None
             };
             state.exposure.unregister_job(job_id);
+            state.job_activity.unregister(job_id);
             attempt
         };
         if let Some(attempt) = attempt {
@@ -354,6 +356,7 @@ impl WorkerShared {
                 stop_manifest,
             );
             state.exposure.unregister_job(record.job_id);
+            state.job_activity.unregister(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
             if let Some(console) = console.clone() {

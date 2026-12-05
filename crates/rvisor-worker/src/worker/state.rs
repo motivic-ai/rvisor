@@ -17,7 +17,7 @@ use crate::journal::{
     TombstoneRecord,
 };
 use crate::supervisor::SandboxControl;
-use crate::telemetry::{WatermarkTracker, WorkerLocality};
+use crate::telemetry::{JobActivityTracker, WatermarkTracker, WorkerLocality};
 
 use super::console_cache::ExitedConsoleCache;
 use super::{MAX_EXITED_SANDBOXES, MAX_PENDING_LEASE_RENEWS, MAX_TERMINATE_TOMBSTONES};
@@ -109,6 +109,7 @@ pub(super) struct WorkerState {
     /// pending outbox entries to be re-sent immediately regardless of backoff.
     pub(super) outbox_flush_gen: u64,
     pub(super) watermarks: WatermarkTracker,
+    pub(super) job_activity: JobActivityTracker,
     pub(super) exposure: ExposureTracker,
 }
 

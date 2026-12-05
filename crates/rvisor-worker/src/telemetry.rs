@@ -8,10 +8,13 @@
 //! after a placement is admitted and accounted locally (never on refused
 //! spawns).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
-use rvisor_protocol::{JobId, LeaseTerm, ShardId, ShardWatermark, TelemetryBatch, WorkerId};
+use rvisor_protocol::{
+    JobActivitySample, JobId, LeaseTerm, MAX_TELEMETRY_JOB_ACTIVITY, ShardId, ShardWatermark,
+    TelemetryBatch, WorkerId,
+};
 
 /// Static locality coordinates advertised in periodic [`TelemetryBatch`] frames.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -71,6 +74,100 @@ impl WatermarkTracker {
     }
 }
 
+/// Authoritative per-job dataplane last-activity tracker (`job_id -> last_active_ms`).
+///
+/// Tracks monotonic Unix-millisecond activity timestamps observed across network port
+/// counters, console I/O, exec requests, and filesystem proxy operations.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct JobActivityTracker {
+    per_job: BTreeMap<JobId, u64>,
+    last_net_frames: HashMap<JobId, u64>,
+}
+
+impl JobActivityTracker {
+    /// Create an empty job activity tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a newly admitted or recovered active job starting at `now_unix_ms`.
+    pub fn register(&mut self, job_id: JobId, now_unix_ms: u64) {
+        let entry = self.per_job.entry(job_id).or_insert(now_unix_ms);
+        if now_unix_ms > *entry {
+            *entry = now_unix_ms;
+        }
+    }
+
+    /// Record dataplane activity for an active job monotonically.
+    ///
+    /// Ignores unknown/already-unregistered jobs so late events cannot resurrect exited entries.
+    pub fn record_activity(&mut self, job_id: JobId, now_unix_ms: u64) {
+        if let Some(ts) = self.per_job.get_mut(&job_id)
+            && now_unix_ms > *ts
+        {
+            *ts = now_unix_ms;
+        }
+    }
+
+    /// Observe cumulative network frame count (`rx + tx`) for `job_id`.
+    ///
+    /// Advances `last_active_ms` to `now_unix_ms` and returns `true` whenever the counter
+    /// increases over the previously sampled baseline (or is non-zero on first observation).
+    pub fn observe_network_frames(
+        &mut self,
+        job_id: JobId,
+        total_frames: u64,
+        now_unix_ms: u64,
+    ) -> bool {
+        if !self.per_job.contains_key(&job_id) {
+            return false;
+        }
+        let changed = match self.last_net_frames.get(&job_id).copied() {
+            Some(prev) => total_frames > prev,
+            None => total_frames > 0,
+        };
+        self.last_net_frames.insert(job_id, total_frames);
+        if changed {
+            self.record_activity(job_id, now_unix_ms);
+        }
+        changed
+    }
+
+    /// Remove a job on exit or startup rollback.
+    pub fn unregister(&mut self, job_id: JobId) {
+        self.per_job.remove(&job_id);
+        self.last_net_frames.remove(&job_id);
+    }
+
+    /// Return the latest tracked `last_active_ms` for `job_id`, if registered.
+    pub fn get(&self, job_id: JobId) -> Option<u64> {
+        self.per_job.get(&job_id).copied()
+    }
+
+    /// Number of active jobs currently tracked.
+    pub fn len(&self) -> usize {
+        self.per_job.len()
+    }
+
+    /// Returns `true` if no active jobs are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.per_job.is_empty()
+    }
+
+    /// Export tracked per-job activity samples sorted by [`JobId`], bounded to
+    /// [`MAX_TELEMETRY_JOB_ACTIVITY`].
+    pub fn snapshot(&self) -> Vec<JobActivitySample> {
+        self.per_job
+            .iter()
+            .take(MAX_TELEMETRY_JOB_ACTIVITY)
+            .map(|(&job_id, &last_active_ms)| JobActivitySample {
+                job_id,
+                last_active_ms,
+            })
+            .collect()
+    }
+}
+
 /// Point-in-time worker state inputs used to assemble a [`TelemetryBatch`].
 #[derive(Clone, Debug)]
 pub struct TelemetrySnapshotInput<'a> {
@@ -90,6 +187,7 @@ pub struct TelemetrySnapshotInput<'a> {
     pub exposure_bytes: u64,
     pub drain_rate_bps: u64,
     pub watermarks: &'a WatermarkTracker,
+    pub job_activity: &'a JobActivityTracker,
     pub now: Instant,
 }
 
@@ -122,6 +220,7 @@ pub fn build_telemetry_batch(input: &TelemetrySnapshotInput<'_>) -> TelemetryBat
         exposure_bytes: input.exposure_bytes,
         drain_rate_bps: input.drain_rate_bps,
         watermarks: input.watermarks.snapshot(),
+        job_activity: input.job_activity.snapshot(),
     }
 }
 

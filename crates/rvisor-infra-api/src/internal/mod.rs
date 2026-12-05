@@ -41,7 +41,7 @@ pub const TLS13_SERVER_CERT_VERIFY_SHA384_LEN: usize = 146;
 
 pub(crate) use dispatch::{
     dispatch_internal_admin, dispatch_internal_signer, dispatch_scoped_ingress_wakeup,
-    is_internal_signer_path,
+    dispatch_scoped_sandbox_resume, is_internal_signer_path,
 };
 pub use rate_limit::IngressSignRateLimit;
 pub(crate) use rate_limit::SignRateLimiter;

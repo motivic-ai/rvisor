@@ -90,7 +90,14 @@ pub(in crate::scheduler) fn handle_worker_message(
                     })
                     .collect(),
             };
-            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits, Some(frame_seq));
+            let job_activity = tb.job_activity;
+            let _ = apply_telemetry_internal(
+                shared,
+                batch,
+                tb.pending_exits,
+                Some(frame_seq),
+                &job_activity,
+            );
         }
         _ => {
             // Ignore unexpected message directions on an established worker session.

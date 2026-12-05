@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::TenantId;
+use rvisor_protocol::{JobActivitySample, MAX_TELEMETRY_JOB_ACTIVITY, TenantId};
 
 use crate::directory::{
     CertificateMaterial, DirectoryError, DomainKind, IngressDirectory, IngressLookupOutcome,
@@ -10,7 +10,8 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::parse_json_body_object;
-use crate::routes::{ApiState, get_non_null};
+use crate::routes::{ApiState, get_non_null, handle_resume, parse_job_id};
+use crate::tenancy::AuthIdentity;
 
 use super::codec::{base64_decode, base64_encode, percent_decode_query};
 use super::signer::{
@@ -1135,5 +1136,126 @@ fn error_with_dir_version(
 }
 
 // ============================================================================
-// 4. Strict Pure-Std RFC 3986 Percent-Decoder & RFC 4648 Base64 Codec
+// 4. Scoped Router-Token Sandbox Resume & Dataplane Activity Ingest
+// ============================================================================
+
+/// Authorize a scoped [`RouterTokenScope`] to resume `id_str` via
+/// `POST /internal/v1/sandboxes/<job_id>/resume`.
+///
+/// Requires `job_id` to be either the `owner_job_id` of a routable tunnel route for
+/// `(scope.tenant_id, scope.service_id)` (including paused sandboxes with zero active replicas)
+/// or a replica listed in that service's pool, AND verifies that the job's create record belongs
+/// to `scope.tenant_id`. Returns uniform `403 Forbidden` for any out-of-scope token.
+pub(super) fn handle_internal_scoped_sandbox_resume(
+    id_str: &str,
+    req: &HttpRequest,
+    scope: &RouterTokenScope,
+    state: &ApiState,
+) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
+    let Ok(job_id) = parse_job_id(id_str) else {
+        return router_scope_forbidden(Some((dir_ver, &dir_epoch)));
+    };
+    if !state
+        .ingress
+        .service_owns_or_lists_job(scope.tenant_id, &scope.service_id, job_id)
+    {
+        return router_scope_forbidden(Some((dir_ver, &dir_epoch)));
+    }
+    let Ok(status) = state.backend.query_job(job_id) else {
+        return router_scope_forbidden(Some((dir_ver, &dir_epoch)));
+    };
+    let owns_job = status.found
+        && status
+            .create_request
+            .as_ref()
+            .is_some_and(|r| r.tenant_id == scope.tenant_id);
+    if !owns_job {
+        return router_scope_forbidden(Some((dir_ver, &dir_epoch)));
+    }
+    handle_resume(id_str, req, AuthIdentity::Tenant(scope.tenant_id), state)
+}
+
+/// Admin-only `POST /internal/v1/sandboxes/activity`: ingest a batch of worker-reported
+/// dataplane activity samples into `state.idle_tracker`.
+pub(super) fn handle_internal_sandbox_activity(
+    req: &HttpRequest,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+    let Some(items) = get_non_null(&obj, "samples").and_then(JsonValue::as_array) else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`samples` must be an array of {job_id, last_active_ms} objects",
+        );
+    };
+    if items.len() > MAX_TELEMETRY_JOB_ACTIVITY {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &format!("`samples` exceeds maximum batch size of {MAX_TELEMETRY_JOB_ACTIVITY}"),
+        );
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(entry) = item.as_object() else {
+            return HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "each activity sample must be a JSON object",
+            );
+        };
+        let Some(raw_id) = get_non_null(entry, "job_id").and_then(JsonValue::as_str) else {
+            return HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "each activity sample requires string `job_id`",
+            );
+        };
+        let job_id = match parse_job_id(raw_id) {
+            Ok(id) => id,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
+            }
+        };
+        let Some(last_active_ms) =
+            get_non_null(entry, "last_active_ms").and_then(JsonValue::as_u64)
+        else {
+            return HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "each activity sample requires unsigned integer `last_active_ms`",
+            );
+        };
+        parsed.push(JobActivitySample {
+            job_id,
+            last_active_ms,
+        });
+    }
+    let updated = state.idle_tracker.observe_dataplane_activity_batch(&parsed);
+    let mut out = JsonObject::new();
+    out.insert("received".into(), JsonValue::from(parsed.len() as u64));
+    out.insert("updated".into(), JsonValue::from(updated as u64));
+    HttpResponse::json(200, "OK", &JsonValue::Object(out))
+}
+
+// ============================================================================
+// 5. Strict Pure-Std RFC 3986 Percent-Decoder & RFC 4648 Base64 Codec
 // ============================================================================

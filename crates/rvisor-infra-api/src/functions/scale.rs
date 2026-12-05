@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::internal::IngressWakeupError;
 use crate::tenancy::AuthIdentity;
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -297,4 +298,142 @@ fn scale_ok_response(
     resp.insert("stopping".into(), JsonValue::from(stopping));
     resp.insert("admission_held".into(), JsonValue::from(admission_held));
     HttpResponse::json(200, "OK", &JsonValue::Object(resp))
+}
+
+/// Wake-on-demand scale-up hook (`#1375`) invoked by `POST /v1/internal/ingress/wakeup`
+/// when `delta_to_start > 0` and no custom `IngressWakeupHandler` override is installed.
+///
+/// Scales the active revision of `(tenant_id, name)` monotonically UP to `desired_replicas`
+/// (clamped to `min_replicas..=max_replicas`, never scaling down) and sets an admission hold
+/// so the autoscaler does not immediately scale the freshly woken pool back down to zero.
+///
+/// Returns `Ok(directory_version)` unchanged when `(tenant_id, name)` is a non-function
+/// `ReplicaPool` route not backed by [`crate::functions::FunctionPoolStore`].
+pub(crate) fn scale_function_pool_for_wakeup(
+    state: &ApiState,
+    tenant_id: TenantId,
+    name: &str,
+    desired_replicas: u32,
+) -> Result<u64, IngressWakeupError> {
+    if state.functions.get(tenant_id, name).is_none() {
+        return Ok(state.ingress.directory_version());
+    }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut skipped_slots: u32 = 0;
+
+    let resp = run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries scaling function for wakeup",
+        |loaded| {
+            let entry = &loaded.entry;
+            let pool = &entry.current;
+            let revision = pool.revision;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
+
+            let clamped_desired = desired_replicas.clamp(pool.min_replicas, pool.max_replicas);
+            let now_ms = state.now_unix_ms();
+            let hold_ms = u64::try_from(state.admission_hold.as_millis()).unwrap_or(u64::MAX);
+            let hold_until = now_ms.saturating_add(hold_ms);
+
+            let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
+            let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            // Wake-on-demand only ever scales up; never terminate existing replicas here.
+            let target_desired = clamped_desired.max(active_count);
+
+            if target_desired <= active_count {
+                if !exited.is_empty()
+                    || stored_rev.desired_replicas < target_desired
+                    || stored_rev.admission_hold_until_unix_ms < hold_until
+                {
+                    let mut candidate = entry.clone();
+                    if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                        rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                        rev_mut.desired_replicas = rev_mut.desired_replicas.max(target_desired);
+                        rev_mut.admission_hold_until_unix_ms =
+                            rev_mut.admission_hold_until_unix_ms.max(hold_until);
+                    }
+                    if matches!(
+                        try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                        StepCas::Mismatch(_)
+                    ) {
+                        return Ok(HandlerStep::RetryCas);
+                    }
+                }
+                return Ok(HandlerStep::Done(scale_ok_response(
+                    revision,
+                    target_desired,
+                    &live,
+                    true,
+                )));
+            }
+
+            let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+            let needed = (target_desired - active_count) as usize;
+            let Some(outcome) = reserve_and_spawn_slots(
+                state,
+                tenant_id,
+                name,
+                revision,
+                &loaded,
+                live.iter().map(|(r, _)| *r).collect(),
+                target_desired,
+                false,
+                needed,
+                spec_digest,
+                &mut skipped_slots,
+                |done_entry, _| {
+                    let mut held = done_entry.clone();
+                    if let Some(rev_mut) = held.revisions.get_mut(&revision) {
+                        rev_mut.admission_hold_until_unix_ms =
+                            rev_mut.admission_hold_until_unix_ms.max(hold_until);
+                    }
+                    Ok(Some(held))
+                },
+            )?
+            else {
+                return Ok(HandlerStep::RetryCas);
+            };
+            for (job_id, is_ready) in outcome.created {
+                if !live.iter().any(|(r, _)| r.job_id == job_id) {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                            terminate_delivered: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+            }
+            let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            if active_after >= target_desired {
+                return Ok(HandlerStep::Done(scale_ok_response(
+                    revision,
+                    target_desired,
+                    &live,
+                    true,
+                )));
+            }
+            Ok(HandlerStep::Continue)
+        },
+    );
+
+    if resp.status == 200 {
+        Ok(state.ingress.directory_version())
+    } else {
+        Err(IngressWakeupError::Unavailable {
+            message: format!(
+                "wake-on-demand scale failed for service `{name}` (status {})",
+                resp.status
+            ),
+            directory_version: state.ingress.directory_version(),
+            retry_after_secs: Some(1),
+        })
+    }
 }

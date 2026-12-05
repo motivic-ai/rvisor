@@ -242,6 +242,12 @@ fn run_session(
     };
 
     let initially_expired = joined.join_resp.lease_duration_ms <= joined.join_resp.fence_margin_ms;
+    let mut recovered_activity = crate::telemetry::JobActivityTracker::new();
+    let recover_now_ms = crate::journal::now_unix_ms();
+    for &job_id in recovered.recovered_sandboxes.keys() {
+        recovered_activity.register(job_id, recover_now_ms);
+    }
+
     let mut worker_state = WorkerState {
         worker_id: joined.join_resp.worker_id,
         lease_term: joined.join_resp.lease_term,
@@ -276,6 +282,7 @@ fn run_session(
         rewritten_exit_min_corr: HashMap::new(),
         outbox_flush_gen: 0,
         watermarks: recovered.watermarks,
+        job_activity: recovered_activity,
         exposure: recovered.exposure,
     };
     worker_state.trim_exited_sandboxes();

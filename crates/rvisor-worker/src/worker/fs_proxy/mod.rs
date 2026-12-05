@@ -128,6 +128,7 @@ pub(super) fn handle_fs_request(
         }
     };
 
+    shared.record_job_activity(req.job_id);
     let check_placement = || placement.check(shared);
     session::proxy_fs_session(
         &control_socket_path,
@@ -140,4 +141,5 @@ pub(super) fn handle_fs_request(
         &check_placement,
         Some(&control),
     );
+    shared.record_job_activity(req.job_id);
 }

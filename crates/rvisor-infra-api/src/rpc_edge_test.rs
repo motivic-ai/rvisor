@@ -63,6 +63,8 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         idle_tracker: Arc::new(crate::idle_pause::IdleActivityTracker::new()),
         named_registry: crate::named_registry::NamedRegistryHandle::in_memory(),
         bucket_mounts: crate::bucket_mounts::BucketMountRegistry::new(),
+        self_weak: std::sync::OnceLock::new(),
+        resume_ready_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
     }
 }
 

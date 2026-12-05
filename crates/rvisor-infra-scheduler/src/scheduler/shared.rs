@@ -31,6 +31,9 @@ use super::state::{
 };
 use super::{INITIAL_RETRY_BACKOFF_MS, MAX_RETRY_BACKOFF_MS, MAX_SPAWN_BATCH_ITEMS};
 
+/// Callback notified whenever accepted worker telemetry reports dataplane job activity.
+pub type JobActivitySink = Arc<dyn Fn(&[rvisor_protocol::JobActivitySample]) + Send + Sync>;
+
 pub(super) struct SchedulerShared {
     pub(super) diagnostics: Diagnostics,
     #[cfg(test)]
@@ -58,6 +61,7 @@ pub(super) struct SchedulerShared {
     pub(super) admission_policy: Option<Arc<WorkerJoinAdmissionPolicy>>,
     pub(super) worker_catalog: Option<Arc<WorkerCatalogSnapshot>>,
     pub(super) billing: Option<Arc<QuotaBillingEnforcer>>,
+    pub(super) job_activity_sink: Mutex<Option<JobActivitySink>>,
     pub(super) state: Mutex<SchedulerState>,
     pub(super) placement_cv: Condvar,
     pub(super) commit_cv: Condvar,
@@ -523,6 +527,7 @@ pub(super) fn rollback_failed_commit_locked(
     let release_res = match action {
         RollbackAction::EvictJob => {
             let removed = state.jobs.remove(&job_id).expect("checked above");
+            state.job_last_active_ms.remove(&job_id);
             removed
                 .active_placement
                 .and_then(|a| a.reserved.then_some(a.reservation_seq))

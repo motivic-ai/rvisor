@@ -4,8 +4,8 @@ use std::panic::Location;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    ExitReason, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, WorkerId, WorkerMessage,
-    format_worker_id,
+    ExitReason, JobActivitySample, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, WorkerId,
+    WorkerMessage, format_worker_id,
 };
 
 use crate::billing::ActiveBilledJob;
@@ -22,10 +22,11 @@ pub(in crate::scheduler) fn apply_telemetry_internal(
     batch: WorkerTelemetryBatch,
     pending_exits_count: u32,
     frame_seq: Option<u64>,
+    job_activity: &[JobActivitySample],
 ) -> TelemetryReconcileOutcome {
     let billing_worker_id = batch.worker_id;
     let billing_observed_at_ms = batch.observed_at_ms;
-    let (outcome, updated_summary, stale_exits, billed_jobs) = {
+    let (outcome, updated_summary, stale_exits, billed_jobs, accepted_activity) = {
         let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
         let mut state = if reconcile_prior {
             shared.after_worker_exits(batch.worker_id, |term| term < batch.lease_term)
@@ -148,6 +149,31 @@ pub(in crate::scheduler) fn apply_telemetry_internal(
                 Vec::new()
             };
 
+            let mut accepted_activity = Vec::new();
+            for &sample in job_activity {
+                if sample.last_active_ms == 0 {
+                    continue;
+                }
+                let placed_here = state.jobs.get(&sample.job_id).is_some_and(|job| {
+                    !job.exiting
+                        && job
+                            .active_placement
+                            .as_ref()
+                            .is_some_and(|a| a.worker_id == batch.worker_id)
+                });
+                if !placed_here {
+                    continue;
+                }
+                let entry = state.job_last_active_ms.entry(sample.job_id).or_insert(0);
+                if sample.last_active_ms > *entry {
+                    *entry = sample.last_active_ms;
+                    accepted_activity.push(JobActivitySample {
+                        job_id: sample.job_id,
+                        last_active_ms: *entry,
+                    });
+                }
+            }
+
             let summary = state.worker_summary(batch.worker_id);
             shared.placement_cv.notify_all();
             (
@@ -155,11 +181,22 @@ pub(in crate::scheduler) fn apply_telemetry_internal(
                 summary,
                 claim_scheduler_exits(shared, &mut state, exits),
                 billed_jobs,
+                accepted_activity,
             )
         } else {
-            (outcome, None, Vec::new(), Vec::new())
+            (outcome, None, Vec::new(), Vec::new(), Vec::new())
         }
     };
+    if !accepted_activity.is_empty() && !shared.is_shutdown() {
+        let sink = shared
+            .job_activity_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(&accepted_activity);
+        }
+    }
     if let Some(ref billing) = shared.billing
         && matches!(outcome, TelemetryReconcileOutcome::Applied { .. })
         && !billed_jobs.is_empty()
