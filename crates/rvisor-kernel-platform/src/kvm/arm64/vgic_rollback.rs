@@ -152,7 +152,7 @@ pub(super) fn reset_and_write_gic_dist_with<G: GicDeviceOps>(
     }
     for (i, &val) in dist.irouter.iter().enumerate() {
         let off = GICD_IROUTER + ((i + 32) * 8) as u64;
-        gic.set_u64(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
+        gic.set_u64_pair(KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
     }
 
     // Restore GICD_CTLR before W1S ISENABLER/ISPENDR/ISACTIVER so KVM's

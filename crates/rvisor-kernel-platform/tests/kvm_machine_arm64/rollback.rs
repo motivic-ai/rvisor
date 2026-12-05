@@ -9,7 +9,7 @@ use rvisor_kernel_platform::{GuestRam, MachineArch, SystemEvent, VmExit};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::asm_guests::*;
 use crate::helpers::*;
@@ -180,15 +180,60 @@ fn machine_arm64_rollback_clears_post_snapshot_spi_and_preserves_irqfd() {
         assert_eq!(machine.vcpus[0].settle(), Ok(None));
         let (_, state_with_pending_spi) = save_machine(&machine);
 
-        note("deliver INTID 32 and shutdown".into());
-        match machine.vcpus[0].run().expect("run spi irq 1") {
+        note(
+            "rollback directly from live pending S1 to clean S0 (W1C must clear undelivered SPI)"
+                .into(),
+        );
+        Arm64::rollback(&machine, &state_before_pulse).expect("rollback live S1 -> S0");
+        assert_eq!(
+            machine.vcpus[0]
+                .run()
+                .expect("run to MMIO_B=2 without pulse"),
+            VmExit::Mmio {
+                addr: MMIO_B,
+                len: 4,
+                write: true,
+                data: [2, 0, 0, 0, 0, 0, 0, 0],
+            }
+        );
+
+        // Guest now unmasks IRQs and blocks in wfi; if W1C failed to clear the undelivered
+        // SPI from S1, this run would immediately trap to MMIO_A (INTID 32) instead of blocking.
+        let kicker = machine.vcpus[0].kicker();
+        let wfi_exit = std::thread::scope(|s| {
+            let vcpu = s.spawn(|| machine.vcpus[0].run());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !machine.vcpus[0].is_running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let running = machine.vcpus[0].is_running();
+            std::thread::sleep(Duration::from_millis(20));
+            kicker.kick();
+            assert!(running, "vCPU 0 did not enter wfi after rollback to S0");
+            vcpu.join().expect("vcpu 0 thread panicked")
+        });
+        assert_eq!(
+            wfi_exit,
+            Ok(VmExit::Interrupted),
+            "post-snapshot pending SPI leaked past W1C rollback"
+        );
+        assert_eq!(machine.vcpus[0].settle(), Ok(None));
+
+        note("pulse preserved irqfd and verify INTID 32 delivers and reaches shutdown".into());
+        trigger_file
+            .write_all(&1u64.to_ne_bytes())
+            .expect("write irqfd 2");
+        match machine.vcpus[0]
+            .run()
+            .expect("run spi irq via preserved irqfd")
+        {
             VmExit::Mmio {
                 addr: MMIO_A,
                 len: 4,
                 write: true,
                 data,
             } => assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()), 32 + line),
-            other => panic!("expected INTID 32 report, got {other:?}"),
+            other => panic!("expected INTID 32 via preserved irqfd, got {other:?}"),
         }
         assert_eq!(
             machine.vcpus[0].run().expect("run shutdown 1"),
@@ -196,9 +241,9 @@ fn machine_arm64_rollback_clears_post_snapshot_spi_and_preserves_irqfd() {
         );
         assert_eq!(machine.vcpus[0].settle(), Ok(None));
 
-        note("rollback in place to S1 and verify pending SPI replays".into());
+        note("rollback in place to S1 and verify saved pending SPI replays".into());
         Arm64::rollback(&machine, &state_with_pending_spi).expect("rollback to S1");
-        match machine.vcpus[0].run().expect("run spi irq 2") {
+        match machine.vcpus[0].run().expect("run spi irq replay from S1") {
             VmExit::Mmio {
                 addr: MMIO_A,
                 len: 4,
@@ -209,35 +254,6 @@ fn machine_arm64_rollback_clears_post_snapshot_spi_and_preserves_irqfd() {
         }
         assert_eq!(
             machine.vcpus[0].run().expect("run shutdown 2"),
-            VmExit::SystemEvent(SystemEvent::Shutdown)
-        );
-        assert_eq!(machine.vcpus[0].settle(), Ok(None));
-
-        note("rollback in place to S0 (W1C clears SPI), pulse preserved irqfd again".into());
-        Arm64::rollback(&machine, &state_before_pulse).expect("rollback to S0");
-        trigger_file
-            .write_all(&1u64.to_ne_bytes())
-            .expect("write irqfd 2");
-        assert_eq!(
-            machine.vcpus[0].run().expect("run after pulse 2"),
-            VmExit::Mmio {
-                addr: MMIO_B,
-                len: 4,
-                write: true,
-                data: [2, 0, 0, 0, 0, 0, 0, 0],
-            }
-        );
-        match machine.vcpus[0].run().expect("run spi irq 3") {
-            VmExit::Mmio {
-                addr: MMIO_A,
-                len: 4,
-                write: true,
-                data,
-            } => assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()), 32 + line),
-            other => panic!("expected INTID 32 via preserved irqfd, got {other:?}"),
-        }
-        assert_eq!(
-            machine.vcpus[0].run().expect("run shutdown 3"),
             VmExit::SystemEvent(SystemEvent::Shutdown)
         );
 
@@ -474,11 +490,11 @@ fn machine_arm64_rollback_refuses_unsettled_and_mismatched_without_mutating() {
             Err(PlatformError::InvalidArgument)
         );
 
-        // Live VM must remain intact and emit its second store cleanly.
+        // Live VM must remain intact and emit its second store to MMIO_B cleanly.
         assert_eq!(
             machine.vcpus[0].run().expect("run 2"),
             VmExit::Mmio {
-                addr: MMIO_A + 4,
+                addr: MMIO_B,
                 len: 4,
                 write: true,
                 data: [0x22, 0, 0, 0, 0, 0, 0, 0],

@@ -3,16 +3,17 @@ use std::collections::BTreeMap;
 use super::super::super::sys::KvmMpState;
 use super::super::machine_state::{DecodedState, DecodedVcpuState, SavedReg};
 use super::super::uapi::{
-    GICD_CTLR, GICD_ICACTIVER, GICD_ICENABLER, GICD_ICPENDR, GICD_IIDR, GICD_ISACTIVER,
-    GICD_ISENABLER, GICD_ISPENDR, GICR_CTLR, GICR_ICACTIVER0, GICR_ICENABLER0, GICR_ICPENDR0,
-    GICR_ISACTIVER0, GICR_ISENABLER0, GICR_ISPENDR0, GICR_PROPBASER, ICC_IGRPEN0_EL1,
-    ICC_IGRPEN1_EL1, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
-    KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
-    KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT, KVM_REG_ARM_COPROC_DEMUX, KVM_REG_ARM_COPROC_FW,
-    KVM_REG_ARM_COPROC_SHIFT, KVM_REG_ARM_PTIMER_CNT, KVM_REG_ARM_PTIMER_CTL,
-    KVM_REG_ARM_PTIMER_CVAL, KVM_REG_ARM_TIMER_CNT, KVM_REG_ARM_TIMER_CTL, KVM_REG_ARM_TIMER_CVAL,
-    KVM_REG_ARM64, KVM_REG_ARM64_CORE_PC, KVM_REG_ARM64_CORE_X0, KVM_REG_ARM64_SYSREG_MPIDR_EL1,
-    KVM_REG_SIZE_U64, VGIC_LEVEL_INFO_LINE_LEVEL, arm64_sys_reg,
+    GICD_CTLR, GICD_ICACTIVER, GICD_ICENABLER, GICD_ICPENDR, GICD_IIDR, GICD_IROUTER,
+    GICD_ISACTIVER, GICD_ISENABLER, GICD_ISPENDR, GICR_CTLR, GICR_ICACTIVER0, GICR_ICENABLER0,
+    GICR_ICPENDR0, GICR_ISACTIVER0, GICR_ISENABLER0, GICR_ISPENDR0, GICR_PROPBASER,
+    ICC_IGRPEN0_EL1, ICC_IGRPEN1_EL1, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
+    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+    KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT,
+    KVM_REG_ARM_COPROC_DEMUX, KVM_REG_ARM_COPROC_FW, KVM_REG_ARM_COPROC_SHIFT,
+    KVM_REG_ARM_PTIMER_CNT, KVM_REG_ARM_PTIMER_CTL, KVM_REG_ARM_PTIMER_CVAL, KVM_REG_ARM_TIMER_CNT,
+    KVM_REG_ARM_TIMER_CTL, KVM_REG_ARM_TIMER_CVAL, KVM_REG_ARM64, KVM_REG_ARM64_CORE_PC,
+    KVM_REG_ARM64_CORE_X0, KVM_REG_ARM64_SYSREG_MPIDR_EL1, KVM_REG_SIZE_U64,
+    VGIC_LEVEL_INFO_LINE_LEVEL, arm64_sys_reg,
 };
 use super::super::vgic_state::{
     GicCpuSysregsState, GicDistState, GicLineLevelsState, GicRedistState, REDIST_PRIO_REGS,
@@ -262,6 +263,8 @@ fn sample_two_vcpu_fixture() -> (SplitMock, DecodedState, [u64; 2]) {
     };
     dist.isenabler[0] = 0b101;
     dist.ispendr[0] = 0b001;
+    // Non-zero upper 32 bits (including Aff3) verify 64-bit GICD_IROUTER writes use u32 pairs.
+    dist.irouter[0] = 0x0000_00ab_00cd_ef01;
 
     let make_redist = |isenabler0: u32, ispendr0: u32| GicRedistState {
         ctlr: 0,
@@ -643,6 +646,36 @@ fn execute_rollback_smp_enforces_four_pass_ordering_and_vgic_w1c_reset() {
     assert!(gicd_restore_ctlr < gicd_w1s_en);
     assert!(gicd_w1s_en < gicd_w1s_pend);
     assert!(gicd_w1s_pend < gicd_w1s_act);
+
+    // 5b. 64-bit GICD_IROUTER must be written as two 32-bit attributes (never set_u64 on DIST_REGS).
+    let irouter0_off = GICD_IROUTER + 32 * 8;
+    let irouter0_lo = pos_after_pass1(&|op| {
+        *op == Op::GicSetU32 {
+            group: KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+            attr: irouter0_off,
+            val: 0x00cd_ef01,
+        }
+    });
+    let irouter0_hi = pos_after_pass1(&|op| {
+        *op == Op::GicSetU32 {
+            group: KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+            attr: irouter0_off + 4,
+            val: 0x0000_00ab,
+        }
+    });
+    assert!(
+        gicd_w1c_act < irouter0_lo && irouter0_lo < irouter0_hi && irouter0_hi < gicd_restore_ctlr
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            op,
+            Op::GicSetU64 {
+                group: KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                ..
+            }
+        )),
+        "KVM_DEV_ARM_VGIC_GRP_DIST_REGS only accepts 32-bit attribute accesses"
+    );
 
     // 6. Redistributors: W1C GICR_IC*0 before W1S GICR_IS*0; PROPBASER skipped on vCPU 0, written on vCPU 1.
     for &mpidr in &mpidrs {
