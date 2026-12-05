@@ -145,6 +145,7 @@ fn monitor_multiplexes_fs_exec_handle_and_maintenance_end_to_end() {
         memory_mib: DEFAULT_MEMORY_MIB,
         agent_timeout: Some(BOOT_TIMEOUT),
         cmdline: "init=/sbin/rvisor-vivid-agent".into(),
+        cpu_tag: None,
     };
 
     let handle = thread::spawn(move || run_monitor(&cfg));

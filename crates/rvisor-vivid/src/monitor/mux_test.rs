@@ -1089,3 +1089,115 @@ fn agent_disconnect_fails_all_pending_routes_cleanly() {
     assert!(!received.contains_key(&3));
     server.shutdown();
 }
+
+#[test]
+fn fs_write_chunk_queue_overflow_poisons_stream_and_aborts_guest_stream() {
+    let dir = test_dir("mux-write-overflow");
+    let socket = dir.path().join("control.sock");
+    let server = WardenControlServer::bind(&socket).unwrap();
+    let mut client = connect_control_client(&socket);
+
+    let (outbound_tx, outbound_rx) = super::super::outbound::outbound_channel();
+    let mut mux = GuestMux::new(outbound_tx);
+
+    thread::scope(|scope| {
+        let answers = Answers::new(scope, &server);
+        // Saturate the normal outbound lane (512 frames).
+        for i in 0..512u64 {
+            mux.forward(
+                Destination {
+                    client_id: 1,
+                    correlation_id: 1000 + i,
+                },
+                GuestCommand::FsWriteChunk {
+                    stream_id: 99,
+                    data: vec![b'a'],
+                    finish: false,
+                },
+                &answers,
+            );
+        }
+
+        // The 513th chunk overflows Priority::Normal: must reply -EAGAIN (-11),
+        // enqueue high-priority FsWriteAbort { stream_id: 99 }, and poison stream 99.
+        mux.forward(
+            Destination {
+                client_id: 1,
+                correlation_id: 2001,
+            },
+            GuestCommand::FsWriteChunk {
+                stream_id: 99,
+                data: vec![b'b'],
+                finish: false,
+            },
+            &answers,
+        );
+
+        // Drain the first frame from the outbound queue — it MUST be the high-priority
+        // FsWriteAbort ahead of all 512 queued bulk chunks!
+        let first = outbound_rx.recv().expect("expected high-priority abort");
+        assert_eq!(first.msg, Msg::FsWriteAbort { stream_id: 99 });
+
+        // Even now that space exists in Priority::Normal, subsequent chunks (including
+        // finish: true) for poisoned stream 99 MUST be rejected without reaching the guest.
+        let before = outbound_rx.recv().expect("drain one normal slot");
+        assert!(matches!(
+            before.msg,
+            Msg::FsWriteChunk {
+                stream_id: 99,
+                finish: false,
+                ..
+            }
+        ));
+        mux.forward(
+            Destination {
+                client_id: 1,
+                correlation_id: 2002,
+            },
+            GuestCommand::FsWriteChunk {
+                stream_id: 99,
+                data: vec![b'c'],
+                finish: false,
+            },
+            &answers,
+        );
+        mux.forward(
+            Destination {
+                client_id: 1,
+                correlation_id: 2003,
+            },
+            GuestCommand::FsWriteChunk {
+                stream_id: 99,
+                data: vec![b'd'],
+                finish: true,
+            },
+            &answers,
+        );
+
+        answers.flush(LIVENESS);
+    });
+
+    // Verify none of the remaining queued outbound frames is finish: true or data 'c'/'d'.
+    for _ in 0..511 {
+        let frame = outbound_rx.recv().expect("queued bulk chunk");
+        assert_eq!(
+            frame.msg,
+            Msg::FsWriteChunk {
+                stream_id: 99,
+                data: vec![b'a'],
+                finish: false,
+            }
+        );
+    }
+
+    // Client received -11 (-EAGAIN) for the overflowed chunk and both rejected follow-ups.
+    for expected_corr in [2001u64, 2002, 2003] {
+        let (corr, msg) = read_control_frame(&mut client);
+        assert_eq!(corr, expected_corr);
+        assert!(
+            matches!(msg, Msg::Error { code: -11, .. }),
+            "expected -EAGAIN for corr {expected_corr}, got {msg:?}"
+        );
+    }
+    server.shutdown();
+}

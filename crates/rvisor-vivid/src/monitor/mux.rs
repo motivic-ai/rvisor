@@ -17,7 +17,7 @@ use rvisor_protocol::{
 };
 
 use super::answers::{Answers, Destination};
-use super::outbound::{OutboundFrame, OutboundSender, Priority};
+use super::outbound::{OutboundFrame, OutboundSender, Priority, PushError};
 
 // Allow the guest to kill and reap a timed-out child, drain its pipes (50 ms in the agent)
 // and transfer the bounded result over virtio, even when the vCPU is briefly descheduled.
@@ -26,8 +26,11 @@ pub(super) const RESULT_MARGIN: Duration = Duration::from_secs(1);
 // Cap non-final `FsWriteChunk` correlation IDs tracked per stream so multi-gigabyte uploads
 // keep O(1) memory per stream while still routing recent chunk errors back to the client.
 const MAX_TRACKED_WRITE_CHUNKS_PER_STREAM: usize = 64;
+// Cap poisoned write stream IDs remembered after outbound overflow so memory stays bounded.
+const MAX_ABORTED_WRITE_STREAMS: usize = 256;
 
 const ERRNO_EIO: i32 = -5;
+const ERRNO_EAGAIN: i32 = -11;
 const ERRNO_ETIMEDOUT: i32 = -110;
 
 /// Guest-owned control command forwarded through [`GuestMux`] (excluding legacy `Exec`,
@@ -118,6 +121,7 @@ pub(super) struct GuestMux {
     routes: HashMap<u64, Route>,
     watches: HashMap<u64, u64>,
     write_stream_chunks: HashMap<u64, VecDeque<u64>>,
+    aborted_write_streams: VecDeque<u64>,
 }
 
 impl GuestMux {
@@ -130,6 +134,7 @@ impl GuestMux {
             routes: HashMap::new(),
             watches: HashMap::new(),
             write_stream_chunks: HashMap::new(),
+            aborted_write_streams: VecDeque::new(),
         }
     }
 
@@ -228,6 +233,17 @@ impl GuestMux {
                 data,
                 finish,
             } => {
+                if self.is_write_stream_aborted(stream_id) {
+                    if finish {
+                        self.remove_aborted_write_stream(stream_id);
+                    }
+                    answers.reply_error(
+                        dest,
+                        ERRNO_EAGAIN,
+                        "write stream aborted after outbound queue overflow",
+                    );
+                    return;
+                }
                 let kind = if finish {
                     RouteKind::FsWriteFinish { stream_id }
                 } else {
@@ -243,11 +259,17 @@ impl GuestMux {
                     },
                 )
             }
-            GuestCommand::FsWriteAbort { stream_id } => (
-                Priority::High,
-                RouteKind::FsWriteAbort { stream_id },
-                Msg::FsWriteAbort { stream_id },
-            ),
+            GuestCommand::FsWriteAbort { stream_id } => {
+                if self.remove_aborted_write_stream(stream_id) {
+                    answers.send_msg(dest, Msg::FsResponse(WardenFsResponse::Ok));
+                    return;
+                }
+                (
+                    Priority::High,
+                    RouteKind::FsWriteAbort { stream_id },
+                    Msg::FsWriteAbort { stream_id },
+                )
+            }
             GuestCommand::FsWatchClose { watch_id } => (
                 Priority::High,
                 RouteKind::FsWatchClose { watch_id },
@@ -261,8 +283,17 @@ impl GuestMux {
             deadline: None,
             msg,
         };
-        if self.outbound.push(priority, frame).is_err() {
-            answers.reply_error(dest, ERRNO_EIO, "guest agent writer unavailable");
+        if let Err(err) = self.outbound.push(priority, frame) {
+            if let RouteKind::FsWriteChunkNonFinal { stream_id }
+            | RouteKind::FsWriteFinish { stream_id } = kind
+            {
+                self.poison_write_stream(stream_id, err == PushError::Full);
+            }
+            let (code, message) = match err {
+                PushError::Full => (ERRNO_EAGAIN, "guest agent outbound queue full"),
+                PushError::Closed => (ERRNO_EIO, "guest agent writer unavailable"),
+            };
+            answers.reply_error(dest, code, message);
             return;
         }
         self.routes.insert(id, Route { dest, kind });
@@ -478,6 +509,44 @@ impl GuestMux {
             for id in chunk_ids {
                 self.routes.remove(&id);
             }
+        }
+    }
+
+    fn is_write_stream_aborted(&self, stream_id: u64) -> bool {
+        self.aborted_write_streams.contains(&stream_id)
+    }
+
+    fn remove_aborted_write_stream(&mut self, stream_id: u64) -> bool {
+        if let Some(pos) = self
+            .aborted_write_streams
+            .iter()
+            .position(|&id| id == stream_id)
+        {
+            self.aborted_write_streams.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poison_write_stream(&mut self, stream_id: u64, send_abort: bool) {
+        self.clear_write_stream(stream_id);
+        if !self.is_write_stream_aborted(stream_id) {
+            if self.aborted_write_streams.len() >= MAX_ABORTED_WRITE_STREAMS {
+                self.aborted_write_streams.pop_front();
+            }
+            self.aborted_write_streams.push_back(stream_id);
+        }
+        if send_abort {
+            let id = self.alloc_id();
+            let _ = self.outbound.push(
+                Priority::High,
+                OutboundFrame {
+                    id,
+                    deadline: None,
+                    msg: Msg::FsWriteAbort { stream_id },
+                },
+            );
         }
     }
 
